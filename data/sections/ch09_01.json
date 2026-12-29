@@ -1,0 +1,902 @@
+{
+  "id": "ch09_01",
+  "chapter": 9,
+  "section": "9.1",
+  "title": "分层缓存 HiCache、外部存储连接器与统一虚拟显存（VMM）",
+  "subtitle": "突破单卡显存物理边界与静态容量估算难题：系统掌握三级缓存层次与排布、外部权重存储连接器体系、CUDA 虚拟显存捕获后弹性提交以及统一字节竞技场的链式生命周期管理。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.1 两级键值显存池架构与分页显存分配器",
+    "3.3 基数树缓存核心算法与前缀复用",
+    "5.3 CUDA 计算图捕获、重放与显存池约束"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "HiCache 三级存储层次与共享域边界",
+      "summary": "明确 L1 显存（实例私有）、L2 主机内存（进程私有、不可跨实例池化）与 L3 分布式存储（集群跨实例共享）的职责与元数据组织机制。"
+    },
+    {
+      "id": "K2",
+      "name": "预取终止策略、回写策略与多卡一致性同步",
+      "summary": "掌握本地匹配、L3 预取阈值与三种终止策略、三种分层回写策略，以及多卡并行下的最小值归约、尾窗集合求交与多头潜在注意力单卡去重回写。"
+    },
+    {
+      "id": "K3",
+      "name": "主机内存排布优化、零拷贝与直接链接器",
+      "summary": "对比层优先、页优先与页内层聚集直传三种排布的传输权衡，理解层间计算-传输重叠、GPU 辅助拷贝内核与跳过主机内存的直接链接器。"
+    },
+    {
+      "id": "K4",
+      "name": "外部存储连接器体系（Redis / S3 / Azure Blob）",
+      "summary": "理解面向远程权重与配置拉取的双分支连接器抽象（键值型与文件型）、游标扫描、分页防截断、目录穿越校验及信号安全回收机制。"
+    },
+    {
+      "id": "K5",
+      "name": "CUDA 统一虚拟显存（VMM）与捕获后弹性扩容",
+      "summary": "掌握虚拟地址空间预留与物理页按需提交的解耦机制，理解为何能在 CUDA 图捕获前仅提交首页、捕获后实测扩容而不令图内指针失效。"
+    },
+    {
+      "id": "K6",
+      "name": "统一显存竞技场与重叠调度页生命周期",
+      "summary": "掌握单字节竞技场内的端带/浮动带链式布局、三阶逻辑定价重排、写后读屏障、挂起页批次及页账本清除规则。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 问题本源与三级存储体系",
+      "title": "为什么单靠 GPU 显存远远不够？HiCache 三级层次与共享域铁律",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在第 3 章我们学习了基于显存基数树（RadixAttention）的前缀缓存机制：只要多个请求拥有相同的系统提示词、多轮对话历史或长文档前缀，推理引擎就能跳过重复的预填充计算，直接复用驻留在 GPU 高带宽显存（HBM）中的键值缓存（KV Cache）。然而，在长上下文问答、多轮智能体与大规模多租户生产场景下，单张 GPU 的显存极其昂贵且容量受限——权重本身就占据了大半空间，留给键值缓存的容量往往只有几十吉字节，稍微涌入一批长请求，刚算好的热门前缀就会被淘汰出显存，被迫重新耗费数秒计算预填充。</p><p>借鉴现代处理器“L1 / L2 / L3 三级高速缓存”的经典存储层次思想，SGLang 构建了分层缓存架构 <strong>HiCache</strong>，将系统闲置的庞大主机内存（CPU DRAM）与分布式集群存储纳入统一的前缀复用体系，形成速度与容量梯次互补的三层金字塔：</p><table class=\"tb-table\"><thead><tr><th>存储层级</th><th>物理介质</th><th>归属作用域</th><th>是否支持跨实例共享</th><th>元数据管理方式</th></tr></thead><tbody><tr><td><strong>L1 层</strong></td><td>GPU 高带宽显存（HBM）</td><td>单个推理实例进程</td><td>否（实例严格私有）</td><td>本地分层基数树精确记录物理槽位地址</td></tr><tr><td><strong>L2 层</strong></td><td>主机内存（CPU DRAM）</td><td>本机单个推理实例进程</td><td><strong>否（同机双实例也不可互读）</strong></td><td>本地分层基数树精确记录主机缓冲索引</td></tr><tr><td><strong>L3 层</strong></td><td>外部存储后端（Mooncake / HF3FS / NIXL / AIBrix / FastFile）</td><td>由后端命名空间与挂载范围决定</td><td><strong>是（唯一跨实例/跨节点共享层）</strong></td><td><strong>不在本地常驻同步</strong>，访问时实时按需探测</td></tr></tbody></table><p>工程实践中最容易踩坑的一条铁律是<strong>L2 的绝对私有边界</strong>：L2 内存是由单个推理实例进程在宿主机上分配的页锁定主机缓冲，即使同一台物理服务器上并排启动了两个 SGLang 实例，它们也绝无法直接读取对方的 L2 缓存；更不可能通过调大主机内存比例把多台机器的 CPU 内存拼成一个跨节点共享大池。一份由实例 0 计算出的前缀缓存，只有回写至分布式 L3 后端后，才对集群中的实例 1 或其他节点可见。同时需要注意的是，默认本地文件后端写入本机临时路径，若未配置为网络共享挂载点，其共享域同样局限在单机。</p><p>在元数据组织上，HiCache 将原基数树拓展为<strong>分层基数树（HiRadixTree）</strong>。树的每个节点对应一段连续词元的键值缓存，精准标注其当前驻留在 L1、L2 还是双层共存，并保存本地物理地址。但面对容量可达数百太字节、且随时被集群其他节点并发写入或淘汰的 L3 层，分层基数树<strong>刻意不维护全局 L3 元数据镜像</strong>——因为跨集群高频同步海量键索引会引发灾难性的网络风暴与状态漂移。相反，当本地匹配结束后，系统只针对尚未命中的剩余前缀，向 L3 后端发起一次批量存在性探测，实时获取连续可命中的页面长度。</p>",
+      "svg": "<svg viewBox=\"0 0 860 330\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"314\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">HiCache 三级存储层次、共享域边界与 L2 内存排布演进</text>\n\n  <!-- Node A -->\n  <rect x=\"24\" y=\"48\" width=\"380\" height=\"172\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\" stroke-dasharray=\"5,3\"/>\n  <text x=\"38\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">节点 A（同机双实例彼此严格隔离）</text>\n\n  <rect x=\"38\" y=\"78\" width=\"166\" height=\"130\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"121\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">推理实例 0</text>\n  <rect x=\"48\" y=\"104\" width=\"146\" height=\"38\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"121\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L1 显存（HBM）</text>\n  <text x=\"121\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">进程私有 · 微秒访问</text>\n  <line x1=\"121\" y1=\"142\" x2=\"121\" y2=\"156\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"48\" y=\"158\" width=\"146\" height=\"40\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"121\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L2 主机内存</text>\n  <text x=\"121\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">实例私有 · 不可互读</text>\n\n  <rect x=\"224\" y=\"78\" width=\"166\" height=\"130\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"307\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">推理实例 1</text>\n  <rect x=\"234\" y=\"104\" width=\"146\" height=\"38\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"307\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L1 显存（HBM）</text>\n  <text x=\"307\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">进程私有 · 高带宽</text>\n  <line x1=\"307\" y1=\"142\" x2=\"307\" y2=\"156\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"234\" y=\"158\" width=\"146\" height=\"40\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"307\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L2 主机内存</text>\n  <text x=\"307\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">进程隔离 · 仅本机</text>\n\n  <line x1=\"204\" y1=\"178\" x2=\"224\" y2=\"178\" stroke=\"var(--error)\" stroke-width=\"1.8\" stroke-dasharray=\"3,2\"/>\n  <text x=\"214\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗</text>\n\n  <!-- L3 Shared Cluster Tier -->\n  <rect x=\"24\" y=\"246\" width=\"380\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"2\"/>\n  <text x=\"214\" y=\"270\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">L3 共享分布式存储后端（跨实例/跨节点复用）</text>\n  <text x=\"214\" y=\"292\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Mooncake / HF3FS / NIXL / AIBrix / FastFile（按需实时探测）</text>\n\n  <line x1=\"121\" y1=\"208\" x2=\"121\" y2=\"243\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"307\" y1=\"208\" x2=\"307\" y2=\"243\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"214\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">零拷贝按页预取 / 回写</text>\n\n  <!-- Right Panel: Three Memory Layouts -->\n  <rect x=\"424\" y=\"48\" width=\"412\" height=\"260\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"630\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">L2 主机内存三种物理排布对比</text>\n\n  <!-- 1. layer_first -->\n  <text x=\"440\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 层优先（Layer First）· 契合 GPU 计算但 L3 零拷贝碎片多</text>\n  <rect x=\"440\" y=\"104\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"530\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">层0: [页0][页1][页2]</text>\n  <rect x=\"630\" y=\"104\" width=\"190\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"725\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">层1: [页0][页1][页2]</text>\n\n  <!-- 2. page_first -->\n  <text x=\"440\" y=\"154\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 页优先（Page First）· 整页连续直传 L3，但回载 GPU 粒度细</text>\n  <rect x=\"440\" y=\"162\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"530\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">页0: [词0层0..N][词1..]</text>\n  <rect x=\"630\" y=\"162\" width=\"190\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"725\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">页1: [词0层0..N][词1..]</text>\n\n  <!-- 3. page_first_direct -->\n  <text x=\"440\" y=\"212\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 页内层聚集（Page First Direct）· 兼顾 L3 零拷贝与 GPU 批量拷贝</text>\n  <rect x=\"440\" y=\"220\" width=\"180\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"530\" y=\"241\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">页0: [层0整页][层1整页]</text>\n  <rect x=\"630\" y=\"220\" width=\"190\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"725\" y=\"241\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">页1: [层0整页][层1整页]</text>\n\n  <rect x=\"440\" y=\"264\" width=\"380\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"630\" y=\"285\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接链接器（Direct Linker）：可绕过 L2，设备显存 ↔ L3 逐层直传</text>\n</svg>",
+      "svg_caption": "图 9.1-1 HiCache 三级存储层次、实例私有/集群共享域边界与 L2 主机内存三种物理排布对比"
+    },
+    {
+      "badge": "板块二 · 预取策略、回写流控与多卡同步",
+      "title": "HiCache 全链路工作流：预取终止、写回策略与分布式一致性防线",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>一条新请求进入开启 HiCache 的推理引擎后，沿着<strong>“本地匹配 → 外部预取 → 计算并按需回写”</strong>三步闭环流转。第一步本地匹配纯在内存树结构上遍历，不触发任何张量拷贝，极快返回“前半段在 L1、紧接一段在 L2”的连续命中前缀；若页大小大于 1，匹配按整页粒度对齐，若命中截断在节点内部则自动分裂节点建立精确边界。</p><p>对于本地未命中的后续词元，系统实时探测 L3 存储。只有当 L3 连续命中的词元总数超过<strong>预取触发阈值</strong>（默认 256 词元，可配置）时，才会启动从 L3 到 L2 的异步预取——过短的零碎命中连网络往返开销都抵消不了，不如直接由 GPU 重算。由于网络存储抖动不可控，HiCache 提供了三种灵活的<strong>预取终止策略</strong>，以在首字延迟与缓存命中率之间精准权衡：</p><ol><li><strong>尽力即停（Best Effort）</strong>：只要 GPU 腾出空闲可以立刻执行预填充计算，立即截断未完成的预取，用已经落到 L2 的部分直接开算，零额外等待，适合对首字延迟极度敏感的交互业务。</li><li><strong>全量等待（Wait Complete）</strong>：强制等待本次探测到的全部 L3 命中页完整载入后再启动预填充，最大化缓存命中率与算力节省，适合超长文档离线批量处理。</li><li><strong>动态超时终止（Timeout，生产推荐）</strong>：按待取词元数线性计算动态超时上限，即“<strong>总超时 = 基础固定开销 + 每千词元增量时间 × 待取词元数 ÷ 1024</strong>”（默认基础开销 1 秒，每 1024 词元增加 0.25 秒）。既覆盖固定调度同步成本，又给超长上下文留足合理搬运时间，防止单次慢存储请求拖垮服务等级目标（SLO）。</li></ol><p>预填充结束后，新生成的键值数据如何沉淀到更低层？HiCache 同样提供三种<strong>分层回写策略</strong>：<strong>全量直写（Write Through）</strong>在每次访问后立即异步向下一层备份，带宽充足时收益最大；<strong>热点选择性直写（Write Through Selective）</strong>引入访问频次计数器，仅当某前缀热度越过阈值才触发下沉，有效过滤一次性冷请求的 I/O 浪费；<strong>淘汰延迟回写（Write Back）</strong>仅在 L1 显存吃紧即将逐出某节点时才将其抢救至 L2/L3，最大程度减轻写入带宽压力。此外，L2 向 L3 回写时仅传输 L3 尚未存在的新页。</p><p>在多卡张量并行（TP）或上下文并行（CP）集群中，必须守住三条<strong>分布式一致性铁律</strong>：第一，<strong>命中长度最小值归约</strong>——无论是在 L3 探测判定是否达到预取阈值，还是预取超时截断后确定实际可用前缀，所有并行卡必须执行一次最小值全归约（All-Reduce MIN），防止“卡 0 命中 5 页、卡 1 命中 4 页”引发后续矩阵计算形状错位或集体通信死锁。第二，<strong>尾窗型辅助池的集合求交</strong>——对于常规全注意力池，任意连续前缀页都必须齐备（全页策略）；但对于滑动窗口或循环状态（Mamba）这类仅在前缀末尾保存状态切片的<strong>尾窗策略（Trailing Pages）</strong>池，可能出现“第 5 页边界存在完整状态快照，而第 4 页、第 3 页反而不可恢复”的非单调现象！此时各卡不能只汇报一个最大页数再取最小值，而必须把各自合法的可恢复前缀页集合取交集，再选取共同合法的最大长度。第三，<strong>多头潜在注意力（MLA）单卡去重回写</strong>——普通多头注意力每张张量并行卡只持有部分注意力头分片，各卡需各自写回自己的分片；而 MLA 模型中所有张量并行卡持有完全一致的压缩潜变量，HiCache 仅选举单一写卡（如数据并行/上下文组内首卡）执行 L3 写入，直接削减多倍存储容量与网络写入带宽。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 内存排布、零拷贝与外部连接器",
+      "title": "L2 排布权衡、直接链接器旁路，以及 Redis / S3 / Azure 外部存储连接器",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>分层缓存的成败最终取决于数据搬运带宽。HiCache 在 L2 主机内存与外部存储、GPU 显存之间面临一对天然的<strong>数据排布矛盾</strong>：GPU 推理按神经网络层逐层推进，因此显存天然采用<strong>层优先（Layer First）</strong>排布——同一层的全部词元连续摆放；但 L3 分布式存储以“单个页面”作为对象读写单位，若 L2 也按层优先存放，把一个页面发往 L3 就得跨越数十个网络层拼接零散内存片，彻底破坏零拷贝传输。</p><p>为此，HiCache 引入了<strong>页优先（Page First）</strong>和更进一步的<strong>页内层聚集直传（Page First Direct）</strong>两种主机内存排布。在纯页优先下，同一页内所有词元的全部层数据打包成一块连续内存，向 L3 写入只需递交首地址和字节长度即可零拷贝整页直传；但其缺点是把该页载回 GPU 时，因为同一层内不同词元被其他层隔开，只能退化为“单词元 × 单层”的细碎拷贝。<strong>页内层聚集直传</strong>完美折中了二者：外层按页连续打包（保住对 L3 的整页单对象零拷贝），页内再按层把该页全部词元聚合连续摆放（让 L2 到 GPU 的拷贝聚合到“整页-单层”粒度）。在此基础上，预填充阶段采用<strong>层间计算-传输重叠</strong>（计算第 N 层的同时，异步流把第 N+1 层键值数据搬进显存）并启用专门定制的 <strong>GPU 辅助 I/O 内核</strong>，相较传统内存异步拷贝可获得最高约 3 倍的有效传输速率。</p><p>在配备高速 RDMA 网卡与极速分布式缓存（如 Mooncake 或 Mori）的集群中，数据先绕道 CPU 主机内存再进 GPU 反而多走一趟总线。SGLang 统一缓存架构为此提供了<strong>直接链接器（Direct Linker）</strong>机制：它把设备显存池直接对接外部 L3 存储，彻底省去中间 L2 主机缓冲层。直接链接器支持两种加载路径：一是准入前整层预取并发布至基数树（读取失败则安静退回重算）；二是<strong>逐层直载</strong>——数据直接写入请求私有的设备槽位，通过<strong>逐层完成计数器</strong>与前向计算逐层握手，即便某一层网络传输异常也不会粗暴抛出中断其他并发请求的异常，而是等到整批完成后由调度器精准中止受影响的个别请求。在统一键方案下，直接链接器与常规 HiCache 甚至可以共享相同的页统一对象（若单卡负责多个头组，链接器先在默认 256 兆字节的 GPU 暂存缓冲内重排成单段连续区域再发出）。</p><p>与面向键值缓存的 HiCache 后端并行，SGLang 还提供了一套专门面向<strong>远程模型权重与配置文件拉取的外部存储连接器体系</strong>，涵盖 <strong>Redis、Amazon S3 与 Azure Blob Storage</strong> 等云原生基础设施。所有连接器继承自统一抽象基类，该基类在初始化时自动创建进程专属的本地临时缓存目录，并注册操作系统中断与终止信号处理钩子，确保即便服务异常退出也能彻底清理磁盘残留。在其下分为两大职责清晰的技术分支：</p><ul><li><strong>键值型连接器分支（代表实现：Redis 连接器）</strong>：将模型各并行卡分片权重与配置文件按“模型名 / 键空间 / 卡号”层级键名存入内存数据库，利用张量安全序列化器完成张量与字节流的无损转换；列举键名时强制采用<strong>游标分批扫描（SCAN）</strong>而非阻塞全库的高危全键扫描，确保高并发下不冻结存储服务。</li><li><strong>文件型连接器分支（代表实现：S3 连接器与 Azure Blob 连接器）</strong>：针对对象存储特性做了多项严苛的生产安全加固。S3 连接器在枚举目录时自动为前缀补齐尾部斜杠（防止前缀“model”误匹配兄弟前缀“model-other”），并使用<strong>分页迭代器</strong>拉取超过 1000 个对象的全量清单防止静默截断，在逐页拉取时即时过滤无关路径控制内存占用，同时对每个远程对象键执行<strong>规范真实路径前缀校验</strong>，严防恶意键名夹带上级目录跳转符造成路径穿越攻击；在权重流式加载上，S3 可直接交由流式安全张量迭代器按需直读，而 Azure Blob 连接器则借助跨平台凭据链（环境变量、命令行凭据、托管身份）先将安全张量文件可靠拉取至本地临时目录再迭代送入加载管线。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · CUDA 统一虚拟显存与捕获后弹性扩容",
+      "title": "打破“先定显存还是先捕图”的死结：CUDA VMM 虚拟预留与按需物理提交",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在传统静态推理引擎的启动流程中，存在一个长期令人头疼的<strong>显存容量估算死结</strong>：为了加速解码，引擎必须在启动阶段捕获多种批量大小对应的 CUDA 计算图（CUDA Graph），而图捕获本身会永久截留数吉字节的图工作区与临时激活显存；另一方面，计算图在录制时必须把键值缓存张量的 GPU 内存首地址硬编码进图节点里，一旦图捕获完成，如果发现显存还有富余想把键值缓存池重新分配扩大，新张量的首地址一变，之前录制的全部 CUDA 计算图就会瞬间报废！因此旧架构只能在捕图前凭保守经验预估留出过大的激活余量，白白浪费宝贵显存；若估得稍紧，又会在捕图期间直接显存溢出崩溃。</p><p>SGLang 引入基于 <strong>CUDA 虚拟内存管理（VMM）</strong>的底层缓冲支撑机制，用经典的操作系统“虚拟地址与物理页框分离”思想彻底解开了这一死结。其核心运行分为两个严丝合缝的阶段：</p><ol><li><strong>阶段一：捕图前的虚拟预留与极简首页提交</strong>。启动之初，显存竞技场按照当前 GPU 硬件要求的最细物理分配粒度向上对齐，向驱动申请一段庞大的连续<strong>虚拟地址空间</strong>（默认可达 256 GiB，或按所有张量上限之和加上每个缓冲区 32 兆字节的分配器对齐松弛量计算）。关键在于：<strong>单纯预留虚拟地址空间不消耗哪怕一字节的真实 GPU 物理显存！</strong>随后，引擎借助支持不拆分的自定义显存池接管常规空张量创建，把逻辑上限尺寸的键值缓冲张量安放在这段连续虚拟地址内，但此时<strong>仅向第一页提交真实物理显存</strong>（确保 0 号填充槽位物理驻留，供 CUDA 图捕获期间所有哑写入安全落盘；而对于循环状态池，则预先提交前 2 行物理槽位，兼顾 0 号哑写入与热身期间“槽 0 拷贝至槽 1”的融合算子演练）。</li><li><strong>阶段二：捕图后的实测剩余显存与单调物理定容</strong>。完成全部计算图捕获、并实测完最坏形状重放后的瞬态峰值显存后，系统同步设备并读取各卡真实可用显存（跨多卡取最小值共识），仅扣除实测瞬态增量、固定 2 GiB 安全余量及必要的急切模式激活兜底空间，算出每个张量真正能承载的最终词元数或状态槽数，再调用定容方法将各缓冲区的物理显存一次性增量映射到位。</li></ol><p>由于整个过程只是在原本已经固定下来的虚拟地址区间背后挂载真实物理页框，所有键值张量和状态张量的<strong>首地址指针与多维步幅在捕图前后纹丝不动</strong>，CUDA 图内录制的所有地址无需任何修改即可直接访问扩容后的海量槽位。工程实现中还有两条极其精妙的硬件兼容细节：第一，针对新一代架构（如 NVIDIA GB300）禁止对同一个物理内存句柄做局部切片映射的硬件约束，每次按偏移增量提交区间时，必须为新增段独立分配并保留完整的物理句柄；第二，CUDA 底层物理页分配接口并不保证返回全零字节，因此对于要求初始值为零的状态槽（如卷积与状态空间槽位），虚拟支撑层在映射完成后会显式对已提交行执行初始化填充。</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"304\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA 统一虚拟显存（VMM）捕获后弹性提交 与 单竞技场链式显存布局</text>\n\n  <!-- Top Half: VMM Post-Capture Resize -->\n  <rect x=\"24\" y=\"48\" width=\"812\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"38\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">上半区 · CUDA VMM 两阶段提交（保证已捕获 CUDA 图地址永不失效）</text>\n\n  <!-- VA Space -->\n  <rect x=\"38\" y=\"80\" width=\"340\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\" stroke-dasharray=\"5,3\"/>\n  <rect x=\"38\" y=\"80\" width=\"52\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"2\"/>\n  <text x=\"64\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">首页</text>\n  <text x=\"234\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅预留虚拟地址（零物理显存占用）</text>\n  <text x=\"208\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">阶段 1：图捕获前仅提交首页（槽0驻留），录制稳定基址</text>\n\n  <line x1=\"386\" y1=\"97\" x2=\"436\" y2=\"97\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"411\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">定容</text>\n\n  <!-- Post-Capture Committed -->\n  <rect x=\"444\" y=\"80\" width=\"376\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\" stroke-dasharray=\"4,3\"/>\n  <rect x=\"444\" y=\"80\" width=\"290\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"2\"/>\n  <text x=\"589\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">实测剩余显存后按完整句柄增量映射物理页</text>\n  <text x=\"777\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未映射尾</text>\n  <text x=\"632\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">阶段 2：张量首地址与步幅恒定，CUDA 图指针 100% 复用</text>\n\n  <!-- Bottom Half: Unified KVArena Chain -->\n  <rect x=\"24\" y=\"178\" width=\"812\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"38\" y=\"198\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">下半区 · 统一字节竞技场（KVArena）链式带状布局与虚拟-物理号解耦</text>\n\n  <!-- Arena Bar -->\n  <rect x=\"38\" y=\"212\" width=\"784\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <!-- Left End: State Band -->\n  <rect x=\"40\" y=\"214\" width=\"160\" height=\"40\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"120\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">循环状态带（左端）</text>\n  <text x=\"120\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">向右生长 →</text>\n\n  <!-- Free Gap 1 -->\n  <text x=\"255\" y=\"239\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空闲字节间隙</text>\n\n  <!-- Float Band: SWA Window -->\n  <rect x=\"310\" y=\"214\" width=\"186\" height=\"40\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"403\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">滑动窗口带（浮动区）</text>\n  <text x=\"403\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">← 双向生长 / 可重定位 →</text>\n\n  <!-- Free Gap 2 -->\n  <text x=\"550\" y=\"239\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空闲字节间隙</text>\n\n  <!-- Right End: Full Attention Owner -->\n  <rect x=\"606\" y=\"214\" width=\"214\" height=\"40\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"713\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全注意力主带（右端）</text>\n  <text x=\"713\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">← 向左生长（铸造虚拟页号）</text>\n\n  <text x=\"430\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">请求行仅持虚拟页号；整理搬迁只改虚拟→物理映射表，算子零感知，页账本按 CLEARANCE 规则隔离读写冒险</text>\n</svg>",
+      "svg_caption": "图 9.1-2 CUDA VMM 两阶段虚拟预留与物理提交机制（上）及统一字节竞技场链式带状布局（下）"
+    },
+    {
+      "badge": "板块五 · 统一显存竞技场与重叠调度页安全",
+      "title": "终结混合模型静态配比浪费：单字节竞技场、链式重排与页账本防线",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>随着混合架构大模型（同一模型内同时包含全注意力层、多种长度的局部滑动窗口层以及线性循环状态层）成为主流，传统的“启动时把显存硬切为几块独立固定子池”的做法暴露出严重缺陷：当线上突发短文本高并发流量时，循环状态槽提前耗尽，全注意力池却空着大半无法支援；而涌入超长文档时，全注意力池爆满，窗口池与状态池又大量闲置。SGLang 的<strong>统一显存架构（Unified Memory）</strong>打破子池硬墙，将所有异构层的数据装进同一块连续的无符号字节<strong>单一竞技场（KVArena）</strong>，通过<strong>声明 → 规划 → 定容 → 构建</strong>四步管线将其组织为一条弹性共享的<strong>链式带状结构</strong>：</p><ul><li><strong>按生命周期排序的端带与浮动带</strong>：系统将同生命周期与同分配单位的层归入同一子池，并按生命周期等级排序（循环状态池排最前占左端向右生长，全注意力主池排最后占右端向左生长，中间各类滑动窗口子池则作为<strong>浮动带</strong>居中双向弹性扩展）。只要总字节够用，任何子池都能动态借用相邻空白字节。</li><li><strong>虚拟页号与物理页号彻底解耦</strong>：全注意力主带负责铸造全局虚拟页号，请求映射表只保存虚拟页号；各子池各自维护“虚拟号 → 物理号”映射。每轮前向迭代只集中转译一次，底层注意力算子永远直接读写物理号、零额外转译开销。正是因为请求不直接绑定物理号，后台整理器才能在不改写任何请求表的前提下自由搬迁物理页、回收碎片空洞！</li><li><strong>纯主机快照三阶定价与延迟整理</strong>：因为请求同时消耗按词元计费的注意力页与按请求计费的状态槽，单一标量剩余数无法判断能否准入。每次容量评估都在纯主机端快照上按成本由低到高依次搜索三阶方案：<strong>原地复用</strong>、<strong>压缩两端</strong>、<strong>重定位浮动带</strong>。为彻底杜绝多卡决策分歧，所有分配、准入、整理判断<strong>只依赖逻辑计数与逻辑退休进度，绝不窥探单卡 GPU 事件是否提前触发</strong>；流水线并行下各阶段则交换几何描述，在所有阶段的模拟快照上同时验证可行性后再达成一致。</li></ul><p>然而，当统一显存与追求极致吞吐的<strong>重叠调度器（Overlap Scheduler）</strong>相遇时，潜藏着极凶险的并发数据踩踏冒险：前向批次 N+1 已经发射在 GPU 前向流上运行，而 CPU 调度器此时才处理完上一批 N 的结果并决定释放已结束请求 R 的页面——但前向 N+1 里可能还包含请求 R，正在持续读取它的旧页面！静态池只需防元数据冲突，统一池却会在调度流上直接执行<strong>整理搬迁</strong>与<strong>交出前清零</strong>（全注意力页分配前必须清零，防止残留的半精度无穷大或相邻循环状态带遗留的 32 位浮点字节被当作 16 位浮点误读污染结果）。</p><p>SGLang 用三道严密防线彻底封死了这一冒险：第一，<strong>写后读屏障（WAR Barrier）</strong>强制调度流等待当前在途前向声明其共享读取完成（或整个前向结束）后，才允许改写共享行结构，且请求级设备状态延迟至下一次前向流启动前重置；第二，<strong>逻辑即刻释放、物理入挂起批次（Pending Pages）</strong>——释放调用立刻回收虚拟号且零主机同步，被释物理页则按当前最新未处理前向绑定进入挂起批次，等到该前向真正处理完毕或紧急分配在 GPU 流上排入事件等待（结算）后才归还为空洞；第三，<strong>每带页账本与统一清除规则（CLEARANCE）</strong>——每条带精细登记在途前向、主机拷贝、外部网络传输、搬迁腾空与固定预留五类占用。凡后续写入者遇到在途前向或主机拷贝冒险，只需在 GPU 侧排入<strong>异步流等待</strong>而不阻塞 CPU 调度器；唯独遇到脱离 CUDA 流运行的外部网络传输（如 PD 分离通信）冒险时，才先尝试绕开网络占用页规划布局，实在绕不开才执行带全卡最小值归约的<strong>主机同步等待</strong>。另外，单次分配操作中所有主机端对设备状态的读取必须严格排在首个流等待之前，防止调度线程被未完成前向卡死。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "多级存储层次、VMM 定容与统一竞技场全链路动态推演沙盘",
+    "subtitle": "完整追踪一台多卡推理节点从 VMM 捕获后弹性定容、HiCache 三级命中与跨卡一致预取，到重叠调度页账本保护与统一竞技场重排的 5 步真实演进。",
+    "steps": [
+      {
+        "badge": "第 1 步 · VMM 预留与捕获后定容",
+        "title": "先锁虚拟基址捕获计算图，再按实测空余显存单调提交物理页",
+        "desc": "启动时先在 CUDA 虚拟地址空间预留逻辑上限张量并仅提交首页（槽 0 驻留），完成全部计算图捕获后实测真实空闲显存并扣除安全余量，一次性增量映射剩余物理页。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段一 · CUDA VMM 预留虚拟地址空间与首页物理提交</text><rect x=\"24\" y=\"50\" width=\"185\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\" stroke-dasharray=\"5,3\"/><text x=\"116\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">VMM 虚拟地址保留区</text><text x=\"116\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">预留 256 GiB 虚拟区间</text><text x=\"116\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未提交页零物理占用</text><rect x=\"234\" y=\"50\" width=\"180\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"324\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">捕获前首页物理提交</text><text x=\"324\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅提交 1 页（槽0驻留）</text><text x=\"324\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">供 CUDA 图录制哑写入</text><rect x=\"438\" y=\"50\" width=\"178\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"527\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">捕获后实测与定容</text><text x=\"527\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">留 2 GiB 固定安全余量</text><text x=\"527\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单调提交剩余完整句柄</text><line x1=\"209\" y1=\"91\" x2=\"230\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"434\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">张量首地址与步幅在捕获前后 100% 恒定，免除重新捕获与显存估算盲区</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">结果：KV 缓冲安全扩至实测上限，已捕获 CUDA 图指针全部保持有效</text></svg>",
+        "metrics": [
+          {
+            "label": "捕获前物理提交",
+            "value": "1 页 (槽0驻留)",
+            "tone": "primary"
+          },
+          {
+            "label": "图内指针失效率",
+            "value": "0% (基址恒定)",
+            "tone": "success"
+          },
+          {
+            "label": "固定安全余量",
+            "value": "2.0 GiB",
+            "tone": "warning"
+          },
+          {
+            "label": "GB300 句柄约束",
+            "value": "整句柄单调扩展",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：CUDA 计算图已捕获完毕，KV 显存池安全定容至最大可用物理容量。",
+        "points": [
+          "虚拟地址预留零物理开销，彻底告别“捕图前盲猜激活余量导致浪费或溢出”的困境。",
+          "状态池预先提交前 2 行物理槽位，兼顾图捕获哑写入与热身期间槽 0 到槽 1 的融合拷贝。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · 本地匹配与 L3 跨卡一致探测",
+        "title": "HiRadixTree 零拷贝匹配 L1/L2，并经全卡最小值归约触发 L3 预取",
+        "desc": "新请求携带 800 词元长前缀抵达：本地树瞬间命中 L1 的 2 页与 L2 的 2 页，剩余前缀实时查询 L3；两张张量并行卡探测结果经最小值归约统一为 5 页（320 词元 ≥ 256 阈值），正式触发超时策略预取。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段二 · HiRadixTree 本地匹配与 L3 跨卡一致预取判定</text><rect x=\"24\" y=\"50\" width=\"170\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"109\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L1 显存命中</text><text x=\"109\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">页 0 ~ 页 1（128词元）</text><text x=\"109\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零拷贝直接复用</text><rect x=\"216\" y=\"50\" width=\"178\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"305\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L2 主机内存命中</text><text x=\"305\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">页 2 ~ 页 3（128词元）</text><text x=\"305\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">待层间重叠回载 GPU</text><rect x=\"416\" y=\"50\" width=\"200\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"516\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L3 实时探测 + 归约</text><text x=\"516\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">卡0=6页, 卡1=5页 → 5页</text><text x=\"516\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">320词元 ≥ 256阈值触发</text><line x1=\"194\" y1=\"92\" x2=\"212\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"394\" y1=\"92\" x2=\"412\" y2=\"92\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">超时预算公式：timeout = 1.0s + 0.25s × (320 / 1024) ≈ 1.078s</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">多卡同步铁律：必须经最小值归约统一命中页数，杜绝各卡分支死锁</text></svg>",
+        "metrics": [
+          {
+            "label": "L1+L2 本地命中",
+            "value": "256 词元 (4页)",
+            "tone": "primary"
+          },
+          {
+            "label": "L3 共识命中长度",
+            "value": "320 词元 (5页)",
+            "tone": "success"
+          },
+          {
+            "label": "超时策略上限",
+            "value": "1.078 秒",
+            "tone": "warning"
+          },
+          {
+            "label": "跨卡同步算子",
+            "value": "All-Reduce MIN",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：两张并行卡达成 5 页共识，正在按动态超时窗口从 L3 异步拉取至 L2。",
+        "points": [
+          "HiRadixTree 不常驻保存 L3 元数据，避免集群级索引同步风暴，改为按需实时查询。",
+          "动态超时按 1.0 + 0.25 × (320/1024) 精确计算，兼顾固定调度开销与上下文长度线性伸缩。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · 页内层聚集直传与层间重叠",
+        "title": "L3 整页零拷贝落盘 L2，GPU 辅助内核重叠加载掩盖 PCIe 延迟",
+        "desc": "采用页内层聚集直传排布：L3 将每页作为连续单对象零拷贝写入 L2，随后预填充启动，计算第 N 层的同时由异步流按“页-层”聚合块把第 N+1 层回载进 GPU，页账本同步登记写拷贝占用。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段三 · 页内层聚集直传与层间计算-传输重叠</text><rect x=\"24\" y=\"50\" width=\"182\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"115\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L3 → L2 零拷贝预取</text><text x=\"115\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">页内层聚集连续块</text><text x=\"115\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单对象直传零中间拷贝</text><rect x=\"228\" y=\"50\" width=\"182\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"319\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L2 → L1 层间重叠</text><text x=\"319\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">计算第 N 层的同时</text><text x=\"319\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">GPU辅助内核载入第 N+1 层</text><rect x=\"432\" y=\"50\" width=\"184\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"524\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">直接链接器旁路模式</text><text x=\"524\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跳过 L2 主机内存</text><text x=\"524\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐层完成计数器协调消费</text><line x1=\"206\" y1=\"92\" x2=\"224\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><line x1=\"410\" y1=\"92\" x2=\"428\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\" stroke-dasharray=\"4,2\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">页账本登记 COPY_WRITE 写占用，拷贝流先等待前向计算流，避免竞态</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">传输提速：GPU 辅助 I/O 内核相对常规拷贝最高提速约 3 倍，隐藏 PCIe 延迟</text></svg>",
+        "metrics": [
+          {
+            "label": "L2 内存排布",
+            "value": "页内层聚集直传",
+            "tone": "success"
+          },
+          {
+            "label": "CPU→GPU 内核",
+            "value": "GPU 辅助 (~3×)",
+            "tone": "primary"
+          },
+          {
+            "label": "账本占用类型",
+            "value": "COPY_WRITE",
+            "tone": "warning"
+          },
+          {
+            "label": "旁路直连选项",
+            "value": "Direct Linker",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：预填充逐层推进，传输耗时被计算流重叠掩盖，无明显总线气泡。",
+        "points": [
+          "页内层聚集直传同时满足“对 L3 整页连续”与“对 GPU 逐层连续”两大硬件友好特性。",
+          "若集群启用直接链接器，则可完全绕过 L2 主机内存，配合逐层完成计数器直抵设备显存。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · 重叠调度释放与页账本防线",
+        "title": "虚拟号即刻归还、物理页入挂起批次，写后读屏障隔绝数据踩踏",
+        "desc": "前向 N+1 正在 GPU 运行时，调度器结算前向 N 并逻辑释放已结束请求的页面。虚拟页号立即回收，物理页则挂载到前向 N+1 对应的挂起批次中，待其退休或流等待结算后才允许清零或搬迁。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段四 · 重叠调度下的逻辑释放、挂起页批次与页账本保护</text><rect x=\"24\" y=\"50\" width=\"180\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">前向 N+1 在途读取</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仍持有旧请求物理页</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未退休前严禁覆写</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">逻辑即刻解绑 + 物理挂起</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">虚拟号即刻回收复用</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">物理页入 Pending 批次队列</text><rect x=\"436\" y=\"50\" width=\"180\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">写后读屏障 + 账本清算</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">等待共享读取完成事件</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前向结算后页才归还空洞</text><line x1=\"204\" y1=\"92\" x2=\"222\" y2=\"92\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"92\" x2=\"432\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">整理搬迁前必须先读主机端状态再发流等待，严禁让调度线程在 GPU 事件上空转</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">零主存同步保证：逻辑立即回收提升吞吐，物理延迟归还守护数据完整</text></svg>",
+        "metrics": [
+          {
+            "label": "虚拟号释放延迟",
+            "value": "立即 (0 主机同步)",
+            "tone": "success"
+          },
+          {
+            "label": "物理页当前状态",
+            "value": "Pending 挂起批次",
+            "tone": "warning"
+          },
+          {
+            "label": "共享行保护机制",
+            "value": "WAR 写后读屏障",
+            "tone": "primary"
+          },
+          {
+            "label": "清除等待方式",
+            "value": "GPU 异步流等待",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：高并发重叠流水零卡顿，旧物理页受页账本严密保护绝不被提前覆写。",
+        "points": [
+          "逻辑释放与物理归还分离，既保持高并发分配效率，又杜绝前向 N+1 读到脏数据。",
+          "若涉及外部 PD 网络发送页，因脱离 CUDA 流，整理器优先绕行，必要时经主机等待同步释放。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · MLA 单卡去重回写与竞技场重排",
+        "title": "热点页单卡去重回写 L3 惠及全集群，统一竞技场三阶重排清零再分配",
+        "desc": "预填充产出的热点新页经 MLA 写卡选举仅由单卡回写至 L3 供集群内其他实例共享；当新批次涌入混合架构字节竞技场时，分配器按纯主机快照执行三阶重排并对新交出页归零防跨类型污染。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段五 · 热点回写去重与单竞技场三阶容量重排</text><rect x=\"24\" y=\"50\" width=\"184\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"116\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">MLA 单卡去重回写</text><text x=\"116\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅 1 张主写卡写入 L3</text><text x=\"116\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免多卡重复写相同潜变量</text><rect x=\"230\" y=\"50\" width=\"184\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"322\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">竞技场三阶定价重排</text><text x=\"322\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NO_MOVE → FLUSH_ENDS</text><text x=\"322\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ RELAYOUT 搬移浮动区</text><rect x=\"436\" y=\"50\" width=\"180\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">交出前清零防污</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">MHA/MLA 页交出前归零</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">防旧 FP32 状态误读为 NaN</text><line x1=\"208\" y1=\"92\" x2=\"226\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><line x1=\"414\" y1=\"92\" x2=\"432\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全集群推理实例可通过 L3 共享此次回写结果，并由外部路由查询布局直接命中</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">闭环达成：单卡上限突破、跨实例热前缀共享与混合架构字节零浪费</text></svg>",
+        "metrics": [
+          {
+            "label": "MLA L3 写入倍数",
+            "value": "1× (单卡去重)",
+            "tone": "success"
+          },
+          {
+            "label": "竞技场定价阶梯",
+            "value": "原地→压端→重定",
+            "tone": "primary"
+          },
+          {
+            "label": "交出前安全动作",
+            "value": "页信封全量清零",
+            "tone": "warning"
+          },
+          {
+            "label": "集群共享状态",
+            "value": "L3 全局可见",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：全栈存储层次进入稳态自洽循环，显存碎片与冗余写带宽均降至最低。",
+        "points": [
+          "全注意力页在交出前主动清零，彻底阻断相邻循环状态带遗留 FP32 字节被误读为 BF16 NaN。",
+          "纯逻辑快照定价保证所有并行卡与流水线阶段得出完全一致的布局重排方案。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "在完全掌握 HiCache 三级层次、外部存储连接器、CUDA VMM 弹性提交与统一显存竞技场原理之后，下面我们逐一对照 SGLang 真实工程代码。请先熟悉概念词典，再切换精读卡片，按“先读中文设计逻辑、再看逐行注释源码”的节奏完成原理到源码的映射。",
+    "dictionary": [
+      {
+        "concept": "HiCache 存储配置与单写卡选举",
+        "symbol": "HiCacheStorageConfig / is_storage_writer",
+        "file": "python/sglang/srt/mem_cache/hicache_storage.py",
+        "note": "记录并行拓扑与键方案，自动为 MLA 或统一键副本选举唯一写入卡，避免多卡重复写回 L3。"
+      },
+      {
+        "concept": "多池命中策略与传输描述",
+        "symbol": "PoolHitPolicy / PoolTransfer / PoolTransferResult",
+        "file": "python/sglang/srt/mem_cache/hicache_storage.py",
+        "note": "定义 ALL_PAGES、TRAILING_PAGES、BLOCK_GROUPS 三类命中规则及可恢复前缀集合。"
+      },
+      {
+        "concept": "直接链接器与逐层完成计数器",
+        "symbol": "UnifiedCacheLinker / LayerWiseLoadCounter",
+        "file": "python/sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
+        "note": "绕过 L2 主机内存直接连通设备池与外部 L3，并以非抛错逐层计数协调前向消费与异常隔离。"
+      },
+      {
+        "concept": "外部存储连接器基类与双分支",
+        "symbol": "BaseConnector / BaseKVConnector / BaseFileConnector",
+        "file": "python/sglang/srt/connector/base_connector.py",
+        "note": "统一管理临时目录与信号回收，派生 Redis 键值连接器及 S3 / Azure Blob 文件连接器。"
+      },
+      {
+        "concept": "CUDA VMM 虚拟竞技场与增量提交器",
+        "symbol": "KvVmmArena / KvVmmBufferOwner",
+        "file": "python/sglang/srt/mem_cache/kv_vmm_backing.py",
+        "note": "预留按硬件粒度对齐的连续虚拟地址并暴露为 MemPool，支持捕图前提交首页、捕图后单调定容。"
+      },
+      {
+        "concept": "捕获后 KV 与状态池联合定容管线",
+        "symbol": "compute_post_capture_kv_resize / finalize_post_capture_state",
+        "file": "python/sglang/srt/mem_cache/post_capture_kv_resize.py",
+        "note": "在 CUDA 图捕获完毕后读取全卡共识剩余显存，按比例二分切分状态槽与 KV 词元并调用 finalize。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片一：HiCache 存储接口与写卡选举",
+        "title": "HiCacheStorageConfig.is_storage_writer 与多池命中策略核心定义",
+        "file": "python/sglang/srt/mem_cache/hicache_storage.py",
+        "lines": "L86-L108, L202-L238, L289-L303",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>在多卡分布式部署中，不同注意力架构对 L3 共享存储的写入策略截然不同。常规多头注意力每张卡持有独立分片，需各卡分别写入；而 MLA 模型的压缩潜变量在各张量并行卡间完全相同，统一键方案下的上下文并行副本也共享键名。<code>is_storage_writer</code> 属性负责按“覆盖开关 → 上下文并行首卡过滤 → 副本去重选举”三级规则选出唯一写入者。</p><p>同时，面对混合模型（KV + Mamba/SWA + 压缩块），<code>PoolHitPolicy</code> 与 <code>PoolTransferResult</code> 将存在性校验从简单标量升级为支持 <code>TRAILING_PAGES</code> 可恢复集合求交的多池协同契约，防止多卡因尾窗边界不连续而截断到非法前缀长度。</p>",
+        "code": "@property\ndef is_rank_replicated(self) -> bool:\n    # 若未显式指定副本标记，则 MLA 模型默认视为跨张量并行卡全量复制\n    return self.is_mla_model if self.rank_replicated is None else self.rank_replicated\n\n@property\ndef is_storage_writer(self) -> bool:\n    # 1. 若页交错等机制显式指定了写卡覆盖标记，直接遵循\n    if self.storage_writer_override is not None:\n        return self.storage_writer_override\n    # 2. 统一键方案下上下文并行副本共享键名，仅 CP rank 0 负责写入\n    if (self.unified_suffixes is not None or self.unified_pool_plans is not None) and self.attn_cp_rank != 0:\n        return False\n    # 3. 非副本分片（MHA）全卡写入；副本模型（MLA）仅选首个 DCP 组内匹配卡写入\n    return not self.is_rank_replicated or self.tp_rank == self.dcp_rank\n\nclass PoolHitPolicy(str, Enum):\n    ALL_PAGES = \"all_pages\"            # 前缀内每一页都必须命中（如常规 KV、DSA 索引）\n    TRAILING_PAGES = \"trailing_pages\"  # 仅要求前缀末尾若干页命中（如 Mamba 状态、SWA 窗口）\n    BLOCK_GROUPS = \"block_groups\"      # 按块边界成组命中（如压缩块池），不阻断主 KV 命中\n\n@dataclass\nclass PoolTransferResult:\n    kv_hit_pages: int                                   # 主 KV 可用连续命中页数\n    extra_pool_hit_pages: dict[str, int]                # 各辅助池成功命中页数映射\n    # 尾窗池仅在卸载节点边界可恢复（如第5页合法而第4页不合法），跨卡必须对集合求交而非取 min\n    restorable_prefix_pages: Optional[List[int]] = None"
+      },
+      {
+        "tab_label": "卡片二：CUDA VMM 虚拟预留与按需提交",
+        "title": "KvVmmArena.commit_range 与 KvVmmBufferOwner 捕获后定容",
+        "file": "python/sglang/srt/mem_cache/kv_vmm_backing.py",
+        "lines": "L69-L98, L171-L213, L248-L266",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>为了在不改变张量首地址的前提下实现“CUDA 图捕获后按真实空闲显存扩容”，<code>KvVmmBufferOwner</code> 在构造阶段先按硬件粒度算出所有缓冲区的虚拟保留总字节（额外预留每缓冲区 32 MiB 防 PyTorch 大段对齐松弛），在 <code>no_split=True</code> 的自定义 <code>MemPool</code> 中创建空张量并记录各张量相对虚拟基址的精确偏移，随后仅调用 <code>ensure_prefix(page_size)</code> 提交首页供图捕获哑写入。</p><p>待计算图捕获完毕，<code>finalize(final_num_tokens)</code> 计算最终字节跨度并调用 <code>KvVmmArena.commit_range</code> 单调向上提交物理页——注意这里每次扩展仅映射新增差额 <code>add = want - prev</code> 并保留独立完整句柄，以严格满足 GB300 禁止局部句柄映射的硬件要求。</p>",
+        "code": "def commit_range(self, offset: int, want_bytes: int) -> None:\n    # 检查竞技场未关闭，且偏移量严格对齐硬件分配粒度\n    if self._closed:\n        raise RuntimeError(\"KvVmmArena.commit_range after close\")\n    if offset % self.granularity != 0:\n        raise ValueError(f\"commit_range offset {offset} not granularity-aligned\")\n    want = self._align(int(want_bytes))              # 目标字节数向上对齐粒度\n    prev = self._committed_by_offset.get(offset, 0)  # 查询该偏移历史已提交字节\n    if want <= prev:\n        return                                       # 单调递增：已覆盖则直接返回\n    add = want - prev                                # 仅计算本次新增物理字节差额\n    with torch.cuda.device(self.device_id):\n        # 为新增段映射完整独立物理句柄（适配 GB300 拒绝局部句柄映射的约束）\n        self._allocation.map(offset + prev, add, retain_handle=True)\n    self._committed_by_offset[offset] = want         # 更新该缓冲已提交水位\n    self._range_backed += add                        # 累计物理占用总字节\n\n# --- KvVmmBufferOwner 初始化核心片段 ---\nwith torch.cuda.use_mem_pool(self._arena.pool):\n    # 在虚拟保留池中创建逻辑上限形状的空张量，此时尾部完全未占用物理显存\n    self.tensors = [torch.empty(d.shape, dtype=store_dtype, device=self.device) for d in buffer_descs]\n# 捕获前仅提交首页保证槽位 0 物理驻留，供 CUDA 图录制哑写入安全落盘\nself.ensure_prefix(self.page_size)\n\ndef finalize(self, final_num_tokens: int) -> None:\n    # 校验定容词元数落在 [page_size, reserved_num_tokens] 合法范围内\n    final = int(final_num_tokens)\n    if not (self.page_size <= final <= self._reserved_num_tokens):\n        raise ValueError(\"final_num_tokens out of legal bounds\")\n    # 按最终容量单调补齐全部物理页映射，张量 data_ptr() 全程保持不变\n    self._back_spans([s.desc.final_span_bytes(final, self.page_size) for s in self._specs])\n    self._final_num_tokens = final"
+      },
+      {
+        "tab_label": "卡片三：S3 与 Redis 外部连接器安全拉取",
+        "title": "S3Connector 分页与防路径穿越校验 + RedisConnector 游标扫描",
+        "file": "python/sglang/srt/connector/s3.py",
+        "lines": "L36-L59, L89-L109",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>远程对象存储（S3）面向互联网与多租户桶暴露，工程实现必须防范三大生产事故：一是前缀未补斜杠导致误拉兄弟目录；二是单次 <code>list_objects_v2</code> 仅返回最多 1000 个键引发大权重分片静默遗漏；三是恶意对象键夹带 <code>..</code> 造成本地路径穿越覆写系统文件。</p><p>下面截取 <code>S3Connector</code> 的核心列举与落盘校验逻辑：通过 <code>paginator.paginate</code> 逐页拉取并即时按通配规则过滤，在写入 <code>BaseConnector</code> 创建的独立临时目录前使用 <code>os.path.realpath</code> 严格校验目标文件落在临时目录边界内（而同属连接器体系的 <code>RedisConnector</code> 则使用 <code>SCAN</code> 游标循环分批检索键名，并通过 <code>create_serde(\"safe\")</code> 完成张量安全反序列化）。</p>",
+        "code": "parts = path.removeprefix(\"s3://\").split(\"/\")\nprefix = \"/\".join(parts[1:])\nbucket_name = parts[0]\n# 目录前缀强制补齐末尾斜杠，防止 'model' 误匹配 'model-other/...' 兄弟路径\nif prefix and not prefix.endswith(\"/\"):\n    prefix += \"/\"\n\n# list_objects_v2 单页上限 1000 键，必须使用分页器避免大仓静默截断\npaginator = s3.get_paginator(\"list_objects_v2\")\npaths: list[str] = []\nfor page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):\n    page_keys = [obj[\"Key\"] for obj in page.get(\"Contents\", [])]\n    page_keys = filter_ignore(page_keys, patterns=[\"*/\"])   # 剔除目录占位键\n    if allow_pattern is not None:\n        page_keys = filter_allow(page_keys, allow_pattern)  # 逐页即时白名单过滤省内存\n    if ignore_pattern is not None:\n        page_keys = filter_ignore(page_keys, ignore_pattern)\n    paths.extend(page_keys)\n\n# --- pull_files 落盘前的防路径穿越安全校验 ---\nfor file in files:\n    destination_file = os.path.join(self.local_dir, file.removeprefix(base_dir))\n    # 校验规范化后的真实路径严格处于临时模型目录内，拦截 '..' 或绝对路径注入\n    if not os.path.realpath(destination_file).startswith(os.path.realpath(self.local_dir) + os.sep):\n        raise ValueError(f\"S3 key {file!r} resolves outside the local model directory\")\n    os.makedirs(Path(destination_file).parent, exist_ok=True)\n    self.client.download_file(bucket_name, file, destination_file)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在同一台物理服务器上启动两个 SGLang 推理实例并均开启 HiCache 后，只要适当调大主机内存比例参数，实例 1 就能直接读取实例 0 的 L2 主机内存键值缓存。",
+        "ans": "F",
+        "ok": "判断正确！L2 主机内存严格归属单个推理实例进程私有，哪怕同机双实例也不可互读，跨实例共享必须经由共享配置的 L3 存储后端。",
+        "bad": "判断错误。HiCache 的 L1 与 L2 均为单实例私有，无法把多实例或多节点的 L2 池化共享；实例 0 的缓存只有写入 L3 后才对实例 1 可见。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在多卡张量并行环境下，针对采用尾窗命中策略（如循环状态或滑动窗口）的辅助池进行 L3 存在性查询时，每张卡只需上报各自最大连续命中页数并做一次全卡最小值归约即可保证安全恢复。",
+        "ans": "F",
+        "ok": "判断正确！尾窗池只在卸载节点边界才具备完整状态，可能第 5 页可恢复而第 4 页不可恢复，单纯对最大值取 min 可能选出某卡非法截断长度，必须对各卡合法可恢复集合求交集。",
+        "bad": "判断错误。尾窗池（TRAILING_PAGES）的可恢复前缀集合是非单调的（例如 5 合法但 4、3 不合法），直接取各卡最大值的 min 可能落入非法长度，必须对各卡合法集合求交集。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在 L2 主机内存的三种排布中，页优先排布虽然有利于向 L3 发起整页零拷贝传输，但在把数据回载到 GPU 时往往退化为逐词元按层的细粒度搬运；页内层聚集直传排布则可将其聚合到页-层粒度。",
+        "ans": "T",
+        "ok": "判断正确！页内层聚集直传既保持整页连续以支持 L3 零拷贝，又在页内按层聚合全部词元，显著提升 L2 到 GPU 的搬运效率。",
+        "bad": "判断错误。该表述完全符合 HiCache 内存排布设计：页内层聚集直传正是为了解决纯页优先排布回载 GPU 时粒度过细的问题。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "SGLang 的 S3 外部存储连接器在列举对象时，为了减少请求次数会直接发起单次非分页列举调用；如果远端模型目录超过 1000 个文件，则会自动截断忽略多余文件。",
+        "ans": "F",
+        "ok": "判断正确！S3 连接器刻意使用分页迭代器（list_objects_v2 paginator）拉取全部页面并在每页即时过滤，正是为了杜绝 1000 键静默截断。",
+        "bad": "判断错误。S3 连接器明确使用 list_objects_v2 分页器遍历全量键清单，且逐页过滤无关文件以控制内存占用，绝不会静默截断。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "基于 CUDA 虚拟内存管理（VMM）的捕获后弹性扩容机制，在完成 CUDA 图捕获并调用定容提交剩余物理显存后，KV 缓冲张量的虚拟首地址不会发生变化，因此已捕获的计算图无需重新录制。",
+        "ans": "T",
+        "ok": "判断正确！VMM 在捕图前已锁定连续虚拟地址与张量首地址，捕图后仅在背后单调映射物理页框，图内硬编码指针 100% 有效。",
+        "bad": "判断错误。这正是 CUDA VMM 捕获后扩容的核心优势：虚拟基址与步幅自创建起恒定不变，无需重捕计算图。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在统一显存竞技场配合重叠调度器运行时，当一条请求结束并触发逻辑释放时，其占用的物理页会立即直接归还给空闲链表供调度流清零复分，以最大化显存利用率。",
+        "ans": "F",
+        "ok": "判断正确！由于前向 N+1 可能仍在读取刚被逻辑释放的物理页，物理页必须先进入挂起批次等待该前向处理完成或经 GPU 流等待结算后才能归还空洞列表。",
+        "bad": "判断错误。重叠调度下释放仅“逻辑即刻归还虚拟页号”，物理页必须进入 Pending 挂起批次防止在途前向发生写后读数据踩踏。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "关于 HiCache 中分层基数树（HiRadixTree）对 L1、L2 与 L3 三级存储元数据的管理方式，以下哪项表述最准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 分层基数树在内存中同步维护 L1、L2 与集群全部 L3 节点的精确地址映射表，每毫秒全局广播同步"
+          },
+          {
+            "v": "B",
+            "t": "B. 分层基数树仅精确记录本地 L1 显存与 L2 主机内存的节点位置与物理地址，对 L3 不常驻同步元数据，而是在本地未命中后按需实时探测后端"
+          },
+          {
+            "v": "C",
+            "t": "C. 分层基数树只管理 L1 显存，L2 与 L3 均不挂载在树上，每次请求直接扫描全盘文件"
+          },
+          {
+            "v": "D",
+            "t": "D. 分层基数树将 L3 的全部键值张量缓存在 CPU 内存中，从而实现跨机器 L2 自动池化"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！本地精确索引 L1/L2、对集群 L3 按需实时探测，兼顾了本地匹配零开销与集群无元数据风暴。",
+        "bad": "回答错误。正确答案是 B：L1/L2 元数据由本地分层基数树精确维护，L3 则按需向存储后端实时查询存在性与位置，不常驻同步。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "某线上服务开启 HiCache 并选用超时终止预取策略（采用默认基础超时 1 秒、每 1024 词元增量 0.25 秒）。若某请求本地匹配后在 L3 连续命中 4096 个词元（超过默认 256 词元阈值），系统为此次预取设定的超时上限是多少？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1.00 秒"
+          },
+          {
+            "v": "B",
+            "t": "B. 1.25 秒"
+          },
+          {
+            "v": "C",
+            "t": "C. 2.00 秒"
+          },
+          {
+            "v": "D",
+            "t": "D. 4.00 秒"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "计算精准！timeout = 1.0 + 0.25 × (4096 / 1024) = 1.0 + 1.0 = 2.00 秒。",
+        "bad": "计算有误。正确答案是 C：公式为 基础超时 + 每千词元增量 × (词元数 / 1024) = 1.0 + 0.25 × 4 = 2.00 秒。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "观察下图展示的 L2 主机内存连续字节块中单页数据的排布方式，它对应的排布模式与直接链接器（Direct Linker）的核心区别分别是：",
+        "svg": "<svg viewBox=\"0 0 760 155\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"143\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"380\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图识态：某 L2 主机内存连续字节块中单页数据的排布结构</text>\n  <rect x=\"28\" y=\"44\" width=\"340\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"198\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">页 0（单块连续地址，零拷贝写入 L3）</text>\n  <rect x=\"40\" y=\"73\" width=\"96\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"88\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层0 全部词元</text>\n  <rect x=\"144\" y=\"73\" width=\"96\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"192\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层1 全部词元</text>\n  <rect x=\"248\" y=\"73\" width=\"108\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"302\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层2..N 全部词元</text>\n\n  <rect x=\"392\" y=\"44\" width=\"340\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"562\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">页 1（紧邻排布，同构组织）</text>\n  <rect x=\"404\" y=\"73\" width=\"96\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"452\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层0 全部词元</text>\n  <rect x=\"508\" y=\"73\" width=\"96\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"556\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层1 全部词元</text>\n  <rect x=\"612\" y=\"73\" width=\"108\" height=\"19\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"666\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">层2..N 全部词元</text>\n\n  <text x=\"380\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">特征提示：既允许整页作为单个对象零拷贝发往 L3，又能在回载 GPU 时按“页-层”粒度聚合搬运</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 图中为层优先排布；直接链接器必须依赖更大的 L2 主机内存作为中转站"
+          },
+          {
+            "v": "B",
+            "t": "B. 图中为页内层聚集直传排布（Page First Direct）；直接链接器可完全绕过 L2 主机内存，在设备显存与 L3 之间直传"
+          },
+          {
+            "v": "C",
+            "t": "C. 图中为纯页优先排布（Page First）；直接链接器仅支持单词元级逐个拷贝"
+          },
+          {
+            "v": "D",
+            "t": "D. 图中为混合状态带排布；直接链接器专用于把模型权重从 S3 下载到本地磁盘"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "识图精准！图中外层按页连续、页内按层聚集全部词元，正是 Page First Direct；而 Direct Linker 则直接跳过 L2 连通设备显存与外部 L3。",
+        "bad": "识图有误。正确答案是 B：外层整页连续且页内每层词元聚合属于页内层聚集直传（Page First Direct），而直接链接器的核心特点是无中间主机层直连设备池与 L3。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": true,
+        "text": "（多选）关于 SGLang 外部存储连接器体系（BaseConnector 及其 Redis、S3、Azure Blob 实现）的工程安全与设计特点，以下哪些说法是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 抽象基类创建独立临时目录并注册进程终止信号钩子，保障异常退出时自动清理临时文件"
+          },
+          {
+            "v": "B",
+            "t": "B. Redis 连接器通过游标分批扫描（SCAN）检索按卡号分片的权重键，并用安全序列化器反序列化张量"
+          },
+          {
+            "v": "C",
+            "t": "C. S3 连接器下载文件前会校验规范真实路径是否仍在临时目录内，以拦截包含上级跳转符的路径穿越攻击"
+          },
+          {
+            "v": "D",
+            "t": "D. Azure Blob 连接器通过直接把云端指针传给 CUDA 核函数实现零落盘直读 safetensors"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 均为真实工程实现；D 错误，Azure Blob 连接器需先通过 blobfile 拉取 safetensors 文件至本地临时目录再迭代读取。",
+        "bad": "选择有误。正确答案为 A、B、C。D 错误：blobfile 不提供兼容流式加载器的云端直读流，AzureBlobConnector 必须先将权重文件拉到本地临时目录再送入安全张量迭代器。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "在基于 CUDA VMM 的捕获后定容机制中，为什么循环状态池（SlotStateVmmOwner）在定容前会预先提交前 2 行物理槽位，且 KV 虚拟竞技场每次增量扩展都映射独立完整物理句柄？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 前 2 行用于同时存放两份完整模型权重；独立完整句柄是为了跳过对齐检查"
+          },
+          {
+            "v": "B",
+            "t": "B. 前 2 行既满足捕图哑写入访问槽 0，又支持热身阶段将槽 0 拷贝至槽 1 的融合算子；每次扩展映射完整句柄是为了兼容如 GB300 拒绝局部句柄映射的硬件约束"
+          },
+          {
+            "v": "C",
+            "t": "C. 前 2 行用于备份操作系统页表；独立句柄是为了绕过 CUDA 驱动权限认证"
+          },
+          {
+            "v": "D",
+            "t": "D. 前 2 行是为了加速 HTTP 分词解析；独立句柄仅在 CPU 推理模式下生效"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "掌握得非常透彻！这两个底层硬件与热身细节正是 VMM 在真实生产卡上零故障落地的关键。",
+        "bad": "选择有误。正确答案是 B：PRE_FINALIZE_ROWS = 2 兼顾槽 0 哑写与融合槽拷贝热身（槽 0→槽 1），而每次增量映射独立完整句柄是为了适配 GB300 拒绝局部句柄映射的限制。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "（多选）在统一显存竞技场（Unified Memory）中，为了保证多卡一致、零主机卡顿与数据零污染，系统严格遵循以下哪些运行规则？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 所有容量决策、选页顺序与整理重排仅依赖各卡一致的逻辑进度与计数，绝不依据本卡某 GPU 事件是否恰好已触发来分支决策"
+          },
+          {
+            "v": "B",
+            "t": "B. 全注意力带（MHA/MLA）物理页交出给新使用者前会主动清零，防止残留 NaN 或相邻循环状态带遗留的 FP32 字节被误读为 BF16 污染结果"
+          },
+          {
+            "v": "C",
+            "t": "C. 单次分配操作中，任何主机端对设备状态的读取必须排在首个流等待之前，防止调度线程被在途前向挂起阻塞"
+          },
+          {
+            "v": "D",
+            "t": "D. 为追求最高整理效率，浮动带每次释放一个空洞就立即阻塞全部 CUDA 流执行全竞技场紧密压缩"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "判断极其精准！A（逻辑决策防多卡分歧）、B（交出清零防跨类型字节污染）、C（先读后等防主机阻塞）均为统一显存核心不变量；D 错误，整理是惰性的且浮动带本身原地复用空洞不主动压缩。",
+        "bad": "选择有误。正确答案为 A、B、C。D 错误：统一显存采用惰性整理，浮动带原地复用空洞，仅在三阶重排必须重定位时才整体搬移。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "HiCache 三级存储架构中，【空1】是唯一可配置为跨推理实例、跨节点共享的层级；而分层基数树为了避免全集群索引同步开销，对该层采取【空2】的元数据获取方式。",
+        "blanks": [
+          {
+            "ph": "填入层级名称（如 L3）",
+            "std": "L3（分布式存储层）",
+            "accept": [
+              "L3",
+              "L3层",
+              "L3存储",
+              "L3存储后端",
+              "L3分布式存储",
+              "L3（分布式存储层）",
+              "第三层"
+            ]
+          },
+          {
+            "ph": "填入获取策略关键词",
+            "std": "按需实时探测",
+            "accept": [
+              "按需实时探测",
+              "实时探测",
+              "实时查询",
+              "按需查询",
+              "实时按需探测",
+              "访问时实时查询"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "HiCache 提供三种分层回写策略，其中仅在访问频次超过阈值后才备份热点数据的策略称为【空1】；而针对 MLA 架构所有张量并行卡持有相同潜变量的特点，HiCache 仅选举【空2】发起回写以消除冗余存储。",
+        "blanks": [
+          {
+            "ph": "填入回写策略中英文名",
+            "std": "热点选择性直写（write_through_selective）",
+            "accept": [
+              "热点选择性直写",
+              "选择性直写",
+              "write_through_selective",
+              "writethroughselective",
+              "热点选择性直写（write_through_selective）"
+            ]
+          },
+          {
+            "ph": "填入写入卡数量/角色",
+            "std": "单卡（唯一主写卡）",
+            "accept": [
+              "单卡",
+              "1张卡",
+              "一张卡",
+              "单个rank",
+              "单张写卡",
+              "唯一主写卡",
+              "单卡（唯一主写卡）",
+              "一个rank"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "在直接链接器逐层加载模式下，数据直接写入请求私有的设备槽位并通过【空1】与前向计算逐层同步；若加载期间某层发生网络失败，系统不会直接在等待处中断其他请求，而是等到整批结束后由调度器仅中止【空2】。",
+        "blanks": [
+          {
+            "ph": "填入同步组件中文名",
+            "std": "逐层完成计数器",
+            "accept": [
+              "逐层完成计数器",
+              "层完成计数器",
+              "LayerWiseLoadCounter",
+              "层等待计数器",
+              "逐层计数器"
+            ]
+          },
+          {
+            "ph": "填入受影响对象",
+            "std": "受影响的加载请求",
+            "accept": [
+              "受影响的加载请求",
+              "加载失败的请求",
+              "该加载请求",
+              "失败请求",
+              "对应请求",
+              "正在加载的请求"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "SGLang 外部存储连接器体系下，继承自键值连接器基类的代表实现是【空1】，它在列举键名时使用非阻塞的【空2】游标扫描命令以防止冻结数据库服务。",
+        "blanks": [
+          {
+            "ph": "填入数据库名称",
+            "std": "Redis 连接器",
+            "accept": [
+              "Redis",
+              "Redis连接器",
+              "RedisConnector",
+              "redis"
+            ]
+          },
+          {
+            "ph": "填入命令名",
+            "std": "SCAN",
+            "accept": [
+              "SCAN",
+              "scan",
+              "游标扫描",
+              "SCAN命令"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "CUDA 虚拟显存缓冲管理在计算图捕获前仅提交【空1】物理显存以确保 0 号槽位驻留；在捕获完成、实测空闲显存并扣除至少【空2】GiB 固定安全余量及瞬态峰值后，才一次性单调提交剩余物理显存。",
+        "blanks": [
+          {
+            "ph": "填入页面数量",
+            "std": "1 页（首页）",
+            "accept": [
+              "1页",
+              "一页",
+              "首页",
+              "第一页",
+              "一个页面",
+              "1页（首页）",
+              "page_size"
+            ]
+          },
+          {
+            "ph": "填入数字",
+            "std": "2.0",
+            "accept": [
+              "2",
+              "2.0",
+              "2G",
+              "2GB",
+              "2GiB"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "统一字节竞技场在纯主机端快照上按成本由低到高依次尝试三阶布局定价方案：原地复用（NO_MOVE）、压缩两端（FLUSH_ENDS）以及【空1】；当页账本检测到脱离 CUDA 流运行的【空2】冒险且无法绕行时，必须执行带跨卡最小值归约的主机等待。",
+        "blanks": [
+          {
+            "ph": "填入第三阶方案名称",
+            "std": "重定位浮动带（RELAYOUT）",
+            "accept": [
+              "RELAYOUT",
+              "relayout",
+              "重定位浮动带",
+              "重排浮动带",
+              "重定位",
+              "重定位浮动带（RELAYOUT）"
+            ]
+          },
+          {
+            "ph": "填入冒险类型名称",
+            "std": "外部网络传输（NETWORK）",
+            "accept": [
+              "NETWORK",
+              "network",
+              "网络传输",
+              "外部网络传输",
+              "PD网络传输",
+              "外部网络传输（NETWORK）"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "场景诊断：跨实例缓存失灵与多卡预取死锁排障",
+        "prompt": "某团队在一台 8 卡机器上部署了两套独立的 4 卡张量并行 SGLang 实例，均为其配置了极大比例的 L2 主机内存（未配置共享 L3 后端），并宣称“系统提示词前缀已在同机实例间共享”；随后他们接入分布式 L3 后又为混合架构中的尾窗状态池写了自定义的“每卡取最大连续命中页再全卡取 min”逻辑，结果线上偶发严重推理乱码。请结合 HiCache 原理逐一指出这两处架构错误并给出正确修复方案。",
+        "demo": "1. 第一处错误（混淆 L2 共享域边界）：HiCache 的 L2 主机内存是单个推理实例进程私有的页锁定内存，即使两套实例位于同一台物理机上，也绝无法互读对方的 L2 缓存。修复方案：必须启用并指向同一命名空间的分布式 L3 存储后端（如 Mooncake、HF3FS、NIXL 或挂载同一共享目录的文件后端），让两套实例经由 L3 共享前缀。\n2. 第二处错误（尾窗池非法归约导致状态截断乱码）：采用尾窗命中策略（TRAILING_PAGES）的滑动窗口或循环状态池只在卸载节点边界保留有效状态，其合法恢复长度集合是非单调的（例如第 5 页边界存在完整状态，但第 4 页不存在）。如果卡 0 合法集合为 {2, 5}、卡 1 合法集合为 {2, 4}，各自取最大值（5 和 4）再做最小值归约得到 4，对卡 0 而言第 4 页根本无有效状态快照，强行加载必然引发状态损坏与输出乱码。修复方案：上报各卡完整的可恢复前缀页集合，跨卡求集合交集（此处得 {2}），再选取交集中的最大合法前缀长度；同时对常规全页池继续沿用最小值全归约保障多卡一致。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【K1 · 4分】指出 L2 严格为单实例进程私有、同机双实例不可互读，给出接入同一共享 L3 后端的修复方案。"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 6,
+            "label": "【K2 · 6分】阐明尾窗策略可恢复长度非单调的本质（举反例说明 max 后取 min 会落入非法页），并给出各卡合法前缀集合求交集再取最大值的修复方案。"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "架构对比：HiCache L2 排布优化与外部存储连接器安全设计",
+        "prompt": "请回答：（1）为什么页内层聚集直传（Page First Direct）相比纯层优先与纯页优先排布，更适合兼顾 L3 零拷贝与 GPU 回载效率？（2）比较 SGLang 中 Redis 键值连接器与 S3/Azure 文件连接器在核心用途、列举方式与安全防护上的关键差异。",
+        "demo": "（1）排布权衡：纯层优先排布契合 GPU 按层计算，但单页数据散落在几十个层的地址区间里，发往 L3 时无法零拷贝单对象直传；纯页优先把整页连续打包解决了 L3 零拷贝，却使页内同一层的不同词元彼此隔离，回载 GPU 退化为逐词元细碎拷贝。页内层聚集直传在外层维持整页物理连续（保住 L3 零拷贝单对象传输），同时在页内按层将本页所有词元聚集摆放（让 L2 到 GPU 的拷贝聚合到页-层粒度，再叠加层间计算-传输重叠与 GPU 辅助内核显著提速）。\n（2）连接器对比：这两类连接器均面向远程模型权重与配置文件拉取，共享基类的独立临时目录与信号清理机制。差异在于：① Redis 属键值型连接器，使用张量安全序列化器编解码，并通过非阻塞游标扫描（SCAN）按并行卡前缀检索分片权重；② S3/Azure 属文件型连接器，S3 依赖分页迭代器避免 1000 键截断、前缀自动补斜杠防兄弟目录误匹配，并在落盘前通过规范真实路径前缀校验严防路径穿越攻击，支持直接流式安全张量读取；Azure Blob 则走标准云凭据链，因 blobfile 缺乏流式安全张量读接口，需先将权重拉取至本地临时目录再迭代加载。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 5,
+            "label": "【K3 · 5分】准确对比层优先、页优先的各自短板，并讲清页内层聚集直传“外页连续利 L3 零拷贝、内层聚集利 GPU 批量回载”的双重优势。"
+          },
+          {
+            "id": "r2_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【K4 · 5分】清晰区分键值型（Redis：SCAN 游标 + 安全序列化）与文件型（S3：分页防截断/补斜杠/路径穿越校验；Azure：凭据链先落盘再迭代）的关键机制。"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "title": "原理推演：CUDA 虚拟显存（VMM）破解计算图捕获与 KV 扩容矛盾",
+        "prompt": "某大模型服务在静态显存池模式下，若先预留大 KV 池则 CUDA 图捕获期显存溢出，若调小 KV 池则稳定服务期空余 18 GiB 显存无法利用。请完整阐述 SGLang 如何借助 CUDA VMM 两阶段提交机制化解该死结，并说明实现中必须满足的三项底层工程约束。",
+        "demo": "1. 两阶段解耦流程：\n- 捕图前：通过虚拟显存竞技场向 CUDA 驱动申请按硬件粒度对齐的大容量连续虚拟地址空间（纯虚拟预留，零物理显存开销），经自定义不拆分显存池创建逻辑上限形状的张量，此时仅物理提交第 1 页（保障槽 0 驻留供图捕获哑写入；状态池提交前 2 行支持热身拷贝）。所有 CUDA 图录制的都是这段永不改变的虚拟首地址。\n- 捕图后：待全部计算图捕获完毕并测得最坏形状重放瞬态峰值，全卡同步读取真实空闲显存（跨卡取最小值共识），扣除实测瞬态增量、2 GiB 固定安全余量及急切模式兜底余量后，算得最终词元与状态槽容量，调用定容方法把对应字节区间单调映射到真实物理显存。由于虚拟基址与张量步幅恒定不变，所有已捕获计算图无需重录即可直接访问满载 KV 池。\n2. 三项底层工程约束：\n- 硬件粒度对齐与松弛预留：虚拟基址、张量偏移与每次提交跨度均须严格对齐硬件分配粒度，且按每缓冲区预留松弛空间（32 MiB）适配 PyTorch 缓存分配器大段取整。\n- 整句柄单调扩展：每次增量提交必须为新增区间独立映射并保留完整物理句柄，满足 GB300 等硬件禁止局部句柄切片映射的限制。\n- 显式初始零值填充：底层物理页分配不承诺零初始化，状态池在映射物理行后需按需显式填零避免脏值。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 5,
+            "label": "【K5 · 5分】讲清“捕图前预留零物理占用虚拟区并仅提交首页（槽0驻留）”与“捕图后实测空闲显存单调映射物理页”的完整两阶段机制。"
+          },
+          {
+            "id": "r3_2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【K5 · 3分】阐明“虚拟首地址与步幅全程恒定，故已捕获 CUDA 图指针 100% 有效免重录”的核心本质。"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】至少准确答出两项底层约束（硬件粒度对齐与松弛、GB300 整句柄增量映射、物理页不保证清零需显式初始化、状态池预提交前 2 行等）。"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 14,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "系统综合：统一字节竞技场在重叠调度下的防踩踏与多卡一致架构设计",
+        "prompt": "当混合架构模型（同时含全注意力层、滑动窗口层与循环状态层）运行在统一显存竞技场并开启重叠调度器与多卡张量并行时：（1）请说明单字节竞技场如何布局各带、如何通过虚拟-物理页号解耦实现无感知后台整理；（2）剖析前向 N+1 在途读取期间若释放并复分页面，为什么会出现“跨类型字节污染”与“写后读冒险”，系统通过哪三道核心防线彻底消除这两类故障？（3）为什么多卡决策严禁查询单个 GPU 事件是否已经触发？",
+        "demo": "（1）链式布局与页号解耦：统一显存将状态带（左端向右长）、滑动窗口带（居中浮动可双向长与重定位）、全注意力主带（右端向左长）放进单一字节竞技场共享空闲字节。全注意力主带铸造虚拟页号供请求行持有，各子池独立维护虚拟→物理映射并在每步迭代集中转译一次；因此整理器搬迁物理页时只需原子更新映射表，完全无需改写请求表，计算算子也零转译开销。\n（2）冒险成因与三道防线：\n- 风险成因：重叠调度下前向 N+1 已在 GPU 上读取旧请求 R 的物理页，调度流此时处理前向 N 释放了 R；若调度流立即整理搬迁或把刚归还的字节交由另一异构带使用，前向 N+1 会读到被覆写的新数据，甚至把原循环状态带的 FP32 字节当作全注意力 BF16 权重/KV 读出产生 NaN。\n- 三道防线：① 写后读屏障（WAR Barrier）令调度流等待当前前向声明共享读取完成后再复用请求行，请求状态延迟至下一次前向流重置；② 逻辑释放与物理挂起分离，虚拟页号立刻释放，物理页进入绑定在途前向的 Pending 挂起批次，待前向处理完成或流等待结算后才返回空洞，且全注意力页交出前强制清零消除跨类型残余字节污染；③ 每带页账本配合 CLEARANCE 规则，对前向与主机拷贝发 GPU 异步流等待、对脱离 CUDA 流的外部网络传输先尝试绕行布局再做主机等待，且保证单次操作所有主机读取位于首个流等待之前防止调度线程阻塞。\n（3）多卡一致性原则：不同 GPU 卡上核函数执行耗时存在微小抖动，同一事件在卡 0 已触发、在卡 1 可能尚未触发。若选页或布局决策窥探物理事件是否就绪，会导致两张卡选出不同物理空洞或走入不同整理分支，迅速引发跨卡布局分歧甚至死锁。因此所有容量定价、选页与重排决策必须严格基于各卡完全同步的逻辑进度（已处理前向序号、已释放传输计数）。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【K6 · 4分】清晰说明左端状态带、浮动窗口带、右端全注意力带的链式布局，以及虚拟-物理页号解耦与每轮单次转译如何支持无感知整理。"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 6,
+            "label": "【K6 · 6分】准确阐述重叠调度写后读与跨类型字节污染风险，完整答出 WAR 屏障、Pending 挂起批次 + 交出前清零、页账本 CLEARANCE（流等待 vs 网络主机等待）三道防线。"
+          },
+          {
+            "id": "r4_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5/K6 协同 · 4分】讲透多卡决策只依赖逻辑进度、严禁窥探硬件事件状态以防跨卡布局分歧的原理（并呼应 VMM 定容等环节的跨卡共识思想）。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · HiCache 三级存储共享域、预取公式与多卡同步（对应 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.1-A HiCache 共享域陷阱对照与多卡预取归约判定流程</text>\n\n  <!-- Left: Trap vs Correct -->\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"211\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">常见误区：误把 L2 当成可跨机池化的共享缓存</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">✗ 误区：调大 L2 比例即可让同机两实例互相读取 L2</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--success)\">✓ 正解：L2 严格归属单进程私有，跨实例必须经 L3</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">✗ 误区：HiRadixTree 在本地持久化同步全部 L3 索引</text>\n  <text x=\"34\" y=\"160\" font-size=\"12\" fill=\"var(--success)\">✓ 正解：仅精准索引 L1/L2，L3 实时按需探测防同步风暴</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">注：默认本地文件 L3 若不挂载共享文件系统，也仅限本机</text>\n\n  <!-- Right: Multi-rank sync -->\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"609\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">多卡并行（TP）L3 预取一致性规则</text>\n  <rect x=\"434\" y=\"78\" width=\"160\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"514\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">全页型（ALL_PAGES）</text>\n  <text x=\"514\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">各卡命中取最小值归约</text>\n  <rect x=\"610\" y=\"78\" width=\"174\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"697\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">尾窗型（TRAILING）</text>\n  <text x=\"697\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">各卡可恢复集合求交集</text>\n  <rect x=\"434\" y=\"134\" width=\"350\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"609\" y=\"153\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">MLA 去重：仅选举单张写卡写入 L3 共享对象</text>\n  <text x=\"609\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">反例警告：尾窗池若只取最大值再求 min，可能落入非法空洞页！</text>\n</svg>",
+      "svg_caption": "解析图 9.1-A HiCache L2 私有共享域常见误区对照与多卡并行 L3 预取一致性规则",
+      "body_html": "<p><strong>核心口诀：</strong>L1 显存与 L2 主机内存<strong>全归单进程私有</strong>，L3 才是唯一跨实例共享枢纽；本地树只精索引 L1/L2，L3 实时探测防风暴；全页池取最小值归约，尾窗池必须<strong>合法集合求交</strong>。</p><ul><li><strong>Q1（错）&amp; Q7（B）&amp; Q13（L3 / 按需实时探测）</strong>：切记哪怕同台物理机并排跑两个实例，其 L2 主机内存也完全隔离，增大比例只扩大各自私有池；分层基数树不持久化同步 L3 全局元数据。</li><li><strong>Q2（错）&amp; Q8（C：2.00 秒）&amp; Q14（热点选择性直写 / 单卡）</strong>：动态超时公式为 <code>1.0 + 0.25 × (4096 / 1024) = 2.00</code> 秒；MLA 架构每卡潜变量一致，只选单卡写回 L3 避免多倍冗余写。</li><li><strong>Q19 阅卷点拨（10 分）</strong>：本题结合生产高频故障综合考查 K1 与 K2。答出“L2 进程私有、必须接入同一共享 L3 后端”拿 4 分；答出尾窗池可恢复边界非单调反例（如卡 0 集合 {2,5}、卡 1 集合 {2,4}，取 max 再 min 得 4 导致卡 0 崩溃）并给出集合求交方案拿 6 分。</li></ul>"
+    },
+    {
+      "title": "专题二 · 内存排布权衡、直接链接器与外部存储连接器谱系（对应 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.1-B 外部存储连接器谱系与安全拉取边界对照</text>\n\n  <rect x=\"280\" y=\"44\" width=\"260\" height=\"40\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"410\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">连接器抽象基类（BaseConnector）</text>\n  <text x=\"410\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">独立临时目录 + 信号安全回收</text>\n\n  <line x1=\"340\" y1=\"84\" x2=\"180\" y2=\"108\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"480\" y1=\"84\" x2=\"600\" y2=\"108\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- KV branch -->\n  <rect x=\"24\" y=\"112\" width=\"330\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"189\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">键值存储分支（BaseKVConnector → Redis）</text>\n  <text x=\"38\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• 张量安全序列化/反序列化（safetensors 字节流）</text>\n  <text x=\"38\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 游标分批扫描（SCAN）防阻塞主线程</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 按 rank 命名空间前缀隔离多卡权重分片</text>\n\n  <!-- File branch -->\n  <rect x=\"378\" y=\"112\" width=\"418\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"587\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">文件对象存储分支（BaseFileConnector → S3 / Azure Blob）</text>\n  <text x=\"392\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• S3：分页器拉全量防千键截断 + 规范路径校验防目录穿越</text>\n  <text x=\"392\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• S3：目录前缀自动补斜杠防误匹配兄弟目录</text>\n  <text x=\"392\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">• Azure：走凭据链先拉取 safetensors 至本地临时目录再迭代</text>\n</svg>",
+      "svg_caption": "解析图 9.1-B 外部存储连接器抽象基类双分支体系与 Redis / S3 / Azure 安全拉取特征对照",
+      "body_html": "<p><strong>核心规律：</strong>数据传输性能的本质是<strong>对齐两侧硬件的连续访问粒度</strong>；云端外部连接器的本质是<strong>接口统一 + 协议专属安全加固</strong>。</p><ul><li><strong>Q3（对）&amp; Q9（B）&amp; Q15（逐层完成计数器 / 受影响的加载请求）</strong>：识别图 9.1-Q 中外层整页连续、页内按层汇聚全部词元的结构，即页内层聚集直传（Page First Direct）；直接链接器跳过 L2 主机层，且用逐层完成计数器隔离单请求加载异常。</li><li><strong>Q4（错）&amp; Q10（ABC）&amp; Q16（Redis 连接器 / SCAN）</strong>：牢记 S3 连接器的“三防”工程细节——分页器防千键截断、尾部补斜杠防兄弟目录误匹配、真实路径校验防 <code>..</code> 目录穿越；同时分辨 S3 可流式直读而 Azure Blob 需先通过 <code>blobfile</code> 拉至本地临时目录再迭代。</li><li><strong>Q20 阅卷点拨（10 分）</strong>：第（1）问需从 L3 零拷贝与 GPU 按层回载双向矛盾切入解释 Page First Direct（5 分）；第（2）问需从基类共性、键值分支（Redis）与文件分支（S3/Azure）三方面形成工整对比（5 分）。</li></ul>"
+    },
+    {
+      "title": "专题三 · CUDA VMM 捕获后扩容与统一字节竞技场页安全防线（对应 Q5、Q6、Q11、Q12、Q17、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.1-C 统一显存重叠调度下的页状态流转与写后读（WAR）安全防线</text>\n\n  <rect x=\"24\" y=\"54\" width=\"120\" height=\"48\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"84\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">在用页 Live</text>\n  <text x=\"84\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前向 N+1 读取中</text>\n\n  <line x1=\"144\" y1=\"78\" x2=\"188\" y2=\"78\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"166\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">释放</text>\n\n  <rect x=\"192\" y=\"54\" width=\"166\" height=\"48\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"275\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">挂起批次 Pending</text>\n  <text x=\"275\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">虚拟号已还 · 物理待结</text>\n\n  <line x1=\"358\" y1=\"78\" x2=\"424\" y2=\"78\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"391\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">处理/结算</text>\n\n  <rect x=\"428\" y=\"54\" width=\"136\" height=\"48\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"496\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">空洞页 Hole</text>\n  <text x=\"496\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">可安全复分/清零</text>\n\n  <line x1=\"564\" y1=\"78\" x2=\"612\" y2=\"78\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"588\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">再分配</text>\n\n  <rect x=\"616\" y=\"54\" width=\"180\" height=\"48\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"706\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">新在用页（已清零）</text>\n  <text x=\"706\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">防跨类型残余字节污染</text>\n\n  <!-- Bottom clearance matrix summary -->\n  <rect x=\"24\" y=\"122\" width=\"772\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"410\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">页账本 CLEARANCE 核心防线（避免数据踩踏与主机阻塞）</text>\n  <text x=\"38\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">1. 调度流清零或整理搬迁前，对在途前向/主机拷贝发 GPU 流等待（Stream Wait），不阻塞 CPU 调度线程。</text>\n  <text x=\"38\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">2. 外部网络传输（PD 通信）脱离 CUDA 流，因此遇 NETWORK 冒险时必须主机等待并跨卡 MIN 归约同步返回。</text>\n</svg>",
+      "svg_caption": "解析图 9.1-C 统一字节竞技场重叠调度下的页状态流转（Live → Pending → Hole → Cleared）与 CLEARANCE 防线",
+      "body_html": "<p><strong>核心思想：</strong>无论是 CUDA VMM 还是统一显存竞技场，解决高难度系统矛盾的万能钥匙都是<strong>“加一层稳定的虚拟抽象”</strong>——VMM 用恒定虚拟地址解耦“捕图指针”与“物理显存提交”；统一竞技场用恒定虚拟页号解耦“请求映射表”与“物理页框搬迁”。</p><ul><li><strong>Q5（对）&amp; Q11（B）&amp; Q17（1 页 / 2.0）</strong>：VMM 捕图前只提交首页保障槽 0 驻留（状态池提交前 2 行照顾热身槽拷贝），捕图后扣除 2.0 GiB 固定安全余量与瞬态峰值再单调整句柄提交物理显存，图内指针丝毫不受影响。</li><li><strong>Q6（错）&amp; Q12（ABC）&amp; Q18（重定位浮动带 RELAYOUT / 外部网络传输 NETWORK）</strong>：重叠调度下的物理页绝不可在逻辑释放瞬间直接归还覆写，必须走 <code>Live → Pending → Hole → 清零再分</code> 生命周期；多卡一致性严禁窥探硬件事件是否提前触发，单次操作先完成所有主机读取再排流等待。</li><li><strong>Q21（12 分）&amp; Q22（14 分）阅卷点拨</strong>：Q21 务必答全两阶段过程、基址恒定免重捕以及 GB300 整句柄/显式填零等硬件细节；Q22 是本章压轴大题，需串联“三带链式布局 → 虚拟页号解耦 → WAR 屏障/Pending 批次/交出清零/CLEARANCE 账本 → 逻辑进度共识防跨卡分歧”四段完整逻辑链，缺漏任一环按采分表扣减对应分值。</li></ul>"
+    }
+  ]
+}

@@ -1,0 +1,915 @@
+{
+  "id": "ch02_02",
+  "chapter": 2,
+  "section": "2.2",
+  "title": "主干网络层源码剖析（嵌入、RMSNorm、超连接与 RoPE）",
+  "subtitle": "拆解大模型主干四大基石组件：两段式词表并行嵌入、多级融合均方根归一化、新一代超连接多流门控残差与旋转位置编码。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.2 张量运算与 Transformer 单层前向传播",
+    "2.1 模型配置抽象、权重加载管线与权重缓存守护"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "词表并行嵌入与两段式切分",
+      "summary": "原始词表与新增词表分开对齐切分、掩码置零查表与全归约、全表复制及布局一致性。"
+    },
+    {
+      "id": "K2",
+      "name": "RMSNorm 与 Gemma 偏移变体",
+      "summary": "均方根归一化数学原理、单精度方差计算、乘权重前舍入差异与 Gemma 加一缓冲设计。"
+    },
+    {
+      "id": "K3",
+      "name": "归一化多级算子融合与确定性护栏",
+      "summary": "吞并残差相加、跨卡全归约与下游 FP8 静态量化，以及批大小无关模式的回退保护。"
+    },
+    {
+      "id": "K4",
+      "name": "超连接多流门控残差机制",
+      "summary": "以多流残差干道突破单路瓶颈，串联分组归一化、低秩动态混合压缩与门控回注更新。"
+    },
+    {
+      "id": "K5",
+      "name": "超连接副流异步与跨层延迟融合",
+      "summary": "利用异步副流预计算回注门控部分和，将本层回注并入下层归一化混合消除显存往返。"
+    },
+    {
+      "id": "K6",
+      "name": "旋转位置编码与长上下文扩展",
+      "summary": "复平面旋转相对位置本质、单精度三角缓存与增量扩容、NeoX/交错排布、YaRN 与写池融合。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "01 · 词表并行嵌入与两段式切分",
+      "title": "如何把 20 万词表安全切分到多张卡上，同时兼容动态新增词元？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n            <p>词嵌入层是语言模型把离散词元编号映射为连续高维向量的第一道门户，而语言模型输出头则处于最末端执行逆向映射。随着现代多语言与代码大模型的词表规模普遍膨胀至 12 万至 25 万以上、隐藏维度达到数千，单张嵌入矩阵动辄占据数吉字节显存。如果每张张量并行卡都完整复制一份词嵌入表，既浪费宝贵的显存空间，又会在共享输入输出权重时迫使输出头在单卡承担全量词表矩阵乘法。因此，SGLang 默认采用<strong>沿词表行维切分的词表并行嵌入</strong>策略：把词表连续区间均匀切分到各个张量并行计算卡上。</p>\n            <p>在工程落地中，直接按原始词表大小均分立刻会碰到两个棘手问题：一是许多模型的原始词表大小并非张量并行度或硬件向量宽度（默认 64）的整数倍；二是启用多低秩适配器（LoRA）微调服务时，不同租户的适配器可能动态追加新的特殊词元。如果把新增词元和原始词表混在一起重新切分，只要新增词元数量一变化，每张卡上原本的原始词表切分边界就会整体错位，导致无法复用基础权重加载逻辑。为此，SGLang 采用了精巧的<strong>两段式分别对齐、末尾拼接</strong>布局：先把原始词表向上对齐到 64（若对齐后仍不能被并行度整除，则将对齐粒度乘以并行度），均匀切分到各卡；再把新增词表单独对齐切分，拼接在每张卡分片张量的末尾，并用零填充空槽。这样无论是否存在新增词元，原始词表在各卡上的起始行号和覆盖范围都纹丝不动。</p>\n            <p>前向查表时，由于同一个输入批次里的词元编号可能散落在不同计算卡管辖的词表区间内，每张卡都会先进行一次异步越界编号探测，再执行四步数学等价映射：第一步，用范围掩码判断每个输入编号是否落在本卡的基础区间或新增区间内；第二步，将命中本卡区间的编号减去相应区段偏置（新增区段需要额外跨过其他卡的基础区间与本卡基础填充槽），并将未命中本卡区间的越界编号全部安全映射为 0；第三步，使用局部索引完成查表，随后将所有未命中位置的整行输出向量强制清零；第四步，在计算卡之间执行一次<strong>全归约求和</strong>——由于任意合法词元恰好只命中唯一一张卡、在其他所有卡上均为全零向量，求和后每张卡都会精确还原出完整的词嵌入输出。</p>\n            <p>在性能优化与系统协同上，词表并行嵌入还有三处关键工程权衡：第一，在支持融合内核的 GPU 上，掩码偏移计算、局部查表与未命中清零会被打包进<strong>单个 Triton 融合算子</strong>，避免生成中间掩码张量和二次显存写回；第二，输出张量被特意分配在<strong>对称通信显存池</strong>内（而临时掩码留在池外），让紧随其后的全归约可以直接走零拷贝高速通道；第三，当开启数据并行注意力时，不同卡持有不同请求序列，全归约缩小到注意力张量并行子组内执行；若某部署对单步延迟极其敏感、宁愿用显存换掉这一次全归约通信，也可以显式开启<strong>词嵌入全表复制</strong>开关让每张卡持有完整词表——但切记一条铁律：当投机解码草稿模型与主模型共享同一份词嵌入权重张量时，两者必须通过统一配置入口保持完全一致的并行或复制布局，否则草稿模型的掩码下标逻辑会读取错位权重，导致投机接收率莫名暴跌。</p>\n            ",
+      "svg": "<svg viewBox=\"0 0 860 285\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"269\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">双卡词表并行嵌入：两段式对齐布局（基础词表 + 新增词表）与掩码全归约</text>\n\n  <!-- Input token -->\n  <rect x=\"26\" y=\"54\" width=\"144\" height=\"156\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"98\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">输入词元编号</text>\n  <rect x=\"44\" y=\"92\" width=\"108\" height=\"30\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"98\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Token A = 12</text>\n  <rect x=\"44\" y=\"132\" width=\"108\" height=\"30\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"98\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Token B = 520</text>\n  <text x=\"98\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原始词表 1010→对齐 1024</text>\n  <text x=\"98\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">新增 LoRA 16→对齐 64</text>\n\n  <line x1=\"170\" y1=\"106\" x2=\"210\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"170\" y1=\"148\" x2=\"210\" y2=\"176\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Rank 0 -->\n  <rect x=\"214\" y=\"50\" width=\"386\" height=\"82\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"230\" y=\"70\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Rank 0 分片（544 行）：基础 [0, 512) ｜ 新增 [1010, 1026) + 填充</text>\n  <rect x=\"230\" y=\"80\" width=\"196\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"328\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">基础区间 [0..511]</text>\n  <text x=\"328\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">命中 A=12 → 查表输出向量</text>\n  <rect x=\"436\" y=\"80\" width=\"150\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"511\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">LoRA 新增 + 填充</text>\n  <text x=\"511\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">B=520 越界 → 掩码置零</text>\n\n  <!-- Rank 1 -->\n  <rect x=\"214\" y=\"144\" width=\"386\" height=\"82\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"230\" y=\"164\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Rank 1 分片（544 行）：基础 [512, 1010) + 填充 ｜ 新增全填充</text>\n  <rect x=\"230\" y=\"174\" width=\"196\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"328\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">基础 [512..1009] + 填充</text>\n  <text x=\"328\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">命中 B=520 → 偏置下标 8</text>\n  <rect x=\"436\" y=\"174\" width=\"150\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"511\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">新增填充区（全零）</text>\n  <text x=\"511\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">A=12 越界 → 掩码置零</text>\n\n  <line x1=\"600\" y1=\"92\" x2=\"646\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"600\" y1=\"184\" x2=\"646\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- AllReduce -->\n  <rect x=\"650\" y=\"76\" width=\"184\" height=\"124\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"742\" y=\"102\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">跨卡全归约求和</text>\n  <text x=\"742\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">A = Vec(12) + 0</text>\n  <text x=\"742\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">B = 0 + Vec(520)</text>\n  <text x=\"742\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">两卡均得完整隐藏向量</text>\n  <text x=\"742\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（对称显存池零拷通信）</text>\n\n  <rect x=\"26\" y=\"236\" width=\"808\" height=\"30\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"430\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">优势：显存按卡数线性分摊；基础词表与 LoRA 新增词表分开对齐切分，动态热插拔新增词元绝不移动基础分片边界</text>\n</svg>",
+      "svg_caption": "图 2.2-1 双卡词表并行嵌入的两段式对齐布局、越界掩码置零与全归约求和流向"
+    },
+    {
+      "badge": "02 · 均方根归一化与多级算子融合中枢",
+      "title": "RMSNorm 的精度细节、Gemma 偏移变体与四合一融合流水线",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "\n            <p>深度 Transformer 往往堆叠数十乃至上百层，如果没有归一化层稳定每一层的激活幅值分布，前向传播极易发生数值爆炸或消失。相较于传统层归一化先求均值、逐元素减均值中心化、再求方差与标准差的繁琐流程，现代大模型几乎清一色转向了<strong>均方根归一化（RMSNorm）</strong>：它直接舍弃均值中心化步骤，仅对隐藏向量各元素求平方均值，加上极小防除零常数后取倒数平方根，再与可学习的逐通道缩放权重相乘。这一简化既减少了约三成的访存与归约计算量，又在实证上保持了同等的训练稳定性和推理质量。</p>\n            <p>然而，看似只有三行数学公式的均方根归一化，在实际推理框架实现中却暗藏三个决定数值精度的核心细节：第一，<strong>单精度方差累加</strong>——半精度浮点的动态范围有限，直接平方极易上溢或下溢，因此所有高精度路径都会先将输入与残差转换为单精度浮点，再执行加法、平方均值和倒数平方根；第二，<strong>乘权重前是否先行舍入</strong>——某些开源模型训练参考实现先把归一化结果四舍五入回半精度，再与半精度权重相乘，而另一类实现则在单精度下乘完权重后再统一转回半精度，SGLang 通过专门的精度顺序标志位精确复现这两种语义；第三，<strong>Gemma 零初始化偏移变体</strong>——Gemma 及部分新型超连接架构将缩放权重初始化为全 0，实际生效的缩放系数为“1 加权重”，这样可以避免小权重在低精度下围绕 1.0 产生精度损失。由于部分融合通信算子只接受标准乘法权重，SGLang 在 Gemma 归一化模块中额外注册了一张非持久化的预计算缓冲表，每次权重加载时就地刷新“权重加一”写入固定显存地址，从而既兼容低开销融合核，又不破坏 CUDA 计算图对固定张量地址的捕获要求。</p>\n            <div class=\"tb-table-wrap\">\n              <table class=\"tb-table\">\n                <thead>\n                  <tr><th>归一化形态与融合层级</th><th>核心计算与访存合并动作</th><th>节省的显存读写</th><th>关键工程约束与回退护栏</th></tr>\n                </thead>\n                <tbody>\n                  <tr><td><strong>基础 RMSNorm</strong></td><td>单精度平方均值 + 倒数平方根 + 乘缩放权重</td><td>基线（省去传统层归一化的均值读取）</td><td>支持指定前缀子维度计算方差（覆盖方差宽度）以适配特定架构。</td></tr>\n                  <tr><td><strong>残差相加融合</strong></td><td>把上一子层输出与残差相加，并输出更新后残差与归一化结果</td><td>省去 1 次完整残差读写内核启动</td><td>支持附加额外残差偏置及单精度残差保留开关。</td></tr>\n                  <tr><td><strong>全归约 + 残差 + 归一化融合</strong></td><td>在分布式多卡通信完成后片上直接累加残差并做归一化</td><td>把跨卡通信、加法、归一化压为单核</td><td>需区分注意力并行组与专家并行组；融合核拒绝时自动回退至标准通信加克隆残差路径。</td></tr>\n                  <tr><td><strong>下游静态 FP8 量化融合</strong></td><td>读取紧邻下游线性层的静态输入缩放因子，归一化后直接量化出 FP8 激活</td><td>省去完整高精输出写回与再读入量化</td><td>必须处于标准精度顺序且关闭批大小无关确定性模式时才启用。</td></tr>\n                </tbody>\n              </table>\n            </div>\n            <p>尤其值得重视的是<strong>多级算子融合中枢</strong>与<strong>确定性护栏</strong>之间的博弈。在解码阶段，单个词元的隐藏向量非常小，算力远未打满，性能完全卡在显存带宽与内核启动开销上。SGLang 允许归一化层向上吞并“跨卡全归约与残差相加”，向下绑定消费其输出的投影线性层并吞并“静态逐张量 FP8 量化”，甚至在部分混合架构的 AMD 平台上支持一次融合核同时吐出“BF16 与 FP8 双份输出”（以同时喂给下游一个 FP8 投影层和一个 BF16 投影层，避免反量化损失）。但当用户开启<strong>批大小无关确定性推理模式</strong>时，常规并行融合核可能因不同批大小导致的归约分块顺序差异产生末位比特漂移，此时系统会主动跳过 FP8 融合等非确定性捷径，转而派发具备固定归约顺序的批无关融合内核或退回原生单精度实现，以绝对严谨的数值一致守住强化学习训推对齐的生命线。</p>\n            ",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "03 · 超连接多流门控残差（HyperConnection）",
+      "title": "打破单通道残差瓶颈：4 流超宽干道、动态混合回注与跨层延迟融合",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "\n            <p>在自 Transformer 诞生以来的标准设计中，所有网络层都共享一条宽度等于隐藏维度的单路残差干道。随着模型向超深层、超大规模稀疏专家演进，单路残差干道逐渐暴露出信息拥挤瓶颈：浅层局部语法特征与深层全局语义推理被迫挤压在同一条向量通道里互相覆盖，且单一固定系数 1 的恒等残差连接缺乏根据当前词元语义动态重分配信息流的能力。为突破这一理论上限，前沿大模型架构引入了<strong>超连接多流门控残差（HyperConnection）</strong>，SGLang 在主干网络层中对其提供了从数学参考实现到多芯片极致融合算子的全栈支持。</p>\n            <p>超连接的核心思想十分直觉：把原本宽为隐藏维度 D 的单路残差流，横向拓宽为由 <strong>H 条并行分支残差流</strong>（典型值为 4 条，若启用多词元预测草稿头超连接则自动增加 1 条变为 5 条）组成的超宽残差干道，总宽度达到 H 倍隐藏维度。然而，注意力层与前馈专家层本身仍按标准宽度 D 运作。于是，围绕每一个子层的入口与出口，门控残差模块优雅地执行“先压缩混合、后门控回注”的对称两步曲：</p>\n            <ul>\n              <li><strong>入口混合压缩（Mix）</strong>：首先对拼接在一起的 H 条残差流执行<strong>分组 Gemma 均方根归一化</strong>——支持按每条分支的隐藏维度独立计算方差并乘以“1 加权重”，保证不同残差流的量纲彼此隔离而不互相干扰。紧接着，将归一化后的超宽残差送入一个极轻量的<strong>低秩瓶颈门控网络</strong>：先经降维投影映射到极小的低秩维度并除以分支数，再经过平滑的硅线性激活，随后升维映射回全宽度并通过 S 曲线压缩成 (0, 1) 之间的逐元素动态门控权重；最后用该门控权重对归一化后的各分支残差逐元素加权，并沿分支维度求均值，精准提炼出一条标准宽度 D 的融合输入向量送入子层计算。</li>\n              <li><strong>出口门控回注（Combine）</strong>：当注意力或前馈子层算出标准宽度 D 的输出向量后，如何决定把这份新知识按多大比例写回 H 条不同的残差分支？门控残差复用入口阶段已经算好的归一化超宽残差，经一个轻量线性层投影出 H 个分支标量打分，除以分支数后再套上<strong>两倍 S 曲线门控</strong>（取值区间 (0, 2)，当初始权重接近 0 时回注增益自然初始化在 1.0 附近，无缝继承传统恒等残差的良好训练起点）。最后，将子层输出分别乘以各分支对应的标量增益，逐流叠加回原始的 H 条残差干道上，完成本层信息更新。</li>\n            </ul>\n            <p>超连接虽大幅提升了模型表达能力，却在推理期带来了一个严峻的系统性能挑战：由于残差干道宽度膨胀了 4 倍，如果按朴素 PyTorch 代码拆成“归一化 → 降维 → 升维门控 → 加权均值 → 子层 → 投影算门控 → 回注写回 → 下一层归一化”七八个独立算子，光是在显存里反复搬运 4 倍宽度的残差张量就会让小批量解码的显存带宽彻底沦陷。为此，SGLang 在超连接模块中精心打造了三项极具工程深度的底层加速技术：</p>\n            <ol>\n              <li><strong>多规格特化融合混合核</strong>：针对小批量解码（例如 1 至 24 行）的访存受限特征与大批量预填充的计算密集特征，依据硬件代际（如新一代张量核心与高端加速卡）和行数阈值自动分派分裂 K 维融合混合核、预填充矩阵后记融合核或分组归一化-混合一体化内核。</li>\n              <li><strong>独立副流异步重叠预计算门控</strong>：观察出口回注公式可以发现，计算回注门控所需的归一化超宽残差早在入口混合阶段就已经准备就绪，完全不依赖子层计算结果！因此在解码阶段，SGLang 在入口混合完成后立即于一条独立的辅助计算流上异步发起回注门控的部分和计算，使其与耗时的注意力或混合专家主子层在 GPU 上并行重叠执行；待主子层结束时，只需极短同步即可直接应用门控回注。</li>\n              <li><strong>跨层“回注—归一化—混合”延迟融合</strong>：本层子层出口的回注结果，往往紧接着就要喂给下一层入口的分组归一化与混合压缩。只要两层之间没有额外篡改残差的旁路操作（如逐层嵌入注入），系统便调用联合回注归一化接口，甚至在特定新架构上连本层回注都不立刻写回完整 4 流显存，而是直接交出一个轻量<strong>待定回注句柄</strong>，由下一层的边界融合混合核一次性在片上完成“上层回注 + 本层分组归一化 + 本层降维混合”，将跨层全宽度残差显存往返直接腰斩！</li>\n            </ol>\n            ",
+      "svg": "<svg viewBox=\"0 0 860 295\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"279\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">超连接多流门控残差（HyperConnection）：4 流混合压缩 → 子层计算 → 门控回注与延迟融合</text>\n\n  <!-- 4-stream hyper residual highway -->\n  <rect x=\"24\" y=\"54\" width=\"166\" height=\"172\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"107\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">4 流残差干道 R</text>\n  <text x=\"107\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">总宽 = 4 × D</text>\n  <rect x=\"38\" y=\"104\" width=\"138\" height=\"24\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分支流 0（宽 D）</text>\n  <rect x=\"38\" y=\"133\" width=\"138\" height=\"24\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分支流 1（宽 D）</text>\n  <rect x=\"38\" y=\"162\" width=\"138\" height=\"24\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分支流 2（宽 D）</text>\n  <rect x=\"38\" y=\"191\" width=\"138\" height=\"24\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分支流 3（宽 D）</text>\n\n  <!-- Top bypass residual line -->\n  <path d=\"M 190 74 L 644 74\" stroke=\"var(--muted-foreground)\" stroke-width=\"2\" stroke-dasharray=\"5,4\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"418\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原始 4 流残差直通旁路（保持历史特征通道无损传递）</text>\n\n  <!-- Mix stage -->\n  <line x1=\"190\" y1=\"152\" x2=\"224\" y2=\"152\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"228\" y=\"94\" width=\"212\" height=\"132\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"334\" y=\"116\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">① 分组归一化 + Mix 压缩</text>\n  <text x=\"334\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 按分支分组 Gemma 归一化</text>\n  <text x=\"334\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 低秩降维 ÷ 流数 + SiLU 激活</text>\n  <text x=\"334\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 升维 + Sigmoid 门控权重</text>\n  <text x=\"334\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4. 沿 4 条流加权求均值</text>\n  <text x=\"334\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">输出单路输入 x（宽 D）</text>\n\n  <!-- Sublayer -->\n  <line x1=\"440\" y1=\"152\" x2=\"472\" y2=\"152\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"476\" y=\"106\" width=\"134\" height=\"92\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"543\" y=\"134\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">标准子层计算</text>\n  <text x=\"543\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注意力层 /</text>\n  <text x=\"543\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前馈专家层</text>\n  <text x=\"543\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">输出 y（宽 D）</text>\n\n  <!-- Side stream async gate -->\n  <path d=\"M 334 226 L 334 252 L 738 252 L 738 228\" fill=\"none\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"536\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">异步副流重叠：利用归一化残差提前预计算回注门控 2·Sigmoid(投影 ÷ 流数)</text>\n\n  <!-- Combine stage -->\n  <line x1=\"610\" y1=\"152\" x2=\"644\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"648\" y=\"54\" width=\"188\" height=\"172\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"742\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② Combine 门控回注</text>\n  <text x=\"742\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生成 4 个分支回注增益 g</text>\n  <text x=\"742\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐流更新：R' = R + g · y</text>\n  <rect x=\"662\" y=\"140\" width=\"160\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"742\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">跨层延迟融合优化</text>\n  <text x=\"742\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">可将本层回注直接并入</text>\n  <text x=\"742\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">下层分组归一化与混合核</text>\n\n  <text x=\"430\" y=\"278\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">多词元预测草稿头（MTP）启用超连接时，分支数会从 hc_count 自动加 1 形成额外信息通路</text>\n</svg>",
+      "svg_caption": "图 2.2-2 超连接 4 流门控残差的压缩混合、异步副流门控预计算与跨层延迟融合架构"
+    },
+    {
+      "badge": "04 · 旋转位置编码（RoPE）与长上下文演进",
+      "title": "复平面旋转如何注入相对位置感，以及 YaRN 缩放与融合写池实践",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n            <p>自注意力机制的核心点积运算天生具有排列置换不变性——如果不向模型提供词元顺序信息，“猫追老鼠”与“老鼠追猫”的注意力打分将完全一致。早期的绝对位置编码把位置向量直接加到词嵌入上，不仅在超出训练长度时外推崩溃，也无法清晰表达任意两词元间的相对距离。现代大模型几乎全面采用<strong>旋转位置编码（RoPE）</strong>：它将每个注意力头的查询向量与键向量两两配对视作二维平面上的复数点，依据该词元在序列中的绝对位置编号与每对维度的固有角频率，将二维向量逆时针旋转对应角度。神奇的几何性质在于：两个经过旋转的二维向量做内积时，余弦与正弦的差角公式会自动消去各自的绝对位置，使得最终注意力分数<strong>严格仅依赖于两词元的位置差值</strong>，从而天然具备优美的相对位置感知与远程衰减特性。</p>\n            <p>将这一优美数学落入高并发生产引擎，SGLang 围绕数值精度、内存排布、长序列外推与算子融合做了五层系统打磨：</p>\n            <ul>\n              <li><strong>单精度三角缓存表与懒惰类型转换记忆</strong>：系统在初始化时按最大位置长度预先算出全部位置的余弦与正弦值并拼接为一张非持久化缓存表。在主流 GPU 平台上，SGLang 刻意保留该缓存表为<strong>单精度浮点（FP32）</strong>而非降为半精度——因为在超长上下文中，高频维度的旋转角度数值很大，半精度下极小的截断误差就会导致三角相位严重漂移；当少数低精度退路内核需要按激活精度读取缓存时，系统通过缓存一份按需转换的副本复用，避免稳态推理每次重复发起类型转换内核。同时，若在线请求的位置编号超出现有缓存长度，引擎不会从头重算整张表，而是按对齐步长仅对新增位置区间做增量计算并拼接扩容。</li>\n              <li><strong>半切风格与交错风格及局部旋转支持</strong>：不同开源模型对二维配对的维度排布存在两种主流约定——<strong>NeoX 半切风格</strong>将旋转维度的前半部分与后半部分一一配对，适合向量化连续访存；<strong>交错风格</strong>则将相邻的偶数维与奇数维两两配对（如经典多头潜在注意力的旋转键分量）。此外，部分模型只对注意力头的前若干维度（旋转维度小于完整头维度）施加旋转，其余维度原样直通以平衡位置感知与内容语义保留。</li>\n              <li><strong>YaRN 长上下文频率分段缩放与幅度校正</strong>：当要把预训练仅支持数千长度的模型扩展至十万级超长上下文时，直接按统一倍数把所有维度频率除以缩放因子（线性位置插值）会严重模糊高频维度对相邻词元的局部区分能力。<strong>YaRN 扩展算法</strong>依据旋转周期与原始上下文长度的比值把所有维度划分为三个频段：高频短波长维度保持原频率不插值，锁住局部精细分辨力；低频长波长维度除以缩放因子拉长周期，消除远程相位混叠；中频过渡区按平滑斜坡函数渐进混合。同时，由于上下文拉长会改变注意力点积的熵分布，YaRN 额外推导出一个对数形式的<strong>幅度校正因子</strong>并预先乘入余弦与正弦缓存表中，在运行期零额外计算开销地恢复长文本注意力锐度。</li>\n              <li><strong>旋转与键值写入显存池、查询精度转换的极致融合</strong>：在传统实现中，查询与键先执行原地旋转写回显存，随后再启动一个独立算子把旋转后的键和值搬运进分页显存池。SGLang 的高性能旋转内核支持在满足“<strong>旋转维度等于完整头维度</strong>”的前提下，直接把“查询和键原地旋转 + 将旋转后的键和值按槽位索引写入键值显存池”融合成单次内核执行；若下游注意力后端需要低精度查询（例如 FP8 注意力），旋转内核还能顺带将旋转结果直接转换写入指定的目标查询缓冲，彻底省去多余的显存读写与类型转换步骤。</li>\n            </ul>\n            ",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "单个词元贯穿 SGLang 主干网络四大核心层的张量与算子演进",
+    "subtitle": "追踪编号为 520 的词元依次通过词表并行嵌入、超连接混合、多级融合归一化、RoPE 融合写池与延迟回注的 5 步全过程",
+    "steps": [
+      {
+        "badge": "步骤 1 · 词表并行嵌入",
+        "title": "词元 520 在双卡词表区间完成掩码查表与全归约求和",
+        "desc": "输入编号 520 先经过异步越界探测，随后双卡并发执行融合查表：0 号卡区间不命中输出全零，1 号卡偏移查出第 8 行，经对称显存池全归约求和还原完整词向量。",
+        "metrics": [
+          {
+            "label": "Rank 0 命中状态",
+            "value": "越界 → 全零",
+            "tone": "warning"
+          },
+          {
+            "label": "Rank 1 局部下标",
+            "value": "520 − 512 = 8",
+            "tone": "primary"
+          },
+          {
+            "label": "通信原语",
+            "value": "TP 全归约 1 次",
+            "tone": "primary"
+          },
+          {
+            "label": "基础分片受 LoRA 影响",
+            "value": "0 偏移（隔离）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "两卡均已获得完全一致的初始隐藏向量，进入解码器层残差干道。",
+        "points": [
+          "融合 Triton 核一步完成范围掩码、偏移计算、查表与越界行置零，避免额外临时张量。",
+          "若开启全表复制模式可跳过此次全归约，但投机草稿模型必须同步采用相同复制布局。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：词元 520 穿过双卡词表并行嵌入层</text>\n  <rect x=\"26\" y=\"54\" width=\"218\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--muted-foreground)\"/>\n  <text x=\"135\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">Rank 0（管辖 [0, 512)）</text>\n  <text x=\"135\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">520 不在本地区间 → 掩码为假</text>\n  <text x=\"135\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">融合核直接跳过访存输出全零</text>\n  <text x=\"135\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">局部输出 = [0, 0, ..., 0]</text>\n  <rect x=\"272\" y=\"54\" width=\"218\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"381\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Rank 1（管辖 [512, 1024)）</text>\n  <text x=\"381\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">520 命中区间 → 本地偏移 = 8</text>\n  <text x=\"381\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在对称显存池内查出第 8 行</text>\n  <text x=\"381\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">局部输出 = Vec(520)</text>\n  <line x1=\"490\" y1=\"113\" x2=\"530\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"534\" y=\"54\" width=\"200\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"634\" y=\"84\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">全归约求和输出</text>\n  <text x=\"634\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0 + Vec(520) = Vec(520)</text>\n  <text x=\"634\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先完成越界编号异步探测</text>\n  <text x=\"634\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">两卡得到一致初始隐状态</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 超连接混合",
+        "title": "4 流残差干道分组 Gemma 归一化与低秩动态混合压缩",
+        "desc": "超宽残差（宽度 4×2048）先按每条分支独立计算均方根方差并乘“1+权重”，再经低秩瓶颈生成逐元素 Sigmoid 门控权重，对 4 条流加权求均值压缩为单路 2048 维输入。",
+        "metrics": [
+          {
+            "label": "残差干道总宽",
+            "value": "4 × 2048 = 8192",
+            "tone": "primary"
+          },
+          {
+            "label": "瓶颈低秩维度",
+            "value": "256",
+            "tone": "warning"
+          },
+          {
+            "label": "子层输入宽度",
+            "value": "2048（单路）",
+            "tone": "success"
+          },
+          {
+            "label": "副流预计算",
+            "value": "已异步启动",
+            "tone": "success"
+          }
+        ],
+        "status_line": "单路输入已交付主子层，同时独立副流正在后台预计算本层回注门控部分和。",
+        "points": [
+          "按分支分组归一化防止四条不同语义残差流之间的幅值互相淹没。",
+          "降维线性映射除以流数、门控求均值均保持了前向方差量级稳定。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：超连接 4 流分组归一化与低秩动态混合压缩</text>\n  <rect x=\"26\" y=\"54\" width=\"206\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"129\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">4 流残差输入 R</text>\n  <text x=\"129\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">形状：[1, 4 × 2048]</text>\n  <text x=\"129\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按分支每 2048 维独立求方差</text>\n  <text x=\"129\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">乘 (1 + 零初始化权重)</text>\n  <line x1=\"232\" y1=\"113\" x2=\"268\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"272\" y=\"54\" width=\"236\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"390\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">低秩门控动态混合（Mix）</text>\n  <text x=\"390\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">降维：8192 → 256，÷4 后 SiLU</text>\n  <text x=\"390\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">升维：256 → 8192，Sigmoid 门控</text>\n  <text x=\"390\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐元素加权后对 4 条流取均值</text>\n  <line x1=\"508\" y1=\"113\" x2=\"544\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"548\" y=\"54\" width=\"186\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"641\" y=\"84\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">压缩产出单路输入</text>\n  <text x=\"641\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">形状：[1, 2048]</text>\n  <text x=\"641\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">送入注意力/前馈子层</text>\n  <text x=\"641\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">副流同步启动回注门控计算</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 多级融合归一化",
+        "title": "片上融合全归约、残差相加、均方根归一化与下游 FP8 量化",
+        "desc": "在标准 Transformer 或子层边界处，归一化层向上吞并跨卡通信与残差相加，单精度计算平方均值，向下读取下游线性层静态缩放因子直接量化出 FP8 激活。",
+        "metrics": [
+          {
+            "label": "单次核吞并步骤",
+            "value": "4 步压至 1~2 步",
+            "tone": "success"
+          },
+          {
+            "label": "方差计算精度",
+            "value": "FP32 防溢出",
+            "tone": "primary"
+          },
+          {
+            "label": "显存往返缩减",
+            "value": "减少 3 次全量读写",
+            "tone": "success"
+          },
+          {
+            "label": "确定性护栏",
+            "value": "批无关时自动避让",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "归一化激活已直接以目标计算精度就绪，准备进入注意力投影与位置编码。",
+        "points": [
+          "Gemma 偏移变体通过加载期预计算“1+权重”非持久化缓冲表兼顾融合路径与 CUDA 图地址稳定。",
+          "当启用批大小无关模式时，主动关闭非确定性量化融合，保证任意批大小下输出逐比特一致。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：均方根归一化多级融合（通信 + 残差加 + 归一化 + FP8 量化）</text>\n  <rect x=\"26\" y=\"54\" width=\"212\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"132\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">未融合基线（4 次核启动）</text>\n  <text x=\"132\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 跨卡全归约（读写显存）</text>\n  <text x=\"132\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 残差逐元素相加（读写显存）</text>\n  <text x=\"132\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 均方根归一化（读写显存）</text>\n  <text x=\"132\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4. 静态 FP8 缩放量化（读写显存）</text>\n  <line x1=\"238\" y1=\"113\" x2=\"280\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"284\" y=\"54\" width=\"450\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"509\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">SGLang 片上融合路径（1~2 次核启动直出）</text>\n  <text x=\"302\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 全归约与残差相加在片上寄存器累加，保留高精度平方均值计算</text>\n  <text x=\"302\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 直接读取下游线性层的静态 FP8 输入缩放因子，归一化后原地量化输出</text>\n  <text x=\"302\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 批大小无关确定性模式开启时自动规避融合竞态，切入固定归约序内核</text>\n  <text x=\"302\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 消除 3 次全量隐藏态显存往返，解码延迟显著下降</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · RoPE 与写池融合",
+        "title": "单精度三角缓存查表、复平面旋转与键值一步写入显存池",
+        "desc": "按当前位置索引从单精度三角缓存表读取预乘 YaRN 幅度因子的余弦和正弦，对查询与键执行原地旋转，并在全头旋转条件下将键和值一步写入分页显存池。",
+        "metrics": [
+          {
+            "label": "三角缓存精度",
+            "value": "FP32 稳相位",
+            "tone": "primary"
+          },
+          {
+            "label": "写池融合条件",
+            "value": "旋转维 = 头维",
+            "tone": "warning"
+          },
+          {
+            "label": "旋转后 KV 落盘次数",
+            "value": "直写池（省 1 次）",
+            "tone": "success"
+          },
+          {
+            "label": "长上下文扩展",
+            "value": "YaRN 分频缩放",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "旋转后的查询与池化键值已备妥，可直接送入高速注意力计算核。",
+        "points": [
+          "若位置编号超过初始缓存长度，按对齐步长增量计算新增行拼接，避免重算整表。",
+          "NeoX 半切与交错排布由模型架构标志决定，绝不可混用否则注意力点积完全错乱。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：单精度余弦正弦查表、二维旋转与键值写池融合</text>\n  <rect x=\"26\" y=\"54\" width=\"218\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"135\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">FP32 预计算三角缓存表</text>\n  <text x=\"135\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按位置编号 pos 查出 cos/sin</text>\n  <text x=\"135\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">YaRN 长文本已预乘 mscale</text>\n  <text x=\"135\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">超长时按对齐粒度增量续算</text>\n  <line x1=\"244\" y1=\"113\" x2=\"282\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"286\" y=\"54\" width=\"224\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"398\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">原地复平面旋转（NeoX/交错）</text>\n  <text x=\"398\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">x' = x·cos − y·sin</text>\n  <text x=\"398\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">y' = y·cos + x·sin</text>\n  <text x=\"398\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未旋转维度原样直通拼接</text>\n  <line x1=\"510\" y1=\"113\" x2=\"548\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"552\" y=\"54\" width=\"182\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"643\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">融合写池与精度转换</text>\n  <text x=\"643\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">条件：rotary_dim == head_dim</text>\n  <text x=\"643\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">旋转后 K/V 一步写入显存池</text>\n  <text x=\"643\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Q 可同步转换写入 FP8 缓冲</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 门控回注与延迟融合",
+        "title": "超连接 2·Sigmoid 门控回注与跨层边界延迟融合",
+        "desc": "主子层输出返回后，等待副流预计算的门控结果生成每流增益并更新 4 条残差；若下层紧接另一门控残差且无旁路修改，本层甚至可推迟写回，由下层边界核一次完成回注与混合。",
+        "metrics": [
+          {
+            "label": "回注增益范围",
+            "value": "(0, 2)，初始 ≈ 1",
+            "tone": "primary"
+          },
+          {
+            "label": "副流门控开销",
+            "value": "已被子层隐藏",
+            "tone": "success"
+          },
+          {
+            "label": "延迟合并前提",
+            "value": "层间无残差旁路",
+            "tone": "warning"
+          },
+          {
+            "label": "残差干道状态",
+            "value": "4 流完成更新",
+            "tone": "success"
+          }
+        ],
+        "status_line": "整层主干计算闭环完毕，4 流超宽残差无缝衔接进入下一解码层。",
+        "points": [
+          "两倍 Sigmoid 门控使初始零权重对应的回注系数恰好为 1.0，平滑兼容标准残差动力学。",
+          "延迟回注通过传递轻量待定结合句柄，将跨层 4 流显存读写合并进单次片上计算。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：超连接门控回注与跨层延迟融合</text>\n  <rect x=\"26\" y=\"54\" width=\"222\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"137\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">子层输出 y + 副流门控</text>\n  <text x=\"137\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">主算子完成输出 y（宽 D）</text>\n  <text x=\"137\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同步等待副流预计算门控和</text>\n  <text x=\"137\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">增益 g = 2·Sigmoid(点积 ÷ 4)</text>\n  <line x1=\"248\" y1=\"113\" x2=\"288\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"292\" y=\"54\" width=\"442\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"513\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">双模式收尾：立即合并归一化 vs 延迟并入下层 Mix</text>\n  <text x=\"310\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 合并归一化路径：单核完成 R' = R + g·y 并同步算出下层所需的归一化结果</text>\n  <text x=\"310\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 延迟回注路径（SM120 等）：本层不立刻写满 4 流显存，交出待定结合句柄，</text>\n  <text x=\"310\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">  由下一层的边界融合混合核一次性完成“回注 + 分组归一化 + 降维混合”</text>\n  <text x=\"310\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前提：两层之间不能插入额外修改残差的旁路操作（如逐层嵌入更新）</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "理解了四大主干网络组件的纯中文数学原理与融合优化策略后，下面直接对照 SGLang 真实主干源码中的核心类与方法，打通理论与工程实现。",
+    "dictionary": [
+      {
+        "concept": "词表并行嵌入与并行输出头",
+        "symbol": "VocabParallelEmbedding / ParallelLMHead",
+        "file": "python/sglang/srt/layers/vocab_parallel_embedding.py",
+        "note": "两段式对齐切分、掩码置零查表、Triton 融合核与对称显存全归约。"
+      },
+      {
+        "concept": "均方根与 Gemma 偏移归一化",
+        "symbol": "RMSNorm / GemmaRMSNorm",
+        "file": "python/sglang/srt/layers/layernorm.py",
+        "note": "单精度方差归约、加载期刷新 1+w 缓冲，以及通信/残差/FP8 多级融合。"
+      },
+      {
+        "concept": "超连接多流门控残差",
+        "symbol": "GatedResidual / GroupedGemmaRMSNorm",
+        "file": "python/sglang/srt/layers/hyperconnection.py",
+        "note": "多流残差低秩动态混合、2·Sigmoid 回注、异步副流门控与跨层延迟融合。"
+      },
+      {
+        "concept": "超连接配置不可变结构",
+        "symbol": "HyperConnectionConfig",
+        "file": "python/sglang/srt/layers/hyperconnection.py",
+        "note": "定义残差流数、低秩瓶颈维、是否按分支独立归一化及草稿头加一流开关。"
+      },
+      {
+        "concept": "旋转位置编码基类",
+        "symbol": "RotaryEmbedding",
+        "file": "python/sglang/srt/layers/rotary_embedding/base.py",
+        "note": "FP32 三角缓存预计算与增量扩容、NeoX/交错旋转及融合写入键值池。"
+      },
+      {
+        "concept": "YaRN 长上下文旋转缩放",
+        "symbol": "YaRNScalingRotaryEmbedding",
+        "file": "python/sglang/srt/layers/rotary_embedding/yarn.py",
+        "note": "按高频/中频/低频分段缩放逆频率，并将对数幅度校正因子预乘入缓存。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "① 词表并行掩码与全归约",
+        "title": "两段式词表下标映射与对称显存池局部查表及全归约",
+        "file": "python/sglang/srt/layers/vocab_parallel_embedding.py",
+        "lines": "L146-L171, L546-L581",
+        "explain_html": "<strong>核心设计解析：</strong>输入为全局词元编号张量与本卡负责的基础词表、新增词表起止边界；<code>get_masked_input_and_mask</code> 使用编译融合的逐元素运算同时计算基础与新增掩码，对新增区段扣除其他卡基础词表与本卡填充的跨度偏置，将越界编号安全置 0 并返回越界掩码；<code>forward</code> 先执行越界探测，再在对称显存池上下文内局部查表、将越界行原地置零，最后根据是否开启数据并行注意力选择对应并行组执行全归约求和，还原所有卡一致的完整嵌入向量。",
+        "code": "# 逐元素融合计算两段式词表掩码与局部偏移索引 (L146-L171)\n@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)\ndef get_masked_input_and_mask(\n    input_, org_vocab_start_index, org_vocab_end_index,\n    num_org_vocab_padding, added_vocab_start_index, added_vocab_end_index,\n):\n    # 分别判断输入词元是否落在本卡的基础词表区或 LoRA 新增词表区\n    org_vocab_mask = (input_ >= org_vocab_start_index) & (input_ < org_vocab_end_index)\n    added_vocab_mask = (input_ >= added_vocab_start_index) & (input_ < added_vocab_end_index)\n    # 新增区段偏移：减去本卡基础区实际元素数及填充槽数，无缝衔接在末尾\n    added_offset = added_vocab_start_index - (org_vocab_end_index - org_vocab_start_index) - num_org_vocab_padding\n    valid_offset = (org_vocab_start_index * org_vocab_mask) + (added_offset * added_vocab_mask)\n    vocab_mask = org_vocab_mask | added_vocab_mask\n    # 越界编号乘 0 安全归零以防查表越界，同时返回取反掩码用于查表后清零整行\n    input_ = vocab_mask * (input_ - valid_offset)\n    return input_, ~vocab_mask\n\n# VocabParallelEmbedding.forward 核心流向 (L562-L581)\ndef forward(self, input_):\n    # 异步检测非法越界词元编号，防止 tp=1 无掩码时静默显存越界\n    maybe_detect_oob(input_, 0, self.num_embeddings, \"VocabParallelEmbedding input id\")\n    output_parallel = self._embed_local_shard(input_)  # 内部优先走 Triton 融合核或掩码置零查表\n    if output_parallel.numel() > 0 and self.tp_size > 1 and not get_attn_tp_context().input_scattered:\n        if self.use_attn_tp_group:  # 数据并行注意力下只在注意力 TP 子组内归约\n            output_parallel = attn_tp_all_reduce(output_parallel)\n        else:                       # 常规张量并行在全局 TP 组内全归约求和\n            output_parallel = tensor_model_parallel_all_reduce(output_parallel)\n    return output_parallel"
+      },
+      {
+        "tab_label": "② RMSNorm 与 Gemma 变体",
+        "title": "RMSNorm 单精度方差语义与 GemmaRMSNorm 缓冲刷新",
+        "file": "python/sglang/srt/layers/layernorm.py",
+        "lines": "L960-L1009, L1285-L1313",
+        "explain_html": "<strong>核心设计解析：</strong>输入为激活张量、可选残差与可选附加残差；<code>RMSNorm.forward_native</code> 严格定义数学黄金标准：一律先转单精度完成残差相加与平方均值计算，支持用 <code>variance_size_override</code> 指定仅取前缀维度求方差，并通过 <code>cast_x_before_out_mul</code> 精准区分“先转回低精度再乘权重”与“单精度乘权重后再转回低精度”两套框架语义。<code>GemmaRMSNorm</code> 则将权重零初始化，在加载权重时通过 <code>refresh_gemma_weight</code> 就地刷新预计算 <code>1.0 + weight</code> 缓冲，保持显存地址恒定以兼容 CUDA 计算图捕获。",
+        "code": "# RMSNorm 原生单精度黄金数学实现 (L960-L1009 精简)\ndef forward_native(self, x, residual=None, post_residual_addition=None, quant_linear=None):\n    orig_dtype = self.override_orig_dtype or x.dtype\n    x = x.to(torch.float32)  # 强制升至单精度，防范半精度平方上溢或下溢\n    if residual is not None:\n        x = x + residual.to(torch.float32)\n        if post_residual_addition is not None:\n            x = x + post_residual_addition.to(torch.float32)\n        residual = x.clone() if self.fp32_residual else x.to(orig_dtype)\n    # 若配置了覆盖方差宽度，仅在前 var_hidden_size 维上统计均方值\n    x_var = x if self.variance_size_override is None else x[..., : self.variance_size_override]\n    variance = x_var.pow(2).mean(dim=-1, keepdim=True)\n    x = x * torch.rsqrt(variance + self.variance_epsilon)  # 归一化缩放\n    if self.cast_x_before_out_mul:  # HF 语义：先舍入回原精度再乘缩放权重\n        x = self.weight * x.to(orig_dtype)\n    else:                            # 标准语义：单精度乘完权重再转回原精度\n        x = (x * self.weight).to(orig_dtype)\n    return x if residual is None else (x, residual)\n\n# GemmaRMSNorm 零初始化与就地加一缓冲刷新 (L1285-L1313)\nclass GemmaRMSNorm(BaseFusedOp):\n    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:\n        super().__init__()\n        self.weight = nn.Parameter(torch.zeros(hidden_size))  # 全零初始化\n        self.variance_epsilon = eps\n        # 注册非持久化缓冲，预存 (1 + weight) 供不支持偏移核的融合通信算子使用\n        self.register_buffer(\"gemma_weight\", torch.ones_like(self.weight), persistent=False)\n        self.weight.weight_loader = self._weight_loader\n\n    def refresh_gemma_weight(self) -> None:\n        # 使用原地 copy_ + add_ 保持底层显存地址不变，避免破坏已捕获的 CUDA 图\n        self.gemma_weight.copy_(self.weight.data).add_(1.0)"
+      },
+      {
+        "tab_label": "③ 超连接混合与延迟回注",
+        "title": "GatedResidual 混合/回注数学核心与跨层延迟融合",
+        "file": "python/sglang/srt/layers/hyperconnection.py",
+        "lines": "L345-L379, L770-L801",
+        "explain_html": "<strong>核心设计解析：</strong>输入为宽度 <code>hc * hs</code> 的归一化多流残差与宽度 <code>hs</code> 的子层输出；<code>_mix_compute</code> 通过低秩降维除以流数、SiLU 激活、升维与 Sigmoid 门控对各分支流逐元素加权求均值，压缩出标准宽度的子层输入；<code>_combine_compute</code> 用 <code>2 * sigmoid(normed · inject / hc)</code> 为每条分支生成初始值约等于 1 的回注增益，把子层输出叠加回原始多流残差。在推理加速路径 <code>combine_and_normalize</code> 中，当存在下一层归一化且硬件支持边界融合时，直接返回 <code>_PendingCombine</code> 延迟句柄，把回注留到下层 <code>mix</code> 核内一并执行。",
+        "code": "# 超连接入口混合压缩数学核心 (L345-L361)\ndef _mix_compute(hyper_input_normed, input_mix_weight_down, input_mix_weight_up, hc, hs):\n    # 低秩瓶颈降维并除以分支流数 hc，经过 SiLU 非线性激活\n    input_mix_weight = F.silu(F.linear(hyper_input_normed, input_mix_weight_down) / hc)\n    # 升维回完整宽度并用 Sigmoid 压缩成 (0, 1) 逐元素门控\n    input_mix_weight = torch.sigmoid(F.linear(input_mix_weight, input_mix_weight_up))\n    input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))\n    # 门控加权后沿分支维求均值，得到标准宽度的单路子层输入\n    return (input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))).mean(dim=-2)\n\n# 超连接出口门控回注数学核心 (L363-L378)\ndef _combine_compute(block_output, residual, normed_residual, block_inject_weight, hc, hs):\n    R = residual.unflatten(-1, (hc, hs))  # 还原为 [..., hc, hs] 多流视图\n    # 2 * sigmoid(.../hc) 使零初始化权重对应回注系数为 1.0，范围落在 (0, 2)\n    block_inject_weight_out = 2 * torch.sigmoid(F.linear(normed_residual, block_inject_weight) / hc)\n    # 将子层输出广播并按分支增益叠加回各条残差干道\n    injection = block_output.unsqueeze(-2) * block_inject_weight_out.unsqueeze(-1)\n    return (R + injection).flatten(-2)\n\n# 跨层延迟回注融合片段 (L795-L801)\nif isinstance(partials, _SM120Gate):\n    if next_norm is not None and block_output.shape[0] > 0:\n        # 只要后续紧接下层归一化，直接交付待定回注句柄，由下层融合核一次完成回注+混合\n        return torch.empty_like(hyper_input), _PendingCombine(block_output, hyper_input, partials)\n    return self.combine(block_output, residuals), None"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "词表并行嵌入层在支持 LoRA 动态新增词元时，会将基础词表与新增词元合并后再统一做一次对齐与多卡切分。",
+        "ans": "F",
+        "ok": "判断正确！基础词表与新增词元必须分开各自对齐切分并把新增区段置于每卡末尾，以保证增减 LoRA 词元绝不改变基础词表的分片边界。",
+        "bad": "判断错误。两者必须分开对齐、独立切分再拼在同张量中，这样动态挂载 LoRA 新增词元才不会移动基础词表的行边界。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "Gemma 均方根归一化模块在权重加载时，会使用就地拷贝加一操作更新预计算缓冲表，以保持显存地址不变并兼容 CUDA 计算图捕获。",
+        "ans": "T",
+        "ok": "判断正确！就地刷新固定地址的预计算缓冲表既满足了融合通信核对标准乘法权重的要求，又避免了地址变化破坏已捕获的计算图。",
+        "bad": "判断错误。该描述准确还原了 Gemma 归一化预计算加一缓冲与 CUDA 图兼容性设计，应判为正确。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "即使开启了批大小无关确定性推理模式，均方根归一化层也依然会优先把下游线性层的静态 FP8 输入量化融合进归一化核中执行。",
+        "ans": "F",
+        "ok": "判断正确！批大小无关确定性检查排在 FP8 量化融合之前，开启确定性模式后会直接走固定归约序内核或原生路径，跳过非确定性量化融合。",
+        "bad": "判断错误。开启批大小无关确定性模式后，归一化层会优先拦截并走确定性路径，绝不会继续进入普通 FP8 量化融合分支。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "超连接门控残差在出口回注阶段使用两倍 Sigmoid 函数生成分支回注增益，因此当回注线性权重初始化为全零时，各分支的初始回注系数恰好为 1.0。",
+        "ans": "T",
+        "ok": "判断正确！当输入投影为 0 时，Sigmoid(0) = 0.5，乘以 2 后恰好为 1.0，使超连接初始动力学自然等价于标准恒等残差。",
+        "bad": "判断错误。2 × Sigmoid(0) = 2 × 0.5 = 1.0，这一设计特意让初始状态对齐标准恒等残差连接，应判为正确。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在超连接门控残差中，只要两层之间存在额外的逐层嵌入（PLE）或旁路残差更新操作，依然可以无条件将本层回注延迟并入下一层的分组归一化融合核。",
+        "ans": "F",
+        "ok": "判断正确！只有在两层之间没有任何其他操作触碰残差时，才允许传入下层归一化对象执行联合或延迟融合；否则必须先完成本层回注。",
+        "bad": "判断错误。若两层之间有其他操作会读取或修改残差，延迟回注会破坏数据依赖顺序，因此必须传入空的下层归一化标识以强制立即回注。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "无论模型的旋转维度是否小于注意力头维度，旋转位置编码的前向算子都能把“原地旋转”与“直接将键值写入显存池”融合成单次内核执行。",
+        "ans": "F",
+        "ok": "判断正确！融合写池内核只覆盖被旋转的维度部分，因此必须满足旋转维度严格等于完整头维度时才能启用融合写池。",
+        "bad": "判断错误。只有当旋转维度等于完整注意力头维度（全头旋转）时，融合算子才允许顺带把键值写入显存池。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "为什么均方根归一化（RMSNorm）在原生参考实现与高性能核内部，计算残差相加与平方均值时普遍要先将半精度激活转换为单精度浮点（FP32）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 GPU 硬件完全不支持半精度加法和乘法指令"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为半精度动态范围与尾数位数有限，元素求平方累加极易发生数值上溢、下溢或严重舍入误差"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为均方根归一化不需要学习任何缩放权重，必须靠单精度维持表达能力"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为单精度显存占用比半精度更小，能够提升访存带宽利用率"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答准确！大激活值在半精度下平方会直接溢出成无穷大，小值平方则下溢归零，先升至单精度归约方差再按语义转回低精度是数值稳定的铁律。",
+        "bad": "答错了。核心原因在于半精度动态范围窄，平方和累加极易溢出或严重失真，故必须在单精度下求方差与倒数平方根。"
+      },
+      {
+        "id": "mc2",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图双卡词表并行嵌入布局（原始词表 1010、LoRA 新增 16 个词元编号 1010..1025、对齐粒度 64）。当输入一个 LoRA 新增词元编号 1012 时，Rank 0 和 Rank 1 各自会如何处理？",
+        "svg": "<svg viewBox=\"0 0 740 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"728\" height=\"153\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"370\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某词表并行嵌入层在双卡（TP = 2）下的参数切分示意图</text>\n  <rect x=\"28\" y=\"48\" width=\"330\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"193\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Rank 0 本地权重表（共 544 行）</text>\n  <rect x=\"42\" y=\"78\" width=\"186\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"135\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">基础词表 [0, 512)</text>\n  <text x=\"135\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">本地行号 0..511</text>\n  <rect x=\"236\" y=\"78\" width=\"110\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"291\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">LoRA 新增+填充</text>\n  <text x=\"291\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">本地行号 512..543</text>\n\n  <rect x=\"382\" y=\"48\" width=\"330\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"547\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Rank 1 本地权重表（共 544 行）</text>\n  <rect x=\"396\" y=\"78\" width=\"186\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"489\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">基础 [512, 1010) + 14 填充</text>\n  <text x=\"489\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">本地行号 0..511</text>\n  <rect x=\"590\" y=\"78\" width=\"110\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"645\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">新增区全填充</text>\n  <text x=\"645\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">本地行号 512..543</text>\n  <text x=\"370\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已知原始词表 1010、新增词元 16（编号 1010..1025），对齐粒度 64。</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Rank 0 映射到本地第 514 行查表输出，Rank 1 判定越界将输出行置零，全归约求和还原"
+          },
+          {
+            "v": "B",
+            "t": "B. Rank 0 判定越界将输出行置零，Rank 1 映射到本地第 500 行查表输出，全归约求和还原"
+          },
+          {
+            "v": "C",
+            "t": "C. Rank 0 和 Rank 1 都在各自第 514 行查出相同向量，全归约求平均还原"
+          },
+          {
+            "v": "D",
+            "t": "D. 编号 1012 超过原始词表 1010，触发越界异常直接中止推理"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "算得精准！对齐后新增段共 64 槽，均分到两卡各 32 槽：Rank 0 负责新增段 [1010, 1026)（紧接在本卡 512 行基础段之后，故 1010→512，1012→514），Rank 1 新增段全为填充槽故输出零向量。",
+        "bad": "答错了。新增 16 个词元对齐 64 后每卡分 32 行，全部真实新增词元 [1010..1025] 都落在 Rank 0 的后 32 行（本地下标 512..527），因此 1012 映射到 Rank 0 的 514 行，Rank 1 输出全零。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "关于均方根归一化（RMSNorm）在 SGLang 中的多级融合优化，下列哪些说法是正确的？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 融合全归约与归一化时，需要根据所处网络位置区分使用注意力张量并行组还是混合专家并行组"
+          },
+          {
+            "v": "B",
+            "t": "B. 当归一化层绑定了下游静态 FP8 线性层时，可在满足条件时直接输出量化后的 FP8 激活以节省显存读写"
+          },
+          {
+            "v": "C",
+            "t": "C. 对于同一归一化输出同时喂给一个 FP8 投影和一个 BF16 投影的特殊层，部分融合路径支持同时吐出 BF16 与 FP8 双输出，避免反量化损失"
+          },
+          {
+            "v": "D",
+            "t": "D. 一旦底层的融合全归约归一化核因形状不支持而拒绝执行，请求会直接报错崩溃，没有回退路径"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 均准确对应真实源码机制；D 错误，当融合核拒绝时，系统会优雅回退为“显式全归约 → 克隆残差 → 标准归一化”，确保功能绝对正确。",
+        "bad": "多选有误。A、B、C 全部正确；D 错误，融合全归约核拒绝执行时有完善的显式全归约加标准归一化回退路径。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在超连接门控残差（HyperConnection）中，若基础分支流数为 4、隐藏维度为 2048，当启用了多词元预测草稿头超连接且当前层角色为草稿头（MTP）时，门控残差内部维护的分支流数及总残差宽度分别为多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4 条流，总宽 8192"
+          },
+          {
+            "v": "B",
+            "t": "B. 5 条流，总宽 10240"
+          },
+          {
+            "v": "C",
+            "t": "C. 8 条流，总宽 16384"
+          },
+          {
+            "v": "D",
+            "t": "D. 1 条流，总宽 2048"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "掌握细致！启用多词元预测超连接且角色为 MTP 时，分支流数会自动在基础流数上加 1（4 + 1 = 5 条流），总残差宽度相应变为 5 × 2048 = 10240。",
+        "bad": "答错了。当启用多词元预测超连接且当前角色属于 MTP 草稿头时，分支流数自动加 1（变为 5），总宽度为 5 × 2048 = 10240。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在超连接门控残差的解码加速路径中，为什么入口混合（Mix）刚完成，系统就能立刻在一条独立的辅助计算流上异步预计算出口回注（Combine）的门控部分和？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为出口回注门控完全是固定常数，与输入特征无关"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为出口回注门控只依赖于入口阶段已经算好的归一化超宽残差与回注权重，与主子层的输出向量无关"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为辅助计算流能提前预测出主子层的输出结果"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为出口回注发生在主子层计算之前"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "洞察到位！回注增益公式仅以“已归一化的多流残差”和回注投影权重为输入，不依赖注意力或前馈子层的输出，因此可以与耗时主子层在副流上完全并行重叠。",
+        "bad": "答错了。出口回注增益的计算仅依赖入口阶段产出的归一化残差与回注权重，并不需要等待主子层结果，从而天然具备与主子层并行重叠的条件。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "关于 SGLang 中旋转位置编码（RoPE）及 YaRN 长上下文扩展的工程实现，下列哪些陈述是正确的？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 CUDA/HIP 等主流 GPU 平台上，预计算的余弦正弦缓存表默认保持单精度浮点（FP32）以防止长序列相位精度劣化"
+          },
+          {
+            "v": "B",
+            "t": "B. 当在线输入位置编号超过初始缓存长度时，系统按对齐步长仅对新增位置区间增量计算并拼接，而不重算旧位置"
+          },
+          {
+            "v": "C",
+            "t": "C. YaRN 算法会对所有频段执行完全相同的线性频率除以缩放因子，并移除任何幅度校正"
+          },
+          {
+            "v": "D",
+            "t": "D. 当投机验证或强化学习在策略对齐要求强制原生确定性路径时，旋转位置编码可切回原生实现并在 CPU 上初始化逆频率"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "全选正确！A、B、D 均精准对应真实源码细节；C 错误，YaRN 正是通过“高频保留、低频缩放、中频过渡”的分频策略与预乘对数幅度校正因子来超越朴素线性插值的。",
+        "bad": "多选有误。A、B、D 均正确；C 错误，YaRN 绝非全频段一致缩放，而是高频不插值、低频拉长周期、中频平滑过渡并附带幅度校正。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fi1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "词表并行嵌入在多卡查表前，会将输出张量特意分配在（空1）中以便后续高速全归约；当对延迟极度敏感并开启全表复制模式时，主模型与共享词嵌入的投机草稿模型必须保持（空2），否则草稿查表错位导致接收率暴跌。",
+        "blanks": [
+          {
+            "ph": "空1：特殊显存池名称",
+            "std": "对称显存池",
+            "accept": [
+              "对称显存池",
+              "对称内存",
+              "对称显存",
+              "symmetric memory",
+              "symmetric_memory"
+            ]
+          },
+          {
+            "ph": "空2：布局要求",
+            "std": "相同并行布局",
+            "accept": [
+              "相同并行布局",
+              "一致布局",
+              "布局一致",
+              "同一布局",
+              "相同布局",
+              "完全一致的词表并行布局"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "相较于传统层归一化，均方根归一化（RMSNorm）省去了计算均值与（空1）步骤；而 Gemma 均方根归一化把缩放权重初始化为全零，实际以（空2）作为缩放因子。",
+        "blanks": [
+          {
+            "ph": "空1：省去的运算",
+            "std": "中心化",
+            "accept": [
+              "中心化",
+              "减均值",
+              "减去均值",
+              "均值中心化",
+              "平移"
+            ]
+          },
+          {
+            "ph": "空2：缩放表达式",
+            "std": "1加权重",
+            "accept": [
+              "1加权重",
+              "1+weight",
+              "1+w",
+              "权重加1",
+              "1.0+weight",
+              "1.0+权重"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在多级融合架构下，归一化层可向上融合跨卡全归约与（空1），向下融合下游线性层的静态逐张量（空2）量化，将多次显存读写压缩进片上寄存器。",
+        "blanks": [
+          {
+            "ph": "空1：上游融合操作",
+            "std": "残差相加",
+            "accept": [
+              "残差相加",
+              "残差加法",
+              "残差连接",
+              "residual add",
+              "加残差"
+            ]
+          },
+          {
+            "ph": "空2：量化数据格式",
+            "std": "FP8",
+            "accept": [
+              "FP8",
+              "fp8",
+              "八比特浮点",
+              "浮点8比特"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "超连接门控残差在入口混合阶段，先通过按分支独立求方差的（空1）对多流残差归一化，再经低秩瓶颈与 Sigmoid 门控加权并沿分支维（空2），压缩出单路标准宽度输入。",
+        "blanks": [
+          {
+            "ph": "空1：分组归一化名称",
+            "std": "分组Gemma均方根归一化",
+            "accept": [
+              "分组Gemma均方根归一化",
+              "分组均方根归一化",
+              "GroupedGemmaRMSNorm",
+              "按分支分组归一化",
+              "分组归一化"
+            ]
+          },
+          {
+            "ph": "空2：压缩聚合操作",
+            "std": "求均值",
+            "accept": [
+              "求均值",
+              "取平均",
+              "平均",
+              "mean",
+              "求平均"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "超连接在解码阶段利用一条独立的（空1）与主子层并行预计算回注门控部分和；在硬件支持边界融合且下层紧邻归一化时，还可返回（空2）把本层回注推迟并入下层混合核。",
+        "blanks": [
+          {
+            "ph": "空1：并行执行流",
+            "std": "辅助计算流",
+            "accept": [
+              "辅助计算流",
+              "副流",
+              "独立CUDA流",
+              "门控流",
+              "异步副流",
+              "独立辅助流"
+            ]
+          },
+          {
+            "ph": "空2：延迟对象名称",
+            "std": "待定回注句柄",
+            "accept": [
+              "待定回注句柄",
+              "延迟回注句柄",
+              "PendingCombine",
+              "_PendingCombine",
+              "待定结合句柄",
+              "延迟回注对象"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "旋转位置编码通过二维复平面旋转，使查询与键的内积严格仅取决于两者的（空1）；在超长上下文 YaRN 扩展中，为补偿序列拉长导致的注意力熵衰减，系统还会将（空2）预乘入余弦与正弦缓存表中。",
+        "blanks": [
+          {
+            "ph": "空1：位置关系",
+            "std": "相对位置差",
+            "accept": [
+              "相对位置差",
+              "相对位置",
+              "相对距离",
+              "位置差",
+              "位置差值"
+            ]
+          },
+          {
+            "ph": "空2：缩放因子名称",
+            "std": "幅度校正因子",
+            "accept": [
+              "幅度校正因子",
+              "mscale",
+              "幅度缩放因子",
+              "温度校正因子",
+              "对数幅度校正因子"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "词表并行嵌入的两段式切分推演与延迟/显存权衡",
+        "pts": 10,
+        "ks": [
+          "K1"
+        ],
+        "prompt": "设某模型原始词表大小为 151,936，挂载 LoRA 后新增 20 个特殊词元（编号 151,936..151,955），部署在 TP = 4、对齐粒度为 64 的环境上。① 请说明为何不把 151,956 合并对齐后直接四等分，并给出每张卡最终分片的总行数与区段构成；② 简述单步前向中如何用单次全归约得到正确嵌入，以及何时应改用全表复制模式并指出其与投机草稿共享词表时的约束。",
+        "svg": null,
+        "demo": "1. 分段对齐的必要性与精确行数计算：如果不分段，动态增删 LoRA 新增词元会导致原始词表在各卡上的切分边界整体平移，破坏基础权重的稳定映射。采用两段式布局：首先原始词表 151,936 恰为 64 和 4 的倍数，每卡分得 151,936 ÷ 4 = 37,984 行基础词表；其次 20 个新增词元向上对齐 64 得 64 行（仍能被 4 整除），每卡分得 64 ÷ 4 = 16 行新增段。因此每张卡最终总行数为 37,984 + 16 = 38,000 行，其中 Rank 0 末尾 16 行存放编号 151,936..151,951，Rank 1 末尾前 4 行存放 151,952..151,955 加 12 行零填充，Rank 2 与 Rank 3 末尾 16 行全为零填充。\n2. 掩码查表与全归约原理：任意合法输入词元编号恰好只命中唯一一张卡的管辖区间。命中卡减去区段偏置查出真实嵌入向量，其余 3 张未命中卡将越界编号掩码置 0 查表后原地清零整行输出（或通过 Triton 融合核一步完成）。跨 4 卡执行全归约求和时，真实向量加三个零向量恰好还原完整嵌入。\n3. 全表复制权衡与草稿共享约束：当追求极致小批量解码延迟、愿意以多卡重复显存占用换取省去此次全归约通信时，可开启嵌入全表复制模式（禁用词表并行）。若投机解码草稿模型与主模型共享同一份词嵌入权重张量，两者必须通过统一配置入口强制使用相同的并行或复制布局，否则草稿模型的掩码偏移逻辑与物理张量排布不匹配，导致推理错乱与投机接收率暴跌。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "（3分）讲清两段式独立对齐切分是为隔离 LoRA 增删对基础词表边界的扰动"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "（3分）准确算出每卡 37,984 基础行 + 16 新增对齐行 = 38,000 行及各卡新增分布"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 2,
+            "label": "（2分）讲清唯一命中卡输出真值、其余卡掩码置零、全归约求和还原完整向量"
+          },
+          {
+            "id": "es1_r4",
+            "k": "K1",
+            "pts": 2,
+            "label": "（2分）说明全表复制以显存换通信的权衡及主模型与共享词表草稿的布局一致红线"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "均方根归一化多级融合与数值一致性工程设计",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "prompt": "在高吞吐大模型解码路径中，均方根归一化层虽然浮点运算量很小，却是 SGLang 重点优化的多级算子融合中枢。请系统回答：① 归一化层如何同时向上融合通信/残差、向下融合量化，这一融合为何对解码阶段收益尤为显著？② 在实现 Gemma 偏移变体与批大小无关确定性推理时，分别需要设置哪些工程护栏避免精度异常或计算图失效？",
+        "svg": null,
+        "demo": "1. 上下双向融合机制与解码收益：向上融合方面，在多卡张量并行或专家并行边界，归一化层吞并跨卡全归约与残差相加，在片上寄存器内完成单精度累加与方差归一化后直接输出归一化结果与更新后的残差（并按网络位置正确区分注意力并行组与专家并行组，融合核不支持时回退至显式通信加克隆残差）；向下融合方面，归一化层绑定消费其输出的静态 FP8 线性投影，直接读取静态输入缩放因子，在写回显存前原地量化为 FP8 激活（特殊双分支层还支持单核同时吐出 BF16 与 FP8 避免反量化损失）。在解码阶段，批大小极小导致 GPU 严重受限于显存带宽与核启动延迟，多级融合把 3~4 次完整隐藏态显存往返压缩为 1~2 次，显著压低单步延迟。\n2. Gemma 偏移变体护栏：Gemma 采用全零初始化权重按“1 加权重”缩放，SGLang 额外维护一张非持久化预计算缓冲表存储“权重加一”，每次权重加载或更新时必须以原地拷贝加一刷新，确保底层显存地址恒定，不破坏 CUDA 计算图和融合通信核捕获的静态地址。\n3. 批大小无关确定性护栏：开启批无关确定性模式后，常规并行融合核（尤其是 FP8 量化融合）可能因不同批大小导致的归约分块顺序差异造成末位浮点舍入漂移。系统在前向派发最靠前位置拦截确定性开关，跳过普通 FP8 量化融合，转而调用固定归约序的批无关内核或在存在特殊精度顺序标志（如乘权重前先舍入、覆盖方差宽度）时退回原生单精度实现。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "（4分）完整阐述向上融合全归约+残差、向下融合静态 FP8 量化及解码带宽受限收益"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "（4分）讲清 Gemma 全零初始化“1+权重”及就地刷新缓冲保持 CUDA 图地址稳定的设计"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "（4分）阐述批大小无关模式优先拦截跳过非确定性融合、转走固定归约序或原生单精度路径"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "超连接门控残差的数学原理与显存带宽突破方案",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "与传统单路恒等残差相比，超连接多流门控残差（HyperConnection）把残差通道宽度扩充了 H 倍（例如 4 倍）。请：① 完整推演单个子层前后“分组归一化 → Mix 压缩混合 → Combine 门控回注”的张量形状流转与关键缩放因子设计意图；② 分析残差展宽 4 倍给解码阶段带来的系统瓶颈，并阐述 SGLang 采用的两大核心并行/融合优化方案及其触发前提。",
+        "svg": null,
+        "demo": "1. 数学与张量形状流转（设批词元数 M、流数 H=4、隐藏维 D、低秩维 r）：\n   - 入口分组归一化：多流残差 R 形状为 [M, 4D]，按每条分支宽度 D 独立计算均方根方差并乘以“1+权重”，防止四条残差流幅值互相淹没。\n   - Mix 动态混合：将归一化残差投影至低秩 [M, r] 并除以流数 H（稳定激活方差）后做 SiLU 激活，再升维回 [M, 4D] 经 Sigmoid 生成逐元素 (0, 1) 门控；与归一化残差逐元素相乘后拆分为 [M, 4, D] 沿分支维求均值，压缩出标准单路输入 [M, D] 送入注意力或前馈子层。\n   - Combine 门控回注：子层产出 [M, D]；利用入口归一化残差投影得到 [M, 4] 打分，除以 H 后取 2·Sigmoid，使零初始化权重对应的初始回注增益恰好为 1.0（取值域 (0, 2)）；按各流增益缩放子层输出并叠加回原始 4 流残差 R，输出更新后的 [M, 4D]。\n2. 显存带宽瓶颈：解码阶段单步访存受限，4 倍宽度的残差干道若拆分为多个独立算子，每次中间张量写回与重读将令显存流量膨胀数倍。\n3. 两大核心系统优化与前提：\n   - 独立副流异步重叠：回注门控仅依赖入口已算好的归一化残差而非子层输出，故入口混合完毕即在独立辅助计算流上异步预计算门控部分和，与主子层完全重叠，主子层完成后短同步即完成回注。\n   - 跨层联合/延迟回注融合：本层回注结果紧接喂给下层归一化与混合，支持单核直接合并回注与下层分组归一化，甚至交出待定回注句柄把回注直接延迟并入下层边界混合核中；其严格前提是本层与下层之间不存在修改残差的旁路操作（如逐层嵌入更新）。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "（4分）清晰写出 [M, HD]→[M, D]→[M, HD] 形状演变、分组归一化及 ÷H 与 2·Sigmoid 意图"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "（4分）指出 4 倍残差宽度加剧解码带宽瓶颈，并准确阐明副流异步预计算回注门控的原理"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "（4分）阐明跨层回注—归一化/延迟并入下层混合的融合思路，并点出层间无残差旁路的严格前提"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "旋转位置编码（RoPE）长上下文精度排障与算子融合分析",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "prompt": "某团队将一个支持 128K 超长上下文且采用局部旋转（头维度 128、旋转维度 64）与 YaRN 扩展的大模型接入推理引擎，在上线压测时遇到了三个问题：① 超过 64K 位置后长文召回精度劣化；② 试图把旋转与键值写池合并成单核时触发校验失败；③ 强行切换到交错配对模式后模型直接吐出乱码。请结合 SGLang 旋转位置编码源码机理，逐一诊断这三大问题的根因并给出工程对策。",
+        "svg": null,
+        "demo": "1. 问题一（64K 以上长文精度劣化）根因与对策：可能由两方面引起——一是将余弦正弦缓存表错误降成了半精度（BF16/FP16），长位置高频大角度在半精度下产生严重三角相位截断误差，应确保在 CUDA/HIP 平台上保持缓存表为 FP32（并采用懒惰转换缓存供低精度核复用）；二是未正确配置 YaRN 的分频缩放参数或遗漏了对数幅度校正因子（mscale）预乘，导致高频局部位置分辨率受损且超长序列注意力熵发散，应使用 YaRN 专用缩放类按高频保持、低频缩放、中频过渡构建逆频率并将幅度因子预乘入缓存，超长越界时通过对齐增量续算扩展缓存。\n2. 问题二（融合写池触发失败）根因与对策：旋转+键值写池融合内核仅负责写回被旋转覆盖的维度，源码中严格要求“旋转维度等于完整头维度”才允许启用融合写池。该模型头维度为 128 而旋转维度仅 64（局部旋转），后 64 维为直通部分，无法直接走全头融合写池路径；对策是仅对前 64 维执行原地旋转、保持后 64 维直通拼接，再由常规键值写池算子将完整的 128 维键值写入显存池。\n3. 问题三（切换交错模式吐乱码）根因与对策：NeoX 半切风格配对 (d_i, d_{i+d/2})，而交错风格配对相邻奇偶维 (d_{2i}, d_{2i+1})。两种旋转基底对应模型预训练时权重矩阵通道的特定排列顺序，运行期若任意切换配对风格，查询与键的二维旋转分量完全错配，破坏相对位置内积不变量导致注意力崩塌；对策是严格遵循模型配置指定的风格标志位，不可随意更改。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "（4分）从 FP32 三角缓存防相位失真与 YaRN 分频缩放+幅度校正因子双角度诊断长文精度劣化"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "（4分）精准指出融合写池要求 rotary_dim == head_dim，局部旋转（64 < 128）必须拆分旋转与写池"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "（4分）讲清 NeoX 半切与交错配对的维度对应差异及错配破坏预训练权重通道对齐的机理"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：词表并行两段式布局与共享布局一致性（对应 判断1、单选2、填空1、解答1）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：词表并行嵌入下标重映射与目标/草稿布局一致性法则</text>\n  <rect x=\"26\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"213\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">为什么 LoRA 新增词元 1012 在 Rank 0 映射为行 514？</text>\n  <text x=\"42\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. Rank 0 基础词表占满 [0, 512)，无基础填充（padding = 0）</text>\n  <text x=\"42\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">2. 新增词元起始编号为 1010，应紧接在基础段后（本地行 512）</text>\n  <text x=\"42\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">3. 偏移量 = 1010 − 512 − 0 = 498，故 1012 − 498 = 514</text>\n  <text x=\"42\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">本质：跳过 Rank 1 管辖的 [512, 1010)，无缝落入本卡新增段！</text>\n\n  <rect x=\"420\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"607\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">主模型与投机草稿共享词表时的布局红线</text>\n  <text x=\"436\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 许多模型让 EAGLE / NextN 草稿直接复用主模型词嵌入权重</text>\n  <text x=\"436\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 若主模型开启全表复制而草稿仍按 TP 切分（或反之），</text>\n  <text x=\"436\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">  草稿掩码逻辑会对错位的物理权重查表导致接收率骤降</text>\n  <text x=\"436\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">铁律：两者必须经同一布局配置辅助函数保持严格同构！</text>\n</svg>",
+      "svg_caption": "解析图 2.2-1 LoRA 新增词元下标重映射推算与主草稿词表布局一致铁律",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 1 选 <strong>✗</strong>（基础词表与新增词元分开对齐切分，避免动态挂载 LoRA 挪动基础词表分片边界）；单选 2 选 <strong>A</strong>（新增 16 个对齐 64 后每卡 32 行，[1010..1025] 全部落在 Rank 0 的 512..527 行，故 1012 映射为本地行 514，Rank 1 输出全零）。</p>\n            <p><strong>填空与解答要点：</strong>填空 1 为<strong>对称显存池</strong>、<strong>相同并行布局</strong>。解答题 1 是一道极易考到的计算与系统权衡题，切记按“原始对齐后四等分 + 新增对齐后四等分”两步分别计算（37,984 + 16 = 38,000 行），并点出全表复制与投机草稿共享词表时的布局一致性红线。</p>\n            "
+    },
+    {
+      "title": "专题二：RMSNorm 精度变体、多级融合与确定性护栏（对应 判断2-3、单选1、多选3、填空2-3、解答2）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：RMSNorm 与 GemmaRMSNorm 数值细节及融合边界对照</text>\n  <rect x=\"26\" y=\"50\" width=\"246\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"149\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">标准 RMSNorm</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">权重初始值：全 1</text>\n  <text x=\"40\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">公式：x · rsqrt(E[x²]+ε) · w</text>\n  <text x=\"40\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">两种精度顺序开关：</text>\n  <text x=\"40\" y=\"158\" font-size=\"12\" fill=\"var(--muted-foreground)\">先乘 w 再转低精度 vs 先转再乘</text>\n\n  <rect x=\"288\" y=\"50\" width=\"244\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"410\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">GemmaRMSNorm</text>\n  <text x=\"302\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">权重初始值：全 0</text>\n  <text x=\"302\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">公式：x · rsqrt(E[x²]+ε) · (1+w)</text>\n  <text x=\"302\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">加载权重时就地刷新缓冲：</text>\n  <text x=\"302\" y=\"158\" font-size=\"12\" fill=\"var(--muted-foreground)\">稳定显存地址以兼容 CUDA 图</text>\n\n  <rect x=\"548\" y=\"50\" width=\"246\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"671\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">融合与确定性护栏</text>\n  <text x=\"562\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">✓ 融合 AR + 残差 + 归一化</text>\n  <text x=\"562\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">✓ 融合下游静态 FP8 输入量化</text>\n  <text x=\"562\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">✗ 批无关模式跳过 FP8 融合</text>\n  <text x=\"562\" y=\"158\" font-size=\"12\" fill=\"var(--muted-foreground)\">防不同批大小产生舍入漂移</text>\n</svg>",
+      "svg_caption": "解析图 2.2-2 标准 RMSNorm、GemmaRMSNorm 与多级融合确定性护栏全览",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 2 选 <strong>✓</strong>（原地刷新 1+w 缓冲保持地址稳定兼容 CUDA 图）；判断 3 选 <strong>✗</strong>（确定性检查优先于 FP8 量化融合）；单选 1 选 <strong>B</strong>（单精度累加防平方上下溢与舍入误差）；多选 3 选 <strong>A、B、C</strong>（融合核拒绝时有完善的标准通信回退路径，D 错误）。</p>\n            <p><strong>填空与解答要点：</strong>填空 2 为<strong>中心化</strong>、<strong>1加权重</strong>；填空 3 为<strong>残差相加</strong>、<strong>FP8</strong>。解答题 2 需把“向上融合全归约+残差、向下融合静态 FP8 量化”的带宽收益与“Gemma 地址恒定、批无关确定性优先避让”两条安全护栏形成闭环阐述。</p>\n            "
+    },
+    {
+      "title": "专题三：超连接多流残差与旋转位置编码长上下文扩展（对应 判断4-6、单选4-5、多选6、填空4-6、解答3-4）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：RoPE 排布风格对比（NeoX 半切 vs 交错）与 YaRN 三频段策略</text>\n  <rect x=\"26\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"213\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">旋转维度配对排布对比（以 8 维为例）</text>\n  <text x=\"42\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">NeoX 半切风格（LLaMA / Qwen）：</text>\n  <text x=\"42\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">配对 (d0, d4), (d1, d5), (d2, d6), (d3, d7)</text>\n  <text x=\"42\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">交错风格（GLM / DeepSeek MLA 旋转部）：</text>\n  <text x=\"42\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">配对 (d0, d1), (d2, d3), (d4, d5), (d6, d7)</text>\n\n  <rect x=\"420\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"607\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">YaRN 超长上下文频率分段缩放与幅度校正</text>\n  <text x=\"436\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 高频维（短波长）：不插值，保持局部相对位置锐度</text>\n  <text x=\"436\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 中频维（过渡区）：线性斜坡混合插值与外推频率</text>\n  <text x=\"436\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 低频维（长波长）：按缩放因子拉长周期防相位混叠</text>\n  <text x=\"436\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• cos/sin 缓存预乘 mscale，补偿长序列注意力熵衰减</text>\n</svg>",
+      "svg_caption": "解析图 2.2-3 RoPE 两种配对风格及 YaRN 三频段频率缩放与幅度校正示意图",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 4 选 <strong>✓</strong>（2×Sigmoid(0) = 1.0 对齐标准残差起点）；判断 5 选 <strong>✗</strong>（层间存在改写残差的旁路时禁止延迟融合）；判断 6 选 <strong>✗</strong>（融合写池要求旋转维度严格等于头维度）；单选 4 选 <strong>B</strong>（MTP 草稿头流数加一为 5，总宽 10240）；单选 5 选 <strong>B</strong>（回注门控仅依赖入口归一化残差，与主子层输出无关）；多选 6 选 <strong>A、B、D</strong>（YaRN 分频处理且带幅度校正，C 错误）。</p>\n            <p><strong>填空与压轴解答点评：</strong>填空 4 为<strong>分组Gemma均方根归一化</strong>、<strong>求均值</strong>；填空 5 为<strong>辅助计算流</strong>、<strong>待定回注句柄</strong>；填空 6 为<strong>相对位置差</strong>、<strong>幅度校正因子</strong>。解答题 3 与解答题 4 分别直击最新大模型的前沿架构（HyperConnection）与长上下文工程痛点（FP32 三角缓存、局部旋转边界、配对风格对齐），对照解析图 2.2-3 逐条自查采分点。</p>\n            "
+    }
+  ]
+}

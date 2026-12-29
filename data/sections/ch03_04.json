@@ -1,0 +1,915 @@
+{
+  "id": "ch03_04",
+  "chapter": 3,
+  "section": "3.4",
+  "title": "显存引用计数保护、双账本守恒与 LRU/LFU 淘汰策略",
+  "subtitle": "构筑 RadixAttention 的显存安全与治理终极防线：路径引用计数加解锁、五项全局显存守恒定律、最小堆自底向上级联淘汰与前沿策略全家桶。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.1 两级键值显存池架构与分页显存分配器",
+    "3.3 基数树缓存（RadixCache）核心算法：查找、分裂与插入"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "自底向上路径引用计数加锁与解锁",
+      "summary": "理解为何必须沿父链锁定从终端节点到哨兵根的整条祖先路径，掌握锁凭据配对与防跨树误解锁校验。"
+    },
+    {
+      "id": "K2",
+      "name": "双账本状态迁移与 0↔1 临界跃迁规律",
+      "summary": "精通可驱逐与受保护两本树内账本仅在锁计数 0→1 与 1→0 临界跨越时划转词元数，并发共享（1↔2）绝不重复扣减。"
+    },
+    {
+      "id": "K3",
+      "name": "全系统五项显存守恒定律与不变量巡检",
+      "summary": "掌握「空闲可用＋可驱逐＋受保护＋会话持有＋未入树活跃 == 物理总容量」的全局守恒等式及显存泄漏/双释放诊断法。"
+    },
+    {
+      "id": "K4",
+      "name": "可驱逐叶集合维护与最小堆自底向上级联淘汰",
+      "summary": "掌握节点进入可驱逐叶集合的三大充要条件，以及弹出最冷叶后若父节点失去全部子女且锁计数归零即动态入堆的级联回收机制。"
+    },
+    {
+      "id": "K5",
+      "name": "经典缓存淘汰策略对比（LRU/LFU/SLRU/FIFO/MRU）",
+      "summary": "深度对比 LRU、LFU 与两段式 SLRU 的优先级元组构造、抗长扫描污染能力与历史热点陈旧滞留权衡。"
+    },
+    {
+      "id": "K6",
+      "name": "服务质量前沿淘汰策略（Priority 与 T-LRU 尾延迟优化）",
+      "summary": "掌握优先级感知策略与提示词分裂的协同效应，透彻理解 T-LRU 的首字延迟预算公式、尾延迟安全先行修剪及高水位历史长度不收缩铁律。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 引用计数路径保护与双账本跃迁",
+      "title": "如何确保正在计算的请求前缀绝不被淘汰器误杀？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在前三节中，我们已经能够将成千上万条请求的前缀高效压缩进基数树并实现跨请求物理共享。然而，随着新请求源源不断涌入，物理显存池迟早会被填满，淘汰器必须回收冷门缓存腾出空间。此时一个生死攸关的并发安全问题浮出水面：<strong>如果某条活跃请求正在排队等待计算、或正处于漫长的逐词元解码阶段，它所依赖的共享前缀节点万一被淘汰器提前回收并分配给别的请求覆写，该请求的注意力计算就会瞬间崩溃！</strong></p><p>为彻底锁死活跃请求的显存安全边界，SGLang 在基数树上设计了精密的<strong>自底向上路径引用计数保护机制</strong>：</p><ol><li><strong>整条祖先链加锁，而非只锁末端节点</strong>：当一条请求命中前缀终端节点（例如 3.3 节匹配或分裂返回的终端锚点）后，系统调用加锁操作，从该终端节点出发，<strong>沿着父节点指针一路向上遍历，直到触及哨兵根节点（不含哨兵根）为止</strong>，为沿途每一个祖先节点的引用锁计数加 1。当请求完成、中止或通过检查点切换锚点时，则沿同一条祖先链一路向上为每个节点的引用锁计数减 1。之所以必须锁定全部祖先节点，是因为每个子节点所对应的物理键值在语义上严格依赖从根到它的整段前缀路径；任何中途祖先一旦失守，下游全部子树前缀瞬间失效。</li><li><strong>锁凭据配对与防跨树误解锁防线</strong>：高层接口在加锁时会签发一枚绑定了目标节点与释放回执的<strong>树锁凭据</strong>，解锁时凭据一次性核销，避免人工追踪节点带来的漏解或重复解锁。同时，在解锁沿父指针回溯到顶层空父节点时，系统会强断言该顶层节点必须是当前树的哨兵根节点——如果某条请求不慎拿着旧树（例如清池重置前）的残留节点来解锁新树，断言会第一时间拦截暴露缺陷。</li></ol><p><strong>双账本精确迁移与 0↔1 临界跃迁铁律</strong>：调度器在做新请求准入预算时，必须瞬间（O(1) 时间）知道树里究竟有多少词元“现在就能淘汰腾出来”，又有多少词元“正被活跃请求锁死动不得”。为此，基数树内部实时维护两本互补账本：<strong>可驱逐缓存规模</strong>（树中全部锁计数等于 0 的节点词元总和）与<strong>受保护缓存规模</strong>（树中全部锁计数大于 0 的节点词元总和）。</p><p>在多请求并发共享同一公共前缀时，双账本更新必须严格遵守<strong>0↔1 临界跃迁规则</strong>：</p><ul><li><strong>加锁时（仅 0 → 1 划转）</strong>：当遍历到某祖先节点时，<strong>只有当它的锁计数原本恰好为 0（即将从 0 跃升为 1）</strong>，才把该节点的词元长度从“可驱逐账本”扣减、并加到“受保护账本”，同时将其移出可驱逐叶集合。如果该节点原本锁计数已经是 1、2 甚至 10（已被其他并发请求锁住），那么本次锁计数递增（1 → 2）<strong>绝对不能再次划转账本</strong>！否则同一份前缀会被重复扣减，导致可驱逐账本跌成负数！</li><li><strong>解锁时（仅 1 → 0 划回）</strong>：同理，在沿父链解锁递减时，<strong>只有当某节点锁计数原本恰好为 1（即将从 1 跌回 0）</strong>，才把该节点的词元长度从“受保护账本”划回“可驱逐账本”，并重新评估其是否有资格回到可驱逐叶集合。若锁计数从 2 降为 1，说明仍有另一条活跃请求依赖它，该节点继续留在受保护账本中纹丝不动。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 860 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"24\" y=\"34\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">自底向上路径引用计数 0↔1 跃迁与全系统五项显存守恒定律</text>\n\n  <!-- Left: Path locking & 0<->1 transition -->\n  <rect x=\"24\" y=\"50\" width=\"386\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"38\" y=\"72\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">路径加解锁：仅在 0→1 与 1→0 临界跃迁划转账本</text>\n\n  <rect x=\"44\" y=\"84\" width=\"124\" height=\"34\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"106\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root (锁恒=1)</text>\n\n  <line x1=\"106\" y1=\"138\" x2=\"106\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"38\" y=\"140\" width=\"144\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"110\" y=\"161\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">祖先 A（锁 1→2）</text>\n\n  <line x1=\"110\" y1=\"188\" x2=\"110\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"38\" y=\"186\" width=\"144\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"110\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶节点 B（锁 0→1）</text>\n\n  <!-- Right explanation inside left box -->\n  <rect x=\"196\" y=\"84\" width=\"202\" height=\"128\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"206\" y=\"105\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">锁 0 → 1（首次锁定）：</text>\n  <text x=\"206\" y=\"123\" font-size=\"12\" fill=\"var(--foreground)\">可驱逐 -= 长度</text>\n  <text x=\"206\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">受保护 += 长度</text>\n  <text x=\"206\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">锁 1 → 2（并发共享）：</text>\n  <text x=\"206\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">双账本绝不重复划转！</text>\n  <text x=\"206\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅 1 → 0 时划回可驱逐</text>\n\n  <!-- Right: Dual ledger state transfer -->\n  <rect x=\"426\" y=\"50\" width=\"410\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"72\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">基数树双账本实时划转示意图</text>\n\n  <rect x=\"442\" y=\"92\" width=\"150\" height=\"68\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"517\" y=\"116\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">可驱逐账本</text>\n  <text x=\"517\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁计数 == 0</text>\n  <text x=\"517\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">显存不足时可回收</text>\n\n  <line x1=\"594\" y1=\"112\" x2=\"664\" y2=\"112\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"629\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">0 → 1</text>\n\n  <line x1=\"664\" y1=\"142\" x2=\"594\" y2=\"142\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"629\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1 → 0</text>\n\n  <rect x=\"668\" y=\"92\" width=\"154\" height=\"68\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"745\" y=\"116\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">受保护账本</text>\n  <text x=\"745\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁计数 &gt; 0</text>\n  <text x=\"745\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">活跃请求占用防误杀</text>\n\n  <text x=\"442\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">· 树总缓存 = 可驱逐 ＋ 受保护（分裂前后总和恒不变）</text>\n  <text x=\"442\" y=\"208\" font-size=\"12\" fill=\"var(--muted-foreground)\">· 到达哨兵根（锁恒=1）止步，根不计入任一账本</text>\n\n  <!-- Bottom: 5-term Global Conservation Bar -->\n  <rect x=\"24\" y=\"234\" width=\"812\" height=\"68\" rx=\"8\" fill=\"var(--secondary)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"38\" y=\"255\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">全系统显存守恒铁律（巡检器核心不变量）：五项之和必须严格等于物理总容量 Total</text>\n\n  <rect x=\"38\" y=\"264\" width=\"154\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"115\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① 空闲可用槽</text>\n  <text x=\"200\" y=\"283\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">+</text>\n\n  <rect x=\"208\" y=\"264\" width=\"144\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"280\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 可驱逐缓存</text>\n  <text x=\"360\" y=\"283\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">+</text>\n\n  <rect x=\"368\" y=\"264\" width=\"144\" height=\"28\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"440\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 受保护缓存</text>\n  <text x=\"520\" y=\"283\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">+</text>\n\n  <rect x=\"528\" y=\"264\" width=\"132\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\"/>\n  <text x=\"594\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">④ 会话持有槽</text>\n  <text x=\"668\" y=\"283\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">+</text>\n\n  <rect x=\"676\" y=\"264\" width=\"146\" height=\"28\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"749\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">⑤ 未入树活跃槽</text>\n</svg>",
+      "svg_caption": "图 3.4-1 路径引用计数 0↔1 临界跃迁、树内双账本划转与全系统五项显存守恒定律"
+    },
+    {
+      "badge": "板块二 · 全系统五项显存守恒定律与排障诊断",
+      "title": "显存不变量巡检：如何一秒揪出哪怕 1 个槽位的显存泄漏？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在动辄管理数十万个物理槽位、每秒处理上千次分配/分裂/去重/淘汰的高并发推理引擎中，哪怕最微小的边界遗漏（例如异常分支漏回滚、半残页未释放或一次漏解锁）都会在连续运行数小时后酿成灾难性的显存枯竭。为此，SGLang 调度器内置了严格的<strong>全系统显存守恒巡检机制</strong>：在任意稳定检查点，整个物理键值池中的每一个槽位都必须且只能归属于以下五个互斥状态之一：</p><div class='tb-callout tint-primary'><strong>【全系统显存守恒等式】</strong><br/><strong>空闲可用槽位 ＋ 可驱逐缓存槽位 ＋ 受保护缓存槽位 ＋ 会话持有槽位 ＋ 未入树活跃槽位 ＝ 物理显存池总容量</strong></div><p>理解这五项的精确物理归属，是掌握线上显存排障的终极利器：</p><ol><li><strong>空闲可用槽位</strong>：底层显存分配器中尚未分配的槽位总数（包含活跃空闲区与暂存待排释放区）；</li><li><strong>可驱逐缓存槽位</strong>：基数树中处于无锁态（锁计数为 0）、随时可被淘汰回收的历史前缀总词元数；</li><li><strong>受保护缓存槽位</strong>：基数树中处于加锁态（锁计数大于 0）、正在被活跃请求引用的共享前缀总词元数；</li><li><strong>会话持久化持有槽位</strong>：开启有状态多轮会话时，跨请求借持驻留在映射行上的专属槽位数（常规无状态服务下恒为 0）；</li><li><strong>未入树活跃槽位</strong>：正在执行预填充或解码计算、尚未通过检查点登记进基数树的请求私有槽位（包括分页模式下末尾不足一页的半残页）。</li></ol><p>当系统进入<strong>全空闲状态</strong>（所有请求已结束且无持久化会话）时，受保护槽位与未入树活跃槽位必须双双归零，等式瞬间收敛为最醒目的<strong>双账本守恒：空闲可用槽位 ＋ 可驱逐缓存槽位 ＝ 物理总容量</strong>。巡检器在空闲与繁忙阶段按开关自动核算该等式：一旦五项之和<strong>小于</strong>物理总容量，说明存在“既不在空闲池、也不在树中、亦无请求认领”的<strong>显存泄漏</strong>（或空闲时受保护不为零暴露了<strong>漏解锁</strong>）；一旦五项之和<strong>大于</strong>物理总容量，则暴露了更加危险的<strong>重复释放（同一物理页被归还两次进入空闲列表）</strong>或账本重复划转缺陷！</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 可驱逐叶维护与最小堆自底向上级联淘汰",
+      "title": "最小堆级联淘汰引擎：为什么必须从叶节点自底向上回收？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>当新请求到达且分配器空闲池告急时，3.1 节的存储腾挪接口就会向基数树发出淘汰指令：要求至少释放指定数量的目标词元。基数树的淘汰算法绝不能像普通哈希缓存那样随机挑一个节点就删，因为它必须严格维护<strong>前缀树拓扑完整性</strong>：树中任一非叶内部节点都是其全部子孙节点的共享前置历史，一旦删掉父节点，存活的子节点就会瞬间变成无根孤儿且其注意力的前置语境完全断裂。因此，淘汰必须严格遵循<strong>自底向上、由叶及父</strong>的铁律。</p><p><strong>一、可驱逐叶集合的 O(1) 增量维护</strong>：如果每次显存吃紧都要全树深度优先遍历寻找可以淘汰的叶节点，当树中挂载数万个冷门分支时遍历本身就会拖慢调度器。SGLang 专门维护了一个<strong>可驱逐叶节点集合</strong>，任何树节点能够驻留在该集合中，必须同时满足三个充要条件：① 该节点物理数据尚未被淘汰；② 该节点引用锁计数等于 0；③ 该节点没有任何尚未被淘汰的子节点。每当插入新叶、删除旧叶或某节点锁计数发生变化时，系统仅需针对受影响的局部节点（最多父子 1~2 个节点）增量刷新其集合成员身份，即可保证可驱逐叶集合始终精准无误。</p><p><strong>二、最小堆建堆与父节点动态级联晋升</strong>：执行淘汰时，引擎走完极其流畅的五步闭环：</p><ol><li><strong>策略打分与线性建堆</strong>：将当前可驱逐叶集合中的全部候选叶节点，交由当前配置的淘汰策略计算排序优先级，打包成「（策略优先级，节点对象）」元组列表并原地线性建<strong>最小堆</strong>（约定：<strong>优先级值越小，越早被淘汰</strong>；若两个节点策略优先级完全相同，元组比较自动退化到比较节点对象本身，默认按较早的最近访问时间打破平手）。</li><li><strong>弹出最冷叶并零同步释放</strong>：只要累计已回收词元数尚未达到目标需求且最小堆非空，立即从堆顶弹出优先级最小的叶节点，调用分页分配器的<strong>定步长分段释放</strong>接口（起始偏移 0）零同步归还其全部整页物理槽位，并累加已淘汰词元数。</li><li><strong>拓扑摘叶与账本扣减</strong>：从父节点的子边字典中弹出该叶节点，将其词元长度从“可驱逐账本”扣除，从可驱逐叶集合中移除，并刷新父节点的叶状态。</li><li><strong>父节点零子女动态级联入堆（核心亮点）</strong>：紧接着检查被删叶节点的父节点——如果该父节点因为失去最后一个子女而满足<strong>子节点字典变为空且自身锁计数等于 0</strong>，说明它刚刚晋升成为一棵全新的可驱逐叶节点！算法立即计算该父节点的淘汰优先级并将其<strong>动态压入当前最小堆</strong>，无需退出重来即可在同一轮淘汰循环中顺势沿分支向上继续吞噬，实现丝滑的自底向上级联回收！而当级联一路向上触及哨兵根节点时，由于哨兵根节点锁计数恒为 1，自然绝不会满足入堆条件，安全止步。</li><li><strong>事件发射与指标统计</strong>：向外部缓存事件记录器登记移除事件，更新淘汰吞吐与耗时观测指标。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 300\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"24\" y=\"34\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">可驱逐叶集合最小堆与自底向上级联淘汰框架（越小越先淘汰）</text>\n\n  <!-- Step 1: Heapify leaves -->\n  <rect x=\"24\" y=\"52\" width=\"234\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"36\" y=\"74\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 可驱逐叶集合原地建最小堆</text>\n  <text x=\"36\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">入集充要条件（缺一不可）：</text>\n  <text x=\"36\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">✓ 物理槽位未淘汰</text>\n  <text x=\"36\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">✓ 锁计数 == 0</text>\n  <text x=\"36\" y=\"156\" font-size=\"12\" fill=\"var(--success)\">✓ 无任何未淘汰子节点</text>\n  <text x=\"36\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">堆元素：(策略优先级, 节点)</text>\n\n  <line x1=\"260\" y1=\"126\" x2=\"288\" y2=\"126\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Pop & Free -->\n  <rect x=\"294\" y=\"52\" width=\"256\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"306\" y=\"74\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">② 弹出堆顶最冷叶并回收物理页</text>\n  <text x=\"306\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">1. 弹出优先级最小叶节点 x</text>\n  <text x=\"306\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">2. 分段释放 x 的整页物理槽位</text>\n  <text x=\"306\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">3. 累计已淘汰词元数 ＋= len(x)</text>\n  <text x=\"306\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">4. 从父边字典与可驱逐账本删 x</text>\n  <text x=\"306\" y=\"186\" font-size=\"12\" fill=\"var(--muted-foreground)\">5. 触发外部缓存移除事件通知</text>\n\n  <line x1=\"552\" y1=\"126\" x2=\"580\" y2=\"126\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3: Parent Cascade -->\n  <rect x=\"586\" y=\"52\" width=\"250\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"598\" y=\"74\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 父节点零子女触发级联入堆</text>\n  <text x=\"598\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">检查 x 的父节点是否同时满足：</text>\n  <rect x=\"598\" y=\"108\" width=\"226\" height=\"44\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"711\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">子节点数 == 0 且 锁计数 == 0</text>\n  <text x=\"711\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">(哨兵根锁恒=1，天然止步！)</text>\n  <text x=\"598\" y=\"172\" font-size=\"12\" fill=\"var(--success)\" font-weight=\"700\">满足 → 计算父优先级压入堆！</text>\n  <text x=\"598\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">直至回收达标或堆空停止</text>\n\n  <!-- Strategy Priority Tuple Table Bar -->\n  <rect x=\"24\" y=\"212\" width=\"812\" height=\"72\" rx=\"8\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"38\" y=\"234\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">策略模式完全解耦驱逐主循环——不同淘汰策略仅需返回可比较的优先级元组（越小越先淘汰）：</text>\n  <text x=\"38\" y=\"254\" font-size=\"12\" fill=\"var(--primary)\">· LRU: (最近访问时间)   · LFU: (命中数, 访问时间)   · SLRU: (是否进保护段0/1, 访问时间)</text>\n  <text x=\"38\" y=\"274\" font-size=\"12\" fill=\"var(--warning)\">· Priority: (优先级, 访问时间)   · T-LRU: (尾延迟安全-1/常规0, 访问时间)   · FIFO/MRU/FILO: 创建或负时间戳</text>\n</svg>",
+      "svg_caption": "图 3.4-2 可驱逐叶集合最小堆建堆、最冷叶弹出与父节点零子女动态级联入堆全景流程"
+    },
+    {
+      "badge": "板块四 · 淘汰策略家族全景：经典策略与推理前沿创新",
+      "title": "从 LRU、LFU、SLRU 到 Priority 与 T-LRU 尾延迟优化",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>SGLang 将“淘汰驱逐主循环”与“节点价值排序规则”通过策略模式彻底解耦：驱逐循环只认最小堆顶（返回值越小越先淘汰），而不同业务场景只需插拔不同的<strong>淘汰策略类</strong>返回不同的优先级标量或比较元组。这种解耦让系统原生支持多达近十种工业与前沿学术淘汰策略：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>策略名称</th><th>最小堆排序键（越小越先淘汰）</th><th>核心适用场景</th><th>主要优势与潜在局限</th></tr></thead><tbody><tr><td><strong>LRU（最近最少使用）</strong></td><td>最近访问时间</td><td>通用对话、默认推荐</td><td>极佳捕捉时间局部性；但易遭<strong>一次性超长文档扫描污染</strong>，将高频系统提示词挤出缓存。</td></tr><tr><td><strong>LFU（最不经常使用）</strong></td><td>（历史命中次数，最近访问时间）</td><td>固定模板、强系统提示词复用</td><td>强力捍卫高频热点前缀，同频按 LRU 破平；局限是存在<strong>历史老热点陈旧滞留</strong>，新热点冷启动难存活。</td></tr><tr><td><strong>SLRU（分段 LRU）</strong></td><td>（是否达保护阈值 0/1，最近访问时间）</td><td>长文档扫描与热点混跑</td><td>以命中阈值（默认 2）划出 <strong>0 号试用段</strong>与 <strong>1 号保护段</strong>，先清空试用段再动保护段，段内按 LRU；兼顾抗扫描与淘汰旧热点！</td></tr><tr><td><strong>FIFO / MRU / FILO</strong></td><td>创建时间 / 负访问时间 / 负创建时间</td><td>流式顺序测试、周期全扫描</td><td>用负号在最小堆中反转排序方向；MRU 适合周期性超容量循环扫描，FIFO 强调严格先进先出公平性。</td></tr><tr><td><strong>Priority（优先级感知）</strong></td><td>（节点优先级，最近访问时间）</td><td>多等级 SLA 租户、提示词保护</td><td>低优先级节点必先被淘汰；与 3.3 节提示词边界分裂（提示词优先级加 1）天然联动，精准保提示词、剪输出尾。</td></tr><tr><td><strong>T-LRU（尾延迟优化）</strong></td><td>（是否尾延迟安全 -1/0，最近访问时间）</td><td>多轮超长对话严格 TTFT 保障</td><td>两阶段无侵入修剪：先清光对降低首字延迟无益的 <strong>-1 尾安全节点</strong>，再平滑回落常规 0 级 LRU！</td></tr></tbody></table></div><p><strong>深度剖析前沿策略 T-LRU（Tail-Optimized LRU）的数学直觉</strong>：在线上多轮长对话服务中，服务等级协议通常要求首字响应时间（TTFT）不得超过某个预算阈值 T（可折算为单次预填充可承受的词元预算）。设某段对话迄今达到的<strong>高水位历史长度</strong>为 L，预计用户下一轮追问会新增 Q̂ 个词元。那么为了使下一轮预填充计算量压在预算阈值 T 以内，这段对话实际上<strong>最多只需要在缓存中保留 <code>预算 = max(L + Q̂ - T, 0)</code> 个词元</strong>！为什么？因为就算把剩下的尾部词元全部重算一遍，加上新追问 Q̂，总重算量也不超过预算阈值 T，首字延迟依然完全达标！</p><p>于是，对于任意一个候选叶节点，只要“剔除该节点后剩余已缓存前缀长度仍大于等于上述预算”，该节点就属于<strong>尾延迟安全（TEL-safe）</strong>节点——留着它并不能进一步降低尾延迟，却白白霸占了本可拯救其他短对话的宝贵显存！T-LRU 只需为这类节点返回优先级元组 <code>(-1, 最近访问时间)</code>，而为预算内必需节点返回 <code>(0, 最近访问时间)</code>。最小堆无需改动任何一行主循环代码，就会自动在第一阶段优先把全系统所有 <code>-1</code> 节点修剪干净，只有当它们全部耗尽后才进入第二阶段按常规 LRU 淘汰 <code>0</code> 级节点。</p><div class='tb-callout tint-warning'><strong>【考研级易错考点：T-LRU 为何必须使用“不收缩的高水位历史长度 L”？】</strong>假设当前 L = 4000、Q̂ = 500、预算阈值 T = 1500，算出必需保留预算 = 3000，于是第一轮成功把 3000..4000 之间的 1000 个尾部词元修剪掉。设想如果错误地根据“当前树里还剩多少词元”来重算 L（把 L 缩成了 3000），那么下一轮检查时预算就会莫名其妙塌缩成 3000 + 500 - 1500 = 2000，再下一轮塌缩成 1000，最终 T-LRU 会把整条对话一路剪成 0！因此，分支的高水位历史长度 L 在尾部修剪时<strong>刻意保持不收缩</strong>，才能让修剪恰好稳稳停在预算线 3000 处！</div>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "引用计数加解锁、双账本守恒与最小堆级联淘汰沙盘",
+    "subtitle": "物理总容量 = 20 槽，树内含祖先 A(4) 与三叶 B(4, t=30)、C(4, t=20)、D(4, t=5)，初始空闲 4 槽；全程校验双账本与五项守恒。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 初始稳态",
+        "title": "全树无锁稳态与五项显存守恒验证",
+        "desc": "树内所有节点锁计数均为 0，A 因拥有 B、C、D 三个子女不是叶节点；可驱逐叶集合精确包含 {B, C, D}，其中叶 D 最近访问时间 t=5 最早。",
+        "svg": "<svg viewBox=\"0 0 640 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"272\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：初始无锁稳态（总容量 = 20，空闲 = 4，全树可驱逐 = 16）</text>\n\n  <rect x=\"256\" y=\"42\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root (锁恒=1)</text>\n  <line x1=\"320\" y1=\"72\" x2=\"320\" y2=\"90\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"94\" width=\"192\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">节点 A（长4，非叶）</text>\n  <text x=\"320\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁=0 ｜ t=10</text>\n\n  <line x1=\"254\" y1=\"132\" x2=\"120\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"320\" y1=\"132\" x2=\"320\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"386\" y1=\"132\" x2=\"520\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"30\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"118\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶 B（长4，可驱逐叶）</text>\n  <text x=\"118\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁=0 ｜ t=30</text>\n\n  <rect x=\"232\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶 C（长4，可驱逐叶）</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁=0 ｜ t=20</text>\n\n  <rect x=\"434\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"522\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 D（长4，最冷叶！）</text>\n  <text x=\"522\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁=0 ｜ t=5 (最早)</text>\n\n  <rect x=\"18\" y=\"224\" width=\"604\" height=\"40\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">守恒核验：空闲(4) ＋ 可驱逐(16) ＋ 受保护(0) ＋ 未入树(0) == 总容量(20) ✓</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "空闲可用槽",
+            "value": "4 槽",
+            "tone": "success"
+          },
+          {
+            "label": "可驱逐账本",
+            "value": "16 槽 (A,B,C,D)",
+            "tone": "primary"
+          },
+          {
+            "label": "受保护账本",
+            "value": "0 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "全局守恒校验",
+            "value": "4+16+0=20 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "可驱逐叶集合 = {B(t=30), C(t=20), D(t=5)}，全系统总槽位精确守恒。",
+        "points": [
+          "节点 A 虽锁计数为 0，但拥有未淘汰子节点，故不在可驱逐叶集合中（仍计入可驱逐账本）。",
+          "哨兵根节点锁计数永久为 1，既不计入双账本，也绝不会进入可驱逐叶集合。",
+          "此时全空闲稳态满足：空闲(4) + 可驱逐(16) = 物理总容量(20)。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · 首次加锁",
+        "title": "请求 1 锁定叶 B：自底向上 B→A 跨越 0→1 临界划账",
+        "desc": "请求 1 命中路径 A→B，沿父链向上依次对 B 和 A 递增锁计数（至哨兵根止步）。B 与 A 均从 0 跃升为 1，各自 4 槽划转至受保护账本，B 移出可驱逐叶集合。",
+        "svg": "<svg viewBox=\"0 0 640 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"272\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：请求 1 锁定叶 B → 沿 B→A 向上 0→1 跃迁，划转 8 词元</text>\n\n  <rect x=\"256\" y=\"42\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root (止步边界)</text>\n  <line x1=\"320\" y1=\"90\" x2=\"320\" y2=\"74\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"210\" y=\"94\" width=\"220\" height=\"38\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"2\"/>\n  <text x=\"320\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">祖先 A（锁 0→1，划入受保护！）</text>\n  <text x=\"320\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">长 4 → 可驱逐-4, 受保护+4</text>\n\n  <line x1=\"120\" y1=\"164\" x2=\"250\" y2=\"134\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"320\" y1=\"132\" x2=\"320\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"386\" y1=\"132\" x2=\"520\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"24\" y=\"166\" width=\"188\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"2\"/>\n  <text x=\"118\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 B（锁 0→1，退出叶集）</text>\n  <text x=\"118\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">长 4 → 可驱逐-4, 受保护+4</text>\n\n  <rect x=\"232\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶 C（锁=0，可驱逐叶）</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">t=20</text>\n\n  <rect x=\"434\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"522\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶 D（锁=0，可驱逐叶）</text>\n  <text x=\"522\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">t=5</text>\n\n  <rect x=\"18\" y=\"224\" width=\"604\" height=\"40\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">守恒核验：空闲(4) ＋ 可驱逐(8) ＋ 受保护(8) == 总容量(20) ✓ ｜ 可驱逐叶 = {C, D}</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "可驱逐账本",
+            "value": "16 → 8 槽",
+            "tone": "warning"
+          },
+          {
+            "label": "受保护账本",
+            "value": "0 → 8 槽 (A,B)",
+            "tone": "warning"
+          },
+          {
+            "label": "可驱逐叶集合",
+            "value": "{C, D} (B移出)",
+            "tone": "primary"
+          },
+          {
+            "label": "全局守恒校验",
+            "value": "4+8+8=20 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "A 与 B 锁计数均 0→1，8 词元从可驱逐平滑迁移至受保护，B 退出可驱逐叶集合。",
+        "points": [
+          "必须连同祖先 A 一起锁定，确保 B 依赖的前缀历史在计算期间绝对安全。",
+          "A 与 B 均触发 0→1 临界条件，共划转 4 + 4 = 8 槽；回溯遇哨兵根安全停止。",
+          "总缓存依然为 8 + 8 = 16，加上空闲 4 槽仍严格等于总容量 20。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · 并发共享锁",
+        "title": "请求 2 并发锁定叶 C：A 锁 1→2 绝不重复划账！",
+        "desc": "请求 2 命中共享分支 A→C。沿父链加锁时，C 触发 0→1 划转 4 槽并移出叶集；但共享祖先 A 锁计数从 1 升至 2，非 0 态故双账本零变动！",
+        "svg": "<svg viewBox=\"0 0 640 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"272\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：请求 2 并发锁 C → A 由 1→2 绝不重复划转，仅划转 C(4词元)</text>\n\n  <rect x=\"256\" y=\"42\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root (止步边界)</text>\n\n  <rect x=\"188\" y=\"90\" width=\"264\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\" stroke-width=\"2\"/>\n  <text x=\"320\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">共享祖先 A（锁 1 → 2，并发共享！）</text>\n  <text x=\"320\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁原本非 0 → 双账本 0 变动！</text>\n\n  <line x1=\"118\" y1=\"164\" x2=\"242\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"320\" y1=\"164\" x2=\"320\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"386\" y1=\"134\" x2=\"520\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"26\" y=\"166\" width=\"182\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"117\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 B（锁=1，受保护）</text>\n  <text x=\"117\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">请求 1 持有</text>\n\n  <rect x=\"228\" y=\"166\" width=\"184\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"2\"/>\n  <text x=\"320\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 C（锁 0→1，划转4）</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">退出可驱逐叶集合</text>\n\n  <rect x=\"434\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"522\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶 D（唯一可驱逐叶）</text>\n  <text x=\"522\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁=0 ｜ t=5</text>\n\n  <rect x=\"18\" y=\"224\" width=\"604\" height=\"40\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">守恒核验：空闲(4) ＋ 可驱逐(4) ＋ 受保护(12) == 总容量(20) ✓ ｜ 仅剩叶 D 可淘汰</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "祖先 A 锁计数",
+            "value": "1 → 2 (不划账!)",
+            "tone": "warning"
+          },
+          {
+            "label": "可驱逐账本",
+            "value": "8 → 4 槽 (仅D)",
+            "tone": "warning"
+          },
+          {
+            "label": "受保护账本",
+            "value": "8 → 12 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "全局守恒校验",
+            "value": "4+4+12=20 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "高能考点验证：多请求共享祖先 A 时仅首锁划账，守恒等式丝毫不偏。",
+        "points": [
+          "如果错误地在每次加锁都划转账本，A 的 4 槽会被扣两次，导致可驱逐账本错变为 0！",
+          "此时全树仅剩无锁叶节点 D(4 槽) 位于可驱逐叶集合，C 已退出叶集。",
+          "账本精准反映事实：全树此刻确实最多只能立即淘汰 4 个词元（叶 D）。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · 保护下淘汰",
+        "title": "新请求急需 8 槽触发淘汰：弹出最冷叶 D，父 A 受锁不级联",
+        "desc": "空闲仅 4 槽不足，触发淘汰 4 槽。最小堆仅含 {D(t=5)}，弹出 D 释放 4 槽归还空闲池；检查父节点 A 发现子女尚存且锁=2，故绝不级联入堆。",
+        "svg": "<svg viewBox=\"0 0 640 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"272\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：显存紧缺触发淘汰 → 弹出 D 释放 4 槽，父 A 有锁不级联</text>\n\n  <rect x=\"256\" y=\"42\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root</text>\n\n  <rect x=\"196\" y=\"90\" width=\"248\" height=\"42\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">祖先 A（锁=2，子女 B、C 健在）</text>\n  <text x=\"320\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">不满足零子女且零锁 → 绝不入堆！</text>\n\n  <line x1=\"250\" y1=\"132\" x2=\"120\" y2=\"162\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"320\" y1=\"132\" x2=\"320\" y2=\"162\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"28\" y=\"166\" width=\"180\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"118\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 B（锁=1，安全受保）</text>\n  <text x=\"118\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未受淘汰波及</text>\n\n  <rect x=\"230\" y=\"166\" width=\"180\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶 C（锁=1，安全受保）</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未受淘汰波及</text>\n\n  <rect x=\"434\" y=\"166\" width=\"176\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"522\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 叶 D 已淘汰回收</text>\n  <text x=\"522\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">4 槽归还空闲池！</text>\n\n  <rect x=\"18\" y=\"224\" width=\"604\" height=\"40\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">守恒核验：空闲(8) ＋ 可驱逐(0) ＋ 受保护(12) == 总容量(20) ✓ ｜ 堆空安全停止</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "空闲可用槽",
+            "value": "4 → 8 槽",
+            "tone": "success"
+          },
+          {
+            "label": "可驱逐账本",
+            "value": "4 → 0 槽",
+            "tone": "warning"
+          },
+          {
+            "label": "受保护账本",
+            "value": "12 槽 (安然无恙)",
+            "tone": "success"
+          },
+          {
+            "label": "全局守恒校验",
+            "value": "8+0+12=20 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "叶 D 成功释放 4 槽解围，活跃分支 A/B/C 在锁保护下毫发无损。",
+        "points": [
+          "即使此刻再强行要求淘汰更多词元，因堆已清空，淘汰器安全停止，绝不会触碰带锁节点。",
+          "删除叶 D 同步将其 4 槽从可驱逐账本扣除并交还底层分配器空闲列表，一出一入完全守恒。",
+          "如果当前仍无法满足更大请求，将由第 4 章调度器触发显存过载回退机制而非强拆锁节点。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · 临界解锁与级联",
+        "title": "请求 1/2 先后解锁 ＋ 最小堆自底向上级联淘汰 A、B、C",
+        "desc": "请求 1 解锁后 B 归 0 回叶集、A 由 2→1 仍受保；请求 2 解锁后 C 与 A 均归 0。随后急需 12 槽触发 LRU 淘汰：依次弹出 C(t=20)、B(t=30)，此时 A 失去全部子女且锁=0 动态压堆并被级联回收！",
+        "svg": "<svg viewBox=\"0 0 640 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"272\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：双请求先后解锁 ＋ 级联淘汰（C→B 弹出后 A 晋升入堆）</text>\n\n  <!-- Phase 1: Unlock order -->\n  <rect x=\"18\" y=\"46\" width=\"292\" height=\"158\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"30\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 临界解锁演进（1→0 划回可驱逐）</text>\n  <text x=\"30\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">· 请求 1 解锁 B：</text>\n  <text x=\"30\" y=\"110\" font-size=\"12\" fill=\"var(--success)\">  B 锁 1→0 (回叶集, 划回4)；</text>\n  <text x=\"30\" y=\"128\" font-size=\"12\" fill=\"var(--warning)\">  A 锁 2→1 (仍受保护, 不划账!)</text>\n  <text x=\"30\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">· 请求 2 解锁 C：</text>\n  <text x=\"30\" y=\"170\" font-size=\"12\" fill=\"var(--success)\">  C 锁 1→0 (回叶集, 划回4)；</text>\n  <text x=\"30\" y=\"188\" font-size=\"12\" fill=\"var(--success)\">  A 锁 1→0 (划回4, 非叶不入叶集)</text>\n\n  <line x1=\"312\" y1=\"126\" x2=\"338\" y2=\"126\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Phase 2: Cascade eviction -->\n  <rect x=\"344\" y=\"46\" width=\"278\" height=\"158\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"356\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">② 急需 12 槽：LRU 最小堆级联回收</text>\n  <text x=\"356\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">初始堆：[(t=20, C), (t=30, B)]</text>\n  <text x=\"356\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">1. 弹 C(t=20) → 释4槽 (A剩B, 不入堆)</text>\n  <text x=\"356\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">2. 弹 B(t=30) → 释4槽 (A子女归零!)</text>\n  <text x=\"356\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. A 零子女且零锁 → 动态压入堆！</text>\n  <text x=\"356\" y=\"180\" font-size=\"12\" fill=\"var(--success)\" font-weight=\"700\">4. 弹 A(t=10) → 释4槽 (累计12槽!)</text>\n\n  <rect x=\"18\" y=\"218\" width=\"604\" height=\"44\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"245\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最终全空闲守恒核验：空闲(20) ＋ 可驱逐(0) ＋ 受保护(0) == 总容量(20) ✓</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "级联淘汰顺序",
+            "value": "C → B → 晋升A → 弹A",
+            "tone": "warning"
+          },
+          {
+            "label": "本轮回收词元",
+            "value": "4+4+4 = 12 槽",
+            "tone": "success"
+          },
+          {
+            "label": "最终空闲槽位",
+            "value": "8 → 20 槽 (全空)",
+            "tone": "success"
+          },
+          {
+            "label": "最终守恒校验",
+            "value": "20+0+0=20 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "级联淘汰一路回收至哨兵根（锁恒=1 止步），全池 20 槽 100% 完好归位！",
+        "points": [
+          "请求 1 解锁时 A 锁 2→1 不划账，保证请求 2 仍在途时共享前缀 A 绝不泄密或被删。",
+          "当 B 被弹出使 A 子女数归零且锁计数=0，A 立刻动态入堆并在下一轮被弹出，无需二次建堆。",
+          "哨兵根节点因锁计数恒为 1 永不入堆，全池恢复空闲 20 槽，零显存泄漏。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底建立路径引用计数、五项守恒与最小堆级联淘汰的中文原理直觉后，下面对照 SGLang 真实源码中的加解锁、淘汰循环、巡检器与策略类实现。",
+    "dictionary": [
+      {
+        "concept": "路径引用计数加解锁与双账本迁移",
+        "symbol": "RadixCache.inc_lock_ref / dec_lock_ref",
+        "file": "python/sglang/srt/mem_cache/radix_cache.py",
+        "note": "沿父链向上至哨兵根，仅在 0→1 与 1→0 临界跃迁划转 evictable_size_ 与 protected_size_，并校验防跨树解锁。"
+      },
+      {
+        "concept": "树锁凭据封装接口",
+        "symbol": "BasePrefixCache.lock / unlock",
+        "file": "python/sglang/srt/mem_cache/base_prefix_cache.py",
+        "note": "将节点锚点与释放回执打包为 TreeLock 凭据，确保加锁与解锁严格配对执行。"
+      },
+      {
+        "concept": "可驱逐叶状态增量维护",
+        "symbol": "RadixCache._update_leaf_status",
+        "file": "python/sglang/srt/mem_cache/radix_cache.py",
+        "note": "按「未淘汰、锁为 0、无未淘汰子女」三大充要条件动态维护 evictable_leaves 集合。"
+      },
+      {
+        "concept": "最小堆自底向上级联淘汰引擎",
+        "symbol": "RadixCache.evict / _delete_leaf",
+        "file": "python/sglang/srt/mem_cache/radix_cache.py",
+        "note": "对可驱逐叶集合按策略建最小堆，逐个释放整页并在父节点零子女且零锁时动态压堆级联回收。"
+      },
+      {
+        "concept": "策略模式淘汰打分家族",
+        "symbol": "LRUStrategy / LFUStrategy / SLRUStrategy / PriorityStrategy / TLRUStrategy",
+        "file": "python/sglang/srt/mem_cache/evict_policy.py",
+        "note": "统一实现 get_priority(node) 返回最小堆排序键（越小越先淘汰），完全解耦淘汰主循环。"
+      },
+      {
+        "concept": "全系统五项显存守恒巡检",
+        "symbol": "SchedulerInvariantChecker._check_pool_invariant",
+        "file": "python/sglang/srt/managers/scheduler_components/invariant_checker.py",
+        "note": "严格校验 available + evictable + protected + session_held + uncached == total，一秒定位泄漏或双释放。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "1. 路径加解锁与叶集合维护",
+        "title": "inc_lock_ref / dec_lock_ref 与 _update_leaf_status：0↔1 跃迁核心实现",
+        "file": "python/sglang/srt/mem_cache/radix_cache.py",
+        "lines": "L685-L720, L893-L907",
+        "explain_html": "<p><strong>设计输入与输出：</strong><code>inc_lock_ref(node)</code> 与 <code>dec_lock_ref(node)</code> 接收目标终端树节点，沿父指针向上直至哨兵根节点调整整条路径的引用计数，并返回本次引起可驱逐规模变化的净增量 <code>delta</code>。</p><p><strong>核心处理逻辑与理由：</strong>① 只有当节点在 <code>0 → 1</code>（首次上锁）或 <code>1 → 0</code>（最后一个持有者解锁）时才划转 <code>evictable_size_</code> 与 <code>protected_size_</code>，杜绝多请求并发共享时的重复扣账；② 解锁循环若遇 <code>node.parent is None</code> 则强断言该节点必须是当前树的 <code>root_node</code>，防止跨树错解；③ <code>_update_leaf_status</code> 严格执行三大充要条件判断，保持 <code>evictable_leaves</code> 始终精确。</p>",
+        "code": "    def inc_lock_ref(self, node: TreeNode) -> IncLockRefResult:\n        if self.disable:\n            return IncLockRefResult(delta=0)\n        delta = 0\n        while node != self.root_node:  # 沿父链上行，遇哨兵根（锁恒=1）即止\n            if node.lock_ref == 0:     # 仅在 0→1 临界跃迁时划转双账本！\n                self.evictable_size_ -= len(node.key)\n                self.protected_size_ += len(node.key)\n                delta -= len(node.key)\n            node.lock_ref += 1         # 并发共享(1→2)仅加计数，绝不重划账本\n            self._update_leaf_status(node)  # 锁 > 0 立即移出可驱逐叶集合\n            node = node.parent\n        return IncLockRefResult(delta=delta)\n\n    def dec_lock_ref(self, node: TreeNode, params=None) -> DecLockRefResult:\n        if self.disable:\n            return DecLockRefResult(delta=0)\n        delta = 0\n        while node != self.root_node:\n            if node.lock_ref == 1:     # 仅在 1→0 临界回落时划回可驱逐账本！\n                self.evictable_size_ += len(node.key)\n                self.protected_size_ -= len(node.key)\n                delta += len(node.key)\n            node.lock_ref -= 1\n            self._update_leaf_status(node)  # 若同时无未淘汰子女则重入叶集\n            if node.parent is None:\n                assert node is self.root_node, 'This request holds the node from another tree'\n            node = node.parent\n        return DecLockRefResult(delta=delta)\n\n    def _update_leaf_status(self, node: TreeNode):\n        # 充要条件 1 & 2：若已淘汰或带锁，绝不可在可驱逐叶集合中\n        if node.evicted or node.lock_ref > 0:\n            self.evictable_leaves.discard(node)\n            return\n        # 充要条件 3：只要存在任一未淘汰子节点，便不是可驱逐叶\n        for child in node.children.values():\n            if not child.evicted:\n                self.evictable_leaves.discard(node)\n                return\n        self.evictable_leaves.add(node)"
+      },
+      {
+        "tab_label": "2. 最小堆级联淘汰 (evict)",
+        "title": "evict 与 _delete_leaf：堆化最冷叶、定步长释放与父节点零子女级联压堆",
+        "file": "python/sglang/srt/mem_cache/radix_cache.py",
+        "lines": "L655-L684, L883-L892",
+        "explain_html": "<p><strong>设计输入与输出：</strong><code>evict(params)</code> 接收目标淘汰词元数 <code>params.num_tokens</code>，按当前策略从叶向根级联释放物理槽位，返回实际成功回收的词元数 <code>EvictResult</code>。</p><p><strong>核心处理逻辑与理由：</strong>① 直接将增量维护好的 <code>evictable_leaves</code> 列表用策略函数打分后线性 <code>heapq.heapify</code> 建最小堆，免去全树扫描；② 每次弹出堆顶最冷叶 <code>x</code>，通过 <code>free_segment(x.value, start_pos=0)</code> 零同步归还整页物理槽位；③ 删叶后检查父节点是否满足 <code>len(children)==0 and lock_ref==0</code>，满足即立刻动态 <code>heappush</code> 压入堆中实现连续级联淘汰，触达 <code>root_node</code>（<code>lock_ref==1</code>）自动止步。</p>",
+        "code": "    def evict(self, params: EvictParams) -> EvictResult:\n        if self.disable:\n            return EvictResult()\n        start_time = time.perf_counter()\n        num_tokens = params.num_tokens\n        # 直接读取增量维护的可驱逐叶集合，按当前策略打分并线性建最小堆\n        leaves = list(self.evictable_leaves)\n        eviction_heap = [\n            (self.eviction_strategy.get_priority(node), node) for node in leaves\n        ]\n        heapq.heapify(eviction_heap)\n\n        num_evicted = 0\n        while num_evicted < num_tokens and len(eviction_heap):\n            _priority, x = heapq.heappop(eviction_heap)  # 弹出优先级最小（最冷）叶节点\n            # 树节点物理槽位天然页对齐且页内连续，定步长零同步归还物理页\n            self.token_to_kv_pool_allocator.free_segment(x.value, start_pos=0)\n            num_evicted += len(x.value)\n            self._delete_leaf(x)  # 从父边字典、可驱逐账本与叶集合移除 x\n\n            # 级联晋升：若父节点失去全部子女且自身无锁，立刻动态压入最小堆！\n            if len(x.parent.children) == 0 and x.parent.lock_ref == 0:\n                new_priority = self.eviction_strategy.get_priority(x.parent)\n                heapq.heappush(eviction_heap, (new_priority, x.parent))\n            self.kv_events.record_remove(x)  # 上报外部缓存移除事件\n\n        self.update_eviction_metrics(num_evicted, start_time)\n        return EvictResult(num_tokens_evicted=num_evicted)\n\n    def _delete_leaf(self, node):\n        key = node.key.child_key(self.page_size)\n        v = node.parent.children.pop(key, None)\n        assert v == node, f'parent does not have child key, {key}'\n        self.evictable_size_ -= len(node.key)  # 实时扣减可驱逐账本\n        self.evictable_leaves.discard(node)\n        self._update_leaf_status(node.parent)"
+      },
+      {
+        "tab_label": "3. 多策略族与五项守恒校验",
+        "title": "evict_policy.py（LRU/LFU/SLRU/Priority/T-LRU）与五项守恒巡检",
+        "file": "python/sglang/srt/mem_cache/evict_policy.py",
+        "lines": "L17-L83, L121-L138（对照 invariant_checker.py L178-L195）",
+        "explain_html": "<p><strong>设计输入与输出：</strong>各淘汰策略仅需实现 <code>get_priority(node)</code> 返回可排序标量或元组（值越小越先被最小堆弹出）；全局巡检器 <code>_check_pool_invariant</code> 接收五项统计量与物理总容量，输出是否存在泄漏/双释放异常。</p><p><strong>核心处理逻辑与理由：</strong>① <code>LFUStrategy</code>、<code>SLRUStrategy</code>、<code>PriorityStrategy</code> 均通过 Python 元组字典序实现主次双级排序（主维度区分频次/分段/优先级，次维度统一以 <code>last_access_time</code> 按 LRU 破平）；② <code>TLRUStrategy</code> 用不收缩的高水位历史长度 <code>_tlru_history_len</code> 计算必需保留预算，把超出预算的尾延迟安全节点标为 <code>-1</code> 先行排空，无需侵入修改 <code>evict()</code> 循环；③ 五项守恒等式成为全引擎显存健康度的一票否决哨兵。</p>",
+        "code": "class LRUStrategy(EvictionStrategy):\n    def get_priority(self, node: TreeNode) -> float:\n        return node.last_access_time  # 越早访问时间戳越小，越先被最小堆弹出\n\nclass LFUStrategy(EvictionStrategy):\n    def get_priority(self, node: TreeNode) -> Tuple[int, float]:\n        return (node.hit_count, node.last_access_time)  # 先比命中数，相同再按 LRU\n\nclass SLRUStrategy(EvictionStrategy):\n    def __init__(self, protected_threshold: int = 2):\n        self.protected_threshold = protected_threshold\n    def get_priority(self, node: TreeNode) -> Tuple[int, float]:\n        # 0=试用段(抗一次性长扫描)，1=保护段；同段内按 LRU 淘汰\n        is_protected = 1 if node.hit_count >= self.protected_threshold else 0\n        return (is_protected, node.last_access_time)\n\nclass PriorityStrategy(EvictionStrategy):\n    def get_priority(self, node: TreeNode) -> Tuple[int, float]:\n        return (node.priority, node.last_access_time)  # 低优先级先淘汰，联动提示词+1保护\n\nclass TLRUStrategy(EvictionStrategy):\n    def get_priority(self, node: TreeNode) -> Tuple[int, float]:\n        # 使用不随修剪收缩的高水位历史长度 L，计算维持 TTFT 达标所需的最少缓存预算\n        budget = max(node._tlru_history_len + self.next_prompt_estimate - self.threshold, 0)\n        cached_without_this_node = node._tlru_cached_prefix_len - len(node.key)\n        tel_safe = cached_without_this_node >= budget\n        # -1 尾安全节点第一阶段全部先行排空；0 常规节点第二阶段回落纯 LRU\n        return (-1 if tel_safe else 0, node.last_access_time)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "为了节省加锁开销，一条命中前缀的活跃请求只需要把基数树中的终端匹配节点引用锁计数加 1 即可，无需沿着父指针为上面的祖先节点逐一加锁。",
+        "ans": "F",
+        "ok": "判断正确！必须沿父指针从终端节点一路向上直至哨兵根节点为整条祖先路径递增锁计数（同时配合只有叶节点可淘汰的约束，并确保账本准确把整条祖先链计入受保护规模，防止部分节点状态失真）。",
+        "bad": "判断错误。加锁必须自底向上遍历从终端节点到哨兵根节点的整条祖先路径，为沿途每个祖先节点递增引用锁计数并准确划转受保护账本。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "当两条活跃请求先后对同一个共享祖先节点加锁（该节点锁计数由 0→1 再由 1→2）时，双账本只在第一次 0→1 跃迁时把该节点词元数从可驱逐划转至受保护，第二次 1→2 绝不重复划账。",
+        "ans": "T",
+        "ok": "判断正确！这是双账本 0↔1 临界跃迁铁律：只在 0→1 时划入受保护、只在 1→0 时划回可驱逐，彻底防止并发共享前缀被重复扣减。",
+        "bad": "判断错误。该表述完全正确，0→1 与 1→0 临界划账是保证并发共享场景下双账本绝对精准的核心不变式。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在全空闲且无持久化会话的稳定时刻，若巡检器测得「空闲可用槽位 ＋ 可驱逐缓存槽位」严格大于物理显存池总容量，通常意味着发生了显存泄漏。",
+        "ans": "F",
+        "ok": "判断正确！和小于总容量才是显存泄漏（有槽位丢失无人认领）；和大于总容量则意味着发生了更为凶险的重复释放（同一物理页被释放两次进入空闲池）或账本重复加账！",
+        "bad": "判断错误。和小于总容量对应显存泄漏，而和大于总容量对应重复释放（Double Free）或账本虚增错乱！"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在最小堆级联淘汰过程中，每当被淘汰的叶节点从父节点摘除后，只要发现该父节点已没有任何剩余子节点且自身锁计数为 0，算法就会将其动态压入当前最小堆继续参与本轮淘汰。",
+        "ans": "T",
+        "ok": "判断正确！这正是自底向上级联淘汰的核心机制：父节点在失去最后一个子女且无锁时即时晋升为新可驱逐叶并入堆，而哨兵根因锁计数恒为 1 绝不会误入堆。",
+        "bad": "判断错误。该表述完全正确，动态压入刚失去全部子女的无锁父节点实现了单轮循环内的自底向上级联回收。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "分段最近最少使用策略（SLRU）把缓存节点划分为试用段（0）与保护段（1），总是优先淘汰保护段中时间最久的节点，以防止旧热点长期占坑。",
+        "ans": "F",
+        "ok": "判断正确！恰恰相反：最小堆按 (is_protected, last_access_time) 排序，0 小于 1，因此总是优先清空 0 号试用段（挡住一次性长扫描污染），只有试用段排空后才淘汰 1 号保护段中最久未访问的旧热点！",
+        "bad": "判断错误。SLRU 返回元组 (0/1, 最近访问时间)，最小堆永远先淘汰 0 号试用段节点，再淘汰 1 号保护段中最老的节点。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在尾延迟优化策略（T-LRU）中，每当某长对话的尾部安全节点被修剪掉后，系统必须立刻把该分支记录的高水位历史长度同步缩小到当前剩余驻留长度。",
+        "ans": "F",
+        "ok": "判断正确！高水位历史长度 L 刻意绝不随尾部修剪而收缩：如果把 L 跟着缩小，下一轮算出的必需预算会进一步缩水，导致 T-LRU 把整条对话一路剪到 0！",
+        "bad": "判断错误。T-LRU 的高水位历史长度 L 必须保持不收缩，否则后续每一轮都会再次误判尾部超预算，将整条对话彻底剪空。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "在解锁沿父指针一路向上回溯的过程中，若遇到某节点的父指针为空，SGLang 会强制断言该节点必须是当前树的哨兵根节点。这一断言最直接捕获哪类系统缺陷？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 某个叶节点的物理页大小没有对齐到 16 的倍数"
+          },
+          {
+            "v": "B",
+            "t": "B. 某条请求误持有了已重置旧树或另一棵基数树的残留节点引用来解锁当前树"
+          },
+          {
+            "v": "C",
+            "t": "C. 当前 GPU 物理显存池的总容量超过了单卡显存上限"
+          },
+          {
+            "v": "D",
+            "t": "D. 淘汰策略在最小堆比较两个相同时间戳节点时发生死循环"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "一针见血！合法节点沿父链向上最终必定触及当前树的唯一哨兵根节点；若走到无父节点处却不是当前树的根节点，说明该请求手里握着来自另一棵树（如清池重置前的旧树）的悬垂节点，断言立刻拦截！",
+        "bad": "答案应选 B。该断言的报错信息直指“This request holds the node from another tree”，专门防备请求持旧树/他树节点误解当前树锁。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "一条路径 Root → P(长10) → Q(长6) 当前初始全部无锁（树内可驱逐 = 16，受保护 = 0）。依次发生：① 请求 1 锁定 Q；② 请求 2 锁定 P；③ 请求 1 解锁 Q。请问执行完第 ③ 步后，P 与 Q 的锁计数以及树内（可驱逐，受保护）双账本分别为？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. P锁=1, Q锁=0；可驱逐 = 6, 受保护 = 10"
+          },
+          {
+            "v": "B",
+            "t": "B. P锁=0, Q锁=0；可驱逐 = 16, 受保护 = 0"
+          },
+          {
+            "v": "C",
+            "t": "C. P锁=1, Q锁=0；可驱逐 = 16, 受保护 = 0"
+          },
+          {
+            "v": "D",
+            "t": "D. P锁=2, Q锁=0；可驱逐 = 6, 受保护 = 10"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "推演满分！① 请求 1 锁 Q：Q(0→1)、P(0→1)，可驱逐=0，受保护=16；② 请求 2 锁 P：P(1→2) 不划账，仍为 (0, 16)；③ 请求 1 解锁 Q：Q(1→0) 划回 6 词元，P(2→1) 仍大于 0 不划账！最终 P锁=1, Q锁=0，可驱逐=6, 受保护=10！",
+        "bad": "答案应选 A。逐步推演：① 后 P=1, Q=1, (0,16)；② 后 P=2, Q=1, (0,16)；③ 请求 1 解锁 Q 使 Q 1→0 划回 6 词元，P 2→1 仍受请求 2 保护不划账，故最终 P锁=1, Q锁=0，双账本 (6, 10)。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": true,
+        "text": "（多选）在某繁忙时刻（无有状态持久化会话），物理键值显存池总容量为 1000 词元。巡检器读得：分配器空闲可用槽位 = 240，树内可驱逐缓存 = 360，树内受保护缓存 = 220，当前在途请求尚未入树的私有活跃槽位 = 160。据此可以得出哪些准确判断？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当前五项账面合计为 240 + 360 + 220 + 0 + 160 = 980，严格小于总容量 1000"
+          },
+          {
+            "v": "B",
+            "t": "B. 系统已经发生 20 个词元槽位的显存泄漏，必须触发告警排查"
+          },
+          {
+            "v": "C",
+            "t": "C. 此时基数树中存储的物理键值缓存总长度为 360 + 220 = 580 词元"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为此时系统处于繁忙状态，所以 20 词元的缺口属于正常误差，无需关注"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！无论空闲还是繁忙，只要把未入树活跃槽位统计在内，五项之和都必须分毫不差地等于总容量 1000；980 < 1000 确凿暴露了 20 槽位的显存泄漏，绝非正常误差（D 错）！",
+        "bad": "正确答案为 A、B、C。D 项错误：在严格繁忙巡检中，计入未入树活跃槽位后五项必须精确守恒，差额 20 槽确凿表明发生了显存泄漏。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": true,
+        "text": "（多选）关于可驱逐叶节点集合与最小堆淘汰循环，下列哪些说法符合 SGLang 的真实机制？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 一个树节点进入可驱逐叶集合的充要条件是：尚未被淘汰、锁计数等于 0、且不存在任何未淘汰的子节点"
+          },
+          {
+            "v": "B",
+            "t": "B. 当淘汰弹出叶节点 x 后，若发现 x 的父节点所有子边已清空且锁计数为 0，算法会计算父节点策略优先级并将其动态压入当前最小堆"
+          },
+          {
+            "v": "C",
+            "t": "C. 在最小堆中若两个候选叶节点的策略优先级返回值完全相等，Python 元组比较会触发树节点默认小于比较，按更早的最近访问时间打破平手"
+          },
+          {
+            "v": "D",
+            "t": "D. 当待淘汰需求很大且全部叶节点都已上锁时，最小堆会强制将锁计数最小的叶节点降锁并淘汰"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 完整概括了可驱逐叶充要条件、父级联入堆和 TreeNode.__lt__ 按最近访问时间破平；D 项严重错误，带锁节点受到绝对保护，堆空时淘汰循环安全退出并交由上层调度回退机制处理，绝不强删带锁节点！",
+        "bad": "正确答案为 A、B、C。D 错误，淘汰循环绝不会强拆任何带锁节点，堆空时安全终止并返回实际已淘汰词元数。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "看图判断：如下图所示，某基数树有 4 个无锁可驱逐叶节点 L1~L4。在分别配置 LRU、LFU、SLRU（保护阈值 = 2）与 Priority 四种淘汰策略时，各自第一个被最小堆弹出的叶节点依次是？",
+        "svg": "<svg viewBox=\"0 0 760 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"167\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">当前基数树全部叶节点均无锁（锁计数 = 0），现需淘汰 1 个叶节点（SLRU 保护阈值 = 2）</text>\n\n  <rect x=\"18\" y=\"46\" width=\"170\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"103\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">叶节点 L1</text>\n  <text x=\"30\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">最近访问时间 = 100</text>\n  <text x=\"30\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">历史命中次数 = 5</text>\n  <text x=\"30\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">节点优先级 = 1</text>\n\n  <rect x=\"202\" y=\"46\" width=\"170\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"287\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">叶节点 L2</text>\n  <text x=\"214\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">最近访问时间 = 200</text>\n  <text x=\"214\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">历史命中次数 = 1</text>\n  <text x=\"214\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">节点优先级 = 3</text>\n\n  <rect x=\"386\" y=\"46\" width=\"170\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"471\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">叶节点 L3</text>\n  <text x=\"398\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">最近访问时间 = 150</text>\n  <text x=\"398\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">历史命中次数 = 1</text>\n  <text x=\"398\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">节点优先级 = 2</text>\n\n  <rect x=\"570\" y=\"46\" width=\"172\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"656\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">叶节点 L4</text>\n  <text x=\"582\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">最近访问时间 = 80</text>\n  <text x=\"582\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">历史命中次数 = 3</text>\n  <text x=\"582\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">节点优先级 = 2</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. LRU→L4，LFU→L3，SLRU→L3，Priority→L1"
+          },
+          {
+            "v": "B",
+            "t": "B. LRU→L4，LFU→L2，SLRU→L4，Priority→L1"
+          },
+          {
+            "v": "C",
+            "t": "C. LRU→L1，LFU→L3，SLRU→L3，Priority→L4"
+          },
+          {
+            "v": "D",
+            "t": "D. LRU→L4，LFU→L3，SLRU→L4，Priority→L2"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "一题通关四大策略！① LRU 看时间最小：L4(80) 最小；② LFU 看 (命中, 时间)：L2(1,200) vs L3(1,150)，L3 最小；③ SLRU（阈值 2）看 (0/1, 时间)：试用段 0 有 L2(0,200) 与 L3(0,150)，保护段 1 有 L1(1,100) 与 L4(1,80)，故试用段中 L3(0,150) 最小；④ Priority 看 (优先级, 时间)：L1(1,100) 最小！",
+        "bad": "答案应选 A（L4, L3, L3, L1）。特别注意 SLRU 容易误选 L4：L4 命中次数为 3 ≥ 2 已进入 1 号保护段，因此 0 号试用段里的 L3(0, 150) 反而比 L4(1, 80) 更小、更早被淘汰！"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在 T-LRU（尾延迟优化）策略中，设定首字延迟预算阈值 T = 2000 词元、下轮预计新增词元 Q̂ = 400 词元。某长对话分支的高水位历史长度 L = 5000 词元，当前某末端叶节点长度为 500 词元且该叶节点末尾对应的总前缀长度为 5000 词元（最近访问时间 = 999）。请问 T-LRU 返回给最小堆的优先级元组是多少？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. (0, 999)（常规 LRU 保护段）"
+          },
+          {
+            "v": "B",
+            "t": "B. (-1, 999)（尾延迟安全 TEL-safe，第一阶段优先修剪）"
+          },
+          {
+            "v": "C",
+            "t": "C. (1, 999)（高优先级保护段）"
+          },
+          {
+            "v": "D",
+            "t": "D. (-999, 500)（按负访问时间反转淘汰）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "计算精准！必需保留预算 = max(5000 + 400 - 2000, 0) = 3400 词元；剔除该叶节点后仍保留的前缀长度 = 5000 - 500 = 4500 >= 3400，因此该叶完全属于尾延迟安全（TEL-safe），返回 (-1, 999) 供最小堆第一阶段先行排空！",
+        "bad": "答案应选 B（(-1, 999)）。代入公式：预算 = max(L + Q̂ - T, 0) = 5000 + 400 - 2000 = 3400；去掉该叶剩余前缀长 = 5000 - 500 = 4500 >= 3400 → TEL-safe → 返回 (-1, 999)。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "为防止运行中请求的前缀被误淘汰，加锁操作必须从终端节点沿父指针自底向上遍历至【空1】（不含）为全部祖先递增引用锁计数；高层接口将其与释放回执封装为【空2】凭据以确保严格配对释放。",
+        "blanks": [
+          {
+            "ph": "空1：树顶边界节点",
+            "std": "哨兵根节点",
+            "accept": [
+              "哨兵根节点",
+              "根节点",
+              "哨兵根",
+              "root",
+              "rootnode",
+              "root_node"
+            ]
+          },
+          {
+            "ph": "空2：锁凭据名称",
+            "std": "树锁（TreeLock）",
+            "accept": [
+              "树锁",
+              "树锁凭据",
+              "锁凭据",
+              "treelock",
+              "树锁treelock"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "基数树内部维护可驱逐与受保护两本账本：加锁时仅在节点锁计数由【空1】跃升至 1 时将词元数划入受保护账本；解锁时仅在锁计数由【空2】回落至 0 时才将词元数划回可驱逐账本。",
+        "blanks": [
+          {
+            "ph": "空1：填入数字",
+            "std": "0",
+            "accept": [
+              "0",
+              "零"
+            ]
+          },
+          {
+            "ph": "空2：填入数字",
+            "std": "1",
+            "accept": [
+              "1",
+              "一"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "全系统显存守恒等式要求「空闲可用 ＋ 可驱逐 ＋ 受保护 ＋ 会话持有 ＋ 【空1】」严格等于物理总容量；在全空闲无持久化会话时刻，若「空闲可用 ＋ 可驱逐」严格大于物理总容量，说明发生了【空2】类严重错误。",
+        "blanks": [
+          {
+            "ph": "空1：第五项槽位名称",
+            "std": "未入树活跃槽位",
+            "accept": [
+              "未入树活跃槽位",
+              "未入树槽位",
+              "未缓存槽位",
+              "未缓存活跃槽位",
+              "uncached"
+            ]
+          },
+          {
+            "ph": "空2：故障类型名称",
+            "std": "重复释放",
+            "accept": [
+              "重复释放",
+              "双重释放",
+              "doublefree",
+              "重复归还",
+              "重复释放或重复记账"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "基数树淘汰循环基于【空1】数据结构每次弹出优先级值最小的叶节点；若被删叶节点的父节点因此子节点数归零且自身锁计数等于【空2】，则立刻动态压入堆中形成自底向上级联淘汰。",
+        "blanks": [
+          {
+            "ph": "空1：核心数据结构名",
+            "std": "最小堆",
+            "accept": [
+              "最小堆",
+              "小顶堆",
+              "小根堆",
+              "优先队列",
+              "minheap",
+              "heapq"
+            ]
+          },
+          {
+            "ph": "空2：填入数字",
+            "std": "0",
+            "accept": [
+              "0",
+              "零"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "为缓解纯 LRU 易遭一次性长文档扫描污染、纯 LFU 易遭老热点陈旧驻留的两难问题，分段 LRU（SLRU）按命中阈值把节点划分为【空1】段（标记 0）与【空2】段（标记 1），先清空前者再淘汰后者中最旧节点。",
+        "blanks": [
+          {
+            "ph": "空1：0 号段中文名",
+            "std": "试用",
+            "accept": [
+              "试用",
+              "试用段",
+              "考察",
+              "考察段",
+              "观察",
+              "观察段",
+              "probationary"
+            ]
+          },
+          {
+            "ph": "空2：1 号段中文名",
+            "std": "保护",
+            "accept": [
+              "保护",
+              "保护段",
+              "受保护",
+              "受保护段",
+              "protected"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "在 T-LRU 尾延迟优化策略中，剔除后剩余前缀仍不低于必需保留预算的节点被称为【空1】（英文简称 TEL-safe），其排序首项被赋为【空2】以便最小堆在第一阶段先行修剪。",
+        "blanks": [
+          {
+            "ph": "空1：中文概念名",
+            "std": "尾延迟安全",
+            "accept": [
+              "尾延迟安全",
+              "尾安全",
+              "尾延迟安全节点",
+              "telsafe",
+              "tel-safe"
+            ]
+          },
+          {
+            "ph": "空2：填入整数",
+            "std": "-1",
+            "accept": [
+              "-1",
+              "负1",
+              "负一"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "路径引用计数与 0↔1 临界跃迁双账本核心原理解析",
+        "prompt": "请系统论述 SGLang 基数树引用计数保护机制中的三个核心设计问题：（1）为何必须从终端节点自底向上锁住整条祖先路径，而不是只锁终端节点？（2）双账本划转为何严格限定在锁计数 0→1 与 1→0 两次临界跨越发生？（3）哨兵根节点锁计数永久置 1 在加锁、解锁与级联淘汰三条链路中分别起到了什么统一简化作用？",
+        "demo": "（1）必须锁整条祖先链的原因：基数树中一条前缀路径的键值语义是自顶向下逐段依赖的，且调度器依靠树内受保护账本精确核算当前不可回收的显存量。只有沿父链为全部祖先节点递增锁计数，才能：① 准确把整条共享前缀路径的词元全部划入受保护账本（避免低估在途不可淘汰显存，误导准入预算）；② 防止当并发兄弟分支或局部节点状态演化时，任一祖先节点失去保护而被误判可淘汰或语义断裂。\n（2）仅在 0→1 与 1→0 划转的原因：一块物理显存不管被 1 条请求引用还是被 100 条并发请求共享引用，它在物理上只占 1 份槽位。因此只在第 1 条请求上锁（0→1）时将其词元数一次性从可驱逐划入受保护，后续并发请求（1→2、2→3）只递增锁计数、绝不重复划账；同样，只有当最后 1 条持有者解锁（1→0）时，它才真正恢复为可淘汰状态，此时才一次性划回可驱逐账本。这保证了双账本之和恒等于树内物理总词元数。\n（3）哨兵根节点锁计数恒为 1 的统一简化作用：① 加锁循环遇根即停，无需额外空指针或越界判断；② 解锁循环遇根即停，且结合父指针为空必是当前根的断言可第一时间捕获跨树残留节点 Bug；③ 级联淘汰判断父节点入堆条件为「子女数为 0 且锁计数为 0」，哨兵根锁计数恒为 1 天然不满足条件，无需特判即可永久免疫被淘汰。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确说明前缀语义逐段依赖且需将整条祖先路径计入受保护账本，故必须自底向上锁定全祖先链"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】透彻阐明物理显存仅存一份，只在 0→1 首次上锁与 1→0 末次解锁划转账本，避免多请求并发共享重复扣账"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】完整答出哨兵根锁恒为 1 在加锁止步、解锁防跨树断言、级联淘汰免疫入堆三处的统一护栏作用"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 10,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "四大淘汰策略（LRU/LFU/SLRU/T-LRU）场景选型与架构权衡",
+        "prompt": "某大模型推理平台承接三种截然不同的线上业务流量：① 偶发插入大量一次性 64K 长篇法律文档总结请求，混跑高频固定系统提示词客服对话；② 多等级付费租户混布，且要求高复用系统提示词优先于生成回答留存；③ 超长多轮智能体编程对话（历史常达 32K），业务核心 SLA 是严格控制首字延迟 TTFT 不超过 200ms 预算。请为这三种业务分别推荐最契合的 SGLang 淘汰策略，并从底层排序元组原理阐明选择理由（对业务③须重点解释为何高水位历史长度绝不能收缩）。",
+        "demo": "（1）业务①推荐：SLRU（分段最近最少使用），排序元组 (是否达保护阈值 0/1, 最近访问时间)。\n· 理由：若用纯 LRU，偶发的一次性 64K 长文档扫描会凭更新的时间戳把高频客服系统提示词全部挤出缓存（缓存污染）；若用纯 LFU，过去曾热门但已过期的旧客服模板会凭超高历史计数长期赖着不走。SLRU 把首次进入的一次性长文档留在 0 号试用段，而把命中 ≥ 2 次的高频客服提示词晋升至 1 号保护段；显存紧张时最小堆优先排空 0 号试用段挡住长扫描冲击，而在保护段内又按 LRU 淘汰已过时的旧热点，两全其美。\n（2）业务②推荐：Priority（优先级感知策略），排序元组 (节点优先级, 最近访问时间)。\n· 理由：不同付费等级租户赋予不同优先级值，配合 3.3 节检查点的提示词边界主动分裂（提示词优先级 +1，生成输出保持原优先级）以及插入时的最大值向上传播，低等级请求与低复用率的生成回答尾叶优先被淘汰，牢牢保住高 SLA 租户与核心提示词。\n（3）业务③推荐：T-LRU（尾延迟优化策略），排序元组 (是否 TEL-safe -1/0, 最近访问时间)。\n· 理由：根据 200ms 预算换算为词元重算阈值 T，结合对话高水位历史长度 L 与下轮预计增量 Q̂，算出必需保留预算 max(L + Q̂ - T, 0)。超出预算的尾段叶节点留着也无法进一步改善尾延迟，被标为 -1（TEL-safe）在最小堆第一阶段率先剪枝腾出显存，保护其他短对话且完全不违背自身 200ms TTFT SLA；耗尽后再回落 0 级常规 LRU。\n· 高水位历史长度 L 绝不能收缩的原因：如果把尾部剪至预算线后错把 L 也缩为当前驻留长度，下一轮计算出的新预算会继续下降 T - Q̂，如此滚雪球式递减，T-LRU 会把整条 32K 长对话彻底剪成 0，导致下轮 TTFT 彻底雪崩！",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】业务①选 SLRU，写出 (0/1, 时间) 排序键，并精准对比纯 LRU 怕扫描污染与纯 LFU 怕老热点滞留"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】业务②选 Priority，写出 (优先级, 时间) 排序键，并衔接提示词边界 +1 分裂与向上传播"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】业务③选 T-LRU，写出 (-1/0, 时间) 两阶段无侵入排空机制与预算公式 max(L + Q̂ - T, 0)"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】透彻阐明高水位历史长度 L 若随修剪收缩将导致预算持续塌缩、把整条对话剪成 0 的灾难"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 14,
+        "ks": [
+          "K1",
+          "K2",
+          "K4"
+        ],
+        "title": "复杂基数树带锁最小堆级联淘汰全过程手算推演",
+        "prompt": "设某页大小为 1 的基数树当前物理总容量为 40 词元，空闲可用槽位为 4 槽，树内全部节点（均已入树、无未入树槽位）拓扑如下（格式：节点名[长度, 访问时间 t, 命中数 h]）：\n· 根节点 Root 下挂两个子节点：M1[6, t=10, h=3] 与 M2[8, t=12, h=1]；\n· M1 下挂两个叶节点：L1[6, t=30, h=2] 与 L2[4, t=15, h=1]；\n· M2 下挂两个叶节点：L3[6, t=8, h=1] 与 L4[6, t=25, h=2]。\n当前仅有 1 条活跃请求锁定了终端节点 L1（其余分支均无锁）。现有一条紧急新请求需要腾出 **至少 18 个空闲词元槽位**（还需从树中淘汰至少 14 词元）。\n请分步完成以下推演：\n（1）计算淘汰前树内各节点的锁计数、双账本（可驱逐，受保护）、初始可驱逐叶集合，并核验全局显存守恒；\n（2）在 **LRU 策略** 下，完整写出最小堆每一步弹出与级联入堆的精确轨迹（标明每次弹出的节点、释放词元、是否触发父节点入堆及累计淘汰量），直至循环结束；\n（3）淘汰结束后，写出最新空闲可用槽位、树内双账本、剩余树节点及最终守恒核验；\n（4）如果把策略切换为 **LFU 策略** 重新从初始状态执行同一淘汰任务（至少淘汰 14 词元），淘汰轨迹与 LRU 相比有何异同？",
+        "demo": "（1）初始状态核验：\n· 树内总词元 = M1(6) + M2(8) + L1(6) + L2(4) + L3(6) + L4(6) = 36 词元；加空闲 4 槽 = 40 == 物理总容量 ✓。\n· 锁定 L1 沿父链向上：L1(锁=1)、M1(锁=1)，其余节点 M2、L2、L3、L4 锁计数均为 0。\n· 双账本：受保护 = M1(6) + L1(6) = **12 词元**；可驱逐 = 36 - 12 = **24 词元**（M2, L2, L3, L4）。\n· 初始可驱逐叶集合 = **{L2, L3, L4}**（L1 因锁=1 排除；M1/M2 非叶排除）。\n（2）LRU 策略最小堆级联淘汰轨迹（目标：num_evicted >= 14）：\n· 初始最小堆：[(t=8, L3), (t=15, L2), (t=25, L4)]。\n· 第 1 步：弹出堆顶 **L3(t=8)** → 释放 6 槽（累计淘汰 6 < 14）；M2 仍有子 L4，不入堆。\n· 第 2 步：弹出堆顶 **L2(t=15)** → 释放 4 槽（累计淘汰 10 < 14）；M1 仍有子 L1 且 M1 锁=1，绝不入堆。\n· 第 3 步：弹出堆顶 **L4(t=25)** → 释放 6 槽（累计淘汰 16 >= 14）！\n  - 注意检查级联：删去 L4 后，M2 子女数变为 0 且 M2 锁计数 = 0，因此 **M2(t=12) 动态压入最小堆**！\n  - 但随后回到 while 条件判断：此时 num_evicted = 16 已满足 >= 14，循环立刻正常终止（M2 暂保留为新的无锁可驱逐叶节点，本次未被弹出）！\n（3）LRU 淘汰后最终状态与守恒核验：\n· 实际淘汰 = 16 槽（L3, L2, L4）；最新空闲可用 = 4 + 16 = **20 槽**；\n· 剩余树节点：M1(6, 锁=1)、L1(6, 锁=1)、M2(8, 锁=0, 现为可驱逐叶)；\n· 最新双账本：受保护 = **12 槽**，可驱逐 = **8 槽**（仅 M2）；\n· 守恒核验：空闲(20) + 可驱逐(8) + 受保护(12) == 40 ✓！\n（4）切换为 LFU 策略的淘汰轨迹对比（元组 (hit_count, last_access_time)）：\n· 初始最小堆：[(1, 8, L3), (1, 15, L2), (2, 25, L4)]。\n· 第 1 步：弹 L3(1, 8) → 释 6 槽（累计 6）；第 2 步：弹 L2(1, 15) → 释 4 槽（累计 10）；第 3 步：堆中仅剩 L4(2, 25)，弹 L4 → 释 6 槽（累计 16 >= 14），M2 压堆后循环终止。\n· 对比结论：在此初始参数下，恰好因低频叶 L3/L2 的时间也早于高频叶 L4，淘汰顺序与 LRU 相同（L3→L2→L4）；但若需要再多淘汰 4 槽（目标 18 槽），第四步二者均会弹出刚级联入堆的 M2（累计 24 槽），而若 L4 的时间戳原本早于 L2（如 L4 为 t=5, h=2），则 LRU 会先杀高频 L4 而 LFU 会保护 L4 转而先杀低频 L2！",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】正确标出 L1/M1 锁=1、受保护=12、可驱逐=24、初始可驱逐叶={L2, L3, L4} 及守恒 4+24+12=40"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】精准写出 LRU 弹出轨迹 L3(6)→L2(4)→L4(6) 累计 16 >= 14 终止，准确判定 M1 不入堆而 M2 级联压堆但未弹出"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确核算最终空闲 20、可驱逐 8(M2)、受保护 12(M1,L1) 及守恒 20+8+12=40"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】准确写出 LFU 元组排序并对比两者异同，点明若高频叶时间更早时 LFU 与 LRU 的分歧本质"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3",
+          "K4"
+        ],
+        "title": "生产环境显存守恒失衡故障根因定位与修复实战",
+        "prompt": "某线上推理集群开启了空闲态显存守恒巡检，深夜低峰期无任何活跃请求且未开启有状态会话时，监控触发了两起独立告警：\n· 告警甲（节点 1）：`total=65536, available=42000, evictable=23024, protected=512, session_held=0, uncached=0`；\n· 告警乙（节点 2）：`total=65536, available=48000, evictable=17600, protected=0, session_held=0, uncached=0`。\n请化身 SGLang 架构师进行全面诊断：（1）分别计算两起告警的五项账面总和与物理总容量的差值，指出两起告警的物理本质有何根本区别？（2）针对告警甲（五项和居然等于总容量，却依然出现严重异常！），深入剖析为何在空闲态 `protected=512` 会演变成慢性显存泄漏，以及如何定位根因并加固防护？（3）针对告警乙（五项和超出总容量 64 槽），分析最可能触发该现象的两类底层代码缺陷及其线上致命危害。",
+        "demo": "（1）数值核算与物理本质对比：\n· 告警甲：账面总和 = 42000 + 23024 + 512 + 0 + 0 = **65536 == total**！表面上看总和守恒，实则在全空闲态下竟然残留了 **512 个词元的受保护缓存（protected = 512 != 0）**——这是典型的**引用计数锁泄漏（漏解锁）**！\n· 告警乙：账面总和 = 48000 + 17600 + 0 + 0 + 0 = **65600 > total（多出 64 槽）**！这属于极度危险的**显存重复释放（Double Free）或账本虚增错乱**！\n（2）告警甲（漏解锁）的慢性危害与排查治理：\n· 危害推演：因为这 512 个词元所在祖先路径的引用锁计数永远 ≥ 1，它们既无法被归入可驱逐叶集合，也永远不会被淘汰器回收。随着异常中断或请求超时不断发生，永久锁死的“僵尸节点”会日积月累蚕食整张 GPU 显存，最终演变成慢性 OOM 瘫痪（且由于五项总和仍等于 total，光靠简单看总和根本抓不到，必须同时检查空闲态 `protected == 0`！）。\n· 根因与治理：常见于请求异常中止、提前取消或检查点换锁失败路径上漏调了旧锁解锁。加固方案：① 全部请求锁定改用配对的树锁凭据封装（TreeLock），在请求释放终态函数 `release_kv_cache` 的统一出口确保无条件执行 `unlock(req.lock)` 并置空；② 巡检器在空闲态除核对五项总和外，显式断言 `protected == 0` 并打印所有 `lock_ref > 0` 的异常节点路径与关联请求 ID。\n（3）告警乙（超额 64 槽）的两类根因与致命危害：\n· 可能根因：① **物理页重复释放（Double Free）**：例如某请求释放私有段时边界算错，把已经归基数树托管的受保护前缀页（如 64 槽）也一并归还了分配器，导致同一组物理页既躺在分配器的空闲列表中（计入 available），又继续挂在基数树节点上（计入 evictable），一份物理显存被账面记了两遍！② **双账本划转或分裂 Bug**：例如加锁时 1→2 误扣、或解锁时 2→1 误加回了可驱逐账本。\n· 致命危害：若是物理页重复释放，后续新请求会从空闲列表领走这 64 槽物理页并写入全新键值，静默覆写掉基数树里仍被标记为有效的历史前缀缓存——后续所有命中该历史前缀的请求将读到他人数据，引发隐蔽的数据串味、推理胡言乱语甚至跨租户隐私泄露！开启分配器调试模式（检查空闲页唯一性）与树健全巡检可在测试环境第一时间捕获。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】精准算对告警甲总和 65536==total 但空闲态 protected=512 属锁泄漏；告警乙总和 65600 超出 64 槽属重复释放/虚增"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】深刻揭示告警甲虽满足五项总和相等，但僵尸锁节点永不可淘汰会酿成慢性 OOM，故空闲巡检必须额外断言 protected==0"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】针对告警甲给出树锁凭据统一出口释放与打印残留带锁节点路径的排查治理方案"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】精准分析告警乙源于共享页重复释放或双账本误划转，并点破物理页双分配导致静默覆写、推理乱码与跨租户串味的致命危害"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · 路径引用计数加解锁、双账本跃迁与全局五项守恒（对应 Q1、Q2、Q3、Q7、Q8、Q9、Q13、Q14、Q15、Q19、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"207\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"30\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：全局五项守恒等式与显存泄漏/双释放故障诊断标尺（K1 / K2 / K3）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"780\" height=\"54\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.1\" stroke=\"var(--primary)\"/>\n  <text x=\"410\" y=\"71\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Σ = 空闲可用(available) ＋ 可驱逐(evictable) ＋ 受保护(protected) ＋ 会话持有(session) ＋ 未入树(uncached)</text>\n  <text x=\"410\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全空闲稳态特例：protected == 0 且 uncached == 0（无持久化会话时：空闲可用 ＋ 可驱逐 == 总容量 Total）</text>\n\n  <rect x=\"20\" y=\"114\" width=\"380\" height=\"82\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.1\" stroke=\"var(--error)\"/>\n  <text x=\"34\" y=\"136\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">情形 A：Σ &lt; Total（账面总数变少 → 显存泄漏！）</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">典型根因：① 并发冗余槽位漏释放；② 异常退出未回滚；</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">③ 分页末尾半残页退出时漏归还；④ 空闲时 protected &gt; 0(漏解锁)</text>\n\n  <rect x=\"416\" y=\"114\" width=\"384\" height=\"82\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"430\" y=\"136\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">情形 B：Σ &gt; Total（账面总数虚增 → 重复释放/记账错乱！）</text>\n  <text x=\"430\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">典型根因：① 同一物理页被释放两次入空闲池（极易引发双写）；</text>\n  <text x=\"430\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">② 锁计数 1→2 误重复划账或节点分裂未继承锁计数</text>\n</svg>",
+      "svg_caption": "解析图 3.4-A 全局五项显存守恒等式与显存泄漏（Σ<Total）/重复释放（Σ>Total）诊断标尺",
+      "body_html": "<p><strong>核心铁律速记：</strong>① 加解锁必走全祖先链至哨兵根；② 双账本只在 <code>0→1</code> 与 <code>1→0</code> 临界跃迁划账；③ <code>Σ &lt; Total</code> 查泄漏，<code>Σ &gt; Total</code> 查双释放，空闲态 <code>protected &gt; 0</code> 查漏解锁！</p><ul><li><strong>Q1（✗）、Q7（B）与 Q13（哨兵根节点；树锁）</strong>：加锁必须沿父链向上锁定整条祖先路径直至哨兵根节点；解锁回溯遇无父节点却非当前树根时，断言精准拦截“跨树/旧树残留节点误解锁”。</li><li><strong>Q2（✓）、Q8（A）与 Q14（0；1）</strong>：Q8 中请求 2 锁 P 使 P 从 1→2 不划账，请求 1 解锁 Q 使 Q 从 1→0 划回 6 词元、P 从 2→1 仍受请求 2 保护不划账，故最终 P 锁=1、Q 锁=0，双账本为 (6, 10)。</li><li><strong>Q3（✗）、Q9（ABC）与 Q15（未入树活跃槽位；重复释放）</strong>：Q9 繁忙态五项和 240+360+220+0+160 = 980 &lt; 1000，确凿存在 20 槽泄漏；Q22 告警甲更是隐蔽——总和恰为 65536 但空闲态残留 512 个受保护槽位（漏解锁），告警乙超额 64 槽则直指致命的双重释放引发跨请求数据覆写！</li></ul>"
+    },
+    {
+      "title": "专题二 · 可驱逐叶集合、最小堆级联淘汰与经典策略对比（对应 Q4、Q5、Q10、Q11、Q16、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"212\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"30\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：选择题 Q11 四大淘汰策略优先级元组对比核对（K5 / K6）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"184\" height=\"148\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">LRU（看时间）</text>\n  <text x=\"32\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">L1: 100</text>\n  <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">L2: 200</text>\n  <text x=\"32\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">L3: 150</text>\n  <text x=\"32\" y=\"156\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L4: 80 ← 最小！</text>\n  <text x=\"32\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">先淘汰：L4</text>\n\n  <rect x=\"216\" y=\"48\" width=\"188\" height=\"148\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"310\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">LFU（命中, 时间）</text>\n  <text x=\"228\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">L1: (5, 100)</text>\n  <text x=\"228\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">L2: (1, 200)</text>\n  <text x=\"228\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L3: (1, 150) ← 最小！</text>\n  <text x=\"228\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">L4: (3, 80)</text>\n  <text x=\"228\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">先淘汰：L3</text>\n\n  <rect x=\"416\" y=\"48\" width=\"188\" height=\"148\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"510\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">SLRU（阈值=2）</text>\n  <text x=\"428\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">L1: (1保护, 100)</text>\n  <text x=\"428\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">L2: (0试用, 200)</text>\n  <text x=\"428\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L3: (0试用, 150) ← 最小!</text>\n  <text x=\"428\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">L4: (1保护, 80)</text>\n  <text x=\"428\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">先淘汰：L3</text>\n\n  <rect x=\"616\" y=\"48\" width=\"184\" height=\"148\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"708\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">Priority（优, 时）</text>\n  <text x=\"628\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L1: (1, 100) ← 最小！</text>\n  <text x=\"628\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">L2: (3, 200)</text>\n  <text x=\"628\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">L3: (2, 150)</text>\n  <text x=\"628\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">L4: (2, 80)</text>\n  <text x=\"628\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">先淘汰：L1</text>\n</svg>",
+      "svg_caption": "解析图 3.4-B LRU / LFU / SLRU / Priority 四大策略最小堆优先级元组逐项对比核对",
+      "body_html": "<p><strong>淘汰排序万能口诀：</strong>最小堆永远弹出<strong>排序键值最小</strong>的叶节点！记住四套元组：LRU <code>(t)</code>、LFU <code>(h, t)</code>、SLRU <code>(0/1, t)</code>、Priority <code>(p, t)</code>。</p><ul><li><strong>Q4（✓）、Q10（ABC）与 Q16（最小堆；0）</strong>：节点入可驱逐叶集合必须同时满足“未淘汰＋锁=0＋无未淘汰子女”；删叶后若父节点子节点清空且锁=0 即动态压入最小堆实现级联回收；堆空时绝不强删带锁节点（故 Q10 中 D 项错）。</li><li><strong>Q5（✗）、Q11（A）与 Q17（试用；保护）</strong>：Q11 是四大策略对比经典题，最容易出错的是 SLRU——L4 虽然时间 80 最早，但其命中数 3 ≥ 2 已晋升 1 号保护段，因此 0 号试用段中的 L3(0, 150) 排在 L4(1, 80) 之前最先被淘汰！</li><li><strong>Q21 级联手算要点</strong>：第 3 步弹出 L4(6) 后累计淘汰已达 16 ≥ 14，此时虽然 M2 失去全部子女且锁=0 被动态压入最小堆，但紧接着下轮循环判断已达标即停止，故 M2 本轮未被弹出、留作新的无锁可驱逐叶（剩余可驱逐 8 槽）。</li></ul>"
+    },
+    {
+      "title": "专题三 · 前沿 T-LRU 尾延迟优化与业务架构选型（对应 Q6、Q12、Q18、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"207\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"30\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：T-LRU 尾延迟安全（TEL-safe）预算标尺与高水位历史长度不收缩原理解析（K6）</text>\n\n  <!-- Ruler bar -->\n  <rect x=\"20\" y=\"48\" width=\"780\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">例：对话高水位历史长 L = 4000，下轮预计新增 Q_hat = 500，首字延迟阈值 T = 1500 → 必需保留预算 = 4000 + 500 - 1500 = 3000</text>\n\n  <rect x=\"34\" y=\"84\" width=\"460\" height=\"34\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"264\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">前 3000 词元：常规 LRU 段 (0, last_access_time) → 保护尾延迟</text>\n\n  <rect x=\"500\" y=\"84\" width=\"286\" height=\"34\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"643\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3000..4000：TEL-safe (-1, time) 优先修剪</text>\n\n  <rect x=\"20\" y=\"144\" width=\"780\" height=\"54\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">为什么高水位历史长度 L 绝不能随尾部修剪而缩小？</text>\n  <text x=\"34\" y=\"186\" font-size=\"12\" fill=\"var(--foreground)\">若把尾部剪至 3000 后错把 L 也改成 3000，下轮预算会缩成 3000+500-1500=2000，T-LRU 将一路把整条长对话彻底剪到 0！</text>\n</svg>",
+      "svg_caption": "解析图 3.4-C T-LRU 首字延迟预算线划分与高水位历史长度不收缩铁律图解",
+      "body_html": "<p><strong>T-LRU 核心公式：</strong><code>必需保留预算 = max(高水位历史长 L ＋ 下轮预计新增 Q̂ － 首字延迟预算阈值 T, 0)</code>。若「剔除本叶后剩余已缓存前缀长 &gt;= 必需保留预算」，则该叶属于尾延迟安全（TEL-safe），赋予首项 <code>-1</code> 先行排空。</p><ul><li><strong>Q6（✗）、Q12（B）与 Q18（尾延迟安全；-1）</strong>：Q12 代入公式得预算 = 5000 + 400 - 2000 = 3400；剔除该叶剩余前缀长 = 5000 - 500 = 4500 ≥ 3400，故为尾延迟安全节点，返回 (-1, 999)。</li><li><strong>Q20 选型采分要点</strong>：混跑一次性长扫描选 SLRU，多租户 SLA 与提示词保护选 Priority，严格 TTFT 约束的长对话选 T-LRU；务必答出“高水位历史长度 L 绝不随修剪收缩”的数学防线，否则预算滚雪球归零会把整条对话剪空！</li></ul>"
+    }
+  ]
+}

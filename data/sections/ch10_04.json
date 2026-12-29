@@ -1,0 +1,898 @@
+{
+  "id": "ch10_04",
+  "chapter": 10,
+  "section": "10.4",
+  "title": "视觉编码器数据并行、ViT 计算图捕获与多模态混合调度",
+  "subtitle": "深入多卡视觉编码器数据并行负载均衡、ViT CUDA 计算图无锁捕获与静态地址防线、多模态混合批三路调度及 VLM 生产级端到端调优实战。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "5.3 CUDA 计算图捕获与重放",
+    "10.1 ViT 特征融合",
+    "10.3 多模态前缀缓存与视觉特征复用池"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "视觉编码器数据并行（Encoder DP）与延迟租约粘性绑定",
+      "summary": "理解 ViT 采用数据并行替代张量并行的通信收益，掌握按图块数降序贪心负载均衡、单图广播/多图 AllGather 复序以及延迟 IPC 特征重建与非编码卡租约即时释放。"
+    },
+    {
+      "id": "K2",
+      "name": "ViT CUDA 计算图复合键与静态缓冲防线",
+      "summary": "掌握为何图索引键必须同时包含序列总长与注意力分段边界，理解静态输入输出缓冲、旋转工作区扩容保旧不删以及重放后克隆输出防覆写机制。"
+    },
+    {
+      "id": "K3",
+      "name": "ViT 计算图与 DP 捕获防死锁及 FA4 双布局预热",
+      "summary": "深入理解 Encoder DP 模式下跳过 TP 集合通信捕获规避负载不均死锁的机理，以及 Blackwell 平台 FA4 后端捕获前同时预热窗口与全量布局防图内 JIT 报错的设计。"
+    },
+    {
+      "id": "K4",
+      "name": "多模态混合批三路分流与跨请求逐图去重合并",
+      "summary": "掌握逐图跨请求合并、整项单请求与长视频帧组三路分流规则，理解按“(身份键, 词元数)”复合键批内去重、本地引用防逐出失配与原请求序重排。"
+    },
+    {
+      "id": "K5",
+      "name": "DP 视角 Patch 限额切块与 O(1) 峰值负载上界剪枝",
+      "summary": "理解超多未命中大图合并触发 ViT 激活值 OOM 的风险，掌握 DP 多卡切块规划器中无需模拟即可数学判定安全性的 O(1) 峰值负载上界公式。"
+    },
+    {
+      "id": "K6",
+      "name": "长视频帧组增量调度、尾部暂存与 VLM 生产级调优矩阵",
+      "summary": "掌握长视频帧组按需编码、4 帧组图捕获定形包与 64 MiB 跨块尾部暂存（带代数失效），以及工作集公式、三级缓存协同与 CUA 客户端防前缀破损铁律。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 视觉编码器数据并行（Encoder DP）",
+      "title": "混合并行架构：为何 ViT 走数据并行、LLM 走张量并行，以及贪心均衡与粘性释放",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在多 GPU 部署视觉语言模型时，最直觉的做法是将整座模型（包括前端视觉编码器 ViT 与后端大语言模型 LLM）一刀切地全部按张量并行（TP）切分到所有显卡上。然而生产实测却揭示出一个反直觉的现象：<strong>视觉编码器的参数规模远小于大语言模型</strong>（通常仅几百兆至数亿参数），将其按张量并行拆碎到 4 卡或 8 卡上几乎换不来多少算力提速，反而因为 ViT 层数众多，每一层自注意力与前馈网络后都要执行两次跨卡全规约通信（AllReduce），细碎通信开销直接拖垮首字延迟（TTFT）与端到端吞吐。</p><p>SGLang 为此推出了极具威力的混合并行模式——<strong>视觉编码器数据并行（Encoder DP）</strong>：大语言模型主干依然保留张量并行以分摊巨量权重与 KV 缓存，而体量轻巧的视觉编码器则在每张注意力并行显卡上<strong>完整复制一份权重</strong>，把同一批次里的多张输入图片拆分给不同显卡并行独立编码，彻底消除 ViT 内部一切逐层全规约通信，将宝贵的卡间 NVLink 带宽悉数让渡给大语言模型。</p><p>要让 Encoder DP 在动态分辨率多图场景下跑出极限加速，SGLang 精心设计了三大核心机制：</p><ol><li><strong>按图块总数降序贪心负载均衡</strong>：由于不同图片分辨率悬殊（一张 4K 文档图可能抵得上十张小缩略图），按“图片张数”平均分卡会造成严重的木桶长尾等待。SGLang 的负载均衡器以<strong>每张图的总视觉块数（高 × 宽 × 时间步）</strong>为代价权重，先锁定存在粘性绑定的图片，再将剩余未绑定图片<strong>按块数从大到小降序排列</strong>，依次贪心地派发给当前总块负载最轻的那张显卡，极高效地逼近多卡最优装箱平衡。</li><li><strong>单图广播快路径与多图定长汇聚复序</strong>：当整个批次恰好只有 1 张未命中图像时，无需走冗余的补齐与全收集流程——仅由分得该图的所属显卡独自跑完 ViT，随即直接发起一次<strong>跨卡广播（Broadcast）</strong>将结果同步给其余显卡，比特级等价且零填充显存浪费。当批次含多张图像时，由于各卡算出的输出视觉词元数往往不相等，集合通信全收集（AllGather）要求各卡首维等长，系统便以全局最长输出长度为基准，为未满载显卡<strong>一次性分配定长目标缓冲并拷入有效行</strong>（避免先建填充碎片再拼接造成双份临时显存），执行一次跨卡全收集后，按每张卡的真实有效长度剔除尾部填充，并依据先前的乱序映射索引将所有图片嵌入严丝合缝地还原回最初的全局请求顺序。</li><li><strong>延迟特征重建与非编码卡租约即时释放</strong>：在使用高性能 GPU 跨进程传输（CUDA IPC 或虚拟显存 VMM）时，如果每张卡收到请求后都急着把所有图片像素张量物化到本地显存，N 卡部署就会平白多占 N 倍像素显存。SGLang 配合 Encoder DP 启用了<strong>延迟特征重建与卡号粘性绑定</strong>：调度器刚收到请求时各卡只保留轻量级传输代理；临近 ViT 前向决定均衡分配后，<strong>只有被指派负责编码该图的唯一显卡</strong>真正重建张量，其余非编码显卡立刻释放该图的传输池租约且零显存分配；同时系统将该图<strong>粘性钉牢在编码卡号上</strong>，确保若该图跨越下一个分块预填充窗口或触发抢占重算，依然定向路由回仍持有它特征的同一张显卡，杜绝后续步骤找不到特征而崩溃。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 270\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"254\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">视觉编码器数据并行（Encoder DP · 左）与 ViT 计算图静态缓冲捕获（右）</text>\n\n  <!-- Left: Encoder DP -->\n  <rect x=\"20\" y=\"48\" width=\"406\" height=\"202\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"223\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Encoder DP：按图块总数降序贪心均衡 + AllGather 复序</text>\n\n  <rect x=\"34\" y=\"84\" width=\"378\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"223\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">输入 4 图块数：[1000, 100, 200, 50] → 降序 [0(1000), 2(200), 1(100), 3(50)]</text>\n\n  <rect x=\"34\" y=\"128\" width=\"176\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"122\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Rank 0（完整 ViT）</text>\n  <text x=\"122\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分配图 [0] → 1000 块</text>\n  <text x=\"122\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">释放非己图 IPC 租约</text>\n\n  <rect x=\"236\" y=\"128\" width=\"176\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"324\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Rank 1（完整 ViT）</text>\n  <text x=\"324\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分配图 [2,1,3] → 350 块</text>\n  <text x=\"324\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">补齐至 max_len 参与汇聚</text>\n\n  <rect x=\"34\" y=\"202\" width=\"378\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"223\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单图走广播快路径 ｜ 多图 AllGather 去填充后还原 [0, 1, 2, 3] 原序</text>\n\n  <!-- Right: ViT CUDA Graph -->\n  <rect x=\"442\" y=\"48\" width=\"398\" height=\"202\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"641\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">ViTCudaGraphRunner 复合键缓存与静态地址防线</text>\n\n  <rect x=\"456\" y=\"84\" width=\"370\" height=\"44\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"641\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图索引复合键 = (序列总长 S, 全量边界元组, 窗口边界元组)</text>\n  <text x=\"641\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等长但图片切分边界不同必须分图捕获，防跨图注意力串位</text>\n\n  <rect x=\"456\" y=\"138\" width=\"370\" height=\"48\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"641\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">四大稳定性铁律</text>\n  <text x=\"641\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 旋转缓冲扩容保旧不删 ② DP 模式本地捕获防 TP 死锁</text>\n\n  <rect x=\"456\" y=\"196\" width=\"370\" height=\"42\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"641\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ FA4 捕获前同时预热窗口+全量布局防图内 JIT 报错</text>\n  <text x=\"641\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ replay 后输出克隆，防下次重放覆写跨请求结果</text>\n</svg>",
+      "svg_caption": "图 10.4-1 左：Encoder DP 按总块数降序贪心负载均衡与图外 AllGather 复序；右：ViT CUDA 计算图复合键与四大稳定性防线"
+    },
+    {
+      "badge": "板块二 · ViT CUDA 计算图捕获与防死锁",
+      "title": "ViT CUDA 计算图捕获：复合键隔离、静态地址保活、DP 防死锁与 FA4 双预热",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>与解码阶段的语言模型类似，在线低延迟视觉服务中的 ViT 往往面对极小的展平批尺寸，却包含数十层密密麻麻的归一化、投影、窗口/全量注意力、前馈与残差细碎算子。CPU 侧逐一发射这上百个微小 GPU 核函数的调度开销，常常占去 ViT 端到端耗时的相当大比例。SGLang 通过 <strong>ViT 计算图运行器</strong> 将“全部视觉 Transformer 块 + 空间合并层 + 可选深度栈合并层”整体捕获为一张静态 CUDA 计算图，命中相同形态时一键重放，大幅压缩核函数启动气泡。</p><p>然而，为动态分辨率视觉编码器引入 CUDA 计算图绝非易事——不同分辨率和不同张数的图片组合让序列长度频繁变化，且注意力切分边界随时改变。SGLang 用五条严密的工程防线彻底驯服了动态视觉图捕获：</p><ul><li><strong>复合图索引键严防跨图注意力错乱</strong>：许多人直觉以为只要按输入总视觉块数 <code>S</code> 缓存计算图即可，这是极其危险的错误！试想批次甲是“1 张 1000 块的大图”，批次乙是“2 张各 500 块的中图”——两者总长度同为 1000，但传递给变长注意力核函数的<strong>累积序列边界数组</strong>和<strong>窗口边界数组</strong>以及冻结在图内的最大子序列常数截然不同。如果在批次乙直接重放批次甲的图，两张独立图片就会互相做跨图注意力，输出彻底错乱！因此 SGLang 将图索引键严格定义为<strong>三元复合键：（总长度、全量累积边界元组、窗口累积边界元组）</strong>，确保总长与内部分段结构双重一致方才复用。</li><li><strong>静态显存地址与旋转工作区“扩容保旧不删”</strong>：CUDA 图重放严禁更换张量指针，只允许往捕获时锁定的固定地址里覆写新数值。运行器为每张图维护专属静态输入缓冲、中间工作区、静态输出缓冲与累积边界缓冲。对于所有图共享的视觉旋转位置编码缓冲，当迎来一张更长的新图片导致原有旋转缓冲不够用、必须重新申请更大显存时，运行器会刻意把<strong>旧的旋转缓冲移入退役保留列表而绝不释放</strong>——因为此前已经捕获完毕并驻留缓存的旧计算图内部仍硬编码着旧缓冲的物理显存指针，倘若放任垃圾回收释放旧址，旧图下次重放将瞬间触发非法显存访问崩溃！</li><li><strong>重放后输出克隆防覆写</strong>：同一张计算图的所有重放都向同一块静态输出缓冲写入结果，而一次推理前向往往要同时跨越多个请求、多个模态或将特征写入复用池。因此在执行完图重放后（除非窗口反置换索引选择已自然产出新张量），运行器必须对静态输出缓冲执行一次<strong>克隆拷贝</strong>再返回，彻底防止下一次重放踩踏前一次的视觉特征。</li><li><strong>Encoder DP 模式下跳过 TP 捕获上下文防死锁</strong>：当同时开启 Encoder DP 与 ViT 计算图时，各张显卡上的图片分配天生是不对称的（比如 2 卡跑 1 张图，0 号卡有图要捕获新图，1 号卡压根没有图片可算）。常规张量并行捕获上下文需要所有并行卡步调一致地共同进入集合通信捕获，一旦在 DP 不均场景误入，0 号卡会永远卡死在等待 1 号卡同步的死锁中！由于 DP 模式下 ViT 内部每一层全是纯本地计算，真正的跨卡全收集通信位于计算图之外，因此运行器检测到启用数据并行时主动返回<strong>空捕获上下文</strong>，让每张卡完全独立、无锁地捕获各自本地的视觉子图。</li><li><strong>Blackwell 平台 FA4 双布局捕获前预热</strong>：不同注意力后端传递给图内的元数据格式各异（Triton 后端需传累积边界、子段长数组与最大长度三元组，而 FlashAttention 系列只需累积边界与最大长度二元组）。尤其在最新 Blackwell 显卡上默认启用的 <strong>FA4 后端</strong> 会在首次遇到新核函数变体时触发即时编译（JIT），而 CUDA 图捕获期间严禁执行动态编译或阻塞分配。针对混合了窗口注意力与全量注意力的模型（如 Qwen2.5-VL），运行器在正式开始图捕获之前，特意把<strong>窗口注意力布局与全量注意力布局双双执行一次预热前向并同步</strong>，把全部即时编译提前消灭在图捕获门外。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 多模态混合批三路调度与 DP 限额切块",
+      "title": "mm_schedule 混合批编排：三路分流、跨请求去重与 O(1) 峰值负载切块",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>在实际生产负载中，调度器组装出的一个预填充批次往往五花八门：里面可能同时躺着 3 条共享部分历史截图的图文对话请求、1 条附带 EVS 时序剪枝视频的请求，以及 1 条长达数百帧的巨型监控视频分块预填充请求。如果对每条请求各自单独调用一次视觉编码器，不仅 GPU 并行度惨不忍睹、错失同批相同图片的去重机会，而且超多未命中高清大图硬塞进单次 ViT 调用还会瞬间引爆视觉激活值显存。</p><p>SGLang 的多模态批调度模块将分块预填充视觉编码抽象为极为清晰的三阶段流水线。在零号分类阶段，它先剔除所有与当前预填充扩展窗口毫无交集的休眠媒体项，随后<strong>仅凭全卡完全一致的元数据</strong>（绝不读取因卡而异的局部特征）把活跃请求精准分流至三条专属调度轨道：</p><ul><li><strong>轨道一：逐图跨请求合并路径</strong>（面向单区间图像及音频项；注：受底层硬件特定批大小回退影响，ROCm 与 XPU 暂走单请求逐图路径，CUDA 与昇腾 NPU 全面启用跨请求大合并）。调度器横向扫描该轨道全部请求，收集尚未被跨块行缓存、预取器或视觉特征复用池命中的未命中图像，按<strong>（完整媒体身份键，期望词元数）复合键</strong>执行全批去重——之所以把期望词元数一并纳入去重键，是为了彻底杜绝极端情况下两个占位长度不同的条目被错误合并。随后把全部唯一未命中送入块预算切块器执行批量 ViT 编码，将结果回填至特征复用池的同时在局部字典保留强引用（防止后半段条目入池触发 LRU 把本批前半段条目逐出导致装配失败），最后逐条请求按需切片装配。</li><li><strong>轨道二：整项单请求路径</strong>（面向多区间 EVS 视频以及完整特征总字节能直接装进特征池的常规短视频）。按单条请求整段送入视觉编码器，完整维护帧间剪枝重分布与跨块行缓存切片一致性。</li><li><strong>轨道三：长视频帧组增量路径</strong>（面向词元总数超过分块预填充阈值、且完整特征体积超过特征池总上限的巨型长视频），按帧组精细按需推进，将在下一板块详述。</li></ul><p>三条轨道各自完成后，调度器将所有产出切片按<strong>原始请求下标升序归并重排</strong>并拼接为连续视觉特征矩阵交付散射融合，保证严格顺序契约。</p><p>在轨道一的批量编码环节，为了防止单批塞入几十张高清未命中大图撑爆 ViT 激活显存，SGLang 设定了<strong>单卡单次调用最大视觉块数上限</strong>，并专门针对 Encoder DP 多卡环境设计了一套极具数学美感的<strong>DP 感知切块算法</strong>：设当前共有 D 张编码并行卡、单卡块上限为 M，则整体聚合上限显然为 D × M。规划器在贪心向后延伸切块窗口时，如果窗口内无粘性绑定图像，系统无需反复跑昂贵的贪心装箱模拟，而是先套用一条 <strong>O(1) 数学上界快判不等式</strong>——假设窗口总块数为 T、单张最大图块数为 C；在任意放置一块代价为 c 的图片之前，根据抽屉原理，当前负载最轻的那张卡所背负的块数必然不超过 <code>(T − c) // D</code>，故放完这张图后任意单卡峰值负载绝不会超过 <code>(T + (D − 1) × C) // D</code>！只要这个常数时间算出的上界不超过单卡上限 M，规划器立即零开销放行当前窗口；只有当上界偏松或存在卡号粘性绑定时，才调用精确负载均衡器复核真实峰值负载，既死守显存红线又最大限度合并大图批次。</p>",
+      "svg": "<svg viewBox=\"0 0 860 270\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"254\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">多模态混合批调度（mm_schedule）三路分流、块预算切分与长视频帧组增量编码</text>\n\n  <!-- Input batch box -->\n  <rect x=\"20\" y=\"54\" width=\"136\" height=\"148\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"88\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">混合预填充批</text>\n  <text x=\"88\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">过滤当前块无交集项</text>\n  <text x=\"88\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅凭全卡一致元数据</text>\n  <text x=\"88\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">静态划分三条调度道</text>\n  <text x=\"88\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">零跨卡分歧风险</text>\n\n  <line x1=\"156\" y1=\"84\" x2=\"188\" y2=\"74\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"156\" y1=\"128\" x2=\"188\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"156\" y1=\"172\" x2=\"188\" y2=\"182\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Path 1: Per-image cross-request batch -->\n  <rect x=\"194\" y=\"48\" width=\"494\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"210\" y=\"69\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">路径 1 · 逐图跨请求合并（图片 / 音频）</text>\n  <text x=\"210\" y=\"89\" font-size=\"12\" fill=\"var(--foreground)\">全批按 (身份键, 词元数) 去重 → O(1) DP 峰值上界切块限流 → 合并 ViT 编码并回填特征池</text>\n\n  <!-- Path 2: Full single-request -->\n  <rect x=\"194\" y=\"108\" width=\"494\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"210\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">路径 2 · 整项单请求路径（EVS 剪枝视频 / 可整入特征池的短视频）</text>\n  <text x=\"210\" y=\"145\" font-size=\"12\" fill=\"var(--muted-foreground)\">整段编码后与跨块行缓存协同切片，保障 EVS 帧间剪枝重分布语义完整</text>\n\n  <!-- Path 3: Long video frame groups -->\n  <rect x=\"194\" y=\"160\" width=\"494\" height=\"60\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"210\" y=\"180\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径 3 · 长视频帧组增量调度（超分块阈值且超特征池上限的巨型长视频）</text>\n  <text x=\"210\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">仅编当前块触及帧组；开图捕获时回退对齐 4 帧组定形包复用单图；</text>\n  <text x=\"210\" y=\"214\" font-size=\"12\" fill=\"var(--warning)\">跨块切断帧组尾部克隆暂存（≤64MB，带代数防陈旧）交下一预填充块直接消费</text>\n\n  <line x1=\"688\" y1=\"74\" x2=\"716\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"688\" y1=\"130\" x2=\"716\" y2=\"130\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"688\" y1=\"190\" x2=\"716\" y2=\"146\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Output Assembly -->\n  <rect x=\"722\" y=\"74\" width=\"118\" height=\"114\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"781\" y=\"102\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">原序重排拼接</text>\n  <text x=\"781\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按请求下标排序</text>\n  <text x=\"781\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">输出连续视觉向量</text>\n  <text x=\"781\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">交散射融合管线</text>\n\n  <!-- Bottom note -->\n  <rect x=\"20\" y=\"228\" width=\"820\" height=\"24\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"430\" y=\"245\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件细粒度适配：CUDA / NPU 走跨请求逐图大合并；ROCm / XPU 保留单请求逐图路径规避大图批回退</text>\n</svg>",
+      "svg_caption": "图 10.4-2 mm_schedule 三路混合批分流架构、跨请求去重、DP 块限额切分与长视频帧组增量编码全景"
+    },
+    {
+      "badge": "板块四 · 长视频帧组调度与跨块尾部暂存",
+      "title": "巨型长视频破局：帧组增量按需编码、定形图包与 64 MiB 尾部暂存",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>面对长达数分钟、动辄数百帧的高清视频，如果沿用常规的整视频编码路径，哪怕开启了分块预填充（例如每次大语言模型只处理 8192 个词元），系统在第 1 个预填充块到达时仍不得不把整段视频全部 400 帧一次性送进视觉编码器跑完，不仅视觉激活显存瞬间触顶 OOM，而且整段视频特征体积远超特征池容量根本存不下——于是第 2 个预填充块到来时，系统竟然还得把整段 400 帧视频从头再编码一遍，造成灾难性的重复算力雪崩！</p><p>SGLang 的<strong>长视频帧组增量调度机制</strong>从根本上终结了这一顽疾。对于支持按独立帧组（若干时间步构成一个帧组）各自编码的视觉塔架构，当某段视频的总词元数既大于切分最小词元阈值（默认等于分块预填充大小），其总特征字节又超过特征池最大容量时，调度器自动将其切入帧组增量路径：</p><ol><li><strong>只编当前分块真正触及的帧组</strong>：利用二分查找精准定位当前预填充窗口起止范围覆盖了哪些连续帧组区间，只把这部分真正用得上的像素切片送入视觉编码器（在开启 Encoder DP 时还会把这批帧组切分成与并行卡数等量的子段并行编码），未触及的后半段视频零算力消耗、零显存占用。</li><li><strong>兼顾 ViT CUDA 计算图的定形 4 帧组打包窗口</strong>：如果同时开启了 ViT 计算图捕获，每次触及的帧组数忽大忽小（比如前几次 4 组、最后残余 1 组），残余短包就会被迫捕获一张全新形状的专属计算图，浪费海量图私有显存池。为此，图捕获开启时 SGLang 默认以 <strong>4 帧组</strong> 为固定单次调用包长；遇到不足 4 组的末尾余量时，打包器巧妙地把起始帧组下标略微<strong>向左回挪</strong>（覆盖最多 3 个临近帧组），强行凑满一个标准的 4 帧组定形包，从而让整段任意长度的视频从头到尾仅捕获并疯狂复用<strong>唯一一张计算图</strong>！</li><li><strong>64 MiB 有界跨块尾部暂存与代数防陈旧</strong>：分块预填充的词元边界往往不巧正好一刀切在某个帧组的正中间——当前块只消耗了该帧组的前 60% 视觉词元，剩下 40% 留在下一个预填充块。如果丢弃这 40% 尾行，下一块还得重算整个帧组。SGLang 为每条活跃请求维护一条专属的<strong>帧组尾部暂存槽</strong>：只要残余尾行体积不超过 <strong>64 MiB</strong> 上限，就对其进行<strong>独立克隆</strong>（使同一批编出的其余帧组显存可立即释放）并连同请求号、媒体键、帧组号、下块起始偏移以及全局<strong>尾部代数（Epoch）</strong>一并暂存；下一预填充块抵达时四重校验精确命中，直接免编消费尾行；一旦发生模型权重更新或清空缓存，全局尾部代数立刻递增并清槽，杜绝陈旧尾行跨代误用。</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · VLM 全栈生产级性能调优指南",
+      "title": "端到端 VLM 性能调优矩阵：工作集悬崖、特征传输权衡与 CUA 客户端铁律",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>将本章四节串联起来，一条多模态推理请求的端到端延迟由四大环节决定：<strong>分词端预处理与传输 → 第 1 层预处理缓存 → 第 2 层基数树前缀 KV 缓存 → 第 3 层 ViT 特征池与并行/图捕获加速</strong>。SGLang 官方在大量 H100/H200/Blackwell 生产基准测试中总结出了一套极具实操价值的 VLM 调优矩阵：</p><table class=\"tb-table\"><thead><tr><th>业务负载画像</th><th>推荐核心配置组合</th><th>关键避坑红线与实测机理</th></tr></thead><tbody><tr><td><strong>单轮唯一图高吞吐（OCR / 字幕，0% 复现率）</strong></td><td>关闭预处理缓存（或保默认复现准入零占用）、ViT 特征池设 0 释放 KV 显存、多卡开 Encoder DP + CUDA IPC 传输</td><td>0% 复现流量下，关闭 ViT 缓存可把默认每卡 100 MiB 显存归还 KV 池；复现准入保证预处理缓存 0 字节开销零性能回退</td></tr><tr><td><strong>多轮对话与长程智能体（持续追加历史图）</strong></td><td>预处理缓存大于工作集 <code>并发会话 × 单会话活图 × 单图字节</code>；保持单分词进程；开启缓存报告监控</td><td><strong>严防 LRU 工作集悬崖</strong>：预处理预算会均分给全部多分词进程，且一旦总预算小于工作集，每轮重发旧图会在下轮抵达前被提前逐出，命中率断崖跌落</td></tr><tr><td><strong>滑动窗口桌面操作智能体（CUA）</strong></td><td>调大预处理缓存（如 16~24 GiB）+ 调大第 3 层 ViT 特征池（如 1000 MiB）+ 调高 HTTP 保活超时</td><td>滑窗每轮丢弃最早截图会破坏第 2 层基数树前缀匹配，此时必须靠<strong>扩容第 3 层 ViT 特征池</strong>（从 KV 池切分不增显存峰值）为未变截图兜底跳过 ViT</td></tr><tr><td><strong>长视频与高并发防 OOM</strong></td><td>限制并发视频解码槽位（降至 1）、限单请求像素与帧数上限、显式调大共享内存并下移静态显存比例</td><td>长视频同时冲击主机内存、共享内存与 <strong>GPU 0 动态显存</strong>（GPU 预处理与 CUDA IPC 池皆落于 0 号主卡），高并发必须为 GPU 0 留足数 GB 动态余量</td></tr></tbody></table><p>最后必须牢记三条面向业务方客户端的<strong>前缀缓存保护铁律</strong>：第一，<strong>历史截图必须按原始字节原样重传</strong>——官方实测表明，若客户端每轮把历史截图重新解码再按 JPEG 压缩一次，微小字节改动会导致前缀缓存命中率从 <strong>96% 断崖暴跌至 3%</strong>，首字延迟中位数暴涨 2.5 倍；第二，多轮工具调用必须原样回传模型的思考链文本块，丢弃思考链会在前一轮边界截断前缀匹配；第三，裁剪超长对话历史时应尽量保留首轮提示并按粗粒度批量裁剪，避免每轮滑动首部截图导致整段上下文次次全量重算。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "多卡 Encoder DP + ViT 计算图 + 混合批三路调度 5 步动态推演沙盘",
+    "subtitle": "在 TP=2 / Encoder DP=2、开启 ViT CUDA 计算图与分块预填充的集群上，推演含 3 条图文请求与 1 条 400 帧长视频的混合批次全流程。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 三路分流与跨请求去重",
+        "title": "混合批静态分类：逐图跨请求合并去重 vs 长视频帧组独立轨道",
+        "desc": "混合批含 3 条多图请求（共 8 次图像引用）与 1 条 400 帧长视频 R3。系统把 3 条图像请求归入逐图轨道，图 A 命中特征池跳过，余下 5 次引用按“(身份键, 词元数)”去重为 4 张唯一未命中；R3 因超块长且超池容切入长视频帧组轨道。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：混合预填充批三路分流与跨请求逐图去重</text>\n\n  <rect x=\"20\" y=\"48\" width=\"176\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"108\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">当前批 4 条请求</text>\n  <text x=\"108\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">R0：图 A + 图 B</text>\n  <text x=\"108\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">R1：图 A + 图 C + 图 D</text>\n  <text x=\"108\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">R2：图 B + 图 E + 图 A</text>\n  <text x=\"108\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">R3：400 帧巨型长视频</text>\n\n  <line x1=\"196\" y1=\"122\" x2=\"222\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"228\" y=\"48\" width=\"174\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"315\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">逐图路径去重与查池</text>\n  <text x=\"315\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8 次图像引用合并扫描</text>\n  <text x=\"315\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">图 A 命中特征池（跳过）</text>\n  <text x=\"315\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">按 (身份键, 词元数) 去重</text>\n  <text x=\"315\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">唯一未命中缩为 4 图</text>\n\n  <line x1=\"402\" y1=\"122\" x2=\"428\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"434\" y=\"48\" width=\"146\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"507\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">长视频独立分流</text>\n  <text x=\"507\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">R3 超块长且超池容</text>\n  <text x=\"507\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">切入帧组增量路径</text>\n  <text x=\"507\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅凭全卡一致元数据</text>\n  <text x=\"507\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">不污染公共特征池</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "图像重复消除",
+            "value": "8 引用 → 4 唯一未命中",
+            "tone": "success"
+          },
+          {
+            "label": "去重复合键",
+            "value": "(身份键, 期望词元数)",
+            "tone": "primary"
+          },
+          {
+            "label": "R3 长视频轨道",
+            "value": "帧组增量按需编码",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：跨请求图像去重省去一半 ViT 计算，巨型长视频成功隔离不污染公共特征池。",
+        "points": [
+          "去重键纳入期望词元数，防止极罕见哈希碰撞或不同展开跨度的两张图在批内错误复用。",
+          "分类与帧组规划全程只读取全卡一致的元数据，确保 DP/TP 所有显卡走向完全一致的调度分支。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · DP 限额切块与贪心装箱",
+        "title": "O(1) 峰值上界免模拟放行，降序贪心分配双卡并释放非编码卡租约",
+        "desc": "4 张唯一未命中总计 8400 块（最大单图 B 占 4000 块），双卡单卡上限 6500。套用 O(1) 数学上界得 6200 ≤ 6500 直接一次批编码；降序贪心将 B 派给 GPU0（4000 块），D/C/E 派给 GPU1（4400 块），非编码卡即刻释放延迟 IPC 租约。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步骤 2：DP Patch 限额上界快判、降序贪心均衡与非编码卡租约释放</text>\n\n  <rect x=\"20\" y=\"48\" width=\"560\" height=\"44\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4 张唯一未命中块数：[B: 4000, C: 1200, D: 2400, E: 800] ｜ 总块 8400，单卡限额 6500，DP=2</text>\n  <text x=\"300\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">O(1) 峰值上界：(8400 + (2−1)×4000) // 2 = 6200 ≤ 6500 → 免模拟直接一次放行！</text>\n\n  <rect x=\"20\" y=\"106\" width=\"272\" height=\"94\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"156\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU 0（Encoder DP Rank 0）</text>\n  <text x=\"156\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按降序分配：先拿最大 B(4000)</text>\n  <text x=\"156\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">本卡负载 = 4000 块（仅重建 B）</text>\n  <text x=\"156\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">立即释放 D/C/E 延迟 IPC 租约</text>\n\n  <rect x=\"308\" y=\"106\" width=\"272\" height=\"94\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"444\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">GPU 1（Encoder DP Rank 1）</text>\n  <text x=\"444\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">依次承接：D(2400) + C(1200) + E(800)</text>\n  <text x=\"444\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">本卡负载 = 4400 块（钉牢归属 Rank 1）</text>\n  <text x=\"444\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">立即释放 B 延迟 IPC 租约</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "O(1) 峰值上界",
+            "value": "6200 ≤ 6500 (放行)",
+            "tone": "success"
+          },
+          {
+            "label": "GPU0 / GPU1 负载",
+            "value": "4000 块 / 4400 块",
+            "tone": "primary"
+          },
+          {
+            "label": "延迟 IPC 显存节省",
+            "value": "非编码卡零重建释放",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：双卡视觉负载高度均衡，各卡仅物化自己负责编码的图片并完成粘性钉牢。",
+        "points": [
+          "贪心算法按视觉块总数降序装箱，彻底克服高分辨率大图与小缩略图混排时的木桶长尾。",
+          "编码归属卡号记入数据项元数据，后续分块或回退重算继续定向发往持有该图特征的同一张卡。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · DP 下 ViT 图无锁捕获",
+        "title": "复合键隔离分段边界、空上下文本地捕图与 FA4 双布局预热",
+        "desc": "GPU0 捕获 1 图 4000 块图，GPU1 捕获 3 图 4400 块图。因开启 Encoder DP，运行器自动返回空捕获上下文避免 TP 集合通信死锁；捕获前 FA4 同时预热窗口与全量布局，旋转缓冲扩容时旧址移入退役表保活。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">步骤 3：DP 模式下 ViT CUDA 计算图本地捕获、FA4 双预热与地址护栏</text>\n\n  <rect x=\"20\" y=\"48\" width=\"272\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"156\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Rank 0 本地捕获（独立无死锁）</text>\n  <text x=\"156\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">复合键：(4000, ((0,4000), 窗边界))</text>\n  <text x=\"156\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">DP 模式返回空捕获上下文</text>\n  <text x=\"156\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">绝不进入 TP 集合通信捕获防死锁</text>\n\n  <rect x=\"308\" y=\"48\" width=\"272\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"444\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Rank 1 本地捕获（3 图分界）</text>\n  <text x=\"444\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">复合键：(4400, ((0,2400,3600,4400), ...))</text>\n  <text x=\"444\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">FA4 先预热窗口 + 全量两种布局</text>\n  <text x=\"444\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">旋转缓冲扩容时旧缓冲留档不释放</text>\n\n  <rect x=\"20\" y=\"168\" width=\"560\" height=\"32\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"300\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">重放时仅原地 copy_ 新数据进静态地址；执行 replay 后对输出 clone() 防止下次重放覆写</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "图捕获并发模式",
+            "value": "DP 本地独立无锁捕获",
+            "tone": "success"
+          },
+          {
+            "label": "复合键核心字段",
+            "value": "(总长, 全量/窗边界)",
+            "tone": "primary"
+          },
+          {
+            "label": "图重放输出安全",
+            "value": "克隆输出防下次覆写",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：两张显卡各自完成 ViT 计算图捕获/重放，彻底压低小批核函数发射气泡。",
+        "points": [
+          "复合键把累积边界纳入索引，避免等长但图片切分边界不同的批次错用同一张图导致跨图串扰。",
+          "FA4 在捕获前预热窗口和全量双布局，防止图捕获窗口内触发即时编译导致 CUDA 图报错。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · 定长 AllGather 与原序还原",
+        "title": "一次性定长缓冲对齐、图外全收集复序与特征池强引用守护",
+        "desc": "GPU0 输出 1000 词、GPU1 输出 1100 词。GPU0 一次性分配 1100 词定长缓冲并拷入前 1000 行，执行图外 AllGather 后按真实长度剔除填充，还原为原始 [B, C, D, E] 顺序，回填特征池同时持本地引用装配 R0/R1/R2。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">步骤 4：定长补齐 AllGather、原始顺序还原与特征池本地引用守护</text>\n\n  <rect x=\"20\" y=\"48\" width=\"174\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">定长对齐缓冲</text>\n  <text x=\"107\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Rank 0 输出：1000 词</text>\n  <text x=\"107\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Rank 1 输出：1100 词</text>\n  <text x=\"107\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Rank 0 一次分配 1100 词</text>\n\n  <line x1=\"194\" y1=\"105\" x2=\"218\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"48\" width=\"172\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"310\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">图外 AllGather 汇聚</text>\n  <text x=\"310\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全卡收集 2 × 1100 行</text>\n  <text x=\"310\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">剔除 Rank 0 尾部 100 填行</text>\n  <text x=\"310\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">按映射还原 [B, C, D, E]</text>\n\n  <line x1=\"396\" y1=\"105\" x2=\"420\" y2=\"105\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"426\" y=\"48\" width=\"154\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"503\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">入池与按请求装配</text>\n  <text x=\"503\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 嵌入分别写特征池</text>\n  <text x=\"503\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">持本地引用防逐出失配</text>\n  <text x=\"503\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">R0/R1/R2 精准切片装配</text>\n\n  <rect x=\"20\" y=\"174\" width=\"560\" height=\"28\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">注：若全局仅 1 张图，直接由所属卡 broadcast 广播，比特一致且零填充浪费</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "全收集对齐维度",
+            "value": "max_len = 1100 词",
+            "tone": "primary"
+          },
+          {
+            "label": "跨卡单图优化",
+            "value": "单图直走 Broadcast",
+            "tone": "success"
+          },
+          {
+            "label": "装配安全保障",
+            "value": "本地引用防 LRU 驱逐",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：R0、R1、R2 全部视觉嵌入按原序精确装配就绪。",
+        "points": [
+          "定长补齐直接分配目标缓冲并拷贝有效行，避免额外创建填充碎片张量再拼接造成峰值翻倍。",
+          "单图场景走所属卡直接广播快路径，跳过补齐与切片复序，与多图路径保持比特级一致。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · 长视频帧组编码与 64MB 尾暂存",
+        "title": "R3 按需编码 4 帧组定形包、克隆暂存切断尾行交下块复用",
+        "desc": "R3 当前预填充块仅触及帧组 0~2。因开启 ViT 计算图，系统补齐为标准 4 帧组包 [0..3] 复用单张计算图；帧组 2 被块尾切断，剩余 40% 尾行（12 MB ≤ 64 MB）独立克隆暂存，下一块核对代数直接免编复用。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">步骤 5：长视频 R3 帧组增量编码、4 组定形包与 64MB 尾部暂存</text>\n\n  <rect x=\"20\" y=\"48\" width=\"180\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"110\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前分块触及范围</text>\n  <text x=\"110\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">chunk 仅触及帧组 0~2</text>\n  <text x=\"110\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">仅需 3 组 &lt; 图定形 4 组</text>\n  <text x=\"110\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">补齐取 [0..3] 复用单图</text>\n\n  <line x1=\"200\" y1=\"102\" x2=\"222\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"228\" y=\"48\" width=\"166\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"311\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">跨块切断帧组 2</text>\n  <text x=\"311\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前 60% 行交付当前块</text>\n  <text x=\"311\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">余 40% 尾行 (12MB≤64MB)</text>\n  <text x=\"311\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">clone() 暂存至尾部表</text>\n\n  <line x1=\"394\" y1=\"102\" x2=\"416\" y2=\"102\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"422\" y=\"48\" width=\"158\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"501\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">下一预填充块直取</text>\n  <text x=\"501\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核对 rid/key/group/epoch</text>\n  <text x=\"501\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">免重跑帧组 2 的 ViT！</text>\n  <text x=\"501\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">全批按请求号排齐输出</text>\n\n  <rect x=\"20\" y=\"168\" width=\"560\" height=\"32\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">若权重或缓存发生变更，全局尾部代数 epoch 自增，自动废弃任何过时暂存帧组尾行</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "本块图定形包长",
+            "value": "4 帧组 (复用唯一图)",
+            "tone": "primary"
+          },
+          {
+            "label": "暂存尾行体积",
+            "value": "12 MB / 64 MB 上限",
+            "tone": "success"
+          },
+          {
+            "label": "陈旧失效护栏",
+            "value": "全局尾部代数 Epoch",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：全批图像与长视频切片按请求号排齐输出，零 OOM 交付大语言模型预填充。",
+        "points": [
+          "暂存尾行必须 clone()，让同批编码的其余帧组显存能立即被分配器回收释放。",
+          "整段 400 帧视频无需在第 1 块一次性全跑 ViT，彻底根治长视频分块预填充的重复编码与 OOM。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握 Encoder DP 负载均衡、ViT CUDA 计算图无锁捕获与 mm_schedule 三路混合批编排原理后，下面通过中英速查词典与三段 SGLang 核心源码精准对照落地实现。",
+    "dictionary": [
+      {
+        "concept": "Encoder DP 降序贪心分配器",
+        "symbol": "get_dp_encoder_lb_assignment",
+        "file": "python/sglang/srt/multimodal/mm_utils.py",
+        "note": "保留粘性绑定卡后，按图块数降序将未绑定图像依次派给当前总块负载最轻的并行卡。"
+      },
+      {
+        "concept": "Encoder DP 延迟重建与粘性执行器",
+        "symbol": "run_dp_sharded_mrope_vision_model / run_dp_sharded_vision_model_on_items",
+        "file": "python/sglang/srt/multimodal/mm_utils.py",
+        "note": "支持单图广播、多图定长 AllGather 复序、延迟 IPC 按需重建及非编码卡租约即时释放。"
+      },
+      {
+        "concept": "ViT CUDA 计算图运行器",
+        "symbol": "ViTCudaGraphRunner",
+        "file": "python/sglang/srt/multimodal/vit_cuda_graph_runner.py",
+        "note": "按 (总长, 全量/窗边界) 复合键捕图，维护退役旋转缓冲、DP 本地捕获与 FA4 双布局预热。"
+      },
+      {
+        "concept": "DP 视觉块限额切分规划器",
+        "symbol": "_dp_unpinned_fits_without_lb / _partition_dp_image_miss_chunks",
+        "file": "python/sglang/srt/managers/mm_schedule.py",
+        "note": "用 O(1) 抽屉原理峰值上界快速判定切块是否超单卡激活上限，防止合并大图引爆 ViT 显存。"
+      },
+      {
+        "concept": "跨请求逐图去重与批量编码器",
+        "symbol": "_batch_encode_per_image_misses / _get_chunked_prefill_embedding",
+        "file": "python/sglang/srt/managers/mm_schedule.py",
+        "note": "完成三路请求分类、按 (身份键, 词元数) 跨请求去重批量编码以及按原始请求序重排输出。"
+      },
+      {
+        "concept": "长视频帧组增量编码与尾部暂存",
+        "symbol": "_frame_group_packs / _video_chunk_by_frame_group / _HeldVideoTail",
+        "file": "python/sglang/srt/managers/mm_schedule.py",
+        "note": "按 4 帧组定形包复用 ViT 计算图，克隆暂存 ≤64MB 跨块尾行并以全局 epoch 防陈旧。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · Encoder DP 粘性分片",
+        "title": "延迟 IPC 特征重建、卡号粘性钉牢与单图广播 / 多图复序",
+        "file": "python/sglang/srt/multimodal/mm_utils.py",
+        "lines": "L800-L930",
+        "explain_html": "<p><strong>设计意图与数据流：</strong>前半段展示了多卡编码完后的两路汇聚：当全局只有 1 张图时走 <code>broadcast</code> 快路径，比特等价且免去填充开销；多图时一次性分配定长目标缓冲 <code>_pad_mrope_vision_embeddings_for_tp_gather</code>，经 <code>all_gather</code> 收集并按 <code>image_to_tp_rank</code> 还原原始全局顺序。后半段 <code>run_dp_sharded_vision_model_on_items</code> 则与延迟 CUDA IPC/VMM 传输紧密协作：编码结束后调用 <code>_pin_items_to_their_encoder_rank</code> 记录每张图的归属编码卡，让所有非编码卡立刻释放传输租约并置空代理，省去 N−1 份冗余 GPU 显存占用。</p>",
+        "code": "    # 单图快路径：仅由负责编码的所属卡直接广播，比特等价于 AllGather 且零填充开销\n    if len(grid_thw_list) == 1:\n        owner_local = next(rank for rank, count in enumerate(gpu_sample_counts) if count)\n        n_tok = output_tokens_per_image[0]\n        out_embeddings = image_embeds_local.contiguous() if tp_rank_local == owner_local else torch.empty(\n            (n_tok, *image_embeds_local.shape[1:]), dtype=input_dtype, device=input_device\n        )\n        get_parallel().attn_tp_group.broadcast(out_embeddings, src=owner_local)\n        return out_embeddings\n\n    # 多图路径：一次性分配定长对齐缓冲执行全收集，去填充后按原全局顺序复原\n    image_embeds_local_padded = _pad_mrope_vision_embeddings_for_tp_gather(image_embeds_local, max_len_per_rank)\n    gathered_embeds = get_parallel().attn_tp_group.all_gather(image_embeds_local_padded, dim=0)\n    ...\ndef run_dp_sharded_vision_model_on_items(items, vision_model, grid_thw_list, **kwargs):\n    parallel = get_parallel()\n    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]\n    # 在编码前全卡一致地决定哪些延迟重建项需要在本次编码后绑定到其编码卡\n    to_pin = [rank is None and _defers_feature_reconstruction(item) for item, rank in zip(items, pinned_ranks)]\n    lb_assignment = get_dp_encoder_lb_assignment([math.prod(grid) for grid in grid_thw_list], parallel.attn_tp_size, pinned_ranks)\n    embeddings = run_dp_sharded_mrope_vision_model(vision_model, None, grid_thw_list, lb_assignment=lb_assignment, **kwargs)\n    # 将已编码项粘性钉牢在编码卡；所有非编码卡立刻释放传输池租约不占显存\n    _pin_items_to_their_encoder_rank(items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank)\n    return embeddings"
+      },
+      {
+        "tab_label": "卡片 2 · ViT 图复合键与防死锁",
+        "title": "ViTCudaGraphRunner 退役旋转缓冲、复合键隔离与 DP 本地捕获",
+        "file": "python/sglang/srt/multimodal/vit_cuda_graph_runner.py",
+        "lines": "L99-L172",
+        "explain_html": "<p><strong>设计意图与数据流：</strong>这段源码凝聚了 ViT 计算图捕获最核心的三项底层保障：第一，<code>_get_sin_cos_ws</code> 在新图更长需要扩容旋转缓冲时，把旧缓冲追加到 <code>_retired_sin_cos_ws</code> 永不释放，防止旧计算图内部录制的裸显存指针悬空；第二，<code>_get_graph_key</code> 将序列总长与 <code>(cu_seqlens, cu_window_seqlens)</code> 分段边界打包成复合键，杜绝等长不同切分图的批次互相污染注意力；第三，<code>_capture_context</code> 在 Encoder DP 模式下返回 <code>nullcontext()</code>，彻底规避不同显卡分得图片数不均进入 TP 集合通信捕获引发的跨卡死锁。</p>",
+        "code": "    def _get_sin_cos_ws(self, graph_key: Hashable, seq_len: int, head_dim: int):\n        graph_ws = self._sin_cos_ws_by_graph.get(graph_key)\n        if graph_ws is not None:\n            return graph_ws  # 复用该计算图捕获时绑定的固定地址切片\n        needs_new = self.sin_cos_ws is None or self.sin_cos_ws[0].size(0) < seq_len or self.sin_cos_ws[0].size(1) < head_dim\n        if needs_new:\n            previous = self.sin_cos_ws\n            max_shape = max(self.max_position_embeddings or 0, (previous[0].size(0) if previous else 0) * 2, seq_len)\n            cos_ws = torch.empty(max_shape, max(head_dim, previous[0].size(1) if previous else 0), dtype=self.dtype, device=self.device)\n            sin_ws = torch.empty_like(cos_ws)\n            if previous is not None:\n                # 关键铁律：旧 CUDA 图录有旧缓冲物理地址，扩容时必须移入退役列表保活绝不可释放\n                self._retired_sin_cos_ws.append(previous)\n            self.sin_cos_ws = (cos_ws, sin_ws)\n        graph_ws = (self.sin_cos_ws[0][:seq_len, :head_dim], self.sin_cos_ws[1][:seq_len, :head_dim])\n        self._sin_cos_ws_by_graph[graph_key] = graph_ws\n        return graph_ws\n\n    def _get_graph_key(self, x_3d, cu_seqlens, cu_window_seqlens, attention_layout_key=None):\n        # 必须把全量与窗口累积边界纳入图索引键，确保等长不同分段结构的批次绝不混用图\n        if attention_layout_key is None:\n            attention_layout_key = (self._sequence_layout_key(cu_seqlens), self._sequence_layout_key(cu_window_seqlens))\n        return (x_3d.shape[0], attention_layout_key)\n\n    def _capture_context(self):\n        # Encoder DP 模式下各卡分图不等（甚至为 0），且 AllGather 在图外，严禁进入 TP 集合通信捕获防死锁\n        if getattr(self.vit, \"use_data_parallel\", False):\n            return nullcontext()\n        ca_comm = get_parallel().tp_group.ca_comm\n        return ca_comm.capture() if ca_comm is not None else nullcontext()"
+      },
+      {
+        "tab_label": "卡片 3 · 块限额与长视频帧组",
+        "title": "O(1) DP 峰值负载上界快判与长视频 4 帧组定形打包及尾部暂存",
+        "file": "python/sglang/srt/managers/mm_schedule.py",
+        "lines": "L684-L723, L1352-L1481",
+        "explain_html": "<p><strong>设计意图与数据流：</strong>第一段 <code>_dp_unpinned_fits_without_lb</code> 利用抽屉原理给出贪心最小负载分配的严格数学上界 <code>(total + (dp_shards - 1) * max_cost) // dp_shards</code>，免除频繁模拟装箱开销；第二段 <code>_frame_group_packs</code> 在开启 ViT 计算图时遇到不足 4 帧组的末尾余量，巧妙地把起始帧组向左回挪凑满 4 组定形包，防止残余短块捕获新图耗尽显存；第三段 <code>_video_chunk_by_frame_group</code> 精准消费上一块暂存的帧组尾行 <code>held</code>，仅编本块新增帧组，并将被块尾切断的新尾行克隆存入 <code>_hold_video_tail</code> 供下块零重编消费。</p>",
+        "code": "def _dp_unpinned_fits_without_lb(total: int, max_cost: int, max_patches_per_rank: int, dp_shards: int) -> bool:\n    # 数学上界：放置任意项 c 前最轻卡至多 (total-c)//dp_shards，放后必不超 (total+(dp_shards-1)*max_cost)//dp_shards\n    return (total + (dp_shards - 1) * max_cost) // dp_shards <= max_patches_per_rank\n\ndef _frame_group_packs(groups: range, num_groups: int, group_patches: int) -> List[range]:\n    graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()\n    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()\n    per_call = max(1, max_patches // group_patches) if max_patches is not None else (_FRAME_GROUPS_PER_GRAPH_CALL if graph else 0)\n    if per_call == 0:\n        return [groups]\n    packs = []\n    for start in range(groups.start, groups.stop, per_call):\n        stop = min(start + per_call, groups.stop)\n        if graph and stop - start < per_call:\n            # 图捕获开启时，若尾包不足 4 帧组则向左回挪凑满完整 4 帧组，复用同一张计算图\n            start = max(0, min(start, num_groups - per_call))\n            stop = min(start + per_call, num_groups)\n        packs.append(range(start, stop))\n    return packs\n\n    # _video_chunk_by_frame_group 跨块帧组衔接核心：\n    held = _take_held_video_tail(request.owner_rid, item.cache_key, touched[0], chunk_start) if spans[touched[0] * per_group][0] < chunk_start else None\n    encoded = _encode_frame_groups(data_embedding_func, item, touched[1:] if held is not None else touched, per_group, device)\n    for group in touched:\n        lo, hi = _tokens_before(group_spans, chunk_start), _tokens_before(group_spans, chunk_end)\n        rows = held[: hi - lo] if group not in encoded else encoded[group][lo:hi]\n        rest = held[hi - lo :] if group not in encoded else encoded[group][hi:]\n        slices.append(rows)\n        if rest.shape[0] > 0:  # 帧组尾部越过当前块尾：克隆暂存（≤64MB，带全局 epoch），下块免重编\n            _hold_video_tail(request.owner_rid, item.cache_key, group, chunk_end, rest)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "开启视觉编码器数据并行（Encoder DP）后，为了最大限度发挥多卡算力，视觉编码器内部每一层自注意力与前馈网络后依然需要执行跨卡张量并行全规约（AllReduce）。",
+        "ans": "F",
+        "ok": "判断正确！Encoder DP 在每张卡上完整复制 ViT 权重、各卡独立编码分配给自己的图片，彻底消除了 ViT 内部一切逐层 AllReduce，仅在编码结束后执行一次跨卡汇聚（或单图广播）。",
+        "bad": "判断错误。消除 ViT 逐层 AllReduce 通信开销正是采用 Encoder DP 替代 ViT TP 的根本动机，各卡本地运行完整 ViT，只在末尾汇聚一次结果。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在 ViTCudaGraphRunner 中，只要两个图像批次展平后的总视觉块数 S 完全相同，就可以安全共享并重放同一张已捕获的 CUDA 计算图。",
+        "ans": "F",
+        "ok": "判断正确！因为累积序列边界 cu_seqlens 与最大子段长冻结在图内，总长同为 1000 的“1 张大图”与“2 张中图”必须用复合键 (S, 边界元组) 分别捕图，否则会发生跨图注意力串扰。",
+        "bad": "判断错误。仅匹配总长 S 是致命缺陷：相同总长但图片分段边界不同时，共享同一计算图会导致错误的注意力掩码分段，必须以复合键区分。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "当同时开启 Encoder DP 与 ViT CUDA 计算图捕获时，运行器会主动跳过张量并行自定义集合通信捕获上下文而改用本地空上下文，以防止各卡分图不均引发跨卡死锁。",
+        "ans": "T",
+        "ok": "判断正确！DP 模式下各卡分得的图片布局各不相同甚至某些卡为 0 张，且 AllGather 在图外进行，必须返回空上下文各自独立捕获本地视觉图以杜绝死锁。",
+        "bad": "判断错误。该说法完全正确：DP 模式下进入 TP 集体通信捕获会因各卡任务不对称瞬间死锁，故必须返回空上下文做纯本地捕获。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在 mm_schedule 跨请求逐图批量编码路径中，对全批未命中图像去重时只使用 32 字节媒体身份键就足够了，无需结合期望视觉词元数。",
+        "ans": "F",
+        "ok": "判断正确！源码显式采用 (item.cache_key, expected_token_count) 复合键去重，确保即便存在异常冲突也不会把占位词元数不同的条目误合并在同一批次里。",
+        "bad": "判断错误。批内去重明确使用 (身份键, 期望词元数) 复合键，防止不同占位跨度的条目在同一批中被错误去重导致后续装配错位。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 DP 视觉块切分规划器中，当所有未命中图像都没有粘性卡号绑定时，只要 (总块数 + (卡数 − 1) × 最大单图块数) // 卡数 不超过单卡上限，就无需模拟装箱可直接放行该切块。",
+        "ans": "T",
+        "ok": "判断正确！由抽屉原理可知，放置任何图片前最轻卡不超过 (总块 − c) // 卡数，故该 O(1) 公式严格构成贪心最小负载分配的峰值上界。",
+        "bad": "判断错误。该数学上界公式完全正确，可在 O(1) 时间内免模拟证明贪心分配后任何单卡都不会突破视觉块激活上限。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在桌面操作智能体（CUA）等滑动窗口多轮图文场景中，客户端每轮将历史截图重新解码再按 JPEG 重新压缩发送，只要画面肉眼看起来一致，就不会影响第 2 层基数树前缀 KV 缓存命中率。",
+        "ans": "F",
+        "ok": "判断正确！重编码 JPEG 会改变底层字节与视觉特征，SGLang 实测显示该操作会让前缀缓存命中率从 96% 断崖暴跌至 3%，客户端必须按原始字节一字不差重传历史截图。",
+        "bad": "判断错误。重编码 JPEG 哪怕肉眼无差异也会彻底改写原始字节与摘要，导致前缀命中率从 96% 骤降至 3%！历史截图必须按原始字节原样重传。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 650 155\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"638\" height=\"143\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"325\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">Encoder DP 贪心负载均衡推演题（3 张卡 DP=3，无粘性绑定）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"110\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"79\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图 0</text>\n  <text x=\"79\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">300 块</text>\n\n  <rect x=\"148\" y=\"46\" width=\"110\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"203\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图 1</text>\n  <text x=\"203\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">900 块</text>\n\n  <rect x=\"272\" y=\"46\" width=\"110\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"327\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图 2</text>\n  <text x=\"327\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">600 块</text>\n\n  <rect x=\"396\" y=\"46\" width=\"110\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"451\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图 3</text>\n  <text x=\"451\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">500 块</text>\n\n  <rect x=\"520\" y=\"46\" width=\"106\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"573\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图 4</text>\n  <text x=\"573\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">400 块</text>\n\n  <text x=\"325\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按 SGLang 贪心降序最小负载算法分配给 GPU0 / GPU1 / GPU2（负载相同时取较小编号 GPU），三卡最终负载分别为多少？</text>\n</svg>",
+        "text": "观察上图所示 5 张无粘性绑定图像的块数分布 [300, 900, 600, 500, 400]，按 SGLang Encoder DP 降序贪心最小负载算法分配给 3 张 GPU（负载相同时选较小编号 GPU），最终三张卡的负载依次为：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU0: 1200，GPU1: 1100，GPU2: 400（按输入顺序轮询）"
+          },
+          {
+            "v": "B",
+            "t": "B. GPU0: 900，GPU1: 900，GPU2: 900（先降序 [900,600,500,400,300] 再依次派给最轻卡）"
+          },
+          {
+            "v": "C",
+            "t": "C. GPU0: 1500，GPU1: 900，GPU2: 300（按张数均分）"
+          },
+          {
+            "v": "D",
+            "t": "D. GPU0: 1300，GPU1: 900，GPU2: 500（升序贪心分配）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！降序为 [900, 600, 500, 400, 300]：前三图分给 GPU0(900)/GPU1(600)/GPU2(500)；400 给最轻的 GPU2(→900)；300 给最轻的 GPU1(→900)，三卡完美达成 900/900/900！",
+        "bad": "答案应选 B。按块数降序依次放入当前最轻卡：GPU0得900，GPU1得600+300=900，GPU2得500+400=900，实现零偏差完美均衡。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "关于 ViTCudaGraphRunner 维护静态显存地址与安全重放的工程机制，以下哪些说法正确？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当迎来更长输入迫使旋转编码工作区重新分配更大显存时，旧工作区会被移入退役列表保持存活，绝不释放"
+          },
+          {
+            "v": "B",
+            "t": "B. 重放已有计算图时不可替换输入张量对象，只能将新输入与旋转编码原地拷贝进捕获期固定的静态缓冲"
+          },
+          {
+            "v": "C",
+            "t": "C. 若无需窗口反置换索引选择，replay 末尾会对静态输出缓冲执行克隆再返回，避免下一次重放覆写旧结果"
+          },
+          {
+            "v": "D",
+            "t": "D. 旋转工作区一旦扩容，之前捕获的所有旧计算图会被自动清空删除以节省显存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A（退役旋转区保活防悬空指针）、B（原地 copy_ 保持稳定地址）、C（克隆输出防下次重放覆写）全部正确；D 错误，旧图继续保留复用，正是因此旧工作区才必须保活不删。",
+        "bad": "正确答案为 A、B、C。D 项错误：系统保留先前捕获的旧图继续重放，并通过 _retired_sin_cos_ws 留存旧旋转缓冲地址保证旧图安全。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "在 Blackwell 架构 GPU 上使用默认视觉注意力后端 FA4，并配合窗口注意力模型（如 Qwen2.5-VL）开启 ViT CUDA 计算图时，运行器在正式开始图捕获前必须执行哪一项关键准备？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 强制降级切换为 FA3 后端，因为 Blackwell 仅支持 FA3 图捕获"
+          },
+          {
+            "v": "B",
+            "t": "B. 分别使用窗口注意力布局与全量注意力布局各执行一次预热前向并同步，防止捕获期间触发 FA4 即时编译报错"
+          },
+          {
+            "v": "C",
+            "t": "C. 向 FA4 传入包含子段长度数组的三元组 [cu_seqlens, cu_seqlens_kk, max_len]"
+          },
+          {
+            "v": "D",
+            "t": "D. 禁用深度栈合并层捕获，仅捕获首层 Transformer 块"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！Blackwell 不支持 FA3，FA4 在首次遇到新变体会即时编译（JIT），故捕获前必须同时预热窗口与全量双布局；且 FA 系列只传二元组 [cu_seqlens, max_len]。",
+        "bad": "答案应选 B。A 错在 Blackwell 不支持 FA3；C 错在三元组是 Triton 后端专属格式；D 错在运行器支持完整捕获 blocks + merger + deepstack merger。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在 mm_schedule 跨请求逐图批量编码完成并把新算出的图像嵌入逐一写入全局特征复用池（embedding_cache）后，调度器为何还必须把每个嵌入额外存进局部字典 hash_to_embedding 中？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为特征复用池默认只存半精度，局部字典用于额外转换一份全精度副本"
+          },
+          {
+            "v": "B",
+            "t": "B. 为了在极小缓存容量下防止本批后半段图像入池触发 LRU 逐出前半段刚算好的图像，确保随后的请求装配绝不缺失（且零额外 GPU 显存开销）"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为特征复用池不允许在同一个前向步内连续写入并立即读取"
+          },
+          {
+            "v": "D",
+            "t": "D. 局部字典用于把所有图片嵌入永久常驻显存，绕过 LRU 淘汰"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！如果本批未命中总大小大于特征池容量，写入后几张图时会把前几张刚入池的图逐出；局部字典仅保留 Python 引用（不增加显存副本），保证本步装配 100% 安全。",
+        "bad": "答案应选 B。局部字典持有一份零额外显存的强引用，彻底防范同批后半段写入触发 LRU 逐出前半段导致装配失败。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "设有 4 张 Encoder DP 卡（dp_shards=4），单卡最大视觉块数上限为 4000。某批无粘性绑定的未命中图像总块数为 10000，其中最大单张图像占 2000 块。套用 SGLang 的 O(1) 峰值负载上界公式计算，其上界值及判定结果是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 上界 = 4000 ≤ 4000，无需模拟直接放行合并为一个切块"
+          },
+          {
+            "v": "B",
+            "t": "B. 上界 = 4500 > 4000，必须调用精确装箱模拟进一步校验"
+          },
+          {
+            "v": "C",
+            "t": "C. 上界 = 2500 ≤ 4000，直接放行"
+          },
+          {
+            "v": "D",
+            "t": "D. 因总块数 10000 > 4000，直接拒绝合并改为逐图串行编码"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！套用公式 (total + (dp_shards − 1) × max_cost) // dp_shards = (10000 + 3 × 2000) // 4 = 16000 // 4 = 4000 ≤ 4000，严格满足单卡上限，免模拟直接一次放行！",
+        "bad": "答案应选 A。代入公式 (10000 + (4 − 1) × 2000) // 4 = 16000 // 4 = 4000，恰好不超过单卡上限 4000，直接 O(1) 放行。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "关于长视频帧组增量调度与 VLM 生产调优机制，以下哪些说法是正确的？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 开启 ViT 计算图时，若长视频当前块末尾不足 4 个帧组，打包器会将起始帧组略微向左回挪凑满 4 帧组定形包，避免捕获零散新图"
+          },
+          {
+            "v": "B",
+            "t": "B. 被分块预填充边界切断的帧组尾行，只要体积不超过 64 MiB 就会克隆暂存并绑定全局 epoch，供下一块免重编消费"
+          },
+          {
+            "v": "C",
+            "t": "C. 预处理缓存总预算会均分给全部多分词进程，高并发多轮对话通常建议保持单分词进程或按进程数放大预算避免工作集悬崖"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启 cuda_ipc 特征传输时，其 GPU 池会均匀分布到集群全部 TP 显卡上，完全不增加 GPU 0 的动态显存压力"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A（4 帧组定形包）、B（64 MiB 克隆暂存+epoch）、C（预处理预算跨分词进程均分）全部精准；D 错误，GPU 预处理与 cuda_ipc 池都集中在基础卡 GPU 0 上，高并发必须关注 GPU 0 显存峰值。",
+        "bad": "正确答案为 A、B、C。D 项错误：官方调优文档明确警告 GPU 预处理与 cuda_ipc 池都分配在基础卡 GPU 0 上，高并发下 GPU 0 会出现显著动态显存峰值。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "在 Encoder DP 模式下，当全局批次恰好仅有 1 张图像时，所属编码卡直接通过【空1】操作同步给其余显卡而免去填充；采用延迟 CUDA IPC 传输时，其余非编码卡会立刻释放传输池【空2】以节省显存。",
+        "blanks": [
+          {
+            "ph": "空1：单图同步集合通信原语",
+            "std": "广播",
+            "accept": [
+              "广播",
+              "broadcast",
+              "跨卡广播"
+            ]
+          },
+          {
+            "ph": "空2：非编码卡释放的传输资源",
+            "std": "租约",
+            "accept": [
+              "租约",
+              "lease",
+              "传输租约",
+              "特征租约"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "ViTCudaGraphRunner 缓存计算图时，除序列总长外还必须把全量与窗口【空1】边界纳入复合键以防跨图串扰；当旋转缓冲需要扩容时，旧缓冲必须保留在【空2】列表中绝不释放，防止旧计算图指针悬空。",
+        "blanks": [
+          {
+            "ph": "空1：注意力分段边界名称",
+            "std": "累积序列长度",
+            "accept": [
+              "累积序列长度",
+              "累积边界",
+              "序列边界",
+              "cu_seqlens",
+              "分段边界"
+            ]
+          },
+          {
+            "ph": "空2：留存旧缓冲的列表含义",
+            "std": "退役",
+            "accept": [
+              "退役",
+              "退役列表",
+              "退役工作区",
+              "_retired_sin_cos_ws",
+              "retired"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "Blackwell 架构 GPU 默认选用【空1】视觉注意力后端；该后端开启 ViT 计算图且模型含窗口注意力时，捕获前必须同时预热窗口与全量两种布局，以防图捕获期间触发【空2】编译报错。",
+        "blanks": [
+          {
+            "ph": "空1：Blackwell 默认视觉注意力后端",
+            "std": "fa4",
+            "accept": [
+              "fa4",
+              "flashattention4",
+              "flashattention-4",
+              "fa-4"
+            ]
+          },
+          {
+            "ph": "空2：图捕获内禁止的编译行为",
+            "std": "即时",
+            "accept": [
+              "即时",
+              "jit",
+              "动态",
+              "即时编译",
+              "jit编译"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "在 mm_schedule 跨请求逐图编码中，全批未命中图像按“媒体身份键”与【空1】组成的复合键执行去重；三条调度轨道各自产出切片后，最终按原始【空2】下标升序重排并拼接输出。",
+        "blanks": [
+          {
+            "ph": "空1：去重复合键的第二项",
+            "std": "期望词元数",
+            "accept": [
+              "期望词元数",
+              "词元数",
+              "token数",
+              "expected_token_count",
+              "token_count"
+            ]
+          },
+          {
+            "ph": "空2：重排依据的索引",
+            "std": "请求",
+            "accept": [
+              "请求",
+              "请求下标",
+              "请求索引",
+              "req_idx"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "对于无粘性绑定的 DP 切块窗口（总块数 T、最大单图块数 C、编码并行卡数 D），贪心最小负载分配的 O(1) 峰值上界公式为 <code>(T + (D − 1) × C) // D</code>，该上界背后的核心数学依据是【空1】原理；切块限额旨在防范合批过大引爆 ViT 【空2】显存 OOM。",
+        "blanks": [
+          {
+            "ph": "空1：推导上界的数学原理",
+            "std": "抽屉",
+            "accept": [
+              "抽屉",
+              "抽屉原理",
+              "鸽巢",
+              "鸽巢原理",
+              "均值不等式",
+              "平均下界"
+            ]
+          },
+          {
+            "ph": "空2：被限额保护的显存类型",
+            "std": "激活值",
+            "accept": [
+              "激活值",
+              "激活",
+              "中间激活",
+              "activation",
+              "activations"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "长视频帧组调度在开启 ViT 计算图时默认以【空1】个帧组为定形包长复用单图；被分块边界切断的帧组尾行在体积不超过【空2】MiB 时会克隆暂存，交由下一预填充块免重编消费。",
+        "blanks": [
+          {
+            "ph": "空1：默认图捕获帧组包数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4个",
+              "四"
+            ]
+          },
+          {
+            "ph": "空2：尾部暂存体积上限（MiB）",
+            "std": "64",
+            "accept": [
+              "64",
+              "64mb",
+              "64mib"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K5"
+        ],
+        "title": "多卡 VLM 视觉编码器数据并行（Encoder DP）与激活限额切块联合设计",
+        "prompt": "某团队在 4 卡 H200（TP=4）上部署 Qwen3-VL，遇到两大瓶颈：① 默认将 ViT 按 TP=4 切分导致首字延迟偏高；② 切换为 Encoder DP 后，突发收到包含 32 张 4K 截图的混合批时，某张卡 ViT 前向突然 OOM。请结合 SGLang 源码原理解答：（1）为何 ViT 改用 Encoder DP（配合延迟 IPC 粘性释放）能显著优于 ViT TP？（2）mm_schedule 如何借助单卡块上限与 O(1) 峰值上界公式将 32 张大图切分为安全子批？请严格推导该 O(1) 数学上界。",
+        "demo": "（1）Encoder DP 优于 ViT TP 的根因与延迟粘性机制：① ViT 权重体积远小于 LLM 主干，按 TP=4 切分计算加速极其有限，却在数十层视觉块中反复触发密集的跨卡 AllReduce 同步，浪费卡间互联带宽；改为 Encoder DP 后，4 卡各保留完整 ViT 权重，按视觉块总数降序贪心将图片派给最轻卡并行编码，消除一切层内 AllReduce，仅在末尾执行一次定长 AllGather（单图则直接 Broadcast）还原原序。② 配合延迟 CUDA IPC/VMM 特征重建，仅被分配编码的唯一显卡物化该图张量并粘性钉牢归属卡号，其余 3 张非编码卡立即释放传输租约不占显存，既提速又大幅降低显存占用。\n（2）DP 视觉块切分与 O(1) 峰值上界推导：面对 32 张 4K 未命中大图，mm_schedule 依据单卡视觉块上限 M 与并行卡数 D（整体聚合上限 D×M）贪心划分安全子批。对于任意无粘性绑定的候选子批（总块数 T，单图最大块数 C），证明贪心最小负载分配的任意单卡峰值必不超过 (T + (D − 1) × C) // D：考虑算法准备放置任意一张代价为 c（c ≤ C）的图片的瞬间，此时其余尚未或已放置的总块数之和至多为 T − c；由抽屉原理，D 张卡中当前负载最轻的那张卡必然不超过平均值 (T − c) // D；将代价为 c 的图片放入该最轻卡后，其新负载至多为 (T − c) // D + c = (T + (D − 1) × c) // D ≤ (T + (D − 1) × C) // D。因此规划器只需 O(1) 检查该上界 ≤ M 即可立即放行子批，超限则截断另起下一子批（若有粘性绑定或上界偏松再调用精确装箱校验），从而既保高并行度又死守 ViT 激活值显存上限。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】讲透 ViT 体积小 TP 收益低且层内 AllReduce 开销重，改 Encoder DP 降序贪心分图+图外汇聚提速"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】说明延迟 IPC 重建下仅编码卡物化张量并粘性钉牢、非编码卡即刻释放传输租约省显存"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】用抽屉原理严格推导出 (T − c)//D + c ≤ (T + (D−1)C)//D 的 O(1) 峰值上界公式"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K5",
+            "pts": 2,
+            "label": "【2分】说明切块器先凭 O(1) 上界快速放行，遇粘性绑定或上界超限时回落精确装箱，防 32 张 4K 激活 OOM"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "title": "ViT CUDA 计算图四大线上疑难杂症深度排障",
+        "prompt": "某团队为一款带窗口注意力的新 VLM 开启 ViT CUDA 计算图与 Encoder DP 后，在 Blackwell B200 集群压测中陆续遭遇四起离奇故障：① 总块数相同的双图批次偶尔输出错乱（两张图内容互相串扰）；② 开启 TP=2 + Encoder DP 首次跑单图请求时集群直接挂死；③ 跑了一批超高清大图后再跑之前的小图，GPU 触发非法显存访问崩溃；④ 首次捕获含窗口注意力的图时，FA4 后端在图捕获内部直接抛出运行时错误。请逐一精准定位根因并写出 SGLang ViTCudaGraphRunner 的对应工程修复方案。",
+        "demo": "（1）故障①（等长双图串扰）：根因是仅用总块数 S 作为图缓存键，而变长注意力依赖的累积序列边界 cu_seqlens、窗口边界与 max_len 在图捕获时已静态冻结；总长相同但分段不同的批次混用同一张图会导致跨图注意力越界。修复：采用复合键 (seq_len, (cu_seqlens_tuple, cu_window_seqlens_tuple)) 区分不同分段布局。\n（2）故障②（DP + 单图捕图死锁）：根因是 Encoder DP 模式下单图只分给 1 张卡，另一张卡分得 0 张图；若进入 TP 自定义全规约捕获上下文（ca_comm.capture()），参与卡数不对称会永久死锁在集合同步上。修复：因为 DP 下 ViT 内部全为本地计算、AllGather 位于计算图之外，检测到 use_data_parallel=True 时 _capture_context() 返回空上下文 nullcontext()，实现纯本地无锁捕获。\n（3）故障③（大图扩容后旧图崩溃）：根因是超高清大图迫使共享的旋转位置编码缓冲 sin_cos_ws 重新申请更大显存，若直接释放旧缓冲，先前已捕获并驻留的小图内部仍硬编码着旧缓冲的物理地址，重放小图即踩踏野指针崩溃。修复：扩容时将旧缓冲追加到 _retired_sin_cos_ws 退役列表中永久保活，同时每个图固定绑定自己捕获期的地址切片；且 replay 返回前需对静态输出缓冲执行 clone() 防后续重放覆写。\n（4）故障④（Blackwell FA4 图内报错）：根因是 FA4 会在首次遇到新注意力核变体时触发即时编译（JIT），而 CUDA 图捕获窗口内禁止动态编译。修复：在进入 torch.cuda.graph 之前，当后端为 fa4 且存在全量/窗口混合层时，显式使用窗口布局 [cu_window, max_window_len] 与全量布局 [cu_full, max_full_len] 各执行一次预热前向并 cuda.synchronize()，把全部 JIT 编译提前消解在捕获外部。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】精准定位故障①为静态冻结边界错配，给出 (S, 全量边界, 窗口边界) 复合键方案"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】精准定位故障②为 DP 负载不均误入 TP 通信捕获死锁，给出 DP 返回空上下文纯本地捕获方案"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】精准定位故障③为旋转缓冲扩容释放导致旧图指针悬空，给出 _retired_sin_cos_ws 保活与输出 clone 方案"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】精准定位故障④为 FA4 图内触发 JIT 编译，给出捕获前窗口+全量双布局预热与同步方案"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "title": "混合批三路编排与长视频帧组增量调度（含图定形与 64 MiB 尾部暂存）剖析",
+        "prompt": "请系统阐述 SGLang 的 mm_schedule 如何在单次分块预填充步中高效编排“多条含重复截图的对话请求 + 1 条 400 帧巨型长视频”的混合批次：（1）说明三路分流的准入判定条件，特别是长视频进入帧组增量路径需同时满足哪两大门槛，以及为何分类必须只读全卡一致元数据？（2）详细说明长视频帧组路径如何与 ViT CUDA 计算图协同（4 帧组定形打包），以及块边界切断某帧组时 64 MiB 尾部暂存如何实现跨块免重编与权重热更新防陈旧？",
+        "demo": "（1）混合批三路分流与长视频准入门槛：① 逐图跨请求合并轨道承接所有单区间图像与音频请求（CUDA/NPU 跨请求按 (身份键, 词元数) 去重后合并批量编码，本地字典留引用防 LRU 逐出影响装配）；② 整项单请求轨道承接 EVS 视频及常规短视频；③ 长视频帧组增量轨道必须同时跨越两道硬门槛：一是视频总词元数严格大于切分最小词元阈值（默认等于分块预填充大小），二是整段视频编码后的特征总字节严格大于特征池总容量上限（否则常规整编即可整段存入特征池供后续块直接命中，无需走帧组拆编）。分类规划全程只读取编码器类声明、偏移区间、网格尺寸、延迟标志、并行度、缓存与分块尺寸等全卡一致的元数据，绝不读取因卡而异的特征张量，确保多卡并行走向完全一致的分支不发生同步错乱。\n（2）4 帧组定形包与 64 MiB 尾部暂存机制：① 当开启 ViT 计算图时，若某预填充块触及的帧组数不足 4 组（或尾包余量不足 4 组），打包器将起始帧组下标略微向左回挪（max(0, min(start, num_groups − 4))）凑满标准 4 帧组包，以最多多算 3 组换取整段视频复用唯一一张计算图，杜绝碎片形状撑爆图私有显存池。② 当块尾恰好一刀切在某帧组中间时，系统将越过 chunk_end 的剩余尾行执行体积检查：若 ≤ 64 MiB，则立即调用 rows.clone() 独立拷贝（让本批其余帧组显存及时释放）并按请求号存入尾部暂存表，绑定 (item_key, group, next_chunk_start, epoch) 四元组；下一预填充块到来时四重匹配直接消费尾行免重跑该帧组；一旦权重热更新或清缓存触发 drop_held_video_tails()，全局 epoch 自增并清表，杜绝陈旧尾行跨代复用。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】完整说明三路分流结构、逐图路径 (身份键, 词元数) 跨请求去重及全卡一致元数据判定原则"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】准确指出长视频帧组路径需同时满足“总词元 > 切分阈值”与“总字节 > 特征池容量”双门槛"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】讲清开启 ViT 计算图时尾包向左回挪凑满 4 帧组定形包、复用唯一图防显存膨胀的技巧"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】阐述 ≤64MiB 跨块尾行 clone() 暂存、四重校验免重编以及全局 epoch 防权重/缓存变更陈旧的机制"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "svg": "<svg viewBox=\"0 0 680 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"668\" height=\"153\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"340\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 5 步滑动窗口桌面操作智能体（CUA）VLM 服务性能骤降现场诊断图</text>\n\n  <rect x=\"20\" y=\"46\" width=\"204\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"122\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">症候 1：前缀命中 96%→3%</text>\n  <text x=\"122\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">客户端每轮把历史截图</text>\n  <text x=\"122\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">重新解码再 JPEG 压缩</text>\n  <text x=\"122\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">TTFT 中位数暴涨 2.5 倍</text>\n\n  <rect x=\"238\" y=\"46\" width=\"204\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"340\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">症候 2：预处理命中悬崖跌落</text>\n  <text x=\"340\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">96 会话 × 8 图 × 24MB</text>\n  <text x=\"340\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">缓存仅设 12GB 且 4 进程</text>\n  <text x=\"340\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每进程仅 3GB 频繁颠簸</text>\n\n  <rect x=\"456\" y=\"46\" width=\"204\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"558\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">症候 3：滑窗每轮删首图</text>\n  <text x=\"558\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 2 层 RadixKV 失效</text>\n  <text x=\"558\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">第 3 层 ViT 池仅 100MB</text>\n  <text x=\"558\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">重复截图被迫重跑 ViT</text>\n</svg>",
+        "title": "高并发滑动窗口桌面操作智能体（CUA）VLM 性能悬崖诊断与调优实战",
+        "prompt": "结合上图所示的 96 并发会话、每会话 8 张 1080p 截图（单图 BF16 预处理张量约 24 MiB）的 5 步滑动窗口 CUA 线上故障现场，请逐一诊断三大症候的根因，并给出从客户端到服务端全栈落地的调优方案（包含具体工作集计算与三级缓存分工）。",
+        "demo": "（1）症候 1 诊断与根治（前缀命中率 96%→3%）：根因是客户端每轮把历史截图解码后再按 JPEG 压缩，有损重编码改变了图片底层字节与视觉特征，使第 1 层预处理缓存与第 2 层基数树前缀 KV 缓存全线失效。修复：客户端必须遵循三大前缀铁律——① 历史截图按原始二进制字节一字不差原样重传；② 多轮工具调用原样回传思考链（reasoning_content / thinking）；③ 裁剪上下文时保留首轮用户消息并粗粒度批量淘汰旧图，避免每轮滑动首图击穿整条前缀。\n（2）症候 2 诊断与根治（预处理缓存悬崖跌落）：先套用工作集公式计算活跃主机工作集：96 会话 × 8 活图 × 24 MiB ≈ 18.4 GiB。现场仅配了 12 GiB 且开了 4 个分词工作进程，由于预处理总预算会均分给每个分词进程（每进程仅 3 GiB，且同一会话多轮可能路由到不同进程），远低于 18.4 GiB 导致旧图在下一轮到来前必然被 LRU 提前逐出，产生“LRU 工作集悬崖”。修复：将预处理缓存预算调高至 20480~24576 MiB（20~24 GiB，留出安全余量），保持默认二次复现准入（reuse），并将分词工作进程数调回 1 以实现最高缓存局部性。\n（3）症候 3 诊断与根治（滑窗失配致 ViT 重复编码）：5 步滑动窗口每次淘汰最早一张截图后，提示词前部出现分叉，导致第 2 层 RadixKV 前缀缓存无法跨越分叉点匹配后方未变截图。此时默认仅 100 MiB 的第 3 层 ViT 特征池装不下 96 并发会话的活跃截图，迫使后方未变截图反复重跑 ViT。修复：将第 3 层 ViT 特征池（SGLANG_VLM_CACHE_SIZE_MB）从 100 MiB 调大至 1000 MiB 以上（从启动时 KV 池中切分，不增加总显存峰值），专门兜底滑窗破前缀场景下的重复截图直接跳过 ViT 前向；同时调高 HTTP 保活超时（如 900 秒）防止慢速 GUI 交互断连，并留意 GPU 0 动态显存余量。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】精准定位症候 1 为 JPEG 重编码改写原始字节击穿前缀，写出原字节重传+保思考链+粗粒度裁剪客户端铁律"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确计算工作集 96×8×24MB≈18.4GB，点出多进程均分(3GB/进程)触发 LRU 工作集悬崖，给出扩容至 20~24GB + 单分词进程方案"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】清晰阐明滑窗破坏第 2 层 RadixKV 后须由第 3 层 ViT 特征池兜底，建议调大至 ≥1000MB（从 KV 池切分不增峰值）"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】补充调高 HTTP 保活超时防 GUI 交互断连、保持 reuse 准入或核查 GPU 0 动态显存余量等实战细节"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一解析：Encoder DP 贪心装箱、延迟粘性释放与 O(1) 块限额上界（覆盖 Q1、Q5、Q7、Q11、Q13、Q17、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 190\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"174\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">【图解一】Encoder DP 贪心降序装箱推演（Q7）与延迟 IPC 租约粘性绑定</text>\n\n  <!-- Stepwise table visual -->\n  <rect x=\"24\" y=\"48\" width=\"388\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Q7 降序序列：[图1(900), 图2(600), 图3(500), 图4(400), 图0(300)]</text>\n  <text x=\"218\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 图1(900)→GPU0(900) ｜ ② 图2(600)→GPU1(600)</text>\n  <text x=\"218\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ 图3(500)→GPU2(500) ｜ ④ 图4(400)→最轻 GPU2(900)</text>\n  <text x=\"218\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">⑤ 图0(300)→最轻 GPU1(900) ⇒ 最终负载 [900, 900, 900] 完美均衡！</text>\n\n  <rect x=\"428\" y=\"48\" width=\"368\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"612\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">延迟 IPC/VMM 特征重建与 Rank 粘性释放</text>\n  <text x=\"612\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 分配完毕后，仅负责编码的 Rank 执行 reconstruct()</text>\n  <text x=\"612\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 其余非编码 Rank 立即释放运输租约且不分配显存</text>\n  <text x=\"612\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• 记下粘性归属 Rank，下个预填充块仍定向路由该卡</text>\n</svg>",
+      "svg_caption": "解析图 10.4-A Encoder DP 降序贪心装箱（Q7 完整步进）与延迟 IPC 租约粘性释放机理",
+      "body_html": "<p><strong>核心规律提炼：</strong>ViT 小而层多，张量并行吃通信亏，故走 <strong>Encoder DP（按块数降序贪心均衡 + 图外单图广播/多图定长 AllGather 复序）</strong>；面对巨量未命中大图，靠抽屉原理 <code>(T + (D − 1) × C) // D</code> 以 O(1) 代价死守单卡激活显存上限。</p><ul><li><strong>Q1（✗）、Q7（B）与 Q13（广播；租约）</strong>：Q7 对照上图：按块数降序 [900, 600, 500, 400, 300] 依次派给当前最轻卡，最终三卡恰好全部为 900 块，远优于按序轮询或按张数均分。</li><li><strong>Q5（✓）、Q11（A）与 Q17（抽屉；激活值）</strong>：Q11 代入公式 <code>(10000 + (4 − 1) × 2000) // 4 = 16000 // 4 = 4000 ≤ 4000</code>，零开销直接放行！注意该 O(1) 上界仅适用于无粘性绑定的切片，有粘性绑定或上界超限时回退精确装箱复核。</li><li><strong>Q19 阅卷点拨</strong>：推导上界不等式务必清晰写出“放置代价 c 前最轻卡至多 (T−c)//D，放后至多 (T+(D−1)c)//D ≤ (T+(D−1)C)//D”的严密三步推导，不可只背结论。</li></ul>"
+    },
+    {
+      "title": "专题二解析：ViT CUDA 计算图四大稳定性死穴与避坑（覆盖 Q2、Q3、Q8、Q9、Q14、Q15、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 195\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"179\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">【图解二】ViT CUDA 计算图四大易错死穴与精确规避方案对照</text>\n\n  <rect x=\"24\" y=\"48\" width=\"184\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"116\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">死穴 1：只按 S 建图</text>\n  <text x=\"116\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2图(500+500)与1图(1000)</text>\n  <text x=\"116\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">共享固定 cu_seqlens</text>\n  <text x=\"116\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">解：复合键含边界元组</text>\n\n  <rect x=\"220\" y=\"48\" width=\"184\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"312\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">死穴 2：DP 进 TP 捕获</text>\n  <text x=\"312\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各卡分图不等甚至为 0</text>\n  <text x=\"312\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">集合通信捕获瞬间死锁</text>\n  <text x=\"312\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">解：DP 返空上下文自捕</text>\n\n  <rect x=\"416\" y=\"48\" width=\"184\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"508\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">死穴 3：旋转区释放旧址</text>\n  <text x=\"508\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">长图触发旋转缓冲扩容</text>\n  <text x=\"508\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">旧图仍录着原显存指针</text>\n  <text x=\"508\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">解：旧缓冲入退役表保活</text>\n\n  <rect x=\"612\" y=\"48\" width=\"184\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"704\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">死穴 4：FA4 图内 JIT</text>\n  <text x=\"704\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">捕获时首次触发编译</text>\n  <text x=\"704\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">CUDA 图捕获直接崩溃</text>\n  <text x=\"704\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">解：窗+全量双布局预热</text>\n</svg>",
+      "svg_caption": "解析图 10.4-B ViT 计算图复合键、DP 本地捕获、旋转区退役保活与 FA4 双布局预热四维防护",
+      "body_html": "<p><strong>核心避坑口诀：</strong><strong>键绑分段边界防串图，扩容退役旧址防野针，DP 空上下文防死锁，FA4 双布局预热防 JIT，重放末尾克隆防覆写</strong>。</p><ul><li><strong>Q2（✗）、Q8（A、B、C）与 Q14（累积序列长度；退役）</strong>：Q8 的 D 项是常见误区——旋转工作区扩容并不会删除旧计算图，正是因为旧图还要继续重放，才必须把旧缓冲存进 <code>_retired_sin_cos_ws</code> 保活绝不释放。</li><li><strong>Q3（✓）、Q9（B）与 Q15（fa4；即时）</strong>：牢记 Blackwell 默认是 FA4 且不支持 FA3；混合窗口/全量模型在进入 <code>torch.cuda.graph</code> 前必须把两种布局各预热一遍，把即时编译彻底挡在捕获窗外。</li><li><strong>Q20 阅卷点拨</strong>：四大故障现场正好一一对应图 10.4-B 中的四个防线，逐条写清“底层故障机理 + SGLang 精确源码修复”即可拿满 12 分。</li></ul>"
+    },
+    {
+      "title": "专题三解析：三路混合批、长视频帧组调度与 VLM 全栈调优（覆盖 Q4、Q6、Q10、Q12、Q16、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 195\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"179\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">【图解三】长视频帧组 4 组定形包、64MB 尾行暂存与 CUA 三级调优闭环</text>\n\n  <rect x=\"24\" y=\"48\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"212\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">长视频帧组调度与 64MB 尾部暂存</text>\n  <text x=\"212\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 开 ViT 图时不足 4 组的余量向左回挪凑满 4 组复用单图</text>\n  <text x=\"212\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 跨块切断帧组：余行 ≤64MB 时 clone() 暂存下块免重编</text>\n  <text x=\"212\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 权重/缓存变更 → epoch 自增，自动作废陈旧暂存尾行</text>\n\n  <rect x=\"420\" y=\"48\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"608\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Q22 CUA 性能悬崖三步根治配方</text>\n  <text x=\"608\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 客户端按原始字节重传历史截图+保留思考链→保第 2 层</text>\n  <text x=\"608\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 预处理池扩至 &gt;18.4GB（如 24GB）且保持单分词进程</text>\n  <text x=\"608\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">③ 滑窗场景调大第 3 层 ViT 池（如 1000MB）兜底免重编</text>\n</svg>",
+      "svg_caption": "解析图 10.4-C 长视频 4 帧组定形包与 64MB 尾暂存机制及 CUA 性能悬崖三步根治图",
+      "body_html": "<p><strong>核心系统观：</strong>多模态性能优化必须从客户端到 GPU 三层贯通——<strong>前端守原始字节保第 2 层前缀，主机按工作集配第 1 层预处理池，GPU 按需扩第 3 层 ViT 特征池，超长视频靠帧组增量 + 4 组定形 + 64MB 尾暂存破 OOM</strong>。</p><ul><li><strong>Q4（✗）、Q10（B）与 Q16（期望词元数；请求）</strong>：逐图合并去重使用 <code>(身份键, 期望词元数)</code> 复合键；回填特征池后局部字典留强引用可防止同批后续图像把刚算好的前几张图逐出池外。</li><li><strong>Q6（✗）、Q12（A、B、C）与 Q18（4；64）</strong>：切记 Q12 的 D 项是生产线上最常踩的显存大坑——GPU 预处理和 <code>cuda_ipc</code> 池全部落于基础卡 GPU 0 上，绝非均匀分布到所有 TP 卡！</li><li><strong>Q21 与 Q22 阅卷点拨</strong>：Q21 别漏掉长视频走帧组路径的两道准入门槛（总词元 &gt; 切分阈值 且 总字节 &gt; 特征池上限）和全卡一致元数据铁律；Q22 必须把 <code>96 × 8 × 24 MiB ≈ 18.4 GiB</code> 精确算出来，并结合 4 进程均分（3 GiB/进程）点透“LRU 工作集悬崖”成因，再针对滑窗破前缀给出调大第 3 层 ViT 特征池（≥1000 MiB）的完整闭环方案。</li></ul>"
+    }
+  ]
+}

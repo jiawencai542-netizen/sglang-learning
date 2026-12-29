@@ -1,0 +1,890 @@
+{
+  "id": "ch12_03",
+  "chapter": 12,
+  "section": "12.3",
+  "title": "集群智能路由网关（sgl-router）缓存感知调度与全局 KV 索引",
+  "subtitle": "从单机极致加速迈向百实例集群大脑：全面拆解 Rust 编写的 sgl-router 长度分桶、K8s EndpointSlice 动态发现、三态熔断器、高并发分片前缀树与亲和/均衡路由、PD 分离双端流量编排、sgl-kv-indexer 全局 KV 索引以及 CNCF llm-d 云原生集成。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.3 基数树缓存核心算法：查找、分裂与插入",
+    "11.1 多卡多机并行基石（TP/PP/DP/DP Attention）与 Ray/K8s 编排",
+    "11.4 分离式推理集群：PD/EPD 三分离、KV 高速传输与动态角色切换",
+    "12.2 Rust 原生高并发服务端与基数树内核（sglang-radix-tree）"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "sgl-router 集群网关总架构、长度分桶与字典序多维负载向量",
+      "summary": "理解独立多实例配 Rust 网关替代原生进程内数据并行的原因，掌握请求路由六步生命周期、按 SLO/容量/序号排序的分桶策略（400/503/首桶重试），以及统一/预填充与解码引擎各自的字典序负载比较向量。"
+    },
+    {
+      "id": "K2",
+      "name": "K8s EndpointSlice 动态发现、内省探查与三态熔断器精妙防线",
+      "summary": "掌握基于 Pod UID 构建节点标识消除 Kubelet IP 复用脏状态、客户端 PD 双选择器分类与服务内省补全，以及三态熔断器四大核心机制：只读筛选不耗半开槽、RAII 许可防取消漏槽、503/429 背压分态处置及全池 Fail-Open 复位。"
+    },
+    {
+      "id": "K3",
+      "name": "Cache-Aware 缓存感知路由：本地分片前缀树与亲和/均衡双模式",
+      "summary": "深入理解本地哈希基数树按根块哈希分片读写锁、反向索引与迭代剪枝、多存储层乱序收敛及确认优先待决桩；掌握最小匹配门槛（含多模态记忆豁免）、prefer 与 balanced 双条件防抖切换及冷未命中确定性条带轮询。"
+    },
+    {
+      "id": "K4",
+      "name": "PD 分离集群双端流量编排、引导房间注入与解耦故障处置",
+      "summary": "掌握分离式池中预填充与解码各自合法策略边界（解码池禁设缓存感知）、双端同步注入引导地址与随机房间号、并发派发与 2xx 分离排空机制，以及预填充故障（含流式晚发错误）在首字前联动取消解码流的防死等设计。"
+    },
+    {
+      "id": "K5",
+      "name": "全局 KV 索引（sgl-kv-indexer）：数据模型、组件感知匹配与过载降级",
+      "summary": "掌握 ZMQ 发布 → Bridge 拆批 → gRPC 单实例软状态单读写锁架构与局限，精通 FULL/SWA/MAMBA 组件掩码前缀判定铁律、8 MiB 截断保守下界估算、双端限流与超时丢查不丢写，以及故障静默降级至最小活跃负载（契约拒绝才返 503）。"
+    },
+    {
+      "id": "K6",
+      "name": "云原生推理控制面 llm-d 与 Kubernetes Gateway API 生态演进",
+      "summary": "理解 SGLang 接入 CNCF 沙盒项目 llm-d 的核心价值：基于标准 Gateway API Inference Extension（Gateway/HTTPRoute/InferencePool）实现精准前缀路由（3× 吞吐与 2× TTFT）、分布式 KV 卸载、SLO 伸缩、多引擎统一控制面及当前支持边界。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 集群大脑总览：分桶分层调度与字典序负载向量（K1）",
+      "title": "当线上部署了几十个 SGLang 实例，为什么传统轮询负载均衡会让 RadixAttention 瞬间失效？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>单机上的 RadixAttention 前缀树缓存再快，一旦扩展到由几十甚至上百个独立 SGLang 实例构成的线上集群，如果前端依然沿用传统的随机或轮询负载均衡（如普通 Nginx），灾难就会立刻发生：同一用户的多轮对话、或者共享超长系统提示词的智能体请求，会被机械地打散到不同的后端节点上，每台机器的键值缓存命中率断崖式暴跌，海量算力白白消耗在重复预填充上！与此同时，传统负载均衡既看不懂大模型请求的长短差异（把 64K 长提示塞进短响应快车道拖垮延迟），也无法感知分离式推理中预填充池与解码池的双端配对。</p><p>为此，SGLang 团队使用纯 Rust 打造了生产级高性能集群智能路由网关——<strong>sgl-router</strong>。它彻底取代了缺乏前缀感知与容错能力的单进程原生数据并行控制器，将集群中的所有后端引擎按逻辑组织为一个或多个<strong>分桶（Bucket）</strong>（每个分桶内可挂载一组同时处理预填充和解码的统一引擎，或者独立挂载分离式预填充引擎池与解码引擎池）。一条推理请求进入网关后，严格经历六步标准化生命周期：</p><ol><li><strong>前置预处理</strong>：网关内置原生分词与模板渲染能力，预先计算出请求的准确输入词元数、上下文长度上限以及用于缓存路由的分块哈希链。</li><li><strong>长度分桶筛选</strong>：若配置了分桶文件（例如“4K 短上下文低延迟桶”与“128K 超长上下文桶”），网关按<strong>服务等级目标（SLO）偏好、桶容量从小到大、以及自定义序号</strong>的顺序依次尝试每个能容纳该请求长度的分桶；如果请求长度超出了所有分桶的上限，无需触碰任何后端引擎，网关直接向客户端返回 <strong>HTTP 400</strong> 拒收。</li><li><strong>准入控制过滤</strong>：在当前尝试的分桶内，根据各引擎实时上报的负载快照与网关本地在途计数，剔除触及上限（如最大等待请求数、最大等待未缓存词元数、最大键值显存使用率或单网关最大在途请求数）的过载引擎；若本桶内没有任何引擎能准入该请求，自动跌落尝试下一个更大容量的兼容分桶；唯有当所有兼容分桶都无法准入时，才返回 <strong>HTTP 503</strong>。</li><li><strong>候选打分与二选一/亲和选机</strong>：在通过准入且熔断器放行的候选引擎中，按策略选出最优目标（默认负载感知采用经典的<strong>“随机采样两台、挑负载更轻者”的二选一力量策略</strong>，避免全集群请求在同一瞬间拥向全局唯一最闲节点引发惊群效应）。</li><li><strong>转发与响应前重试</strong>：向选定引擎派发请求并接管流式返回；如果在尚未向客户端吐出任何响应字节之前派发失败且仍有重试配额，网关将该故障引擎暂时排除在本次请求之外，并<strong>重新从第一个兼容分桶开始</strong>重新筛选派发。</li><li><strong>输出解析与流式返回</strong>：实时透传并按需解析工具调用与思考链流式分片。</li></ol><p>在衡量不同引擎谁“更轻载”时，网关摒弃了粗糙的单一并发数，而是定义了严格按字段逐项比较、<strong>首个不同项一锤定音的字典序多维负载向量</strong>：对于<strong>统一引擎与预填充引擎</strong>，比较优先级依次为<strong>预估预填充排队耗时 → 等待未缓存词元数 → 等待请求数 → 运行中请求数 → 网关在途请求数</strong>；而对于<strong>解码引擎</strong>，则按<strong>等待请求数与运行中请求数 → 键值缓存显存使用率</strong>依次排序，精准贴合预填充计算受限、解码显存受限的物理本质。</p>",
+      "svg": "<svg viewBox=\"0 0 860 340\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"sgl-router 集群智能路由网关总架构与分桶/缓存感知/PD 双端编排图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"332\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">sgl-router 集群智能路由网关：分桶准入、缓存感知选机、三态熔断与 PD 双端编排总架构</text>\n\n  <!-- Left: Ingress & Bucket -->\n  <rect x=\"20\" y=\"46\" width=\"176\" height=\"274\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"108\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 接入与分桶层</text>\n\n  <rect x=\"32\" y=\"80\" width=\"152\" height=\"52\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">预处理渲染分词</text>\n  <text x=\"108\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">计算词元数与块哈希</text>\n\n  <line x1=\"108\" y1=\"132\" x2=\"108\" y2=\"152\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"32\" y=\"156\" width=\"152\" height=\"68\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"108\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">长度分桶匹配</text>\n  <text x=\"108\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短上下文桶 → 长上下文桶</text>\n  <text x=\"108\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">无桶适配直接 400</text>\n\n  <line x1=\"108\" y1=\"224\" x2=\"108\" y2=\"244\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"32\" y=\"248\" width=\"152\" height=\"58\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"108\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">准入与熔断过滤</text>\n  <text x=\"108\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全桶拒收返回 503</text>\n\n  <!-- Middle: Policy & Control Plane -->\n  <rect x=\"216\" y=\"46\" width=\"284\" height=\"274\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"358\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">2. 缓存感知决策与集群状态面</text>\n\n  <rect x=\"230\" y=\"80\" width=\"256\" height=\"68\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"358\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">前缀信号源（二选一）</text>\n  <text x=\"358\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地分片哈希基数树（多核零阻读）</text>\n  <text x=\"358\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">或 远端全局 sgl-kv-indexer（gRPC）</text>\n\n  <rect x=\"230\" y=\"160\" width=\"256\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"358\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">亲和 / 均衡决策（A vs 备选 B）</text>\n  <text x=\"358\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">prefer：A 过准入即选 A</text>\n  <text x=\"358\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">balanced：倍比与差值双达标才切 B</text>\n\n  <rect x=\"230\" y=\"244\" width=\"256\" height=\"62\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"358\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">K8s EndpointSlice + 三态熔断器</text>\n  <text x=\"358\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 Pod UID 建标识防 IP 复用污染</text>\n  <text x=\"358\" y=\"298\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只读筛选不耗半开槽 · 503 不误熔断</text>\n\n  <!-- Right: PD Disaggregated Orchestration -->\n  <rect x=\"520\" y=\"46\" width=\"320\" height=\"274\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"680\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">3. PD 分离双端流量编排（统一或分离池）</text>\n\n  <rect x=\"536\" y=\"82\" width=\"288\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"680\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">双端注入随机引导房间号 + 预填充地址</text>\n  <text x=\"680\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">并发发射 Prefill 与 Decode 请求</text>\n\n  <rect x=\"536\" y=\"146\" width=\"134\" height=\"84\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"603\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefill 引擎池</text>\n  <text x=\"603\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">可用 cache_aware</text>\n  <text x=\"603\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">或 session_aware</text>\n  <text x=\"603\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">高速直传 KV →</text>\n\n  <rect x=\"690\" y=\"146\" width=\"134\" height=\"84\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"757\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Decode 引擎池</text>\n  <text x=\"757\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">默认 power_of_two</text>\n  <text x=\"757\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">禁用 cache_aware</text>\n  <text x=\"757\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">返回 2xx 流式吐词</text>\n\n  <line x1=\"670\" y1=\"188\" x2=\"688\" y2=\"188\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"536\" y=\"246\" width=\"288\" height=\"60\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"680\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">双端故障解耦与联动中止</text>\n  <text x=\"680\" y=\"284\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解码回 2xx 后分离预填充；预填充先败则在</text>\n  <text x=\"680\" y=\"300\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">首字前联动取消解码流，免死等 KV 传输</text>\n\n  <!-- Main Flow Arrows -->\n  <line x1=\"196\" y1=\"186\" x2=\"214\" y2=\"186\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"500\" y1=\"186\" x2=\"518\" y2=\"186\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+      "svg_caption": "图 12.3-1 sgl-router 集群网关核心架构：长度分桶准入、缓存感知决策、K8s 发现与熔断器及 PD 双端编排"
+    },
+    {
+      "badge": "板块二 · 弹性发现与工业级韧性：K8s EndpointSlice 与三态熔断器（K2）",
+      "title": "集群容器随时扩缩容甚至复用旧 IP，网关如何秒级感知节点并防止故障风暴或误杀繁忙节点？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>生产级推理集群绝非静态的几台固定 IP 机器，而是在 Kubernetes 上随流量潮汐动态伸缩的庞大实例池。<code>sgl-router</code> 除支持静态地址列表外，原生深度集成了 <strong>Kubernetes 端点切片（EndpointSlice）动态服务发现</strong>，并设计了三道高阶容错工程护栏：</p><ul><li><strong>双模式发现与服务端内省补全</strong>：在统一引擎模式下，网关直接借由 Kubernetes 服务端标签选择器精准订阅目标切片；而在预填充-解码分离（PD）模式下，由于两类角色的标签选择器往往无法合并成单一服务端过滤表达式，网关改为客户端监听切片流并依次用预填充选择器与解码选择器进行分类，丢弃无关切片。所有发现的就绪端点（注意遵循规范：就绪标志显式为假才跳过，缺省视为就绪）发出上线事件后，节点管理器主动请求每个实例的<strong>服务信息接口</strong>进行内省探查，自动补齐该节点服务的模型标识列表、真实分离角色以及直连引导端口，彻底免去手工维护拓扑映射。</li><li><strong>按 Pod 全局唯一标识建索引——根除 Kubelet IP 复用污染</strong>：在高密度集群的繁忙网段中，一个崩溃死亡的旧容器释放出的 IP 地址，极可能在数秒内就被新拉起的健康容器重新分走！如果网关粗心地把 IP 地址当作节点唯一标识，新生的健康容器就会莫名其妙地继承死去旧容器已经打开的熔断器与残留活跃负载计数，白白被晾在冷宫！因此 <code>sgl-router</code> 严格使用<strong>“命名空间 + 容器全局唯一标识（Pod UID）”</strong>作为节点主键（仅在无目标引用的手工切片测试场景回退至切片地址）。只要旧容器死、新容器生，哪怕 IP 与端口分毫不差，网关也能精准识别为全新的节点主键，触发干脆利落的“先摘除旧态、再新建洁净态”循环。</li><li><strong>三态熔断器（Closed / Open / HalfOpen）的四大并发防线</strong>：网关为每个后端节点维护独立熔断器（默认连续 3 次真故障即熔断打开，冷却 30 秒后允许半开试探），并暗藏四项令无数老手拍案叫绝的并发细节：<br/>① <strong>只读筛选绝不消耗半开探测名额</strong>：当策略层枚举健康候选池时，调用的是无副作用的只读判据，绝不把冷却刚过的熔断器推进半开态或占走唯一探测名额！否则候选列表里看了一眼就把名额占光，等到真正派发阶段再去申领准入反而被拒，导致节点永久饿死。<br/>② <strong>RAII 许可防异步取消漏槽</strong>：真正派发时通过申领接口获得一枚带版本号的 RAII 熔断许可句柄；倘若客户端在请求发送前中途取消了异步任务，许可句柄在析构时自动把未完成的半开探测槽安全归还。<br/>③ <strong>精准区分“背压（HTTP 503/429）”与“真故障（5xx/断连）”</strong>：节点返回 503 或 429 说明它活着且正在应答，只是暂时太忙！因此在 <strong>Closed 态</strong>下收到背压既不触发熔断，也<strong>绝不清空正在累计的失败连击数</strong>（防止一台交替吐出 500 故障与 503 背压的半残节点钻空子永不熔断）；在 <strong>HalfOpen 态</strong>下收到背压则<strong>直接闭合熔断器</strong>——因为探测的目的就是确认节点能应答，若对背压置之不理，唯一探测槽既无成功也无失败就会把已恢复但繁忙的节点永久锁死在半开态；在 <strong>Open 态</strong>下收到迟到的背压或迟到的旧故障均作无操作，既不误关熔断也不刷新冷却起点防故障风暴拖长恢复期。<br/>④ <strong>全员熔断自动放行（Fail-Open）与单锁原子指标快照</strong>：一旦极端网络抖动导致池内所有节点的熔断器全军覆没，注册表会自动对全体节点执行熔断复位尝试放行流量，避免全站彻底瘫痪；监控指标抓取也在单次加锁内同步拍下准入布尔值与状态码，杜绝并发切换造成的自相矛盾指标。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 缓存感知路由：高并发分片前缀树与亲和/均衡双模式（K3）",
+      "title": "网关本地怎么实时追踪全集群数十万前缀缓存？缓存命中高但机器很忙时，到底该不该改派别台？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p><strong>一、高并发本地分片哈希基数树（HashTree）的六大工程精髓</strong>。在未接入外部独立索引服务时，<code>sgl-router</code> 在本进程内存里维护一棵由各引擎实时广播的块存储、块移除与全清事件驱动的<strong>近似前缀树</strong>（每个节点代表一个 64 位分块哈希，记录当前持有该前缀链的引擎及其所在存储层级）。要把这棵树跑在每秒上万次并发路由与事件写入的热路径上，网关倾注了六项硬核优化：</p><ol><li><strong>按根块哈希拆分为独立分片读写锁</strong>：早期全局单把读写锁会导致任意一台引擎发来缓存事件抢写锁时，瞬间堵死所有并发路由查询！网关将整棵树按整条前缀链的<strong>首块（根块）哈希</strong>切分为多个完全独立的分片，每条前缀链完整落在同一分片内——路由读请求只需加<strong>单个分片的读锁</strong>，不同前缀树的并发匹配彻底零干扰。</li><li><strong>双写源串行化与读路径回检兜底</strong>：跨分片操作永不同时锁全部防死锁；针对“ZMQ 事件泵”与“服务发现删节点”两个写源可能交错导致跨分片重定向竞态，引入独立写者互斥锁串行化双写源（但<strong>读路径绝不碰这把写锁</strong>），同时读路径下潜至目标分片锁内会再次复检父节点，若已过期则回退至首块所属分片，确保绝不跑偏。</li><li><strong>安全取舍的非加密快速哈希</strong>：节点整数键与块哈希表采用极速非加密哈希（FxHash），而引擎标识表保留防碰撞 SipHash。为什么块哈希表不怕恶意哈希碰撞攻击？因为一个块哈希只有被真实推理引擎完成计算并发布存储事件后才能进入该表——攻击者想种植每一个冲突键都必须付出真实大模型推理的高昂算力成本！</li><li><strong>反向索引与迭代式级联剪枝</strong>：引擎发出的块移除事件仅携带块哈希而不带父指针，每个分片因此维护从块哈希到节点编号集合的反向索引实现 O(1) 定位；节点清空归属且无子节点时采用<strong>循环迭代</strong>而非递归向上级联剪枝，彻底杜绝超长上下文深链触发调用栈溢出。</li><li><strong>多存储层级分轨收敛（兼容 Write-Through 与 Write-Back 乱序）</strong>：启用分层缓存（HiCache）的引擎会把显存（device）与主机内存（host）的存删事件分开上报，且直写模式先报主机存后报显存删，回写模式恰恰相反先报显存删后报主机存！前缀树为每台引擎按层独立维护位掩码，移除事件只清对应层：哪怕显存副本被淘汰，只要主机层还在，该引擎依然拥有这份前缀的路由归属权（回载主机内存仍比冷重算快得多），彻底消除显存周转导致的整池缓存抖动。</li><li><strong>确认优先（Confirmed-First）待决前缀锁桩</strong>：当多条共享长前缀的新请求在首条请求尚未产出缓存事件前同时涌入，待决前缀表会临时记下“正在路上”的押注，引导后续并发请求跟投同一节点防重复冷算；而在开启确认优先模式后，只要已确认的真实事件树覆盖比例超过阈值，直接跳过待决查询与写入，热请求零额外开销。</li></ol><p><strong>二、Cache-Aware 亲和与均衡双模式决策（仅限统一池与预填充池）</strong>。拿到前缀匹配结果后，首先过<strong>缓存门槛</strong>：默认须同时满足命中不少于 1024 个词元且命中比例不低于设定阈值（例如 20%）；一个极体贴的例外是<strong>多模态记忆命中</strong>——若对话携带已记住放置位置的图像，其视觉编码与图像键值缓存远重于短短几句文本词元，因此网关特意为其豁免绝对词元下限（比例下限仍生效）。通过门槛且通过准入的排名最优节点即为<strong>亲和首选 A</strong>，其余节点通过二选一挑出<strong>正常备选 B</strong>：</p><table class='tb-table'><thead><tr><th>亲和模式</th><th>路由裁决逻辑</th><th>核心工程权衡</th></tr></thead><tbody><tr><td><strong>优先亲和（prefer，默认）</strong></td><td>只要亲和首选 A 通过准入限制，无条件选择 A；无 A 或 A 未过准入则回退至 B。</td><td>最大化缓存命中率，适合共享超长系统提示或负载相对平稳的场景。</td></tr><tr><td><strong>负载均衡（balanced）</strong></td><td>仅当备选 B <strong>同时满足倍数与绝对差值双条件</strong>——<strong>负载(A) &gt; 倍比系数 × 负载(B)</strong> <strong>且</strong> <strong>负载(A) − 负载(B) &gt; 差值门槛</strong>（默认倍比 2，差值 1024 词元 / 4 请求 / 1500 ms）时，才放弃 A 改派 B；否则（含任一方负载未知）坚守 A。</td><td>防止因微小负载波动频繁放弃热缓存引发震荡；度量支持<strong>预填充词元</strong>（默认，把 A 的命中缓存扣减掉，天然偏向有缓存的 A）、<strong>运行请求数</strong>以及<strong>预估排队毫秒</strong>（每网关向同一备选 B 最多只溢出一次，直至 B 所有数据并行秩重新上报负载，防止多请求同时蜂拥溢出击穿 B）。</td></tr></tbody></table><p>而在<strong>完全冷未命中</strong>（无任何节点持有有效前缀）且集群配置了多副本网关坐标（静态副本序号或对等服务发现）时，网关不再盲目随机，而是按确定性地址排序对引擎池（或在多秩数据并行池上跨“容器 × 秩”统一空间）执行<strong>确定性条带轮询</strong>，仅依赖网关本地在途负载并借助 <strong>RAII 冷预占守卫</strong>在选机瞬间原子预占负载名额，防止同一网关并发冷请求扎堆打向同一节点。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · PD 分离双端流量编排与故障联动解耦（K4）",
+      "title": "在预填充与解码彻底分离的集群里，路由网关如何把一条请求无缝劈成两半又像单机一样流式返回？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>在第 11 章我们深入剖析了预填充-解码分离（PD Disaggregation）如何把计算受限的预填充阶段与显存带宽受限的解码阶段拆到两组硬件独立的引擎池中运行。到了集群网关层，真正把这两组孤立引擎黏合成对外透明的单一 OpenAI 接口的“总指挥”，正是 <code>sgl-router</code> 的 <strong>PD 双端编排器</strong>。</p><p>面对一条进入分离式分桶的请求，网关首先必须严守两类池子的<strong>策略边界铁律</strong>：<strong>预填充池</strong>是决定历史上下文能否复用键值缓存的唯一战场，因此全面支持<strong>缓存感知</strong>、<strong>会话感知</strong>（按请求头粘滞会话）和<strong>二选一负载感知</strong>策略；而<strong>解码池</strong>只负责接收预填充传来的现成键值缓存并逐词元自回归生成，本身不从零计算长提示，因此<strong>严禁对解码池配置缓存感知策略</strong>——解码池默认始终采用<strong>二选一负载感知</strong>，仅在显式需要按会话粘滞时允许在分桶配置中覆盖为<strong>会话感知</strong>（同时网关支持通过服务继承的版本组标签，严格禁止不同模型权重版本的预填充节点与解码节点跨版本配对）。</p><p>分别选定最优预填充节点 P 与最优解码节点 D 后，网关执行一套极具艺术感的三步并发编排协议：</p><ol><li><strong>引导握手参数双端注入</strong>：网关为该条请求生成一枚随机的 64 位<strong>引导房间号</strong>，连同所选预填充节点在内省阶段暴露出来的<strong>引导主机与引导端口</strong>，同步注入发往预填充节点 P 和解码节点 D 的两份请求体中（HTTP JSON 与 gRPC 协议同样适用）。如此一来，预填充节点与解码节点无需经由网关中转哪怕一个字节的张量，直接凭相同房间号在底层高速互联（RDMA / NVLink）上配对建链，完成键值缓存点对点直传。</li><li><strong>双端并发异步发射与 2xx 分离排空</strong>：网关不会傻傻地等预填充彻底返回才联系解码节点，而是用异步任务并发拉起预填充支路，同时向解码节点发射主请求！一旦解码节点成功握手接收首批键值并向网关返回 HTTP 2xx 响应头，说明双端连接已经建立，网关便安全地把预填充支路分离到后台平稳排空、专心将解码节点流式吐出的词元实时转发给客户端。</li><li><strong>双向异常联动中止与流式晚发错误识破</strong>：在分离架构下，最怕出现“半边死、半边傻等”的僵尸请求——如果解码端先报错或连接超时，网关立刻中止挂起的预填充任务并释放负载与槽位守卫；反过来，如果预填充端在计算或传输期间出错，哪怕它返回的是 HTTP 200 却在流式 SSE 数据体内夹带了晚发错误事件（网关会专门检查流体是否含错误事件并区分 4xx 客户端拒收与真正预填充故障），预填充子任务会立即拉响共享的<strong>取消令牌（CancellationToken）</strong>，在解码节点吐出第一个词元之前果断掐断解码流，绝不让解码节点白白占用显存死等永远不会到来的键值缓存！</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 全局 KV 索引服务（sgl-kv-indexer）：组件感知匹配与过载降级（K5）",
+      "title": "当线上部署了多个 sgl-router 网关副本、且模型混装了 SWA 和 Mamba 时，如何打造全局统一的 KV 索引中枢？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>本地分片前缀树虽快，但在超大规模集群里存在两个天然局限：其一，当集群前置了多个水平扩展的 <code>sgl-router</code> 网关实例时，每个网关都要各自订阅全集群所有推理引擎的缓存事件并在本地重复建树，浪费带宽与内存；其二，遇到同时混装全注意力、局部滑动窗口（SWA）和 Mamba 状态层的复杂混合模型时，单纯判断“有没有块”已经不够，必须精确判断各组件在候选截断边界上是否可复用。为此，SGLang 推出了独立的 Rust 微服务——<strong>全局 KV 索引（sgl-kv-indexer）</strong>。</p><p><strong>一、三段式数据流与软状态单锁模型</strong>。整个索引链路清晰地分为三段：各 SGLang 推理引擎通过 ZMQ PUB 广播块存储、块移除与全清事件 → 为每条独立引擎事件流部署一个轻量桥接进程（<code>kv-indexer-bridge</code>），负责将带 LoRA 名称与缓存盐的引擎块号翻译为独立查找键（独立追踪每个外部标识与层级，卸载单个适配器绝不误删其他适配器）、附带该节点的缓存组件规格说明，并将大事件批切分为<strong>每批不超过 16,384 个哈希且不超过 256 个动作</strong>的有序 gRPC 请求 → 单实例的 <code>kv-indexer-server</code> 在进程内单一读写锁保护下原子应用事件批并服务一致性快照查询。内存中同时维护正向放置表（块哈希 → 节点与存储层对应的组件位掩码：<code>FULL=1</code>、<code>SWA=2</code>、<code>MAMBA=4</code>，旧版整块为 0）、节点反向持有表（O(k) 极速完成按层全清）以及块命中计数表。</p><p><strong>二、组件感知最长连续可复用前缀判定铁律</strong>。当网关携带请求的块哈希序列发起前缀匹配查询时，索引器在单一快照上<strong>一趟扫描</strong>完成全部候选打分——它只追踪持有首块的引擎（若首块即无人持有，仅读 1 块立刻秒返），每个候选节点仅需 O(1) 匹配状态，因此长提示只耗时间不涨内存。对于启用了组件感知的混合模型引擎，一个候选边界能够合法复用必须同时闯过三道硬核关口：</p><ul><li><strong>全注意力（FULL）</strong>：必须从提示首块起连续不断裂地覆盖每一个匹配块。</li><li><strong>滑动窗口（SWA）</strong>：必须在候选截断边界往前完整覆盖模型要求的尾部滑动窗口词元长度，或者从提示首块起连续不断裂。</li><li><strong>混合线性状态（MAMBA）</strong>：必须在候选截断边界所在的那个块上明确存在有效状态检查点。</li><li><strong>安全闭环（Fail-Closed）</strong>：凡是上报了组件放置但尚未携带有效节点规格说明的引擎，一律按安全关闭原则拒绝匹配，地址为空的节点直接排除。索引器只返回按前缀长度排序的全部候选列表，绝不越俎代庖替网关选机——由网关与自身健康候选池求交集后再结合实时负载做最终裁决。</li></ul><p><strong>三、报文截断保守下界、双端过载保护与静默降级契约</strong>。在极端生产压测下，索引器与网关共同构筑了五重韧性防线：① 索引服务端单条解码 gRPC 报文上限 8 MiB（约可承载 100 万个打包 64 位整数哈希），每条 HTTP/2 连接限定 64 条并发流防止未解码报文撑爆内存；若遇到超长提示词超过 8 MiB 上限，网关仅截取装得下的前段哈希送查，但计算匹配率时<strong>分母依然使用完整请求的总块数</strong>，巧妙保留保守下界缓存信号而不虚高命中率！② 网关端与服务端各自实施独立的并发查询限流（默认均为 32 并发），网关每次查询通过 gRPC 超时头（默认 100 ms）传递截止期，服务端一入队便核对时间，排队已超预算直接提前丢弃返回超期错误防雪崩；③ <strong>写事件应用 RPC 永远不丢弃</strong>，因为漏掉任何一条写入都会让软状态索引永久漂移失真；④ 面对连接断开、查询超时、并发满载或超长报错，网关记告警日志并<strong>自动平滑降级至最小活跃负载选机</strong>——宁可短暂放弃缓存亲和，绝不牺牲推理可用性！唯独收到明确协议契约拒绝（说明双端契约不兼容）才向用户返回 503；⑤ 运维上必须牢记当前内存版属于<strong>单实例软状态</strong>——不支持多实例双活副本，重启后索引清空，暂不含序列门禁、事件重放与节点心跳过期检测，大规模高可用需配合未来快照+重放机制演进。</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"sgl-kv-indexer 全局 KV 索引链路、组件感知匹配与过载降级架构图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"312\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">全局 KV 索引（sgl-kv-indexer）三段式事件流、组件感知前缀匹配与过载静默降级</text>\n\n  <!-- Top Row: Write Path -->\n  <rect x=\"20\" y=\"46\" width=\"176\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"108\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SGLang 引擎实例</text>\n  <text x=\"108\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发布 BlockStored /</text>\n  <text x=\"108\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Removed / AllCleared</text>\n  <text x=\"108\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">ZMQ PUB 广播</text>\n\n  <line x1=\"196\" y1=\"89\" x2=\"230\" y2=\"89\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"234\" y=\"46\" width=\"212\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"340\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">kv-indexer-bridge（每流 1 个）</text>\n  <text x=\"340\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">LoRA+盐独立翻译查找键</text>\n  <text x=\"340\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 16,384 哈希 / 256 动作拆批</text>\n  <text x=\"340\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">每批附带 WorkerCacheSpec</text>\n\n  <line x1=\"446\" y1=\"89\" x2=\"480\" y2=\"89\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"484\" y=\"46\" width=\"356\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"662\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单实例 kv-indexer-server（进程内单 RwLock 软状态）</text>\n  <text x=\"662\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">块哈希 → (worker, tier) → 组件掩码 (FULL=1/SWA=2/MAMBA=4)</text>\n  <text x=\"662\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">反向持有表 O(k) 支撑 CLEAR_ALL_AT_TIER · 写事件永不丢弃</text>\n  <text x=\"662\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">注意：重启清空、无跨实例复制，严禁双活当作副本</text>\n\n  <!-- Bottom Left: Component-Aware Prefix Rules -->\n  <rect x=\"20\" y=\"152\" width=\"416\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">组件感知最长连续可复用前缀判定铁律（一趟扫描 O(1) 状态）</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">• FULL（全注意力）：必须从提示首块起连续覆盖每一个匹配块</text>\n  <text x=\"34\" y=\"220\" font-size=\"12\" fill=\"var(--foreground)\">• SWA（滑动窗口）：须覆盖边界尾部窗口长度，或自首块不断裂</text>\n  <text x=\"34\" y=\"242\" font-size=\"12\" fill=\"var(--foreground)\">• MAMBA（状态层）：候选边界块必须持有有效检查点状态</text>\n  <text x=\"34\" y=\"264\" font-size=\"12\" fill=\"var(--warning)\">• 缺规格按 fail-closed 拒配；首块未中立即返回（仅读 1 块）</text>\n  <text x=\"34\" y=\"286\" font-size=\"12\" fill=\"var(--primary)\">• 超 8 MiB 报文仅发前缀哈希，分母仍用总块数保保守下界</text>\n\n  <!-- Bottom Right: Overload & Fail-Safe Degradation -->\n  <rect x=\"454\" y=\"152\" width=\"386\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"468\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">双端过载保护与故障降级边界（保可用优于保亲和）</text>\n  <text x=\"468\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">• 网关与服务端各自限流（默认 32 并发查询），连接限 64 并发流</text>\n  <text x=\"468\" y=\"220\" font-size=\"12\" fill=\"var(--foreground)\">• 网关发 grpc-timeout（默认 100ms），排队超期先丢查保不雪崩</text>\n  <text x=\"468\" y=\"242\" font-size=\"12\" fill=\"var(--success)\">• 断连 / 超时 / RESOURCE_EXHAUSTED / OUT_OF_RANGE →</text>\n  <text x=\"468\" y=\"262\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  自动降级至最小活跃负载选机（仅损失亲和，服务零中断！）</text>\n  <text x=\"468\" y=\"286\" font-size=\"12\" fill=\"var(--error)\">• 唯独契约拒绝（Rejected）说明协议失配，向客户端返回 503</text>\n</svg>",
+      "svg_caption": "图 12.3-2 sgl-kv-indexer 三段式写入链路、FULL/SWA/MAMBA 组件感知匹配铁律与过载静默降级机制"
+    },
+    {
+      "badge": "板块六 · 云原生推理控制面：SGLang 与 CNCF llm-d 深度集成（K6）",
+      "title": "如果企业已经全面上云 Kubernetes，如何用标准化云原生网关统一调度庞大的 SGLang 推理车队？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p><code>sgl-router</code> 提供了与 SGLang 深度耦合的极致轻量化 Rust 网关方案；而在面向多团队、多模型甚至混合推理引擎（例如同时运营 SGLang 与 vLLM 集群）的大型云原生基础设施中，企业往往更倾向于接入 Kubernetes 社区标准化的统一推理控制面。这正是 SGLang 官方深度支持的 <strong>llm-d</strong> 框架的核心舞台。</p><p><strong>llm-d</strong> 是由 Red Hat、Google Cloud、IBM Research、CoreWeave 与 NVIDIA 联合发起并已进入 <strong>CNCF（云原生计算基金会）沙盒</strong>的 Kubernetes 原生分布式大模型推理框架。它并非另起炉灶重新造一套私有反向代理，而是直接构建在 Kubernetes 官方的 <strong>Gateway API 推理扩展（Gateway API Inference Extension）</strong>标准之上：运维团队通过原生的 <code>Gateway</code>、<code>HTTPRoute</code> 以及专为大模型池抽象的 <code>InferencePool</code> 等声明式资源管理整支 SGLang 实例车队，底层无缝对接 <strong>Istio、GKE Inference Gateway、agentgateway</strong> 等主流云原生网关实现，彻底融入企业既有服务网格与可观测体系。</p><p>当 SGLang 实例池接入 <code>llm-d</code> 控制面后，单机 RadixAttention 的威力被直接放大到整个云原生集群维度，以可组合的方式叠加五大核心能力：</p><ol><li><strong>事件驱动的精准前缀缓存感知路由</strong>：SGLang 推理实例实时对外发布 KV 缓存事件，<code>llm-d</code> 智能路由层订阅这些事件，综合评估各副本的前缀缓存局部性与实时负载压力将请求精准导入最可能命中缓存的副本。根据官方在 Prism 基准上发布的生产级复现数据（Llama 3.1 70B 模型），相比传统轮询负载均衡，前缀感知路由实现了高达 <strong>3 倍的输出吞吐量提升</strong>与 <strong>2 倍的首字延迟（TTFT）加速</strong>。</li><li><strong>分布式多级键值缓存治理</strong>：配合全局索引追踪各副本块分布，并将热工作集按层卸载至主机内存与本地固态硬盘，将有效共享缓存容量突破单卡高带宽显存（HBM）的物理边界。</li><li><strong>预填充-解码分离式部署</strong>：借助云原生编排将长提示预填充与自回归解码拆至独立工作池，经高速互联传输键值缓存，压低长上下文首字延迟并稳住每词元生成延迟。</li><li><strong>SLO 感知自动扩缩容与多租户流控</strong>：告别传统仅盯原始 GPU 利用率（容易在解码带宽受限或长排队期失真）的滞后伸缩方式，转而依据真实的推理队列深度与需求信号驱动 SGLang 实例池弹性扩缩容，叠加多租户公平性与优先级派发。</li><li><strong>异构引擎统一控制面</strong>：平台团队可以在同一套网关、策略和监控体系下同时调度 SGLang 与 vLLM 推理池，大幅降低运维割裂成本。</li></ol><p>在工程选型上，也需清晰把握 <code>sgl-router</code> 与 <code>llm-d</code> 的适用定位与当前边界：如果团队追求极致轻量、开箱即用、与 SGLang 专属新特性（如原生细粒度分桶、自定义协议与快速演进的 PD/EPD 特性）零时差同步，<code>sgl-router</code> 是首选；如果团队已深度押注 Kubernetes Gateway API 与混合多引擎统一云原生控制面，<code>llm-d</code> 的标准化路径优势显著。目前 SGLang 在 <code>llm-d</code> 的全部主流推荐路径（智能调度、精准前缀路由、多级 KV、PD 分离、流控与扩缩容）均已获得完整支持，<strong>当前唯一明确例外是“多节点宽专家并行（Multi-Node Wide EP）”路径现阶段仍仅限 vLLM</strong>，选型评审时务必留意这一真实支持边界。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：多轮长请求穿越 sgl-router 集群网关、PD 双端编排与异常自愈全流程",
+    "subtitle": "追踪一条 3072 词元请求如何依次经历 K8s EndpointSlice 防 IP 污染发现、长度分桶准入、Cache-Aware balanced 双条件防抖裁决、PD 双端引导房间并发编排，以及远端索引器过载与 503 背压容错演练。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 发现与防污染",
+        "title": "旧容器崩溃新容器复用同 IP：Pod UID 主键触发干净重构，只读筛选护半开槽",
+        "desc": "K8s EndpointSlice 报告旧节点 P0 销毁、新节点 P0' 复用同一 IP 上线；网关凭借 ns/uid 主键彻底丢弃旧熔断状态，经服务内省补齐模型与引导端口，候选筛选绝不耗占半开槽。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：K8s EndpointSlice 动态发现与 Pod 重建防 IP 复用污染</text>\n\n  <rect x=\"20\" y=\"48\" width=\"286\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">旧 Pod P0 崩溃，新 Pod P0' 复用同一 IP</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--error)\">旧实例：10.0.1.5:30000（熔断器已 Open）</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">新实例：10.0.1.5:30000（新 UID = uid-9b2f）</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--primary)\">因 WorkerId = ns/uid，触发干净删旧建新！</text>\n\n  <line x1=\"306\" y1=\"105\" x2=\"334\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"338\" y=\"48\" width=\"282\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"352\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">客户端角色分类 + /server_info 内省</text>\n  <text x=\"352\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 按 prefill/decode 标签筛入对应池</text>\n  <text x=\"352\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 调 /server_info 补齐模型与引导端口</text>\n  <text x=\"352\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">• 分配全新 Closed 熔断器与零活跃负载</text>\n\n  <rect x=\"20\" y=\"178\" width=\"600\" height=\"52\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键防线：筛选候选节点仅调用只读 would_allow()，绝不提前消耗半开探测名额</text>\n  <text x=\"320\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">真正派发时才经 acquire() 申领 RAII 许可，异步取消自动释放探测槽</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "节点主键格式",
+            "value": "{ns}/{pod_uid}",
+            "tone": "primary"
+          },
+          {
+            "label": "旧熔断脏状态残留",
+            "value": "0（干净删旧建新）",
+            "tone": "success"
+          },
+          {
+            "label": "筛选是否占半开槽",
+            "value": "否（只读 would_allow）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：监听 EndpointSlice → UID 辨新旧 → 内省补引导端口 → 洁净节点入池",
+        "points": [
+          "使用 Pod UID 而非 IP 作为节点标识，彻底杜绝繁忙网段 IP 复用导致新健康容器误承旧容器 Open 熔断器。",
+          "候选过滤仅调只读判据，真正派发才领 RAII Permit，防止筛选泄槽与异步取消锁死半开态。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 分桶与前缀查",
+        "title": "3072 词元请求优先命中短上下文桶，单分片读锁命中 P1 的 83% 前缀缓存",
+        "desc": "网关预处理算出 3072 词元，按容量从小到大优先进入 4K 短桶；仅锁根块所属单分片读锁查出 P1 命中 2560 词元（83%），过门槛且过准入成为亲和首选 A，P2 借二选一成备选 B。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 2：一条 3072 词元请求进入网关——分桶匹配、准入过滤与前缀查询</text>\n\n  <rect x=\"20\" y=\"48\" width=\"174\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">长度分桶路由</text>\n  <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">输入 3072 ≤ 4096</text>\n  <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">优先命中 short 桶</text>\n  <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--muted-foreground)\">long 桶作候补后备</text>\n\n  <line x1=\"194\" y1=\"105\" x2=\"220\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"48\" width=\"188\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"318\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">查询分片前缀树</text>\n  <text x=\"236\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">仅锁根块所属单分片</text>\n  <text x=\"236\" y=\"116\" font-size=\"12\" fill=\"var(--primary)\">P1 命中 2560 词元 (83%)</text>\n  <text x=\"236\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">P2 命中 0 词元 (0%)</text>\n\n  <line x1=\"412\" y1=\"105\" x2=\"438\" y2=\"105\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"442\" y=\"48\" width=\"178\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"531\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">缓存门槛与准入</text>\n  <text x=\"454\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">2560 ≥ 1024 且 ≥ 20%</text>\n  <text x=\"454\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">P1 成为亲和首选 A</text>\n  <text x=\"454\" y=\"138\" font-size=\"12\" fill=\"var(--primary)\">P2 通过二选一任备选 B</text>\n\n  <rect x=\"20\" y=\"178\" width=\"600\" height=\"52\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分桶边界法则：若输入长度超过所有桶上限立返 400；若 short 桶全员拒入自动跌落尝试 long 桶</text>\n  <text x=\"320\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">所有桶均无节点准入才返回 503，绝不把长短请求混跑拖垮短尾 SLO</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "命中分桶",
+            "value": "short（≤4096）",
+            "tone": "primary"
+          },
+          {
+            "label": "P1 缓存命中率",
+            "value": "2560 / 3072 (83%)",
+            "tone": "success"
+          },
+          {
+            "label": "分片树锁粒度",
+            "value": "仅锁 1 个根块分片",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：分词算长度 → 匹配 short 桶 → 单分片查前缀 → 锁定亲和 A (P1) 与备选 B (P2)",
+        "points": [
+          "按根块哈希拆分的分片读写锁让事件写入不再堵死并发路由匹配，多核读线性扩展。",
+          "若输入长度超所有桶上限直接 400；若 short 桶全员超限拒入则自动跌落至 long 桶，全桶拒入才 503。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 双条件防抖",
+        "title": "balanced 模式按预填充词元裁决：扣减 P1 命中红利后坚守 A，杜绝盲目震荡",
+        "desc": "P1 排队 4096 词元但本请求只需新算 512 词元（总计 4608）；P2 排队仅 1024 词元却要冷算 3072 词元（总计 4096）。未同时满足倍比 2 与差值 1024，网关稳健坚守 P1！",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 3：balanced 模式双条件防抖裁决——扣除缓存命中红利后比拼真实负载</text>\n\n  <rect x=\"20\" y=\"48\" width=\"286\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">亲和首选 A（P1：命中 2560 词元）</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">当前排队未缓存词元 = 4096</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">本请求新增未缓存 = 3072 − 2560 = 512</text>\n  <text x=\"34\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">落位后总预填充负载 load(A) = 4608</text>\n\n  <rect x=\"334\" y=\"48\" width=\"286\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"348\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">正常备选 B（P2：命中 0 词元）</text>\n  <text x=\"348\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">当前排队未缓存词元 = 1024</text>\n  <text x=\"348\" y=\"116\" font-size=\"12\" fill=\"var(--error)\">本请求新增未缓存 = 3072 − 0 = 3072</text>\n  <text x=\"348\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">落位后总预填充负载 load(B) = 4096</text>\n\n  <rect x=\"20\" y=\"180\" width=\"600\" height=\"50\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双条件检验（factor=2, gap=1024）：4608 &gt; 2×4096？否！且 4608−4096=512 &gt; 1024？否！</text>\n  <text x=\"320\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">结论：坚守亲和节点 A（P1），吃下 83% 前缀缓存红利且绝不盲目抖动！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "A 落位预填充负载",
+            "value": "4096 + 512 = 4608",
+            "tone": "primary"
+          },
+          {
+            "label": "B 落位预填充负载",
+            "value": "1024 + 3072 = 4096",
+            "tone": "warning"
+          },
+          {
+            "label": "防抖裁决结果",
+            "value": "坚守亲和节点 P1",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：计算落位未缓存词元 → 校验 factor=2 且 gap=1024 → 未达切换线 → 选定 P1",
+        "points": [
+          "预填充词元度量将亲和节点已缓存前缀从本请求代价中扣除，真实反映落位后的计算增量。",
+          "必须同时满足“倍数超限”与“绝对差值超限”才放弃缓存切向备选 B，彻底消除负载微颤引发的缓存抖动。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · PD 双端编排",
+        "title": "同步注入随机房间号并并发派发 P1 与 D2：RDMA 直传 KV + 故障令牌防死等",
+        "desc": "解码池经 power_of_two 选出 D2，网关向 P1 与 D2 注入同一随机房间号并发发射；D2 返回 2xx 后分离 P1 平稳排空，若 P1 突报错则在首字前联动取消 D2 流。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 4：PD 分离双端并发调度——注入引导房间号，高速直传 KV 并联动容错</text>\n\n  <rect x=\"20\" y=\"54\" width=\"166\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"103\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">sgl-router 编排器</text>\n  <text x=\"32\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">选定 P1 + D2(二选一)</text>\n  <text x=\"32\" y=\"122\" font-size=\"12\" fill=\"var(--primary)\">生成 room = 8842109</text>\n  <text x=\"32\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">双端注入引导地址</text>\n\n  <line x1=\"186\" y1=\"86\" x2=\"236\" y2=\"86\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"186\" y1=\"128\" x2=\"236\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"240\" y=\"48\" width=\"176\" height=\"66\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"328\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefill 节点 P1</text>\n  <text x=\"328\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">复用 2560 词元仅算 512</text>\n  <text x=\"328\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">异步子任务，2xx 后分离</text>\n\n  <rect x=\"240\" y=\"128\" width=\"176\" height=\"66\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"328\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Decode 节点 D2</text>\n  <text x=\"328\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按房间号接收 RDMA KV</text>\n  <text x=\"328\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">流式生成回传客户端</text>\n\n  <line x1=\"416\" y1=\"81\" x2=\"452\" y2=\"144\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"456\" y=\"64\" width=\"164\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"538\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">双端异常保护</text>\n  <text x=\"468\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 预填充失败（含 200</text>\n  <text x=\"468\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">  SSE 晚发错）→ 取消</text>\n  <text x=\"468\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  令牌即刻中止解码流</text>\n  <text x=\"468\" y=\"174\" font-size=\"12\" fill=\"var(--success)\">• 绝不死等 KV 超时</text>\n\n  <rect x=\"20\" y=\"204\" width=\"600\" height=\"30\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"223\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">解码池严格遵循 power_of_two（禁 cache_aware）；响应前派发失败则剔除故障节点重跑首桶重试</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "注入引导房间号",
+            "value": "8842109（双端一致）",
+            "tone": "primary"
+          },
+          {
+            "label": "解码池路由策略",
+            "value": "power_of_two",
+            "tone": "success"
+          },
+          {
+            "label": "预填充失败保护",
+            "value": "首字前令牌联动取消",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：注入 bootstrap 参数 → 并发发 P1/D2 → D2 回 2xx 分离 P1 → 零中转流式返回",
+        "points": [
+          "键值张量由 P1 经高速网络直推 D2，网关仅做轻量控制面协调与词元流转发。",
+          "解码端不允许配 cache_aware；预填充晚发流式错误亦会被识破并立即触发取消令牌中止解码。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 过载降级与背压",
+        "title": "极限压测容错：全局 KV 索引器限流静默降级，节点 503 背压精准分态不误杀",
+        "desc": "当外置 sgl-kv-indexer 触及 32 并发限流或超时，网关静默降级至最小活跃负载保服务不断；当半开探测节点返回 503 背压，熔断器立刻闭合防已恢复繁忙节点被永久锁死。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 5：极端场景演练——远端索引器过载降级与节点 503 背压识别</text>\n\n  <rect x=\"20\" y=\"48\" width=\"290\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">情景 A：全局 KV 索引器超时 / 达 32 并发限流</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 服务端返 RESOURCE_EXHAUSTED 或超时</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">• 网关记 WARN，静默降级至最小活跃负载！</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 写事件 RPC 永不丢弃，防索引状态漂移</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--error)\">• 仅契约拒收（Rejected）才返 503</text>\n\n  <rect x=\"330\" y=\"48\" width=\"290\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"344\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">情景 B：某健康节点忙返回 HTTP 503 背压</text>\n  <text x=\"344\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• Closed 态：不熔断，亦不清零已有失败连击</text>\n  <text x=\"344\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">• HalfOpen 态：直接闭合！证明节点在应答</text>\n  <text x=\"344\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 避免“已恢复但很忙”的节点被永久锁死</text>\n  <text x=\"344\" y=\"158\" font-size=\"12\" fill=\"var(--primary)\">• 全池熔断时自动 Fail-Open 全体复位</text>\n\n  <rect x=\"20\" y=\"182\" width=\"600\" height=\"48\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">生产架构韧性铁律：宁可短暂牺牲缓存亲和，绝不因辅助索引故障中断推理可用性</text>\n  <text x=\"320\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">云原生大规模车队还可接入 CNCF llm-d（Gateway API InferencePool）实现统一跨引擎 SLO 编排</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "索引器过载处置",
+            "value": "降级最小活跃负载",
+            "tone": "success"
+          },
+          {
+            "label": "写事件 RPC 策略",
+            "value": "永不丢弃（防漂移）",
+            "tone": "warning"
+          },
+          {
+            "label": "HalfOpen 遇 503",
+            "value": "立即闭合熔断器",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：索引超载保可用降级 ＋ 背压区分真故障 ＋ 全池熔断自动 Fail-Open 复位",
+        "points": [
+          "索引器超时、断连、限流均只降级亲和而不报错，唯独契约拒绝（Rejected）才返 503 暴露协议失配。",
+          "写事件 RPC 绝不限流丢弃，防止软状态索引永久漏删或错记引发长期误路由。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握分桶准入、节点发现、三态熔断器、缓存感知双模式与全局 KV 索引核心原理后，下面直接精读 sgl-router 与 sgl-kv-indexer 的三段核心 Rust 源码，验证每一处并发锁、防抖不等式与原子批处理细节。",
+    "dictionary": [
+      {
+        "concept": "三态熔断器与背压区分机制",
+        "symbol": "CircuitBreaker (would_allow / acquire / record_backpressure / snapshot)",
+        "file": "sgl-router/src/health/circuit_breaker.rs",
+        "note": "实现 Closed/Open/HalfOpen 三态转换、只读筛选防泄槽、RAII 许可防取消漏槽、503/429 分态背压与单锁监控快照。"
+      },
+      {
+        "concept": "K8s 端点切片动态发现与 UID 防污染",
+        "symbol": "classify_mode / extract_workers / version_group",
+        "file": "sgl-router/src/discovery/k8s.rs",
+        "note": "订阅 EndpointSlice，PD 模式客户端分类角色，以 {ns}/{pod_uid} 为主键杜绝 IP 复用脏状态，并解析版本组隔离标签。"
+      },
+      {
+        "concept": "高并发分片本地哈希前缀树",
+        "symbol": "HashTree / TreeState / prefix_depths / RadixTreePrefixProvider",
+        "file": "sgl-router/src/state/kv_events/tree.rs",
+        "note": "按根块哈希分片加读写锁、维护反向索引与迭代剪枝、分存储层追踪兼容直写/回写乱序，并联动确认优先待决前缀表。"
+      },
+      {
+        "concept": "亲和/均衡双条件防抖与索引降级",
+        "symbol": "prefer_alternative / count_load / CacheSource::lookup / ColdReservation",
+        "file": "sgl-router/src/policies_reorg/affinity.rs",
+        "note": "执行 load_factor 与 load_gap 双条件切换裁决，处理预填充词元/运行请求/排队耗时三度量，并在索引故障时平滑降级。"
+      },
+      {
+        "concept": "PD 分离双端并发派发与取消联动",
+        "symbol": "spawn_prefill_request / prefill_outcome",
+        "file": "sgl-router/src/server/routes/chat/forward.rs",
+        "note": "并发执行预填充支路、识破流式 200 SSE 晚发错误，并在预填充失败时拉响 CancellationToken 提前中止解码流。"
+      },
+      {
+        "concept": "全局 KV 索引进程内单锁存储后端",
+        "symbol": "InMemoryKvIndexerBackend::apply / BlockRecord / WorkerRecord",
+        "file": "sgl-router/sgl-kv-indexer/src/memory_backend.rs",
+        "note": "单 RwLock 原子应用 REPORT/REVOKE/CLEAR_ALL_AT_TIER，维护组件位掩码、反向持有表与前缀完备快速路径。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：三态熔断器与背压区分",
+        "title": "CircuitBreaker（would_allow 只读筛选、acquire RAII 探测槽与 record_backpressure 分态语义）",
+        "file": "sgl-router/src/health/circuit_breaker.rs",
+        "lines": "L110-L168, L186-L236",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>筛选与派发分离防泄槽</strong>：<code>would_allow()</code> 仅读取状态判断此刻是否放行，绝不修改 <code>State</code>；只有真正派发时才调 <code>acquire()</code> 将冷却过期的 <code>Open</code> 转为 <code>HalfOpen { probe_in_flight: true }</code> 并返回携带 <code>probe_generation</code> 的 <code>CircuitPermit</code>，若异步任务被取消，析构自动归还探测槽。</li><li><strong>503/429 背压与真故障的精妙分野</strong>：<code>record_backpressure()</code> 仅在 <code>HalfOpen</code> 时将熔断器清零闭合（证明节点活着在应答，防止唯一探测槽永久挂起锁死节点）；在 <code>Closed</code> 态刻意既不熔断也不清零 <code>consecutive_failures</code>（防 5xx 与 503 交错绕过阈值）；在 <code>Open</code> 态同样忽略迟到背压与迟到失败，避免干扰冷却倒计时。</li></ul>",
+        "code": "// 1. 非变异只读筛选：供候选枚举使用，绝不消耗半开探测名额，防止未选中节点泄槽饿死派发\npub fn would_allow(&self) -> bool {\n    let g = self.inner.lock().unwrap();\n    match g.state {\n        State::Closed => true,\n        State::Open { opened_at } => opened_at.elapsed() >= self.config.cool_down,\n        State::HalfOpen { probe_in_flight } => !probe_in_flight,\n    }\n}\n\n// 2. 派发期申领 RAII 许可：冷却期满仅放行 1 个半开探测，任务中途取消由 Drop 自动归还槽位\npub fn acquire(&self) -> Option<CircuitPermit<'_>> {\n    let mut g = self.inner.lock().unwrap();\n    let generation = match g.state {\n        State::Closed => None,\n        State::Open { opened_at } if opened_at.elapsed() < self.config.cool_down => return None,\n        State::HalfOpen { probe_in_flight: true } => return None,\n        _ => {\n            g.probe_generation = g.probe_generation.wrapping_add(1);\n            g.state = State::HalfOpen { probe_in_flight: true };\n            Some(g.probe_generation)\n        }\n    };\n    Some(CircuitPermit { breaker: self, generation })\n}\n\n// 3. 记录 HTTP 503/429 背压：节点活着只是忙！仅 HalfOpen 立刻闭合，Closed/Open 均按兵不动\npub fn record_backpressure(&self) {\n    let mut g = self.inner.lock().unwrap();\n    if matches!(g.state, State::HalfOpen { .. }) {\n        g.consecutive_failures = 0;\n        g.state = State::Closed; // 必须闭合，否则探测槽既无成功也无失败会永久锁死已恢复节点！\n    }\n    // 注意：Closed 态故意不重置 consecutive_failures，防止 5xx 与 503 交替出现永远无法熔断\n}"
+      },
+      {
+        "tab_label": "卡片 2：亲和防抖与索引降级边界",
+        "title": "prefer_alternative（双条件切换）与 CacheSource::lookup（契约拒绝 503 vs 故障静默降级）",
+        "file": "sgl-router/src/policies_reorg/affinity.rs",
+        "lines": "L44-L85",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>balanced 模式防抖双不等式</strong>：<code>prefer_alternative</code> 仅在 <code>AffinityMode::Balanced</code> 下介入。对 <code>QueueMs</code>、<code>PrefillTokens</code> 与 <code>RunningRequests</code> 三种度量，只要亲和节点 A 或备选节点 B 任一方当前负载未知（<code>None</code>），一律保守返回 <code>false</code> 坚守 A；两者均已知时，必须<strong>同时满足绝对差值超过 <code>load_gap</code> 且倍比超过 <code>load_factor</code></strong> 才切往 B！</li><li><strong>缓存红利天然加权</strong>：在默认的 <code>PrefillTokens</code> 度量中，<code>count_load</code> 用节点当前等待未缓存词元加上 <code>uncached_tokens(engine)</code>——由于 A 已命中大量前缀，其新增未缓存词元远小于 B，天然把缓存红利量化进了公平负载对比。</li></ul>",
+        "code": "// 判断是否放弃亲和首选节点 affinity(A) 而改派至正常备选节点 alternative(B)\npub(super) fn prefer_alternative(\n    config: &AffinityConfig,\n    affinity: &Worker,\n    alternative: &Worker,\n    load: &EngineReportedLoadSnapshot,\n    uncached_tokens: impl Fn(&Worker) -> u64,\n) -> bool {\n    if config.mode != AffinityMode::Balanced {\n        return false; // prefer 默认模式下只要 A 通过准入就坚守 A，绝不改派\n    }\n    if config.balanced_by == BalancedBy::QueueMs {\n        let queue = |engine: &Worker| {\n            load.fresh_native_cache_load_for_url(&engine.url)?.estimated_prefill_queue_ms\n        };\n        // 任一方缺乏新鲜排队估计时保守坚守 A，绝不盲目抖动\n        let (Some(a), Some(b)) = (queue(affinity), queue(alternative)) else { return false; };\n        return a > b + config.load_gap() as f64 && a > b * config.load_factor;\n    }\n    let metric = |engine| count_load(config.balanced_by, engine, load, &uncached_tokens);\n    let (Some(a), Some(b)) = (metric(affinity), metric(alternative)) else { return false; };\n    // 必须同时满足：绝对差值 > load_gap 且 倍比 > load_factor，缺一不可！\n    a.saturating_sub(b) > config.load_gap() && a as f64 > b as f64 * config.load_factor\n}\n\npub(super) fn count_load(\n    by: BalancedBy, engine: &Worker, load: &EngineReportedLoadSnapshot,\n    uncached_tokens: impl Fn(&Worker) -> u64,\n) -> Option<u64> {\n    match by {\n        // 默认度量：已排队未缓存词元 + 本请求落到该节点还需新算的未缓存词元（扣除已命中前缀！）\n        BalancedBy::PrefillTokens => EngineMetrics::observe(engine, load)\n            .pending_prefill_tokens\n            .map(|pending| pending.saturating_add(uncached_tokens(engine))),\n        BalancedBy::RunningRequests => EngineMetrics::observe(engine, load).running_requests,\n        BalancedBy::QueueMs => None,\n    }\n}"
+      },
+      {
+        "tab_label": "卡片 3：全局 KV 索引原子批处理",
+        "title": "InMemoryKvIndexerBackend::apply（单 RwLock 原子应用 REPORT/REVOKE/CLEAR 与反向持有清理）",
+        "file": "sgl-router/sgl-kv-indexer/src/memory_backend.rs",
+        "lines": "L111-L248",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>单读写锁保障原子快照语义</strong>：<code>apply()</code> 首先获取整个状态表的写锁 <code>write_state()</code> 并预先校验全部动作合法性，确保单次 gRPC 批次内多个动作要么全部生效、要么校验失败整体拒绝；任意并发读查询获取读锁即可看到严格一致的快照。</li><li><strong>正向组件掩码 + 反向持有表协同</strong>：遇到 <code>REPORT</code> 写入 <code>(worker, tier) → component_mask</code> 并在 <code>worker.holdings[tier]</code> 登记反向集合（同时谨慎处理旧版 0 长度不覆写已知块大小）；遇到 <code>CLEAR_ALL_AT_TIER</code> 直接读取反向持有表逐一撤销并裁剪空叶子节点，避免全表扫描数百万块记录；最后增量重算受影响子树的快速路径前缀完备标记。</li></ul>",
+        "code": "fn apply(&self, req: ApplyExternalKvBatchRequest) -> Result<ApplyExternalKvBatchResponse, Status> {\n    let mut state = self.write_state()?; // 单 RwLock 写锁：保障单次批量 RPC 严格原子\n    let worker_id = req.worker_id;\n    validate_actions(&state, &req.actions)?; // 先校验全部动作，防中途报错留下半成品状态\n\n    // 每批事件刷新节点路由地址与组件规格快照（缺 spec 退回旧版整块模式）\n    { let w = state.workers.entry(worker_id.clone()).or_default();\n      w.address = req.worker_address; w.spec = req.cache_spec; }\n\n    for action in req.actions {\n        match ExternalKvActionType::try_from(action.r#type) {\n            Ok(ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement) => {\n                // 更新父子链结构、写入 (worker, tier) -> 组件掩码(FULL=1/SWA=2/MAMBA=4) 与反向持有表\n                for (index, hash) in action.hashes.iter().copied().enumerate() {\n                    let mask = action.component_masks.get(index).copied().unwrap_or(0);\n                    state.blocks.entry(hash).or_default().placements.insert((worker_id.clone(), action.tier), mask);\n                    state.workers.entry(worker_id.clone()).or_default()\n                        .holdings.entry(action.tier).or_default().insert(hash);\n                }\n            }\n            Ok(ExternalKvActionType::ActionRevoke) => {\n                for hash in action.hashes { revoke_one(&mut state, &worker_id, &hash, action.tier); }\n            }\n            Ok(ExternalKvActionType::ActionClearAllAtTier) => {\n                // 直接借反向持有表定位该节点在该存储层的全部块，无需全图扫描！\n                let hashes = state.workers.get(&worker_id)\n                    .and_then(|w| w.holdings.get(&action.tier)).cloned().unwrap_or_default();\n                for hash in hashes { revoke_one(&mut state, &worker_id, &hash, action.tier); }\n            }\n            _ => return Err(Status::invalid_argument(\"unsupported action type\")),\n        }\n    }\n    // 增量重算受影响子树的前缀完备快速路径标记，并修剪已无归属的空叶子块防内存泄漏\n    recompute_worker_subtrees(&mut state, &worker_id, dirty_roots);\n    for hash in revoked_hashes { prune_empty_leaf(&mut state, hash); }\n    Ok(ApplyExternalKvBatchResponse {})\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在 `sgl-router` 配置了长度分桶文件（例如短上下文桶与长上下文桶）的场景下，如果一条请求的输入长度超出了所有分桶的最大上限，网关会返回 HTTP 503；而如果请求的桶内所有引擎均因繁忙拒绝准入，网关会返回 HTTP 400。",
+        "ans": "F",
+        "ok": "判断正确！题干把 400 与 503 恰好说反了！输入长度不适配任何分桶属于客户端请求越界，在考察任何引擎前直接返回 **HTTP 400**；兼容分桶存在但所有兼容桶内均无引擎准入才属于服务端容量不足，返回 **HTTP 503**！",
+        "bad": "判断错误。400 与 503 恰好颠倒：无桶适配长度返回 400，所有兼容桶均拒收（无准入引擎）才返回 503。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在 `sgl-router` 的 Kubernetes `EndpointSlice` 服务发现中，使用 `{namespace}/{pod_uid}` 而非 `ip:port` 作为节点主键（WorkerId），是为了避免旧 Pod 崩溃后 Kubelet 快速将相同 IP 复用给新 Pod 时，新 Pod 误继承旧 Pod 的熔断器打开状态与残留负载。",
+        "ans": "T",
+        "ok": "判断正确！Pod UID 在每次容器实例化时全局唯一，IP 复用时不同 UID 会触发干净的 Removed→Added 周期，彻底剥离旧 Pod 的脏熔断器与负载计数。",
+        "bad": "判断错误。该表述完全正确，用 Pod UID 做主键正是为了消除繁忙 podCIDR 下 IP 复用带来的状态污染。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在 `sgl-router` 本地分片前缀树（HashTree）中，当启用分级缓存（HiCache）的推理节点上报一条显存层（device）的 `BlockRemoved` 淘汰事件时，网关会立刻从该节点的前缀树归属中彻底删除该节点，不再将相关请求路由给它。",
+        "ans": "F",
+        "ok": "判断正确！`HashTree` 刻意按存储层独立追踪归属：显存层淘汰事件只清除 device 位，只要主机内存层（host）副本仍在，该节点依然保留路由归属权（从主机回载远快于冷重算），且同时兼容直写与回写两种乱序事件！",
+        "bad": "判断错误。显存层移除只清除 device 层标记，只要 host 层副本仍在，该节点依然保有该前缀的路由归属权。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在 `sgl-router` 的预填充-解码分离（PD）分桶部署中，预填充引擎池可以配置 `cache_aware`、`session_aware` 或 `power_of_two`，而解码引擎池禁止配置 `cache_aware`，默认使用 `power_of_two`（仅在需要时可设为 `session_aware`）。",
+        "ans": "T",
+        "ok": "判断正确！解码引擎不负责冷算长提示前缀，对其使用 `cache_aware` 毫无意义且被启动校验直接拒绝，默认用 `power_of_two`，仅可按需覆盖为 `session_aware`。",
+        "bad": "判断错误。该表述完全正确，`cache_aware` 仅服务统一池与预填充池，解码池禁用 `cache_aware`。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "为了实现生产高可用，运维团队可以直接启动三个独立的内存版 `kv-indexer-server` 实例挂载在负载均衡后面组成双活/多活集群，因为它们之间会自动通过内部共识协议同步 KV 块放置状态。",
+        "ans": "F",
+        "ok": "判断正确！文档与源码明确警示：当前内存版 `sgl-kv-indexer` 是**单进程软状态**，没有持久化、没有实例间复制或状态共享，绝不可把多个实例当多活副本运行，一个部署必须只运行单个索引器实例！",
+        "bad": "判断错误。当前内存版 `sgl-kv-indexer` 无实例间状态复制，多活实例状态彼此割裂，官方严禁将其当作副本集群部署。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "CNCF 沙盒项目 `llm-d` 构建在 Kubernetes 官方 Gateway API Inference Extension 之上，支持 SGLang 通过发布 KV 缓存事件接入精准前缀感知路由，并允许平台在同一控制面下统一调度 SGLang 与 vLLM 推理池。",
+        "ans": "T",
+        "ok": "判断正确！`llm-d` 基于 `Gateway`/`HTTPRoute`/`InferencePool` 标准对接 Istio/GKE/agentgateway 等网关，完整支持 SGLang 的精准前缀路由、多级 KV、PD 分离与多引擎统一调度（当前仅多机宽 EP 暂限 vLLM）。",
+        "bad": "判断错误。该表述完全正确，标准化 Gateway API 与跨 SGLang/vLLM 统一控制面正是 `llm-d` 的核心优势。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "在 `sgl-router` 负载感知排序中，对于两台同时通过准入检查的**统一或预填充引擎**，其字典序多维负载比较向量的正确优先级顺序是哪一项？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. KV 显存使用率 → 在途请求数 → 运行中请求数 → 等待请求数"
+          },
+          {
+            "v": "B",
+            "t": "B. 预估预填充排队时间 → 等待未缓存词元数 → 等待请求数 → 运行中请求数 → 在途请求数"
+          },
+          {
+            "v": "C",
+            "t": "C. 节点 URL 字典序 → 启动时间 → 运行中请求数 → KV 显存使用率"
+          },
+          {
+            "v": "D",
+            "t": "D. 等待请求数 → 预估预填充排队时间 → 历史总处理词元数 → 在途请求数"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准无误！统一/预填充引擎按“预估预填充排队时间 → 等待未缓存词元数 → 等待请求数 → 运行中请求数 → 在途请求数”逐项比较；而解码引擎才按“等待与运行请求数 → KV 显存使用率”比较。",
+        "bad": "正确答案为 B。请牢记预填充受计算与排队时间主导，解码才受并发数与 KV 显存使用率主导。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 720 190\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"712\" height=\"182\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图诊断：sgl-router 三态熔断器（CircuitBreaker）面对 HTTP 503 背压响应的状态转移</text>\n\n  <rect x=\"20\" y=\"48\" width=\"210\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"125\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">状态 ① Closed（已连败 2 次）</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">阈值 threshold = 3</text>\n  <text x=\"34\" y=\"118\" font-size=\"12\" fill=\"var(--warning)\">此刻收到节点返回 HTTP 503</text>\n  <text x=\"34\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 转移结果【问 1】？</text>\n\n  <rect x=\"255\" y=\"48\" width=\"210\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"360\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">状态 ② HalfOpen（探测在途）</text>\n  <text x=\"269\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">冷却已过，放出 1 个探测槽</text>\n  <text x=\"269\" y=\"118\" font-size=\"12\" fill=\"var(--warning)\">此刻收到节点返回 HTTP 503</text>\n  <text x=\"269\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">→ 转移结果【问 2】？</text>\n\n  <rect x=\"490\" y=\"48\" width=\"210\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"595\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">状态 ③ Open（冷却期内）</text>\n  <text x=\"504\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">熔断器刚打开，冷却 30s 中</text>\n  <text x=\"504\" y=\"118\" font-size=\"12\" fill=\"var(--warning)\">收到迟到在途请求的 HTTP 503</text>\n  <text x=\"504\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ 转移结果【问 3】？</text>\n</svg>",
+        "text": "观察上方三态熔断器（CircuitBreaker）面对 HTTP 503 背压响应的三种初始状态图，依据 `record_backpressure()` 的真实实现，【问 1】、【问 2】、【问 3】的正确转移结果依次是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 【问 1】触发 Open 熔断；【问 2】重新 Open；【问 3】刷新冷却时间"
+          },
+          {
+            "v": "B",
+            "t": "B. 【问 1】保持 Closed 且清零连败数；【问 2】保持 HalfOpen 等下一次成功；【问 3】立即闭合"
+          },
+          {
+            "v": "C",
+            "t": "C. 【问 1】保持 Closed 且不清空已累计的 2 次连败数；【问 2】立即清零并闭合为 Closed；【问 3】无操作保持 Open"
+          },
+          {
+            "v": "D",
+            "t": "D. 【问 1】立即降级为 HalfOpen；【问 2】保持 HalfOpen 释放探测槽；【问 3】立即闭合为 Closed"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "看图辨析满分！Closed 下 503 不熔断也不清连败（防 5xx 与 503 交替绕过阈值）；HalfOpen 下 503 必须立刻闭合（节点活着在应答，否则探测槽永久卡死）；Open 下迟到 503 按兵不动防误关！",
+        "bad": "正确答案为 C。深刻理解 503 的语义是“节点活着但很忙”——在 Closed 不帮坏节点洗白连败、在 HalfOpen 证明存活立刻闭合、在 Open 不干扰已打开状态。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": true,
+        "text": "（多选）关于 `sgl-router` 的 Cache-Aware 缓存感知路由与本地分片前缀树（HashTree），以下哪些说法完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. `balanced` 模式下只有当备选节点 B 同时满足 `load(A) > load_factor × load(B)` 且 `load(A) − load(B) > load_gap` 时才会放弃亲和节点 A；若任一方负载未知则保守坚守 A"
+          },
+          {
+            "v": "B",
+            "t": "B. 对于携带记住媒体放置位置的短图像多轮对话（`media_winners`），网关豁免缓存门槛中的绝对词元数下限（如 1024），但匹配比例下限依然生效"
+          },
+          {
+            "v": "C",
+            "t": "C. 本地分片前缀树对块哈希整数表安全采用非加密 FxHash，因为任何键进入该表都必须先经过真实推理引擎计算缓存并发布 `BlockStored` 事件，攻击种植成本极高"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 `cache_aware` 冷未命中且配置了多副本网关坐标时，网关依赖各引擎上报的异步负载快照做随机轮询，不使用本地在途负载"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 全部精准对齐真实实现；D 项错误：冷未命中带副本坐标时执行的是确定性 URL 排序条带轮询，且明确规定**仅使用网关本地在途负载（配合 `ColdReservation` RAII 预占守卫），绝不使用异步上报的引擎负载快照**！",
+        "bad": "正确答案为 A、B、C。D 项错误：冷未命中确定性条带轮询只用网关本地在途负载并预占 RAII 守卫，绝不使用引擎上报快照。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在 `sgl-router` 编排 PD 分离流式推理请求期间，若预填充节点返回了 HTTP 200 但其 SSE 流体中夹带了一条晚发错误事件（后端引擎中途异常），网关会如何处置？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 HTTP 状态码是 200，网关直接认定预填充成功，放任解码节点一直等到超时"
+          },
+          {
+            "v": "B",
+            "t": "B. 网关检测流式体中的错误事件（并区分 4xx 客户拒收与预填充故障），一旦判定预填充失败便拉响共享取消令牌，在解码端产出首词元前立即中止解码流"
+          },
+          {
+            "v": "C",
+            "t": "C. 网关立刻重启整个预填充引擎池与解码引擎池的所有 Pod"
+          },
+          {
+            "v": "D",
+            "t": "D. 网关将预填充节点的原始键值缓存张量下载到自己内存里重试发送给解码节点"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全正确！`prefill_outcome` 专门检验 200 响应体中的 `sse::has_error_event`，并经 `spawn_prefill_request` 在 `failure.is_some()` 时立刻触发 `stream_abort.cancel()`，在解码吐出首字前果断中止解码流防死等！",
+        "bad": "正确答案为 B。流式预填充常以 200+SSE 错误事件报告晚发故障，网关显式探测该错误并通过 `CancellationToken` 联动中止解码流。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "（多选）关于全局 KV 索引服务 `sgl-kv-indexer` 的组件感知匹配、报文上限与过载容错行为，以下哪些表述与真实源码完全相符？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 组件感知模式下，有效前缀边界须满足：FULL 从首块起全程连续、SWA 覆盖边界尾部滑动窗口或自首部不断裂、MAMBA 必须存在于候选边界块；缺组件规格的引擎按 fail-closed 拒配"
+          },
+          {
+            "v": "B",
+            "t": "B. 当超长提示词的块哈希序列超过 8 MiB gRPC 报文上限时，网关截取能装入的前导哈希送查，但计算匹配率时仍除以完整请求总块数，保留保守下界而不虚高命中率"
+          },
+          {
+            "v": "C",
+            "t": "C. 当索引器因并发超限返 `RESOURCE_EXHAUSTED`、超时返 `DEADLINE_EXCEEDED` 或断连时，网关静默降级至最小活跃负载选机；但收到协议契约拒绝（`Rejected`）仍返 503"
+          },
+          {
+            "v": "D",
+            "t": "D. 为防止突发缓存写入压垮单读写锁，索引服务端在排队超期时不仅丢弃前缀查询 RPC，也会同步丢弃部分 `ApplyExternalKvBatch` 事件写入 RPC"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 全部 100% 吻合设计文档与源码；D 项致命错误：文档明确强调 **Apply/事件写入 RPC 永不丢弃**，因为漏掉任何一条写入都会让软状态索引永久漂移失真！",
+        "bad": "正确答案为 A、B、C。D 项错误：查询 RPC 可按 `grpc-timeout` 提前丢弃并降级，但事件写入 RPC 绝对不可丢弃，否则软状态永久失真。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "关于 SGLang 与 CNCF 沙盒项目 `llm-d` 的集成架构、性能收益与当前边界，下列说法哪一项是错误的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. `llm-d` 基于 Kubernetes Gateway API Inference Extension（Gateway、HTTPRoute、InferencePool），可对接 Istio、GKE Inference Gateway 与 agentgateway"
+          },
+          {
+            "v": "B",
+            "t": "B. 根据官方 Prism 基准（Llama 3.1 70B），前缀感知路由相比传统轮询带来了 3 倍输出吞吐提升与 2 倍首字延迟加速"
+          },
+          {
+            "v": "C",
+            "t": "C. `llm-d` 基于队列深度与真实需求信号执行 SLO 感知自动扩缩容，优于仅依赖原始 GPU 利用率的传统扩缩容"
+          },
+          {
+            "v": "D",
+            "t": "D. SGLang 已支持 `llm-d` 的全部高级路径，包括多节点宽专家并行（Multi-Node Wide Expert Parallelism）且已全面取代 vLLM"
+          }
+        ],
+        "ans": [
+          "D"
+        ],
+        "ok": "抓错准确！官方文档明确指出：SGLang 已支持 `llm-d` 绝大多数推荐路径，但**当前唯一例外是多节点宽专家并行（Multi-Node Wide EP）现阶段仍为 vLLM 专属**，且两者共享同一控制面共存而非互相取代。",
+        "bad": "正确答案为 D。请牢记当前真实范围边界：Multi-Node Wide Expert Parallelism 在 `llm-d` 中目前仍仅限 vLLM。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fill1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "在 `sgl-router` 负载感知路由中，当某分桶有多个引擎通过准入时，网关默认采用【空1】策略（随机采样两台挑更轻载者）；若某次派发在尚未吐出任何响应前失败且仍有重试配额，网关会剔除该故障引擎并重新从【空2】开始重选。",
+        "blanks": [
+          {
+            "ph": "空1：默认负载选择策略名",
+            "std": "power_of_two（二选一力量）",
+            "accept": [
+              "power_of_two",
+              "二选一",
+              "二选一力量",
+              "PowerOfTwo",
+              "power of two",
+              "二选一策略"
+            ]
+          },
+          {
+            "ph": "空2：重试起点位置",
+            "std": "第一个兼容分桶",
+            "accept": [
+              "第一个桶",
+              "首桶",
+              "第一个兼容分桶",
+              "第一个分桶",
+              "first bucket"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "`sgl-router` 的三态熔断器将非变异筛选接口命名为【空1】（避免候选枚举阶段泄露半开探测名额）；在极端故障导致池内所有节点熔断器全部打开时，注册表会触发【空2】策略对全池熔断器执行复位放行。",
+        "blanks": [
+          {
+            "ph": "空1：只读筛选方法名",
+            "std": "would_allow",
+            "accept": [
+              "would_allow",
+              "只读筛选"
+            ]
+          },
+          {
+            "ph": "空2：全池熔断兜底策略名",
+            "std": "Fail-Open",
+            "accept": [
+              "Fail-Open",
+              "fail-open",
+              "fail open",
+              "全体复位",
+              "故障开放",
+              "自动放行"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "在 `sgl-router` 的 `balanced` 亲和模式下，网关仅在同时满足倍比条件 `load(A) > load_factor × load(B)` 与绝对差值条件【空1】时才放弃缓存节点 A 切往 B；该模式默认采用的负载度量指标是【空2】（会扣减 A 已命中的缓存前缀）。",
+        "blanks": [
+          {
+            "ph": "空1：绝对差值不等式",
+            "std": "load(A) - load(B) > load_gap",
+            "accept": [
+              "load(A)-load(B)>load_gap",
+              "load(A) - load(B) > load_gap",
+              "a-b>load_gap",
+              "load(A)−load(B)>load_gap",
+              "差值大于load_gap"
+            ]
+          },
+          {
+            "ph": "空2：默认负载度量名称",
+            "std": "prefill_tokens",
+            "accept": [
+              "prefill_tokens",
+              "预填充词元",
+              "预填充词元数",
+              "PrefillTokens"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "在 PD 分离流量编排中，网关为每条请求向预填充节点与解码节点双端同步注入预填充引导地址端口与一枚随机的【空1】完成直连配对；一旦解码节点返回【空2】状态码，网关即分离预填充任务令底层 KV 传输平稳排空。",
+        "blanks": [
+          {
+            "ph": "空1：双端配对随机标识",
+            "std": "bootstrap_room（引导房间号）",
+            "accept": [
+              "bootstrap_room",
+              "引导房间号",
+              "房间号",
+              "bootstrap room"
+            ]
+          },
+          {
+            "ph": "空2：触发分离排空的 HTTP 状态码类别",
+            "std": "2xx",
+            "accept": [
+              "2xx",
+              "200",
+              "HTTP 2xx",
+              "2XX"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "`sgl-kv-indexer` 为组件感知路由定义了三个二进制位掩码：`FULL=1`、`SWA=2`、`MAMBA=`【空1】；桥接进程拆分大事件批时，单次 gRPC 应用批次上限为【空2】个哈希与 256 个动作。",
+        "blanks": [
+          {
+            "ph": "空1：MAMBA 组件位掩码值",
+            "std": "4",
+            "accept": [
+              "4",
+              "0b100"
+            ]
+          },
+          {
+            "ph": "空2：单批最大哈希数量",
+            "std": "16,384",
+            "accept": [
+              "16384",
+              "16,384",
+              "16K",
+              "2^14"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "`llm-d` 依托 Kubernetes 官方【空1】标准，通过 `Gateway`、`HTTPRoute` 与专为推理引擎集群设计的【空2】资源对象来统一纳管 SGLang 实例池。",
+        "blanks": [
+          {
+            "ph": "空1：K8s 网关推理扩展标准名",
+            "std": "Gateway API Inference Extension",
+            "accept": [
+              "Gateway API Inference Extension",
+              "Gateway API推理扩展",
+              "Gateway API",
+              "网关API推理扩展"
+            ]
+          },
+          {
+            "ph": "空2：推理池标准资源名",
+            "std": "InferencePool",
+            "accept": [
+              "InferencePool",
+              "推理池"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "essay1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "线上事故复盘：K8s 节点 IP 复用雪崩与半开熔断器永久饿死故障剖析",
+        "prompt": "某团队基于早期简易版网关在 Kubernetes 集群部署了 16 个 SGLang 实例，压测时接连出现两起怪异事故：\n事故一：3 号 Pod 因显存异常连续 5xx 触发熔断器 Open 后被 K8s 重建，新拉起的健康 Pod 恰好分到了相同的 IP，结果整整 30 秒内零流量打入，甚至被旧的残留活跃请求计数拒之门外。\n事故二：熔断器冷却期过后，网关一直检测不到节点恢复——排查发现，策略层每来一条请求筛选候选列表时都直接调用了 `allow()`，而且当节点刚刚恢复非常繁忙返回了一次 HTTP 503 时，熔断器竟然既没闭合也没重新打开，彻底卡死在半开态！\n请结合 `sgl-router` 的真实源码设计，逐一剖析两起事故的根因与根治方案。",
+        "demo": "一、事故一（IP 复用继承脏熔断与活跃负载）根因与解法（4分）：\n1. 根因：简易网关用 `ip:port` 作为节点主键，当繁忙 podCIDR 下的 Kubelet 将已死 Pod 的旧 IP 分配给全新健康 Pod 时，网关误认为仍是同一个节点，保留了原节点的 Open 熔断器与脏活跃计数。\n2. `sgl-router` 解法（`discovery/k8s.rs`）：从 `EndpointSlice` 提取 `endpoint.target_ref.uid`，采用全局唯一实例化键 `{ns}/{pod_uid}` 作为 `WorkerId`（仅在无目标引用的手工切片回退切片地址）。新旧 Pod 的 UID 必然不同，触发干净的 `Removed → Added` 周期，旧熔断器与负载状态彻底清空，新 Pod 经 `/server_info` 内省后以洁净 Closed 状态即刻承接流量。\n\n二、事故二（候选筛选泄槽 + 半开 503 永久卡死）根因与解法（6分）：\n1. 筛选泄槽根因与解法：若候选枚举直接调带副作用的 `allow()`，未最终选中的节点也会被抢先推进 `HalfOpen { probe_in_flight: true }` 占光唯一探测槽，待真正派发时反而被拒导致永久饿死。`sgl-router` 拆分为非变异只读筛选 `would_allow()` 与派发期原子申领 `acquire()`；后者返回 RAII `CircuitPermit`，即便异步任务取消也会在 Drop 时归还探测槽。\n2. 半开遇 503 永久卡死根因与解法：HTTP 503/429 是背压信号（证明节点活着正在应答，并非宕机）。若 `HalfOpen` 态忽略 503 既不记成功也不记失败，唯一的 `probe_in_flight` 槽位将永不被释放，彻底把已恢复但繁忙的节点锁死！`sgl-router` 的 `record_backpressure()` 在 `HalfOpen` 态立即清零连败并闭合为 `Closed`；而在 `Closed` 态保持无操作（既不熔断也不清零已有连败数，防 5xx 与 503 交替绕过阈值），在 `Open` 态忽略迟到背压，完美化解死锁与误杀。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "准确指出 IP 复用污染根因，并答出 sgl-router 用 {ns}/{pod_uid} 作为 WorkerId 触发干净 Removed→Added 周期（4分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 3,
+            "label": "讲清 would_allow() 只读筛选与 acquire() + RAII CircuitPermit 派发占槽分离，消除筛选泄槽与取消漏槽（3分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "精准阐明 record_backpressure() 在 HalfOpen 态立即闭合防永久锁死，以及 Closed 态不熔断亦不清连败、Open 态忽略的分态逻辑（3分）"
+          }
+        ]
+      },
+      {
+        "id": "essay2",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K3"
+        ],
+        "title": "定量计算与机制推演：Cache-Aware 分片树并发设计与 balanced 模式双条件防抖决策",
+        "prompt": "某集群运行 3 台统一引擎（W1、W2、W3），网关开启 `cache_aware` 路由、`balanced` 亲和模式（`balanced_by = prefill_tokens`，默认 `load_factor = 2.0`、`load_gap = 1024`，缓存门槛最小 1024 词元且占比 ≥ 20%）。现有一条输入长度为 4096 词元的请求抵达，本地前缀树查得：W1 命中 3072 词元，W2 与 W3 命中 0 词元；三台引擎当前排队未缓存词元分别为：W1 = 7000，W2 = 2000，W3 = 6000（三台均通过准入）。\n（1）请分步定量计算：若二选一抽中备选 B 为 W2，最终该请求会路由给 W1 还是 W2？请给出精确不等式校验过程。\n（2）如果把 W1 当前排队未缓存词元提高到 14000（其余条件不变），最终结果会如何变化？\n（3）简要说明 `sgl-router` 本地分片前缀树（`HashTree`）是如何解决“高频事件写入阻塞并发路由读”与“HiCache 显存/主机分层淘汰乱序”这两大难题的。",
+        "demo": "一、定量计算（1）（4分）：\n1. 缓存门槛核验：W1 命中 3072 词元（≥ 1024）且占比 3072 / 4096 = 75%（≥ 20%），故亲和首选 A = W1；正常备选 B = W2。\n2. 计算 `prefill_tokens` 落位后负载（当前排队未缓存 + 本请求新增未缓存）：\n   - W1 需新算未缓存词元 = 4096 − 3072 = 1024 → `load(A) = 7000 + 1024 = 8024`。\n   - W2 需新算未缓存词元 = 4096 − 0 = 4096 → `load(B) = 2000 + 4096 = 6096`。\n3. 双条件防抖校验：\n   - 绝对差值：`8024 − 6096 = 1928 > 1024`（满足 `load_gap`）；\n   - 倍比关系：`8024 > 2.0 × 6096 = 12192`？（不满足 `load_factor`！）。\n4. 结论：两条件未同时满足，**坚守亲和节点 W1**，复用 75% 缓存！\n\n二、定量计算（2）（2分）：\n- 当 W1 排队升至 14000 时：`load(A) = 14000 + 1024 = 15024`，`load(B) = 6096`。\n- 校验差值 `15024 − 6096 = 8928 > 1024`（满足），且倍比 `15024 > 2.0 × 6096 = 12192`（同时满足！）。\n- 结论：双条件均达成，**放弃缓存溢出切往备选节点 W2**，避免 W1 过载拖垮尾延迟。\n\n三、HashTree 两大高并发与一致性机制（6分）：\n1. 解决写阻塞读：按前缀链的根块哈希将整棵树拆分为 `N_SHARDS` 个独立分片，每分片配独立 `parking_lot::RwLock`，每条完整链落于同一分片，路由查询仅拿单个分片读锁不干扰他链；同时仅用全局写锁串行化事件泵与发现删机两个写源（读路径绝不拿写锁），读下潜时在锁内复检父节点兜底。\n2. 解决 HiCache 分层事件乱序：按存储层（device/host/storage）独立记录位掩码，每个 `BlockRemoved` 只清除对应存储层位。直写模式先报 host 存再报 device 删时，host 位得以保留、节点不丢路由权；回写模式先报 device 删再报 host 存时，后到 host 存自动补回并收敛，避免显存周转误逐节点引发全池冷算。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "精准算出 load(A)=8024 与 load(B)=6096（体现扣除缓存红利），正确检验双条件得出坚守 W1（4分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 2,
+            "label": "精准算出 W1 升至 14000 后 load(A)=15024 同时满足 >12192 与差值 >1024，得出改派 W2（2分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K3",
+            "pts": 3,
+            "label": "讲清按根块哈希拆 N_SHARDS 独立分片读写锁 + 双写源写锁不阻读路径（3分）"
+          },
+          {
+            "id": "r2_4",
+            "k": "K3",
+            "pts": 3,
+            "label": "讲清分存储层独立追踪机制，说明如何兼容 write-through 与 write-back 乱序并保住主机层回载路由权（3分）"
+          }
+        ]
+      },
+      {
+        "id": "essay3",
+        "pts": 14,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "混合架构集群实战：PD 分离 + sgl-kv-indexer 组件感知匹配与过载防护全方案",
+        "prompt": "某企业部署了一套基于混合架构大模型（同时包含 Full Attention、滑动窗口 SWA [窗口 256 词元] 与 Mamba 状态层，分块大小 128 词元）的 PD 分离推理集群，并接入 `sgl-kv-indexer` 作为全局缓存信号源。请回答以下四个关键问题：\n（1）某条 8 块（1024 词元）提示词查询索引器时，预填充节点 P1 持有：块 0~1（仅 FULL）、块 2（FULL+SWA）、块 3（FULL+SWA+MAMBA）、块 4（仅 FULL）、块 5~7 未命中。请依据组件感知前缀规则判定 P1 的最长合法可复用前缀是多少块，并逐条说明为什么不是 5 块？\n（2）当网关选定 P1 与解码节点 D1 后，网关如何编排双端请求、何时分离预填充支路，以及 P1 中途故障时如何避免 D1 无限死等？\n（3）若一条超长 120 万块提示词超出了索引器 8 MiB 单报文上限，或者压测高峰索引器触发 32 并发限流，网关与索引器如何保证不虚高命中率、不丢写事件且服务零中断？",
+        "demo": "（1）组件感知最长合法可复用前缀判定（4分）：\n- 最长合法可复用前缀为 **4 块（块 0~3，共 512 词元）**，不是 5 块！\n- 逐条校验原因：① 块 4 虽持有 FULL，但该混合模型要求边界处 SWA 须覆盖尾部 256 词元（2 块，即块 3 与块 4）且 MAMBA 必须在候选边界块（块 4）在位——块 4 既缺 SWA 又缺 MAMBA，故不可作为复用边界；② 回退检查块 3：块 0~3 满足 FULL 全程连续、块 2~3 连续持有 SWA 恰好满 256 词元窗口、且块 3 持有 MAMBA 检查点，三条铁律同时达标！\n\n（2）PD 双端编排与防死等联动（4分）：\n- 网关向 P1（`cache_aware` 选出）与 D1（`power_of_two` 选出，解码池禁设 `cache_aware`）双端同步注入 P1 的引导主机端口与同一随机 `bootstrap_room`，并异步并发发射两路请求，由 P1 经高速网络直传 KV 给 D1。\n- 一旦 D1 返回 HTTP 2xx 响应头，网关即安全分离 P1 支路让 KV 传输平稳排空；反之若 P1 失败（含 HTTP 200 流式体中夹带的晚发 SSE 错误事件），网关立即拉响共享 `CancellationToken` 在 D1 首词元产出前掐断解码流，彻底防止 D1 无限死等。\n\n（3）超 8 MiB 截断与过载容错契约（6分）：\n- 超 8 MiB 报文保守下界：网关仅截取装得进 8 MiB 的前导块哈希发送给索引器，但计算缓存匹配率时**分母依然除以完整请求总块数**，保留有效保守下界信号而绝不虚高匹配率（服务端同时限每 HTTP/2 连接 64 并发流防未解码缓冲打爆内存）。\n- 双端过载保护与写事件保护：网关与索引器各自限制并发前缀查询（默认 32），网关传 `grpc-timeout`（默认 100ms），服务端排队已超时直接 `DEADLINE_EXCEEDED` 提前丢弃查询；但 **`ApplyExternalKvBatch` 写事件 RPC 永不丢弃**，防止软状态索引永久漏删或失真！\n- 故障静默降级契约：面对断连、超时、`RESOURCE_EXHAUSTED` 或 `OUT_OF_RANGE`，网关记 WARN 并自动降级至最小活跃负载选机，宁失亲和不断服务；唯有协议契约拒收（`Rejected`）才返 503 暴露双端契约不兼容。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确判出最长合法前缀为 4 块（块 0~3），并用 FULL 连续 + SWA 尾部 256 窗口（块 2~3）+ MAMBA 边界（块 3）说清为何排除块 4（4分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "完整答出双端注入 bootstrap_room 并发派发、D1 回 2xx 后分离 P1、以及 P1 故障（含 SSE 晚发错误）拉响 CancellationToken 在首字前中止 D1（4分）"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 3,
+            "label": "讲清超 8 MiB 仅发前导哈希但分母用全长保保守下界，及 64 流限制防内存打爆（3分）"
+          },
+          {
+            "id": "r3_4",
+            "k": "K5",
+            "pts": 3,
+            "label": "讲清双端 32 并发限流、超时丢查但写事件永不丢弃，以及故障降级最小活跃负载 vs 契约拒绝返 503 的精准分野（3分）"
+          }
+        ]
+      },
+      {
+        "id": "essay4",
+        "pts": 10,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "架构选型与云原生演进：sgl-router 本地树 vs sgl-kv-indexer vs CNCF llm-d 深度对照",
+        "prompt": "某大型 AI 云平台正在规划下一代千卡 SGLang 推理集群的路由控制面，技术委员会在三个演进层次之间讨论：① 单网关或轻量多副本直连 `sgl-router` 本地分片前缀树；② `sgl-router` 接入外置 `sgl-kv-indexer`；③ 将整个 SGLang 车队接入 CNCF `llm-d` 控制面。请从架构形态、核心收益、运维局限/边界三个维度进行系统对照，并给出面向不同业务阶段的选型建议。",
+        "demo": "一、三套方案核心维度对照（6分）：\n1. `sgl-router` 本地分片前缀树：\n   - 形态：纯 Rust 进程内分片哈希基数树，直接订阅各引擎 KV 事件。\n   - 收益：零额外微服务跳转延迟，开箱即用，紧密同步 SGLang 最新特性（分桶、PD、多模态记忆亲和、冷条带轮询）。\n   - 局限：水平扩展多网关实例时每网关重复订阅建树，且复杂混合组件模型边界匹配需依赖外置组件感知索引器。\n2. `sgl-router` + `sgl-kv-indexer`：\n   - 形态：SGLang Worker (ZMQ PUB) → 独立 Bridge 拆批 → 单实例 gRPC 内存索引器，替代网关本地树作权威缓存信号源。\n   - 收益：统一多网关全局视图，原生支持 FULL/SWA/MAMBA 组件感知匹配与 LoRA/盐隔离，且支持故障静默降级保高可用。\n   - 局限：当前内存版为单实例软状态，严禁多活部署、重启后索引清空、暂无序列门禁/事件重放/节点失活 TTL，生产高可用需待快照+重放机制补齐。\n3. SGLang + CNCF `llm-d`：\n   - 形态：基于 Kubernetes Gateway API Inference Extension（`Gateway`/`HTTPRoute`/`InferencePool`），依托 Istio/GKE/agentgateway 构建云原生推理控制面，订阅 SGLang KV 事件。\n   - 收益：标准化云原生集成；实测前缀路由达 3× 吞吐与 2× TTFT；一站式叠加多级 KV 卸载、PD 分离、基于真实队列深度的 SLO 自动扩缩容与多租户流控；支持 SGLang 与 vLLM 共享统一控制面。\n   - 局限：部署栈更重；当前唯一主要例外是多节点宽专家并行（Multi-Node Wide EP）路径暂仅限 vLLM。\n\n二、分阶段选型建议（4分）：\n- 中小规模专精 SGLang 集群或追求最低延迟、快速跟进 SGLang 最新 PD/分桶特性：首选 `sgl-router` 本地分片树。\n- 多网关实例共享全局缓存视图或运行 FULL+SWA/Mamba 混合架构且能接受单点软状态平滑降级：在 `sgl-router` 后接入 `sgl-kv-indexer`。\n- 企业级多云 K8s 标准化平台、需同时治理 SGLang 与 vLLM 混合车队并依赖队列深度 SLO 弹性扩缩容与多租户流控（且不依赖 llm-d 侧的多机宽 EP 路径）：优先规划 `llm-d` 云原生控制面。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确对比 sgl-router 本地树与外置 sgl-kv-indexer 的收益及后者当前单点软状态/不可多活/重启清空/无重放等真实运营边界（3分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "完整阐明 llm-d 的 K8s Gateway API 标准底座、五大核心能力（含 3×吞吐/2×TTFT 数据、队列深度 SLO 伸缩、多引擎统一）及 Multi-Node Wide EP 暂限 vLLM 的边界（4分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 3,
+            "label": "给出清晰可落地的分阶段选型决策树，精准匹配不同团队规模与技术栈诉求（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：分桶负载向量、K8s 发现与三态熔断器精妙防线（对应判断 1~2、选择 1~2、填空 1~2、解答 1）",
+      "svg": "<svg viewBox=\"0 0 820 230\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">【解析图 1】三态熔断器（CircuitBreaker）精确转移矩阵与四道并发防线</text>\n\n  <rect x=\"20\" y=\"46\" width=\"248\" height=\"166\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"144\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Closed（闭合服务态）</text>\n  <text x=\"32\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 成功：清零连续失败数</text>\n  <text x=\"32\" y=\"114\" font-size=\"12\" fill=\"var(--error)\">• 故障：连败 ≥ 阈值 → Open</text>\n  <text x=\"32\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 503/429 背压：无操作！</text>\n  <text x=\"32\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">  既不熔断也不清零连败数，</text>\n  <text x=\"32\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">  防 5xx 与 503 交错绕过熔断</text>\n\n  <rect x=\"286\" y=\"46\" width=\"248\" height=\"166\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"410\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">HalfOpen（单槽探测态）</text>\n  <text x=\"298\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 筛选用 would_allow 不占槽</text>\n  <text x=\"298\" y=\"114\" font-size=\"12\" fill=\"var(--primary)\">• 派发领 RAII Permit 防取消漏槽</text>\n  <text x=\"298\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 503/429 背压：立即闭合！</text>\n  <text x=\"298\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">  节点已应答说明活着只是忙，</text>\n  <text x=\"298\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">  不闭合会永久卡死探测槽！</text>\n\n  <rect x=\"552\" y=\"46\" width=\"248\" height=\"166\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"676\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Open（熔断冷却态）</text>\n  <text x=\"564\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 冷却期内：拒绝准入</text>\n  <text x=\"564\" y=\"114\" font-size=\"12\" fill=\"var(--error)\">• 迟到故障：忽略不刷新时间</text>\n  <text x=\"564\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 迟到 503/429：无操作！</text>\n  <text x=\"564\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">  绝不让旧响应误关已开熔断</text>\n  <text x=\"564\" y=\"178\" font-size=\"12\" fill=\"var(--success)\">• 全池熔断：Fail-Open 复位</text>\n</svg>",
+      "svg_caption": "解析图 12.3-1 三态熔断器（Closed/HalfOpen/Open）面对故障与 503/429 背压的精确转移矩阵",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 1（✗）、选择 1（B）、填空 1（power_of_two / 第一个兼容分桶）</strong>：牢记分桶状态码分野——请求长度无桶可容是客户超限直接 <strong>400</strong>，兼容桶全员拒入才是服务过载 <strong>503</strong>；响应前派发失败重试须剔除故障机并重回<strong>首桶</strong>重启。统一/预填充引擎字典序首位是“预估预填充排队时间”，解码引擎则先看等待/运行数再看 KV 使用率。</li><li><strong>判断 2（✓）、选择 2（C）、填空 2（would_allow / Fail-Open）、解答 1</strong>：结合解析图 1 吃透三态熔断器三大防线——① Pod UID 做 <code>WorkerId</code> 彻底隔离 IP 复用脏态；② <code>would_allow</code> 只读筛选绝不耗半开槽，派发才领 RAII <code>CircuitPermit</code>；③ 503/429 背压在 <code>Closed</code> 不熔断亦不清连败，在 <code>HalfOpen</code> <strong>必须立即闭合</strong>防永久锁死，在 <code>Open</code> 无操作防误关！</li></ul>"
+    },
+    {
+      "title": "专题解析二：本地分片前缀树（HashTree）与 Cache-Aware 双条件防抖（对应判断 3、选择 3、填空 3、解答 2）",
+      "svg": "<svg viewBox=\"0 0 820 240\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"232\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">【解析图 2】本地分片前缀树（HashTree）高并发并发控制与多存储层事件收敛机制</text>\n\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">按根块哈希分片（N_SHARDS）：读写彻底解耦</text>\n  <rect x=\"34\" y=\"82\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"89\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分片 0 读写锁</text>\n  <text x=\"89\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">完整前缀链 0</text>\n  <rect x=\"154\" y=\"82\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"209\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分片 1 读写锁</text>\n  <text x=\"209\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">完整前缀链 1</text>\n  <rect x=\"274\" y=\"82\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"329\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分片 k 读写锁</text>\n  <text x=\"329\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">反向索引+剪枝</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 读路径仅锁 1 个分片，绝不拿全局写锁</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 双写源（事件泵 + 发现摘机）由全局写锁串行</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--success)\">• 迭代剪枝防深链爆栈；FxHash 键需真实推理种植</text>\n\n  <rect x=\"420\" y=\"46\" width=\"380\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"434\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分存储层追踪：兼容 Write-Through 与 Write-Back 乱序</text>\n  <rect x=\"434\" y=\"82\" width=\"352\" height=\"46\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"446\" y=\"101\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Write-Through 顺序：先报 Host 存 → 后报 Device 删</text>\n  <text x=\"446\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">删 Device 位但留 Host 位 → 仍保有路由归属权！</text>\n  <rect x=\"434\" y=\"138\" width=\"352\" height=\"46\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"446\" y=\"157\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Write-Back 逆序：先报 Device 删 → 后报 Host 存</text>\n  <text x=\"446\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">仅清对应层，随后 Host 存储抵达自动重建收敛！</text>\n  <text x=\"434\" y=\"206\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">效果：设备淘汰不丢失主机回载红利，避免冷重算</text>\n</svg>",
+      "svg_caption": "解析图 12.3-2 本地哈希基数树按根块分片并发架构与多存储层直写/回写乱序收敛机制",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 3（✗）、选择 3（A, B, C）、填空 3（load(A) - load(B) > load_gap / prefill_tokens）</strong>：对照解析图 2 掌握分片树两大核心——按根块哈希拆分 <code>N_SHARDS</code> 独立读写锁让事件写不堵路由读；按存储层独立追踪使设备层淘汰保留主机层回载权，兼容直写与回写乱序。冷未命中带副本坐标时走确定性条带轮询，仅用本地在途负载与 <code>ColdReservation</code>，故选择 3 的 D 项错。</li><li><strong>解答 2 算分核对</strong>：第一问务必算出 <code>load(A)=7000+(4096−3072)=8024</code>、<code>load(B)=2000+4096=6096</code>，差值 1928 > 1024 但倍比 8024 < 2×6096=12192，双条件未齐故坚守 W1；第二问 W1 升至 14000 得 <code>load(A)=15024</code> 双达标才切往 W2！</li></ul>"
+    },
+    {
+      "title": "专题解析三：PD 双端编排、sgl-kv-indexer 组件感知与 llm-d 云原生演进（对应判断 4~6、选择 4~6、填空 4~6、解答 3~4）",
+      "svg": "<svg viewBox=\"0 0 820 240\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"232\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">【解析图 3】sgl-kv-indexer 组件感知匹配标尺与 llm-d 云原生推理生态映射</text>\n\n  <rect x=\"20\" y=\"46\" width=\"460\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">示例：8 块提示词（每块 128 词元，SWA 窗口 256 词元=2 块）</text>\n\n  <!-- Blocks 0..5 -->\n  <rect x=\"34\" y=\"82\" width=\"66\" height=\"46\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"67\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块 0</text>\n  <text x=\"67\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">F</text>\n\n  <rect x=\"106\" y=\"82\" width=\"66\" height=\"46\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"139\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块 1</text>\n  <text x=\"139\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">F</text>\n\n  <rect x=\"178\" y=\"82\" width=\"66\" height=\"46\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"211\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">块 2</text>\n  <text x=\"211\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">F+S</text>\n\n  <rect x=\"250\" y=\"82\" width=\"66\" height=\"46\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"283\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">块 3 ★</text>\n  <text x=\"283\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">F+S+M</text>\n\n  <rect x=\"322\" y=\"82\" width=\"66\" height=\"46\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"355\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">块 4</text>\n  <text x=\"355\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅 F</text>\n\n  <rect x=\"394\" y=\"82\" width=\"72\" height=\"46\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"430\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">块 5~7</text>\n  <text x=\"430\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未命中</text>\n\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 块 4 虽有 FULL 但缺 SWA 尾部窗口与 MAMBA 边界检查点 → 不可用！</text>\n  <text x=\"34\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 块 3 满足：FULL(0..3 连续) + SWA(块 2~3 满 256) + MAMBA(块 3 在位)</text>\n  <text x=\"34\" y=\"196\" font-size=\"12\" fill=\"var(--primary)\">• 最长合法可复用前缀 = 4 块（512 词元）；若缺规格则 fail-closed 返 0</text>\n\n  <rect x=\"498\" y=\"46\" width=\"302\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"512\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">CNCF llm-d + SGLang 云原生协同</text>\n  <text x=\"512\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 底座：K8s Gateway API Inference Ext.</text>\n  <text x=\"512\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">  (Gateway / HTTPRoute / InferencePool)</text>\n  <text x=\"512\" y=\"138\" font-size=\"12\" fill=\"var(--primary)\">• 实测收益：3× 输出吞吐 / 2× TTFT</text>\n  <text x=\"512\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">• 覆盖：前缀路由、多级 KV、PD、SLO 伸缩</text>\n  <text x=\"512\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 支持 SGLang 与 vLLM 共享同一控制面</text>\n  <text x=\"512\" y=\"204\" font-size=\"12\" fill=\"var(--error)\">• 当前例外：多机宽 EP 暂仅限 vLLM</text>\n</svg>",
+      "svg_caption": "解析图 12.3-3 FULL/SWA/MAMBA 组件感知前缀匹配标尺与 CNCF llm-d 云原生映射",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 4（✓）、选择 4（B）、填空 4（bootstrap_room / 2xx）</strong>：PD 分离中解码池禁设 <code>cache_aware</code>；双端注入 <code>bootstrap_room</code> 并发派发，解码回 2xx 后分离预填充排空，预填充失败（含流式 200 夹带 SSE 晚发错）即刻拉响取消令牌在首字前中止解码。</li><li><strong>判断 5（✗）、选择 5（A, B, C）、填空 5（4 / 16,384）、解答 3</strong>：结合解析图 3 左侧检验组件感知标尺——块 4 缺 SWA 窗口与 MAMBA 边界检查点故被排除，块 3 三条件齐全故最长合法前缀为 4 块！牢记索引器两道铁律：① 当前内存版是单实例软状态严禁多活；② 过载可按 <code>grpc-timeout</code> 提前丢查并静默降级至最小活跃负载，但<strong>写事件 RPC 永不丢弃</strong>，且仅契约拒绝才返 503。</li><li><strong>判断 6（✓）、选择 6（D）、填空 6（Gateway API Inference Extension / InferencePool）、解答 4</strong>：熟记 <code>llm-d</code> 五大能力、Prism 3×吞吐/2×TTFT 实测与“Multi-Node Wide EP 暂仅限 vLLM”的真实边界，据此完成三层架构选型答卷。</li></ul>"
+    }
+  ]
+}

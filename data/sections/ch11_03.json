@@ -1,0 +1,944 @@
+{
+  "id": "ch11_03",
+  "chapter": 11,
+  "section": "11.3",
+  "title": "大规模混合专家并行（EP）、SBO/TBO 重叠、EPLB 与弹性扩缩容",
+  "subtitle": "深入大规模混合专家集群的四大工程核心：五阶段可扩展 EP 框架与全对全后端矩阵、SBO/TBO 单双批次计算通信重叠、EPLB 周期均衡与群体投票，以及 Elastic EP 在线扩缩容、孤儿修复与 DRAM 热备恢复。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "2.3 注意力机制演进与混合专家基础组件",
+    "5.3 CUDA 计算图捕获、重放与分段退出",
+    "11.1 多卡多机并行基石（TP/PP/DP/DP Attention）",
+    "11.2 超长序列上下文并行（Prefill CP / Decode DCP）"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "大规模混合专家并行（EP）五阶段框架与双维度后端矩阵",
+      "summary": "掌握 FusedMoE 五阶段解耦架构（路由、分发、预重排/核心运行/后重排或融合函数、回收）、全对全通信后端（DeepEP 双模式/Mooncake/NIXL/MORI/PPLX/昇腾蚂蚁搬家）与分组矩阵乘后端选型。"
+    },
+    {
+      "id": "K2",
+      "name": "单批次计算通信重叠（SBO）的 SM 预算切分与信号量机制",
+      "summary": "理解 SBO 为何面向低延迟解码三维掩码布局，掌握通信/计算 SM 配额切分、共享专家重叠模式以及下行投影分组矩阵乘与回收通信的细粒度块级信号量双流流水。"
+    },
+    {
+      "id": "K3",
+      "name": "双批次计算通信重叠（TBO）让渡点乒乓引擎与双切分防退化",
+      "summary": "掌握 TBO 利用让渡点将两微批错峰交替执行以掩盖通信延迟的原理、子批次上下文与缓冲长隔离，以及预填充均衡边界切分、双块中点劈分与退化微批防崩回退规则。"
+    },
+    {
+      "id": "K4",
+      "name": "专家并行动态负载均衡（EPLB）触发门禁、分块迁移与群体投票",
+      "summary": "掌握逻辑/物理专家映射解耦与冗余槽位机制、周期步数不小于环形缓冲长度约束、平均利用率跳过门槛、分块穿插推理更新及扩缩容后全员投票与布局分裂致命保护。"
+    },
+    {
+      "id": "K5",
+      "name": "Elastic EP 在线弹性扩缩容（活体扩容、图复用边界与缩容九态机）",
+      "summary": "掌握活体扩容预留最大上限、准备期不中断服务与计算图复用苛刻准入条件、失败分类处置，以及 Mooncake 缩容九态机的非阻塞轮询、二次空闲复核与不可回退分水岭。"
+    },
+    {
+      "id": "K6",
+      "name": "孤儿专家确定性原地修复与分布式 DRAM RDMA 专家热备体系",
+      "summary": "掌握缩容/掉卡后无通信确定性孤儿专家改标算法、映射与权重失配必停服红线，以及基于 Mooncake RDMA 注册连续主机内存与防慢订阅握手的专家热备毫秒级恢复。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 大规模混合专家并行框架与双维度后端矩阵（K1）",
+      "title": "面对数百个稀疏路由专家，SGLang 如何通过五阶段模块化框架解耦通信与算子？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>现代前沿旗舰大模型（如 DeepSeek-V3/R1 拥有 256 个路由专家，Qwen3-MoE、GLM-5 等亦达上百专家）普遍采用稀疏混合专家架构：每个词元在每层仅激活其中极少数专家（如 Top-8）。如果沿用传统张量并行把每个专家权重切成 8 份或 64 份，单个专家在解码小批量下分到的词元寥寥无几，矩阵维度过窄导致张量核心利用率暴跌，同时还必须在每层承受高额全归约。<strong>专家并行（Expert Parallelism，EP）</strong>改弦易辙：将不同专家的完整权重分散存放在不同 GPU 上，前向时先把各卡的词元按路由结果经<strong>全对全（All-to-All）分发</strong>发往目标专家所在卡，本地执行高效率的<strong>分组矩阵乘法（Grouped GEMM）</strong>，算完后再经<strong>全对全回收</strong>送回原词元归属卡并按门控权重加权求和。</p><p>为了在不断涌现的芯片架构、通信库与低比特量化方案之间保持高度可扩展性，SGLang 将统一入口 <strong>FusedMoE</strong> 彻底解耦为<strong>五阶段标准化流水线</strong>：① <strong>TopK 路由器</strong>（与后端无关，产出目标专家编号与权重）；② <strong>分发器（Dispatcher）</strong>执行全对全分发；③ <strong>输入预重排（Pre-Permute）</strong>；④ <strong>核心运行器（MoeRunnerCore）</strong>执行分组矩阵乘；⑤ <strong>输出后重排（Post-Permute）</strong>与分发器全对全回收。系统同时维护融合算子池与重排方法池：当某对“全对全后端 + 计算运行器”注册了端到端融合函数且未开启低秩适配器（LoRA）时，直接跳过三段中间拆分以静态融合路径运行（天然兼容图编译）；一旦开启 LoRA 或无对应融合实现，则无缝回退到灵活的预重排 + 分组乘 + 后重排路径。</p><p>在生产选型上，SGLang 将专家并行解耦为<strong>全对全通信后端</strong>与<strong>专家计算后端</strong>两大正交开关：</p><table class='tb-table'><thead><tr><th>维度与后端名</th><th>核心工作模式与技术特色</th><th>关键约束与典型场景</th></tr></thead><tbody><tr><td><strong>通信：none（默认）</strong></td><td>禁用全对全，改用全归约或全收集完成词元聚合分发。</td><td><strong>唯一支持混合 EP &lt; TP（即专家与张量混合切分）</strong>的通信后端。</td></tr><tr><td><strong>通信：DeepEP</strong></td><td>面向大规模专家并行的双模式专用通信库：<strong>常规模式</strong>吞吐优先服务预填充，<strong>低延迟模式</strong>采用掩码定长布局兼容 CUDA 图服务解码；推荐设为自动模式按批次实时切换。</td><td>要求 <strong>EP 宽度等于全局 TP 宽度</strong>；搭配 DeepGEMM 为 Hopper 大规模 FP8 集群黄金组合。</td></tr><tr><td><strong>通信：Mooncake / NIXL</strong></td><td>面向弹性集群演进的高速全对全后端：Mooncake 扩展 DeepEP 原生支持 RDMA 弹性组网；NIXL-EP 基于 NVIDIA NIXL 原生打通 RDMA 与 NVLink，支持低延迟解码图、活体扩缩容与故障容错。</td><td><strong>弹性专家并行（Elastic EP）必选底座</strong>；要求 EP 等于 TP。</td></tr><tr><td><strong>通信：MORI / PPLX / 昇腾</strong></td><td>MORI 为 AMD ROCm 原生实现（当前常规模式）；PPLX 基于 Hopper NVSHMEM 仅走低延迟掩码路径；昇腾 NPU 提供解码大融合算子与预填充“蚂蚁搬家”分轮流式传输（把超长序列切多轮发送以防集合通信缓冲爆仓）。</td><td>PPLX 额外硬性要求开启数据并行注意力且<strong>注意力 DP 组数大于 1</strong>，否则无法构造全对全通信器。</td></tr><tr><td><strong>计算：DeepGEMM / FlashInfer / Triton</strong></td><td>DeepGEMM 专攻 FP8 分块量化（支持预填充连续布局与解码掩码布局）；FlashInfer 融合后端（涵盖 TRT-LLM、CUTLASS、MXFP4 与 CuteDSL 四条子路径）主攻 Blackwell 平台 FP4/NVFP4/MXFP4/FP8 极致性能；Triton 主打跨平台扩展与编译兼容。</td><td>默认自动模式会依据芯片代际、模型与量化格式自动择优匹配。</td></tr></tbody></table>",
+      "svg": null
+    },
+    {
+      "badge": "板块二 · 单批次重叠（SBO）与双批次乒乓重叠（TBO）（K2, K3）",
+      "title": "全对全通信吃掉近半壁江山，SBO 与 TBO 怎样把跨卡通信彻底“藏”进计算里？",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>在 64 卡甚至百卡跨机大规模专家并行集群中，每层都要执行一次全对全分发（Dispatch）与一次全对全回收（Combine）。如果简单串行执行“算完注意力 → 傻等分发结束 → 算完专家矩阵乘 → 傻等回收结束”，GPU 上极其昂贵的张量计算核心会在跨机 RDMA 网络等待期间大片闲置，吞吐量直接腰斩。SGLang 针对<strong>低延迟小批解码</strong>与<strong>高吞吐大批预填充/解码</strong>两类截然不同的负载形态，分别打造了<strong>单批次重叠（Single-Batch Overlap，SBO）</strong>与<strong>双批次重叠（Two-Batch Overlap，TBO）</strong>两套正交引擎。</p><p><strong>一、单批次计算通信重叠（SBO）：不拆批次，直接切分 GPU 硬件算力与双流信号流水</strong>。当解码批次本身已经较小时，再把一个批次硬拆成两半会严重破坏矩阵乘的算力密度。SBO 保持完整单批次不变，通过模块化分发器挂钩在单批次内部挖掘两类宝贵的并行窗口：</p><ol><li><strong>共享专家与通信重叠</strong>：DeepSeek 等模型每层除了稀疏路由专家外，还配有所有词元必经的“共享专家”。共享专家完全不依赖跨卡路由分发，因此在非 Blackwell 架构上采用单流内重叠把共享专家塞进分发通信的等待缝隙，在 Blackwell 架构上则默认支持双流将共享专家与回收通信（Combine）并行执行。</li><li><strong>下行投影分组矩阵乘（Down GEMM）与回收通信（Combine）的细粒度信号量双流流水</strong>：这是 SBO 最具含金量的硬件级优化（支持 FlashInfer CuteDSL 以及非 Blackwell 平台的 DeepGEMM）。需要牢记一条关键边界：该重叠<strong>仅适用于 DeepEP 低延迟模式产生的三维静态掩码布局（本地专家数 × 静态词元槽 × 隐藏维）</strong>，遇到常规预填充模式的二维平面布局会直接跳过不重叠。启动时，引擎将整张 GPU 的流多处理器（SM）总量硬切为两份——划出固定数量的<strong>通信 SM 配额</strong>（Blackwell 默认 32 个 SM，Hopper 等其他架构默认仅 3 个 SM，可由环境变量覆写）交给辅助通信流，其余全部作为<strong>计算 SM 配额</strong>交给主计算流。主计算流执行下行分组矩阵乘时，每算完一个本地专家（Blackwell 采用按本地专家数分配的无符号整型信号数组）或每算完一个最小分块行（Hopper 按每块 64 行分配整型信号数组，SAIL 平台为 16 行），就立刻在显存中递增对应信号量；辅助通信流上的 Combine 回收核实时轮询信号量，只要达到计算 SM 阈值便立刻将已算完的结果边算边发回远端节点，将回收通信耗时几乎完全折叠进矩阵乘法之中！</li></ol><p><strong>二、双批次计算通信重叠（TBO）：将批次一分为二，用让渡点驱动 A/B 微批错峰乒乓</strong>。当单卡批次足够大（如高吞吐预填充或大并发解码）时，将整个批次劈成两个均衡子微批 A 与 B 后，每个子批依然能喂饱 GPU 矩阵核心。SGLang 设计了一套简洁而强悍的<strong>阶段让渡执行引擎</strong>：开发者只需在模型层的前向算子序列中插入<strong>让渡点（YieldOperation）</strong>——典型序列为“注意力计算 → <em>让渡</em> → 全对全分发 → 专家计算 → <em>让渡</em> → 全对全回收”——执行引擎便自动把序列切分为多个阶段，按预设步差先让子批 A 领跑若干阶段，随后在主循环中交替推进“A 走一步、B 走一步”，最后由子批 B 收尾。于是当微批 A 发出异步全对全分发、跨机网络正在搬运数据时，GPU 毫不空转，立刻切到微批 B 全速计算注意力或专家矩阵乘，吞吐最高可逼近理论 2 倍！</p><p>为保证双微批交错运行绝不互相踩踏状态，TBO 在底层落实了两项严密防护：① <strong>双子上下文隔离与显存防泄漏</strong>：注意力后端为子批 A、B 分别维护独立子后端与元数据，每次阶段推进都会动态刷新对应子批的数据并行缓冲长度，且阶段状态字典禁止同名键静默覆写并在清空时强校验残留键，防止中间大张量未及时释放撑爆显存；② <strong>预填充双策略切分与退化防崩红线</strong>：解码和验证直接按序列数对半切分；预填充与混合批次则优先按完整请求边界寻找最接近对半的切分点，唯有当某条超长请求导致左右两半词元比例越过分布不均阈值时，才启动<strong>双块中点劈分</strong>直接从总词元数中点处把单条长请求一劈两半。但这里隐藏着一道致命边界——若遇到极短退化批次（如单条长 1 词元的请求或近空 DP 同步批），总词元数整除 2 得到 0，强行中点劈分会让子批 A 出现“请求数为 1 但查询词元数为 0”的畸形状态，直接击穿底层压缩规划器“批大小 ≤ 查询词元数”的不变量而引发核崩溃！因此代码显式校验：只要中点劈分会导致子批 A 的批大小大于查询词元数，便立刻放弃中点劈分，安全回退至请求边界切分。</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"SBO 单批次 SM 配额与信号量重叠 vs TBO 双微批乒乓让渡点重叠时间轴对比图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"312\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">MoE 计算通信重叠双剑合璧：SBO 单批次流内/双流重叠 vs TBO 双微批乒乓流水</text>\n\n  <!-- Top half: SBO -->\n  <rect x=\"20\" y=\"44\" width=\"820\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"66\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">架构 A：单批次重叠（SBO · 低延迟解码小批优选 · 仅限 DeepEP 低延迟三维掩码布局）</text>\n\n  <!-- Main compute stream -->\n  <text x=\"34\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">主计算流 (N−K 个 SM)</text>\n  <rect x=\"180\" y=\"78\" width=\"160\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"260\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分发 + 共享专家重叠</text>\n  <rect x=\"348\" y=\"78\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"408\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GateUp 分组乘</text>\n  <rect x=\"476\" y=\"78\" width=\"220\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"586\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Down 分组乘（分块写信号量）</text>\n\n  <!-- Signal arrows -->\n  <line x1=\"520\" y1=\"108\" x2=\"540\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"585\" y1=\"108\" x2=\"605\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"650\" y1=\"108\" x2=\"670\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Alt comm stream -->\n  <text x=\"34\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">辅助通信流 (K 个 SM)</text>\n  <rect x=\"526\" y=\"126\" width=\"296\" height=\"28\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\"/>\n  <text x=\"674\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Combine 回收核轮询信号量达阈值即边算边发！</text>\n  <text x=\"180\" y=\"145\" font-size=\"12\" fill=\"var(--muted-foreground)\">通信 SM 配额 K：Blackwell 默认 32，Hopper 等默认 3</text>\n\n  <!-- Bottom half: TBO -->\n  <rect x=\"20\" y=\"178\" width=\"820\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"200\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">架构 B：双批次重叠（TBO · 高吞吐大批次优选 · 由 YieldOperation 让渡点驱动微批 A/B 错峰乒乓）</text>\n\n  <!-- Microbatch A -->\n  <text x=\"34\" y=\"232\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子微批 A（先行）</text>\n  <rect x=\"160\" y=\"212\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"220\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">A0: 注意力</text>\n  <rect x=\"286\" y=\"212\" width=\"126\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\"/>\n  <text x=\"349\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">A1: Dispatch 通信</text>\n  <rect x=\"418\" y=\"212\" width=\"136\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"486\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">A2: 专家 MLP 计算</text>\n  <rect x=\"560\" y=\"212\" width=\"126\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\"/>\n  <text x=\"623\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">A3: Combine 通信</text>\n\n  <!-- Microbatch B -->\n  <text x=\"34\" y=\"274\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子微批 B（错峰）</text>\n  <rect x=\"286\" y=\"254\" width=\"126\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"349\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">B0: 注意力（掩盖 A1）</text>\n  <rect x=\"418\" y=\"254\" width=\"136\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"486\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">B1: Dispatch（掩盖 A2）</text>\n  <rect x=\"560\" y=\"254\" width=\"126\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">B2: 专家 MLP（掩盖 A3）</text>\n  <rect x=\"692\" y=\"254\" width=\"130\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"757\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">B3: Combine 收尾</text>\n</svg>",
+      "svg_caption": "图 11.3-1 SBO 单批次 SM 配额切分与信号量边算边发 vs TBO 双微批让渡点错峰乒乓流水对照"
+    },
+    {
+      "badge": "板块三 · 专家并行动态负载均衡（EPLB）（K4）",
+      "title": "线上流量倾斜让个别专家挤爆卡顿，EPLB 如何在不中断推理的前提下完成热迁移？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>即便我们把 256 个专家平均分配到 64 张卡上（每卡 4 个专家），线上真实流量也绝不会雨露均沾——不同领域（代码、数学、多语言、闲聊）的提示词会反复命中少数热门专家。由于全对全回收是一次全集群同步屏障，全集群 64 张卡的每一步耗时完全由<strong>负载最重的那一张木桶短板卡</strong>决定！若热点卡收到的词元数是平均值的 3 倍，其余 63 张卡就有三分之二的时间都在空等。</p><p>SGLang 深度集成了<strong>专家并行负载均衡器（Expert Parallelism Load Balancer，EPLB）</strong>，其治本哲学是<strong>“逻辑专家与物理显存槽位彻底解耦，用冗余物理槽复制热点专家”</strong>：除了原模型固定的逻辑专家数之外，运维可以额外配置一定数量的<strong>冗余物理专家槽位</strong>。系统维护一张全集群一致的“物理槽位到逻辑专家映射表”。当某逻辑专家成为热点时，EPLB 算法根据近期激活统计为其分配 2 个甚至更多物理槽位并安放在不同显卡上，路由器随即将发往该逻辑专家的词元均匀分流到各个物理副本，瞬间削平单卡波峰。</p><p>把静态算法搬到线上 7×24 小时不间断运行的高并发推理引擎中，SGLang 的 EPLB 管理器构建了五道极其严谨的工程控制闭环：</p><ol><li><strong>协程步进与环形统计缓冲无陈旧约束</strong>：EPLB 管理器以生成器协程挂载在每步前向结束的钩子上，每累计达到配置的<strong>重平衡间隔步数</strong>才唤醒一次重平衡评估。启动时硬性断言<strong>重平衡间隔步数必须大于等于专家分布记录器的环形缓冲长度</strong>——否则新一轮评估时缓冲里还会混杂上一轮旧映射时期的历史计数，引发越调越偏的震荡。</li><li><strong>弹性扩缩容避让门禁</strong>：在导出统计记录并执行全集群归约前，管理器首先检查弹性专家状态机——只要集群正处于扩缩容挂起状态，或尚未进入稳定的“已扩容/已缩容/失败稳态”，立刻跳过本次重平衡！这是因为导出统计会触发全局集合通信，而正在加入或离场的节点会令全局通信陷入永久死锁。</li><li><strong>平均利用率门槛防无谓抖动</strong>：采集完统计窗口内的各逻辑专家激活计数与窗口平均 GPU 均衡利用率后，管理器将其与<strong>最低重平衡利用率阈值</strong>比对——若当前平均利用率已经高于该阈值，说明系统本身已经相当均衡，直接放弃权重搬运以节省宝贵的网络带宽和延迟开销。</li><li><strong>分块渐进迁移降低线上毛刺</strong>：一次性把 60 层 MoE 的权重跨机搬完会带来明显停顿。SGLang 支持配置<strong>单块迁移层数</strong>，将全模型待更新层切成多个小块，每搬完一小块就主动让出控制权穿插执行正常线上推理步，把单次大抖动摊薄为几乎无感的微更新；若采用线性规划分发算法（LP），每块迁移后还会实时重初始化求解器。</li><li><strong>扩缩容后单主规划与逐块群体投票防分裂</strong>：当弹性扩缩容完成、需要在新活跃成员集合上重新洗牌时，旧全局通信域已包含退役节点而不能直接复用。此时由全局 <strong>0 号卡作为唯一规划主节点</strong>算出新映射，通过分布式键值存储（TCPStore）共享给所有存活成员，并在维度整除校验、布局生成、元数据构造以及<strong>每一块权重迁移之后</strong>，全部存活成员都在键值存储上执行一次同步群体投票——只要任何一张卡在某块迁移中发生异常，全员立刻感知并抛出<strong>专家布局分裂致命异常</strong>终止服务，绝不允许部分卡装了新权重、另一部分卡留着旧权重继续带病输出！</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · Elastic EP 在线弹性扩缩容与九态缩容状态机（K5）",
+      "title": "潮汐流量下如何不停服增减专家并行卡数？活体扩容与优雅缩容分别如何设计？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>传统大规模分布式推理集群有一个令运维头疼欲裂的刚性缺陷：<strong>静态通信域一旦建好便不可更改</strong>。白天业务高峰需要 32 卡承载，夜间低谷 8 卡绰绰有余，却必须停服重建集群才能增减显卡；一旦某台机器上单张 GPU 掉卡，整套百卡集群也只能全员推倒重来。<strong>弹性专家并行（Elastic EP）</strong>赋予了大规模 MoE 集群“运行期在线动态增减物理卡数”的能力。</p><p>支撑弹性的底层基石是<strong>“按最大上限预留槽位 + 活跃掩码门控 + 可动态建链通信底座”</strong>：集群首次启动时须指定大于初始卡数的<strong>最大专家并行上限</strong>。数据并行控制器预先按上限绑定好全部潜在工作槽位的推送套接字，弹性状态管理器也按上限分配活跃掩码张量（初始卡位置 1，预留空槽置 0），全对全通信采用支持动态拓扑变更的 <strong>Mooncake</strong> 或 <strong>NIXL-EP</strong> 底座。</p><p><strong>一、在线扩容：同步接纳 vs 活体不中断扩容（Live Scale-Up）</strong>。默认采用同步扩容（原有节点暂停接纳新批次并与新卡同步建链）。而开启<strong>活体扩容</strong>后（硬性要求 Mooncake 进程组底座与支持活连接的 1.5.0 及以上版本 NIXL-EP），运维先完整拉起全部待加入的新卡队列并校验其注意力拓扑与主集群严格一致，再发送扩容指令：整个耗时的连接建立与准备阶段都在后台异步完成，原有节点继续全速服务线上请求，唯有在最终接纳切换的极短窗口暂停服务！如果进一步开启<strong>计算图复用</strong>，原有节点可以直接保留启动时捕获的解码 CUDA 图免于漫长重捕，新加入节点则在本地独立完成图捕获。活体扩容与图复用目前严守一组清晰的<strong>工程准入边界</strong>：必须满足注意力张量并行、注意力上下文并行、解码上下文并行与流水线并行<strong>全部等于 1</strong>；不支持双批次重叠（TBO）、计算图内存池借用、跳过调度全收集与投机解码；若走非图复用即时活服务还须关闭异步重叠调度；开启图复用还额外要求密集层张量并行度为 1、数据并行词表输出头且分发算法不为线性规划（LP）。在故障处置上必须严格区分两个时间点：如果在准备尚未开始、仅仅在协商目标规模阶段超时，本次扩容请求安全失败，原有节点继续安然服务；但若<strong>准备已启动后中途失败或超时</strong>，因后台 NIXL 连接可能仍在途且状态不可知，必须重启部署而非盲目重试。另外，故障替换卡的恢复加入（Recovery）统一采用同步接纳而非活体路径。</p><p><strong>二、在线缩容：Mooncake 原生九态机零丢包优雅退场</strong>。相比扩容，把正在跑线上请求的显卡安全踢出集群而不丢一条请求、不令存活节点在集合通信中死锁，挑战更为严峻。SGLang 专门在执行引擎中设计了逐调度滴答推进的<strong>缩容状态机（ScaleDownStateMachine）</strong>，全链路涵盖 9 个明确状态（含失败终态）：<strong>准备（PREPARE） → 排空（DRAIN） → NIXL 退役（NIXL_RETIRE） → 翻转掩码（FLIP_MASK） → 存活卡走重配置（RECONFIG）→ 完成（COMPLETE），退役卡走本地清理（LOCAL_CLEANUP）→ 退出（EXIT）</strong>。</p><p>该状态机有四项堪称教科书级别的并发防死锁设计：① <strong>跨步非阻塞轮询屏障</strong>：在排空阶段，存活节点仍在一边对外服务推理一边等待退役节点排空；状态机绝不阻塞在屏障上（否则会卡死每步必须全员参与的全局同步），而是在每个调度滴答非阻塞探测分布式键值存储上的屏障状态；② <strong>退役卡二次复核本地空闲</strong>：越过第一轮排空屏障后、正式宣布离场之前，退役卡必须再次检查本地是否彻底空闲——以防屏障等待间隙有在途请求落入退役卡并随进程退出而被强行腰斩；③ <strong>到达退役屏障后改阻塞与不可回退分水岭</strong>：在进入准备、排空以及尚未提交 NIXL 退役屏障之前，状态机允许安全放弃缩容（并务必幂等清理已挂起的屏障句柄防止卡死后续扩缩容）；但一旦提交 NIXL 退役屏障（单轮重装上限 20 次防未同步翻掩码），即跨过不可回退分水岭，此时退役卡切换为阻塞等待（最多 120 秒）防止继续推进滴答向已进入重配的对端发出多余集合通信；④ <strong>非阻塞排空发送与套接字保活</strong>：数据并行控制器对处于排空中的槽位停止派发推理请求，仍允许发送控制消息但改为非阻塞发送（防止退役进程提前退出导致推送套接字永久挂死），且退役完成后保持套接字绑定不销毁，以便日后波峰到来再次扩容时零开销无缝复用！</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Elastic EP 在线扩缩容九态机、孤儿专家原地确定性修复与 DRAM RDMA 热备恢复全景图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"312\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Elastic EP 在线缩容九态机、确定性孤儿专家修复与 Mooncake DRAM 热备恢复全景</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">各屏障通过 TCPStore 跨调度步非阻塞轮询，保证排空期存活节点持续响应推理循环而不阻塞集合通信</text>\n\n  <!-- Scale Down FSM -->\n  <rect x=\"20\" y=\"62\" width=\"110\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"75\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① PREPARE</text>\n  <text x=\"75\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">停派新请求</text>\n  <line x1=\"130\" y1=\"89\" x2=\"152\" y2=\"89\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"156\" y=\"62\" width=\"136\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"224\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② DRAIN 排空</text>\n  <text x=\"224\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">退役卡复核空闲</text>\n  <line x1=\"292\" y1=\"89\" x2=\"314\" y2=\"89\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"318\" y=\"62\" width=\"142\" height=\"54\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"389\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ NIXL_RETIRE</text>\n  <text x=\"389\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">不可回退分水岭</text>\n  <line x1=\"460\" y1=\"89\" x2=\"482\" y2=\"89\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"486\" y=\"62\" width=\"126\" height=\"54\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"549\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">④ FLIP_MASK</text>\n  <text x=\"549\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">原子清零退役位</text>\n\n  <!-- Branch to Survivor vs Retiree -->\n  <line x1=\"612\" y1=\"78\" x2=\"648\" y2=\"70\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"612\" y1=\"100\" x2=\"648\" y2=\"112\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"652\" y=\"50\" width=\"188\" height=\"38\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"746\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">存活：RECONFIG → COMPLETE</text>\n\n  <rect x=\"652\" y=\"96\" width=\"188\" height=\"38\" rx=\"6\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.14\" stroke=\"var(--border)\"/>\n  <text x=\"746\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">退役：LOCAL_CLEANUP → EXIT</text>\n\n  <!-- Bottom Left: Orphan Repair -->\n  <rect x=\"20\" y=\"150\" width=\"400\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"172\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">存活节点无通信确定性孤儿修复（RECONFIG 阶段）</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">1. 深拷贝截断物理专家表至存活宽（绝不原址污染现役表）</text>\n  <text x=\"34\" y=\"214\" font-size=\"12\" fill=\"var(--foreground)\">2. 逐层找计数为 0 的孤儿逻辑专家（若物理槽 &lt; 逻辑数则拒缩）</text>\n  <text x=\"34\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">3. 确定性覆写进首个副本数 ≥ 2 的冗余供体物理槽位</text>\n  <text x=\"34\" y=\"254\" font-size=\"12\" fill=\"var(--foreground)\">4. 安装新映射后立即拉取孤儿专家真实权重覆盖供体旧权重</text>\n  <text x=\"34\" y=\"280\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">红线：若权重重载失败必抛致命异常停服，严禁映射与权重失配！</text>\n\n  <!-- Bottom Right: DRAM Hot Backup -->\n  <rect x=\"440\" y=\"150\" width=\"400\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"454\" y=\"172\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">分布式 DRAM 专家热备体系（ExpertBackupManager）</text>\n  <text x=\"454\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 每节点独立备份进程按节点号均分全部路由专家至主机连续内存</text>\n  <text x=\"454\" y=\"214\" font-size=\"12\" fill=\"var(--foreground)\">• 将整块连续主机内存注册进 Mooncake RDMA 传输引擎</text>\n  <text x=\"454\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">• ZMQ PULL 等齐全部客户端就绪后再 PUB 指针表（防慢订阅丢包）</text>\n  <text x=\"454\" y=\"254\" font-size=\"12\" fill=\"var(--success)\">• 恢复优先级：① 过滤只拉缺失专家走 RDMA 热备（毫秒级）</text>\n  <text x=\"454\" y=\"280\" font-size=\"12\" fill=\"var(--muted-foreground)\">  → ② 若未启热备，再回退磁盘过滤加载（绝非无脑全盘重读）</text>\n</svg>",
+      "svg_caption": "图 11.3-2 Elastic EP 在线缩容九态机演进、无通信确定性孤儿修复与 Mooncake DRAM 热备恢复全景"
+    },
+    {
+      "badge": "板块五 · 故障容错：孤儿专家确定性修复与 DRAM 热备恢复（K6）",
+      "title": "节点缩容或意外宕机导致部分专家彻底消失，集群如何在毫秒级自愈且绝不静默错算？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>无论是主动执行在线缩容把高编号节点安全裁掉，还是生产集群突发硬件故障导致部分显卡离线，存活下来的节点都会立刻面临一个极其棘手的模型完整性危机——<strong>孤儿逻辑专家（Orphaned Logical Experts）</strong>。试想：如果某个 MoE 层中，第 42 号逻辑专家原本只有唯一的一份物理副本，且恰好就存放在刚刚离开的那张卡上，那么截断掉离场卡的物理槽位后，整个存活集群里将<strong>没有任何一张显卡存有第 42 号专家的权重</strong>！只要下一轮解码有词元路由给它，推理结果就会瞬间崩溃。</p><p>为了在缩容重配置（RECONFIG）或故障应急切换阶段以最快速度、零通信协调开销恢复全部逻辑专家的完整覆盖，SGLang 构建了<strong>“无通信确定性孤儿修复 + 分布式主机内存热备恢复”</strong>双层容错防线：</p><p><strong>第一层防线：无通信确定性孤儿修复算法</strong>。存活节点不必彼此通过网络商量新映射，只要所有存活节点从同一份旧映射表出发执行完全相同的确定性规则，就能各自独立推演出一模一样的新映射表！其四步铁律如下：</p><ol><li><strong>深拷贝截断防原址污染</strong>：按新旧有效专家并行宽度比例算出缩容后的总物理槽位数，先对旧物理映射矩阵执行<strong>显式深拷贝截断</strong>（绝不能仅做浅切片视图，因为单 MoE 层切片内存本就连续，直接原地改写会把正在服役的映射表改花）。</li><li><strong>容量底线校验</strong>：若缩容后剩余总物理槽位数已经少于模型固有的逻辑专家总数，说明连每个逻辑专家保留 1 份都做不到，算法立即报错拒缩，明确提示运维须增大冗余专家槽位配置。</li><li><strong>顺序扫描供体槽确定性覆写</strong>：逐层统计存活物理槽中每个逻辑专家的出现次数，筛选出出现次数为 0 的所有孤儿逻辑专家；对每一个孤儿专家，严格按物理槽位号从小到大扫描，找到<strong>第一个副本数大于等于 2 的冗余供体槽位</strong>，将供体逻辑专家计数减 1，把该物理槽重新标注为该孤儿逻辑专家（计数置 1）。正因扫描顺序与判定规则 100% 确定，全部存活卡会零通信达成绝对一致的新映射！</li><li><strong>先装新表、后重载权重，失败必停服红线</strong>：新映射安装落位后，立即把各层被改标的孤儿专家清单交给权重重载模块——因为那个供体物理槽在显存里此刻装的还是原来供体专家的权重，必须用孤儿专家的真实权重将其覆写！这里立下了 SGLang 弹性集群最严苛的一条安全红线：<strong>如果权重重载过程发生任何失败，系统必须立刻抛出致命布局异常（ElasticLayoutFatal）中止当前工作进程，绝不允许捕获降级后继续服务！</strong>因为此时路由表认为该槽位是孤儿专家，而显存里驻留的却是旧供体专家，继续服务不会报错但会让全线模型吐出隐蔽错乱的废话。</li></ol><p><strong>第二层防线：分布式 DRAM RDMA 专家热备体系（ExpertBackupManager）</strong>。如果孤儿专家修复或 EPLB 点对点迁移中缺失的专家都要回头去慢速网络盘/本地磁盘翻找安全张量文件，百亿级专家重载耗时将长达数秒乃至数十秒。为此，SGLang 允许在集群的每个物理节点上伴随拉起一个独立的<strong>专家备份管理守护进程</strong>：</p><table class='tb-table'><thead><tr><th>恢复层级</th><th>数据源与传输机制</th><th>工作流程与关键细节</th></tr></thead><tbody><tr><td><strong>优先层：分布式主机内存热备（DRAM + Mooncake RDMA）</strong></td><td>各节点备份守护进程在启动时按节点编号将全模型路由专家均匀切分，加载进主机内存的<strong>单一连续字节缓冲区</strong>，向 <strong>Mooncake RDMA 传输引擎</strong>一次性完成内存注册。</td><td>为杜绝发布/订阅模式经典的“慢订阅者丢失首发目录”问题，备份进程先用拉取套接字（PULL）阻塞等齐本节点全部工作客户端上报就绪，再用发布套接字（PUB）广播包含精确内存指针、字节长度与会话号的目录表；发生缺失专家恢复时，先由模型生成<strong>精准权重名过滤器</strong>（仅含缺失专家），直接经 RDMA 毫秒级定向拉取。</td></tr><tr><td><strong>兜底层：磁盘过滤增量重载</strong></td><td>模型原始磁盘/共享存储检查点文件。</td><td>当集群未启用主机内存热备（或热备客户端未激活）时，自动回退至磁盘权重更新器，依然传入缺失专家名称过滤器避免全盘盲读；若模型未实现过滤器接口，才退化为全量磁盘重载。</td></tr></tbody></table><p>由此，从五阶段模块化 EP 框架、SBO/TBO 计算通信双重叠、EPLB 动态均衡，到 Elastic EP 在线活体扩缩容与孤儿专家 DRAM 热备自愈，SGLang 完成了超大规模 MoE 集群从“跑得动”到“跑得满、扩得快、挂不死”的全栈工程闭环。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：16↔24 卡 Elastic MoE 集群全生命周期（SBO/TBO → EPLB → 活体扩缩容 → 孤儿热备）",
+    "subtitle": "五步连贯推演大规模混合专家集群在真实生产潮汐负载下的稳态重叠、热点重排、在线活体扩容、九态优雅缩容与毫秒级孤儿热备自愈。",
+    "steps": [
+      {
+        "badge": "步骤 1 · SBO/TBO 稳态",
+        "title": "16 卡稳态集群：预填充走 TBO 乒乓、解码走 SBO 信号量流水",
+        "desc": "集群以 EP=16、max_ep_size=24 启动，预留 8 个弹性空槽；自动模式依据批次特征在常规 TBO 与低延迟 SBO 之间切换。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：16 卡 MoE 稳态运行——DeepEP 自动切模 + SBO/TBO 隐藏通信</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"50\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">FusedMoE 五阶段：TopK 路由 → Dispatch 分发 → 预重排/融合分组乘 → 后重排 → Combine 回收</text>\n  <text x=\"320\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">EP=16, max_ep_size=24（预留 8 个弹性槽位，初始掩码前 16 位=1，后 8 位=0）</text>\n\n  <rect x=\"20\" y=\"108\" width=\"290\" height=\"122\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">预填充高吞吐路径（DeepEP Normal）</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 启用 TBO 双微批乒乓（A/B 错峰让渡）</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• A 通信时 GPU 全速算 B 注意力/专家乘</text>\n  <text x=\"34\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">• 极端偏长批自动启用双块中点劈分</text>\n  <text x=\"34\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">• 通信延迟几乎被完全掩盖！</text>\n\n  <rect x=\"330\" y=\"108\" width=\"290\" height=\"122\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"344\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码低延迟路径（DeepEP Low-Latency）</text>\n  <text x=\"344\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 启用 SBO 单批次 SM 切分双流重叠</text>\n  <text x=\"344\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 共享专家与分发/回收重叠执行</text>\n  <text x=\"344\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">• Down GEMM 分块写信号量触发边算边发</text>\n  <text x=\"344\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">• 完美兼容全量解码 CUDA 图捕获</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "当前活跃 / 上限卡数",
+            "value": "16 / 24 卡",
+            "tone": "primary"
+          },
+          {
+            "label": "预填充重叠引擎",
+            "value": "TBO 双微批让渡",
+            "tone": "primary"
+          },
+          {
+            "label": "解码重叠引擎",
+            "value": "SBO SM 切分信号量",
+            "tone": "success"
+          },
+          {
+            "label": "预留槽位初始掩码",
+            "value": "前16位=1, 后8位=0",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：FusedMoE 融合路径在线 ｜ 活跃掩码 16/24 ｜ 通信延迟深度掩盖",
+        "points": [
+          "预填充大批次经 TBO 让渡点交替推进微批 A/B，A 处于全对全网络传输时 GPU 满载算 B。",
+          "解码低延迟三维掩码布局触发 SBO 切分通信/计算 SM 配额，Down GEMM 分块写信号量驱动边算边回传。",
+          "控制器与状态管理器提前按 max_ep_size=24 预绑套接字并分配掩码数组，为在线扩容铺路。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · EPLB 均衡",
+        "title": "热点专家倾斜触发 EPLB，分块热迁移将均衡率从 0.54 拉至 0.91",
+        "desc": "累计满足周期步数（≥ 环形缓冲长度），实测平均均衡利用率 0.54 低于阈值 0.80，启动分块复制热点专家与热迁移。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 2：检测到热点专家倾斜 → EPLB 周期触发分块动态均衡迁移</text>\n\n  <rect x=\"20\" y=\"46\" width=\"286\" height=\"114\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">迁移前：路由热点严重偏斜</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">逻辑专家 E3 独自吸走 38% 词元</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">窗口平均均衡利用率跌至 0.54</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--error)\">低于重平衡触发阈值（如 0.80）</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 放行进入 EPLB 布局求解</text>\n\n  <line x1=\"306\" y1=\"103\" x2=\"332\" y2=\"103\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"336\" y=\"46\" width=\"284\" height=\"114\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"350\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">迁移后：复制热点 + 逐块热替换</text>\n  <text x=\"350\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">利用冗余物理槽为 E3 增配 2 份副本</text>\n  <text x=\"350\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">按每块 4 层切分，块间让渡正常推理</text>\n  <text x=\"350\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">P2P 互换权重，缺项走 DRAM 热备补齐</text>\n  <text x=\"350\" y=\"150\" font-size=\"12\" fill=\"var(--success)\">→ 均衡利用率跃升至 0.91！</text>\n\n  <rect x=\"20\" y=\"174\" width=\"600\" height=\"58\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">周期护栏：重平衡间隔步数 ≥ 专家分布环形缓冲容量（彻底杜绝旧布局陈旧计数污染）</text>\n  <text x=\"320\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若集群当前正处于弹性扩缩容挂起态，EPLB 自动让行跳过，防止 WORLD 统计集合通信死锁</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "迁移前 / 后均衡率",
+            "value": "0.54 → 0.91",
+            "tone": "success"
+          },
+          {
+            "label": "热点专家 E3 副本数",
+            "value": "1 份 → 3 份",
+            "tone": "primary"
+          },
+          {
+            "label": "分块迁移策略",
+            "value": "每块 4 层穿插推理",
+            "tone": "primary"
+          },
+          {
+            "label": "弹性扩缩容冲突态",
+            "value": "空闲（准许均衡）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：周期唤醒 → 校验非扩缩容态 → 低于阈值放行 → 分块热替换完成",
+        "points": [
+          "重平衡周期步数严格大于等于环形缓冲容量，彻底杜绝上轮迁移前的陈旧分布统计污染决策。",
+          "若窗口平均利用率已超过最低阈值，直接跳过迁移；低于阈值时才利用冗余物理槽复制热点专家。",
+          "每迁完 4 层即 yield 让渡给线上推理步，将迁移毛刺打散，同时重初始化线性规划分发器（若启用）。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 活体扩容",
+        "title": "业务洪峰启动 16→24 卡活体扩容，旧卡不停服且复用解码计算图",
+        "desc": "8 张新卡队列启动并核验注意力拓扑一致，在后台通过 Mooncake/NIXL 建链并本地自捕解码图，最终瞬时接纳激活。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 3：流量激增 → Elastic EP 活体在线扩容（16 卡 → 24 卡，不中断服务）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"286\" height=\"122\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原有 16 卡（卡 0..15）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 准备期持续服务线上推理流量</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 复用已捕获解码 CUDA 图（免重捕）</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 后台经 Mooncake/NIXL 建新通信链</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--warning)\">• 仅最终接纳切换瞬间短暂暂停</text>\n\n  <line x1=\"306\" y1=\"107\" x2=\"332\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"336\" y=\"46\" width=\"284\" height=\"122\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"350\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">新加入 8 卡队列（卡 16..23）</text>\n  <text x=\"350\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 先完整拉起，校验 Attn-TP/CP 一致</text>\n  <text x=\"350\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 本地独立捕获自身解码计算图</text>\n  <text x=\"350\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 接入主节点预绑定的 16..23 ZMQ 槽</text>\n  <text x=\"350\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">• 掩码 24 位全置 1，正式分担请求！</text>\n\n  <rect x=\"20\" y=\"182\" width=\"600\" height=\"50\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活体扩容接纳后触发 reshuffle_for_scale：0 号卡算 24 卡均衡布局 + 逐块全员投票安装</text>\n  <text x=\"320\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">约束检查：Attn-TP=1, Attn-CP=1, DCP=1, PP=1，且需 Mooncake PG + NIXL EP ≥ 1.5.0</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "在线活跃卡数跃升",
+            "value": "16 → 24 卡",
+            "tone": "success"
+          },
+          {
+            "label": "准备期服务中断",
+            "value": "0 秒（持续服务）",
+            "tone": "success"
+          },
+          {
+            "label": "旧卡计算图处置",
+            "value": "原样复用免重捕",
+            "tone": "primary"
+          },
+          {
+            "label": "扩容后布局同步",
+            "value": "0号卡单主+逐块投票",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：waiting_for_cohort → pending → joining → serving_expanded",
+        "points": [
+          "活体扩容前提：Mooncake PG + NIXL EP ≥ 1.5.0，且 Attn-TP/CP、DCP、PP 全等于 1。",
+          "原有 16 卡保留已有解码计算图，仅新加入 8 卡在本地捕获自身图，大幅压缩扩容接纳耗时。",
+          "接纳后由 0 号卡提出 24 卡均衡布局并通过 TCPStore 共享，每块安装完经全员投票确认一致性。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 九态优雅缩容",
+        "title": "低谷期执行 24→16 卡在线缩容，非阻塞排空与二次空闲复核零丢包",
+        "desc": "缩容九态机逐滴答推进：16..23 槽停派新请求并排空，二次复核空闲后跨过 NIXL 退役屏障，原子清零活跃掩码。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 4：低谷期在线缩容（24 卡 → 16 卡）——九态机零丢包优雅退场</text>\n\n  <rect x=\"20\" y=\"46\" width=\"188\" height=\"96\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"114\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">阶段 1：PREPARE → DRAIN</text>\n  <text x=\"32\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 控制器标 16..23 为排空槽</text>\n  <text x=\"32\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 仅发控制消息不再派新请求</text>\n  <text x=\"32\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 非阻塞探屏障不卡解码循环</text>\n\n  <line x1=\"208\" y1=\"94\" x2=\"224\" y2=\"94\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"228\" y=\"46\" width=\"188\" height=\"96\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"322\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">阶段 2：复核 → NIXL_RETIRE</text>\n  <text x=\"240\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 退役卡二次复核本地彻底空闲</text>\n  <text x=\"240\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 退役卡改阻塞等待防错拍</text>\n  <text x=\"240\" y=\"130\" font-size=\"12\" fill=\"var(--warning)\">• 屏障最多重装 20 次防失步</text>\n\n  <line x1=\"416\" y1=\"94\" x2=\"432\" y2=\"94\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"436\" y=\"46\" width=\"184\" height=\"96\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"528\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">阶段 3：FLIP_MASK 分叉</text>\n  <text x=\"448\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 原子将 16..23 活跃位清零</text>\n  <text x=\"448\" y=\"110\" font-size=\"12\" fill=\"var(--success)\">• 0..15 进 RECONFIG 重配</text>\n  <text x=\"448\" y=\"130\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 16..23 清资源优雅 EXIT</text>\n\n  <rect x=\"20\" y=\"158\" width=\"600\" height=\"74\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"180\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">零丢包防线（为什么退役卡必须“二次复核本地空闲”？）：</text>\n  <text x=\"34\" y=\"202\" font-size=\"12\" fill=\"var(--foreground)\">在第一轮排空屏障等待期间，可能仍有在途控制/请求落到退役卡；宣布离场前再次复核本地空闲，</text>\n  <text x=\"34\" y=\"222\" font-size=\"12\" fill=\"var(--foreground)\">并在退役后对控制器推送套接字保留绑定（供未来再扩容复用）且对排空槽用非阻塞发送防卡死！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "当前状态机演进",
+            "value": "DRAIN → FLIP_MASK",
+            "tone": "warning"
+          },
+          {
+            "label": "排空期存活卡解码",
+            "value": "持续服务（零卡顿）",
+            "tone": "success"
+          },
+          {
+            "label": "在线请求丢包数",
+            "value": "0 条（二次复核）",
+            "tone": "success"
+          },
+          {
+            "label": "退役槽套接字状态",
+            "value": "保留绑定供再扩容",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：PREPARE → DRAIN → NIXL_RETIRE → FLIP_MASK → 存活 RECONFIG / 退役 EXIT",
+        "points": [
+          "排空阶段通过非阻塞探测 TCPStore 屏障推进，使存活节点持续服务每步同步循环绝不死锁。",
+          "退役卡在正式宣布离场前二次复核本地空闲，彻底拦截屏障等待期刚抵达的在途请求。",
+          "跨过 NIXL 退役屏障即越过不可回退分水岭；退役卡改阻塞等待防发多余集合通信，随后清理退出。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 孤儿热备自愈",
+        "title": "无通信确定性孤儿改标 + Mooncake DRAM RDMA 毫秒级重载专家权重",
+        "desc": "16 张存活卡深拷贝截断映射发现孤儿专家 E42，一致将其改标入首个冗余供体槽，经 RDMA 过滤拉取热备覆写完毕。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：存活 16 卡无通信确定性孤儿修复 + Mooncake DRAM RDMA 热备恢复</text>\n\n  <rect x=\"20\" y=\"46\" width=\"290\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 截断映射发现孤儿逻辑专家</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">深拷贝截断映射表至前 16 卡物理槽</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--error)\">第 7 层逻辑专家 E42 仅驻留在退役卡 →</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--error)\">存活副本数 = 0（孤儿专家！）</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">各存活卡确定性将 E42 改标进首个冗余供体槽</text>\n\n  <line x1=\"310\" y1=\"107\" x2=\"332\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"336\" y=\"46\" width=\"284\" height=\"122\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"350\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 过滤拉取 + DRAM RDMA 毫秒级覆写</text>\n  <text x=\"350\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">按新映射生成权重名过滤器（仅含 E42）</text>\n  <text x=\"350\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">直连远端节点 ExpertBackupManager</text>\n  <text x=\"350\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">经 Mooncake RDMA 从连续主机内存拉回</text>\n  <text x=\"350\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">覆盖供体旧权重 → 映射与显存严丝合缝！</text>\n\n  <rect x=\"20\" y=\"182\" width=\"600\" height=\"50\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">绝对安全红线：若热备与磁盘回退均加载失败，立刻抛 ElasticLayoutFatal 停服！</text>\n  <text x=\"320\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">因为新映射已将该槽标为 E42 而显存装的仍是旧供体专家，带病服务必致静默乱码</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "映射协商通信开销",
+            "value": "0 字节（纯确定性）",
+            "tone": "success"
+          },
+          {
+            "label": "缺失专家恢复通道",
+            "value": "DRAM RDMA 热备",
+            "tone": "success"
+          },
+          {
+            "label": "加载粒度控制",
+            "value": "仅过滤 E42 单专家",
+            "tone": "primary"
+          },
+          {
+            "label": "重载失败兜底行为",
+            "value": "抛致命异常强停服",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：深拷贝截断 → 确定性改标供体槽 → 安装新映射 → RDMA 热备覆写 → COMPLETE",
+        "points": [
+          "深拷贝截断避免污染现役表；全部存活卡按相同规则把孤儿覆写进首个副本数 ≥ 2 的冗余供体槽。",
+          "先装新表再按权重名过滤器直连远端节点连续 DRAM 热备经 RDMA 拉回真实权重，耗时从数十秒压至毫秒级。",
+          "一旦热备与磁盘回退均加载失败，立刻抛出致命布局异常停服，彻底杜绝映射与显存权重错位。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "大规模 MoE 的重叠、均衡与弹性容错全部机理已清晰呈现。下面精选 SBO SM 预算与信号量构造、TBO 让渡点双微批乒乓调度以及 Elastic EP 无通信确定性孤儿专家修复三段核心真源码，配合完整中英概念词典逐行精读。",
+    "dictionary": [
+      {
+        "concept": "单批次重叠开关与 SM/信号量参数构建",
+        "symbol": "SboFlags / compute_overlap_args",
+        "file": "python/sglang/srt/batch_overlap/single_batch_overlap.py",
+        "note": "控制共享专家重叠及 Down GEMM 与 Combine 双流重叠，依据硬件架构分配通信 SM 配额并构造分块/专家级设备信号量。"
+      },
+      {
+        "concept": "双批次重叠切分与退化防崩回退",
+        "symbol": "_is_two_chunk_split_enabled / compute_split_seq_index",
+        "file": "python/sglang/srt/batch_overlap/two_batch_overlap.py",
+        "note": "实现预填充均衡边界切分与双块中点劈分，并拦截子批 A 批大小大于查询词元数的退化核崩溃场景。"
+      },
+      {
+        "concept": "让渡点微批乒乓重叠执行引擎",
+        "symbol": "execute_overlapped_operations / YieldOperation / _StageExecutor",
+        "file": "python/sglang/srt/batch_overlap/operations.py",
+        "note": "按 YieldOperation 将前向切分为多阶段，以错峰步差交替推进微批 A/B 并隔离各自 TboAttnBackend 子上下文与 DP 缓冲长。"
+      },
+      {
+        "concept": "专家并行动态负载均衡管理器",
+        "symbol": "EPLBManager / rebalance / reshuffle_for_scale",
+        "file": "python/sglang/srt/eplb/eplb_manager.py",
+        "note": "执行环形缓冲校验、利用率门槛过滤、分块穿插热迁移，以及扩缩容后 0 号单主规划、逐块群体投票与布局分裂异常拦截。"
+      },
+      {
+        "concept": "弹性专家状态机与缩容九态机",
+        "symbol": "ElasticEPStateManager / ScaleDownStateMachine / ScaleDownState",
+        "file": "python/sglang/srt/elastic_ep/elastic_ep.py",
+        "note": "维护按 max_ep_size 预留的活跃掩码与扩缩容阶段，配合 scale_down_state.py 驱动非阻塞轮询排空与原子掩码翻转。"
+      },
+      {
+        "concept": "孤儿专家确定性修复与 DRAM RDMA 备份守护",
+        "symbol": "repair_orphan_logicals / shrink_expert_metadata / ExpertBackupManager",
+        "file": "python/sglang/srt/elastic_ep/expert_map_repair.py",
+        "note": "实现存活节点零通信确定性孤儿改标与致命失配停服，配合 expert_backup_manager.py 的 Mooncake RDMA 主机连续内存热备实现毫秒级恢复。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：SBO 的 SM 切分与信号量",
+        "title": "compute_overlap_args（DeepEP 低延迟门禁、通信 SM 配额与分块完成信号量）",
+        "file": "python/sglang/srt/batch_overlap/single_batch_overlap.py",
+        "lines": "L84-L166",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入门禁</strong>：只有开启了 Down GEMM 双流重叠或共享专家双流重叠，且分发输出为 <strong>DeepEP 低延迟三维掩码布局</strong>（非 <code>normal</code> 平面布局）时才继续构建重叠参数。</li><li><strong>硬件 SM 预算分割</strong>：读取 GPU 总 SM 数（SAIL 平台经 DeepGEMM 查可用数），减去通信 SM 配额（Blackwell 默认 32，Hopper 等默认 3，可由环境变量指定）得到计算 SM 配额。</li><li><strong>细粒度同步信号量</strong>：若启用 Down GEMM 与 Combine 双流重叠，Blackwell 按本地专家数创建 <code>uint32</code> 信号数组，非 Blackwell 按每块 <code>MIN_BLOCK_M</code>（默认 64，SAIL 为 16）行创建 <code>int32</code> 信号数组，并把计算 SM 数设为 Combine 触发阈值，实现矩阵乘边算边写信号、辅助流边轮询边回收！</li></ul>",
+        "code": "def compute_overlap_args(dispatch_output, alt_stream, runner_backend):\n    # 1. 仅在开启双流重叠且为 DeepEP 低延迟三维掩码布局时激活（normal 平面布局直接退出）\n    if not (SboFlags.enable_combine_down_gemm_two_stream_overlap(runner_backend)\n            or SboFlags.enable_combine_shared_two_stream_overlap()):\n        return None, None, {}\n    if dispatch_output.format.is_deepep_normal():\n        return None, None, {}\n    num_local_experts, num_tokens_static, hidden_dim = dispatch_output.hidden_states.shape\n    # 2. 获取 GPU 总 SM 数并按架构划出通信 SM 配额（Blackwell 默认 32，其他默认 3）\n    total_num_sms = torch.cuda.get_device_properties(device=\"cuda\").multi_processor_count\n    communicate_num_sms = (\n        envs.SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS.get()\n        if envs.SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS.is_set()\n        else (32 if is_blackwell() else 3)\n    )\n    compute_num_sms = total_num_sms - communicate_num_sms  # 剩余 SM 全归计算流\n    combine_wait_event = torch.cuda.Event()\n    combine_overlap_args = CombineOverlapArgs(\n        overlap=False, num_sms=communicate_num_sms, stream=alt_stream, wait_event=combine_wait_event\n    )\n    # 3. 构造细粒度设备端完成信号量，让 Down GEMM 与辅助流 Combine 边算边发\n    if SboFlags.enable_combine_down_gemm_two_stream_overlap(runner_backend):\n        if is_blackwell():\n            combine_signal = torch.zeros(num_local_experts, dtype=torch.uint32, device=hidden_states.device)\n        else:\n            MIN_BLOCK_M = 64 if not _is_sail else 16\n            combine_signal_size = num_local_experts * ((num_tokens_static + MIN_BLOCK_M - 1) // MIN_BLOCK_M)\n            combine_signal = torch.zeros(combine_signal_size, dtype=torch.int32, device=hidden_states.device)\n        down_gemm_overlap_args = DownGemmOverlapArgs(signal=combine_signal, start_event=combine_wait_event, num_sms=compute_num_sms)\n        combine_overlap_args.overlap, combine_overlap_args.signal, combine_overlap_args.threshold = True, combine_signal, compute_num_sms\n    return combine_overlap_args, down_gemm_overlap_args, {\"compute_num_sms\": compute_num_sms}"
+      },
+      {
+        "tab_label": "卡片 2：TBO 让渡点乒乓调度",
+        "title": "execute_overlapped_operations（按 YieldOperation 切段、子上下文隔离与错峰交替）",
+        "file": "python/sglang/srt/batch_overlap/operations.py",
+        "lines": "L38-L72, L137-L175",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与阶段划分</strong>：接收双微批 A、B 的初始输入、算子列表及错峰步差 <code>delta_stage</code>。<code>_convert_operations_to_stages</code> 以列表中的 <code>YieldOperation()</code> 占位标记为切分点，把模型单层前向切为若干连续阶段（如注意力、分发、专家计算、回收）。</li><li><strong>三段式错峰乒乓循环</strong>：首先让微批 A 独占领先推进 <code>delta_stage</code> 个阶段；接着主循环在每轮中紧挨着依次推进 <code>executor_a.next()</code> 与 <code>executor_b.next()</code>，使 A 的跨机异步通信恰好与 B 的本地 GPU 计算在硬件上并行重叠；最后由 B 补完剩余 <code>delta_stage</code> 个收尾阶段。</li><li><strong>子上下文严格隔离</strong>：<code>_resolve_tbo_child_contexts</code> 为两个执行器分别绑定 <code>TboAttnBackend</code> 的独立子后端上下文，且每次调用 <code>next()</code> 都主动调用 <code>set_dp_buffer_len</code> 切回当前子批的局部/全局缓冲长度，根除双批元数据互踩。</li></ul>",
+        "code": "def execute_overlapped_operations(inputs_arr, operations_arr, delta_stages):\n    inputs_a, inputs_b = inputs_arr\n    operations_a, operations_b = operations_arr\n    delta_stage_a, delta_stage_b = delta_stages\n    assert delta_stage_a == 0\n    delta_stage = delta_stage_b  # 子批 A 领先子批 B 的错峰阶段数\n    # 1. 从当前 TboAttnBackend 派生两个独立子注意力上下文，隔离 A/B 元数据\n    child_ctx_a, child_ctx_b = _resolve_tbo_child_contexts()\n    # 2. 按 YieldOperation 让渡点将操作列表切分为多个同步/异步阶段\n    stages_a = _convert_operations_to_stages(operations_a)\n    stages_b = _convert_operations_to_stages(operations_b)\n    executor_a = _StageExecutor(\"a\", stages_a, inputs=inputs_a, child_ctx=child_ctx_a)\n    executor_b = _StageExecutor(\"b\", stages_b, inputs=inputs_b, child_ctx=child_ctx_b)\n    # 3. 起步段：微批 A 率先领跑 delta_stage 个阶段（如算完注意力并发起分发）\n    for _ in range(delta_stage):\n        executor_a.next()\n    # 4. 重叠主循环：A、B 交替步进，A 等通信时 GPU 全速执行 B 的计算阶段\n    for _ in range(executor_a.num_stages - delta_stage):\n        executor_a.next()\n        executor_b.next()\n    # 5. 收尾段：A 全部完结，微批 B 走完剩余阶段并输出最终隐藏状态\n    for _ in range(delta_stage):\n        executor_b.next()\n    assert executor_a.done and executor_b.done\n    return [executor_a.output, executor_b.output]"
+      },
+      {
+        "tab_label": "卡片 3：孤儿专家确定性修复",
+        "title": "repair_orphan_logicals 与 shrink_expert_metadata（零通信确定性改标与致命失配拦截）",
+        "file": "python/sglang/srt/elastic_ep/expert_map_repair.py",
+        "lines": "L50-L139",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>无通信确定性设计前提</strong>：缩容后所有存活节点必须独立修复专家映射而无需跨卡交换表，因此 <code>repair_orphan_logicals</code> 必须 100% 确定性：逐层统计各逻辑专家在存活槽的频次，对所有频次为 0 的孤儿逻辑专家，按槽号升序覆写进第一个副本数 ≥ 2 的冗余供体槽；若存活总物理槽数少于逻辑专家总数则直接拒缩并提示加大冗余专家数。</li><li><strong>防原址污染与致命失配停服</strong>：<code>shrink_expert_metadata</code> 刻意使用 <code>.clone()</code> 而非 <code>.contiguous()</code> 截断映射表（单层连续视图原址改写会污染仍在服役的旧表）；安装新映射后再回调 <code>reload_relabelled</code> 从热备或磁盘拉取孤儿专家真实权重覆盖供体旧权重——一旦重载失败，立刻将异常升级为 <code>ElasticLayoutFatal</code> 强制终止进程，严禁映射与显存权重脱节带病服务！</li></ul>",
+        "code": "def repair_orphan_logicals(*, shrunk_p2l: torch.Tensor, num_logical: int) -> Dict[int, List[int]]:\n    num_layers, new_num_physical = shrunk_p2l.shape\n    # 1. 容量底线校验：存活总物理槽数绝不能少于逻辑专家总数\n    if new_num_physical < num_logical:\n        raise RuntimeError(f\"Shrink leaves {new_num_physical} slots for {num_logical} logicals\")\n    repaired: Dict[int, List[int]] = {}\n    for layer_id in range(num_layers):\n        row = shrunk_p2l[layer_id].tolist()\n        counts = [0] * num_logical\n        for value in row:\n            if 0 <= value < num_logical:\n                counts[value] += 1\n        # 2. 找出所有副本计数归零的孤儿逻辑专家\n        orphans = [l for l in range(num_logical) if counts[l] == 0]\n        if not orphans:\n            continue\n        repaired[layer_id] = orphans\n        # 3. 确定性顺序扫描：把每个孤儿改标进首个副本数 >= 2 的冗余供体槽\n        for orphan in orphans:\n            for slot_idx, value in enumerate(row):\n                if 0 <= value < num_logical and counts[value] >= 2:\n                    counts[value] -= 1; row[slot_idx] = orphan; counts[orphan] = 1\n                    break\n        shrunk_p2l[layer_id] = torch.tensor(row, dtype=shrunk_p2l.dtype, device=shrunk_p2l.device)\n    return repaired  # 返回各层待重载权重的孤儿清单\n\ndef shrink_expert_metadata(*, model_config, from_ep_size, effective_size, moe_ep_rank, reload_relabelled):\n    metadata = get_global_expert_location_metadata()\n    new_num_physical = metadata.num_physical_experts // from_ep_size * effective_size\n    # 必须用 clone() 深拷贝截断，防止单层连续视图原址改写污染现役映射！\n    shrunk_p2l = metadata.physical_to_logical_map[:, :new_num_physical].clone()\n    relabelled = repair_orphan_logicals(shrunk_p2l=shrunk_p2l, num_logical=metadata.num_logical_experts)\n    metadata.adopt_scaled_in_place(ExpertLocationMetadata.init_by_mapping(model_config, shrunk_p2l, moe_ep_rank=moe_ep_rank))\n    try:\n        reload_relabelled(relabelled)  # 按新表从 DRAM 热备或磁盘拉取孤儿真实权重\n    except Exception as exc:\n        # 重载失败必抛致命异常停服：槽位标着孤儿专家但显存装的仍是旧供体！\n        raise ElasticLayoutFatal(f\"Expert weights out of sync with map ({exc}).\") from exc"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在 SGLang 的混合专家并行框架中，若某集群配置为混合专家与张量并行（即 EP 宽度严格小于全局 TP 宽度），可以任选 DeepEP、Mooncake 或 NIXL 作为全对全通信后端来加速词元分发。",
+        "ans": "F",
+        "ok": "判断正确！DeepEP、Mooncake、NIXL-EP、MORI、PPLX 与 ascend_fuseep 当前均要求 EP 宽度等于全局 TP 宽度；对于 EP < TP 的混合并行，仅支持默认 none 通信后端（基于全归约/全收集分发）。",
+        "bad": "判断错误。混合 EP < TP 场景目前仅支持 none 通信后端；DeepEP、Mooncake、NIXL 等主流全对全后端均硬性要求 ep_size == tp_size。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "单批次计算通信重叠（SBO）中用于把下行分组矩阵乘与全对全回收并行化的双流信号量机制，不仅支持 DeepEP 低延迟模式的静态三维掩码布局，也同样支持 DeepEP 常规（normal）预填充模式的二维平面布局。",
+        "ans": "F",
+        "ok": "判断正确！compute_overlap_args 显式检查分发输出格式：遇到 DeepEP 常规模式（normal）的二维平面布局会直接返回空重叠参数，该双流信号量机制仅面向低延迟模式的三维静态掩码布局。",
+        "bad": "判断错误。该双流信号量重叠仅针对 DeepEP 低延迟三维掩码布局 (num_local_experts, num_tokens, hidden)；normal 常规模式直接跳过不启用。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在双批次计算通信重叠（TBO）处理预填充批次时，一旦按请求边界切分发现左右词元分布极度失衡，系统便无条件启用双块中点劈分，绝不需要检查子批次的请求数与查询词元数关系。",
+        "ans": "F",
+        "ok": "判断正确！若遇到单短序列或极小 DP 同步批，双块中点劈分会导致子批 A 出现批大小大于查询词元数（如 bs=1, tok=0）而违背底层压缩规划器不变量崩溃，此时必须主动回退至请求边界切分。",
+        "bad": "判断错误。_is_two_chunk_split_enabled 专门检查 child_a_batch_size > child_a_num_q_tokens，一旦触发退化立即安全回退请求边界切分。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "启用专家并行动态负载均衡（EPLB）时，配置的周期重平衡间隔步数必须大于等于专家分布记录器的环形缓冲长度，以防评估窗口中残留上一轮映射时期的陈旧激活计数。",
+        "ans": "T",
+        "ok": "判断正确！EPLBManager 初始化阶段即对此执行硬性断言（eplb_rebalance_num_iterations >= expert_distribution_recorder_buffer_size），彻底杜绝陈旧统计污染新布局决策。",
+        "bad": "判断错误。此说法完全正确！若间隔步数小于环形缓冲长度，统计窗口将混杂迁移前的旧布局数据引发误判。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 Elastic EP 在线活体扩容过程中，如果准备阶段已经启动并在后台发起 NIXL 连接后发生失败或超时，只需忽略报错让原有节点继续服务即可，无需重启集群部署。",
+        "ans": "F",
+        "ok": "判断正确！准备尚未开始前若在目标一致阶段超时，可以仅令扩容失败并保留原有节点继续服务；但一旦准备已启动后失败或超时，后台 NIXL 连接可能仍在途且通信状态未知，官方明确要求必须重启部署！",
+        "bad": "判断错误。准备已启动后中途失败或超时必须重启部署，因为后台 NIXL 连接可能仍处于在途未决状态；唯有准备开始前的协商超时才可令旧卡继续安然服务。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在 Elastic EP 分布式主机内存专家热备体系中，节点上的专家备份管理进程在完成 Mooncake RDMA 内存注册后，会先通过拉取套接字等齐本节点全部工作客户端上报就绪，再经发布套接字广播权重指针目录，以此避免慢订阅者丢失首条目录报文。",
+        "ans": "T",
+        "ok": "判断正确！ZMQ 的 PUB/SUB 模式天然存在慢订阅者丢首包问题，ExpertBackupManager 专门设置 PULL 同步套接字等齐全部 tp_size 客户端就绪后再发送 BackupDramReq 目录报文。",
+        "bad": "判断错误。此说法完全正确！先 PULL 等齐再 PUB 广播正是 ExpertBackupManager 解决 ZMQ PUB/SUB 慢订阅者丢包的标准工程握手。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "【多选】关于 SGLang 大规模混合专家并行（EP）五阶段架构与通信/计算后端配置，下列说法正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当某对全对全与计算后端同时注册了融合函数与重排函数时，常规推理优先走融合函数路径，但开启低秩适配器（LoRA）时会自动跳过融合函数改走重排非融合路径"
+          },
+          {
+            "v": "B",
+            "t": "B. DeepEP 与 Mooncake 均支持面向高吞吐预填充的 normal 模式与面向低延迟解码且兼容 CUDA 图的 low_latency 模式，生产推荐设为 auto 自动切换"
+          },
+          {
+            "v": "C",
+            "t": "C. pplx 全对全后端基于 Hopper NVSHMEM 低延迟掩码路径，额外要求开启数据并行注意力且注意力 DP 组数严格大于 1"
+          },
+          {
+            "v": "D",
+            "t": "D. 昇腾 NPU 上的 DeepEP 蚂蚁搬家功能通过把预填充长序列拆成多轮流式传输来缩小 HCCL 集合通信缓冲区占用，但该功能不能用于回收（combine）阶段"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部真实准确；D 错误，昇腾 DeepEP 蚂蚁搬家同时支持分发（dispatch）与回收（combine）两个阶段（当输入超 8192 词元时官方推荐双阶段同时开启）。",
+        "bad": "答案应选 ABC。D 错误：昇腾蚂蚁搬家支持分发与回收双阶段（通过 DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ 开启回收阶段分轮传输）。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "在 SGLang 的单批次计算通信重叠（SBO）实现中，当未通过环境变量覆盖通信 SM 配额且开启 Down GEMM 与 Combine 双流重叠时，Blackwell 架构与非 Blackwell（如 Hopper）架构默认的通信 SM 配额及信号量数组粒度分别是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Blackwell 默认 3 个 SM、按 64 行分块；Hopper 默认 32 个 SM、按本地专家粒度"
+          },
+          {
+            "v": "B",
+            "t": "B. Blackwell 默认 32 个 SM、按本地专家粒度（uint32）；Hopper 默认 3 个 SM、按最小 64 行分块粒度（int32）"
+          },
+          {
+            "v": "C",
+            "t": "C. 两种架构均固定分配一半 SM 给通信，且无须信号量直接等整层 Down GEMM 算完再发 Combine"
+          },
+          {
+            "v": "D",
+            "t": "D. 两种架构均仅在关闭 CUDA 计算图时才可启用 SBO"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！源码中 communicate_num_sms = 32 if is_blackwell() else 3；信号量方面 Blackwell 按 num_local_experts 分配 uint32 数组，非 Blackwell 按 MIN_BLOCK_M=64（SAIL 为 16）分块数分配 int32 数组，实现边算边发！",
+        "bad": "答案应选 B。Blackwell 默认划 32 个通信 SM 并用按本地专家粒度的 uint32 信号量；Hopper 等非 Blackwell 默认划 3 个通信 SM 并用 MIN_BLOCK_M=64 分块粒度的 int32 信号量。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "在双批次计算通信重叠（TBO）的阶段执行引擎（execute_overlapped_operations）中，若单层前向被两个 YieldOperation 切分为 3 个阶段（S0、S1、S2），且设定微批 A 领先微批 B 的步差 delta_stage = 1，则主执行线程的实际调度顺序是哪一项？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. A0 → A1 → A2 → B0 → B1 → B2（完全串行，无任何重叠）"
+          },
+          {
+            "v": "B",
+            "t": "B. A0 → A1 → B0 → A2 → B1 → B2（A 先领跑 1 步，中段交替，B 收尾 1 步）"
+          },
+          {
+            "v": "C",
+            "t": "C. B0 → A0 → B1 → A1 → B2 → A2（由 B 先行）"
+          },
+          {
+            "v": "D",
+            "t": "D. A0 → B0 → A1 → B1 → A2 → B2（零步差同步推进）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！对照 execute_overlapped_operations 三段循环：起步循环 delta_stage=1 次执行 A0；中段循环 3−1=2 次交替执行 (A1, B0) 与 (A2, B1)；收尾循环 delta_stage=1 次执行 B2，完整序列恰为 A0 → A1 → B0 → A2 → B1 → B2！",
+        "bad": "答案应选 B。起步 A 领跑 delta_stage=1 步（A0），主循环执行 3−1=2 轮交替（A1, B0, A2, B1），收尾 B 补完 1 步（B2）。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在已发生弹性扩缩容后的集群上执行 EPLB 布局重排（reshuffle_for_scale）时，为了防止各卡自行规划造成映射分歧或在某块更新失败后导致集群带病分裂，SGLang 采用了什么协同协议？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每张卡各自独立调用 EPLB 算法生成本地映射，无需同步"
+          },
+          {
+            "v": "B",
+            "t": "B. 由全局 0 号卡作为唯一主节点提出新映射并经 TCPStore 共享给活跃成员；在维度校验、布局、元数据与每一块安装后执行全员投票，某块安装后投票失败则抛 ExpertLayoutDivergence 致命异常停服"
+          },
+          {
+            "v": "C",
+            "t": "C. 直接通过包含退役节点在内的原始 WORLD 进程组做广播，卡死后超时跳过"
+          },
+          {
+            "v": "D",
+            "t": "D. 某块更新失败后仅将该卡本地回滚，其余已安装新块的卡照常提供服务"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！0 号卡单主提出映射防止局部拓扑影响布局，经 TCPStore 绕开已含退役节点的 WORLD 组共享给活跃成员，并每块全员投票——一旦某块安装后出现失败即抛 ExpertLayoutDivergence 致命异常，杜绝节点间映射分裂！",
+        "bad": "答案应选 B。切忌在已缩容集群依赖包含退役节点的 WORLD 组，也绝不能放任部分卡装完新块而另一些卡回滚，必须 0 号单主规划 + 逐块全员投票 + 失败抛布局分裂异常。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "【多选】关于 Elastic EP 在线活体扩容（--elastic-ep-live-scale）与缩容九态机（ScaleDownStateMachine），下列描述正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 活体扩容要求 Mooncake PG 与 NIXL EP ≥ 1.5.0，且要求 Attn-TP、Attn-CP、DCP 与 PP 全部等于 1，暂不支持 TBO 与投机解码"
+          },
+          {
+            "v": "B",
+            "t": "B. 开启活体扩容配计算图复用时，原有节点保留既有解码图免于重捕，新加入节点在本地独立捕获自身解码图"
+          },
+          {
+            "v": "C",
+            "t": "C. 缩容九态机在排空阶段通过非阻塞探测 TCPStore 屏障推进，使存活节点持续服务常规解码而不卡死集合通信"
+          },
+          {
+            "v": "D",
+            "t": "D. 缩容九态机即便已经提交并跨过 NIXL_RETIRE 屏障、正要执行 FLIP_MASK，仍可随时安全放弃并回退到缩容前状态"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部精准无误；D 错误，can_abandon() 明确界定只有 PREPARE、DRAIN 以及尚未提交 NIXL 退役屏障前可以安全放弃，一旦提交 NIXL 退役到达即不可中途放弃（因为对端可能已据此翻转掩码）。",
+        "bad": "答案应选 ABC。D 错误：NIXL_RETIRE 屏障的提交是缩容状态机的不可回退分水岭，提交后必须走完后续状态转换。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 760 170\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"162\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 MoE 层（共 4 个逻辑专家 L0~L3，每卡 2 个物理槽）从 EP=3 缩容至 EP=2 时的物理映射表状态</text>\n\n  <rect x=\"18\" y=\"42\" width=\"490\" height=\"56\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"32\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">存活卡槽位（截断保留前 4 槽：卡 0 与卡 1）</text>\n  <text x=\"32\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">槽0: L0 ｜ 槽1: L1 ｜ 槽2: L0（重复副本） ｜ 槽3: L2</text>\n\n  <rect x=\"520\" y=\"42\" width=\"222\" height=\"56\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"534\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">退役卡 2（已裁剪）</text>\n  <text x=\"534\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">槽4: L3 ｜ 槽5: L1</text>\n\n  <text x=\"18\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">依据 repair_orphan_logicals 确定性原地修复算法（从左到右扫描寻找首个副本数 ≥ 2 的供体槽）：</text>\n  <text x=\"18\" y=\"146\" font-size=\"12\" fill=\"var(--muted-foreground)\">哪一个逻辑专家成为孤儿？它会被改标覆写进哪一号物理槽？改标后必须立即执行什么操作？</text>\n</svg>",
+        "text": "【看图推演】结合上方 EP=3 缩容至 EP=2 的物理槽位映射图（存活卡 0 与卡 1 共保留 4 槽：[L0, L1, L0, L2]，退役卡 2 含 [L3, L1]），按 repair_orphan_logicals 确定性算法修复后的新映射表以及紧随其后的必需动作是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 孤儿专家为 L3，覆写进首个副本数 ≥ 2 的供体槽 0，新表变为 [L3, L1, L0, L2]；安装新表后必须立即从热备或磁盘拉取 L3 权重覆盖槽 0"
+          },
+          {
+            "v": "B",
+            "t": "B. 孤儿专家为 L3，覆写进最末冗余槽 2，新表变为 [L0, L1, L3, L2]；无需重载权重因为 L0 与 L3 结构相同"
+          },
+          {
+            "v": "C",
+            "t": "C. 孤儿专家为 L1 与 L3，存活槽位不足导致缩容失败直接报错"
+          },
+          {
+            "v": "D",
+            "t": "D. 孤儿专家为 L3，但只在 0 号卡本地修改映射，1 号卡保持原表不动"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！截断后存活 4 槽频次：L0=2、L1=1、L2=1、L3=0，唯一孤儿为 L3；按槽位号从小到大扫描，槽 0（L0）是第一个副本数 ≥ 2 的供体槽，改标后新表为 [L3, L1, L0, L2]；因槽 0 显存仍装 L0 权重，安装新表后必须立刻拉取 L3 真实权重覆写槽 0！",
+        "bad": "答案应选 A。算法严格按槽号升序寻找第一个 counts >= 2 的供体槽（命中槽 0 而非槽 2），且改标后必须立即重载孤儿专家 L3 的真实权重，否则槽 0 会用 L0 权重冒充 L3！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "SGLang 将统一混合专家入口解耦为五阶段流水线：路由选择 → 全对全分发 → 预重排 → 核心运行器 → 后重排与回收；其中若使用 DeepEP 通信后端，面向高吞吐预填充的模式名为【空1】，面向低延迟解码且兼容 CUDA 计算图的模式名为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：DeepEP 高吞吐预填充模式名",
+            "std": "normal",
+            "accept": [
+              "normal",
+              "常规模式",
+              "普通模式",
+              "常规",
+              "normal模式"
+            ]
+          },
+          {
+            "ph": "空2：DeepEP 低延迟解码模式名",
+            "std": "low_latency",
+            "accept": [
+              "low_latency",
+              "lowlatency",
+              "low-latency",
+              "低延迟模式",
+              "低延迟",
+              "ll模式"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "在 SBO 单批次计算通信重叠中，为避免下行投影分组矩阵乘（Down GEMM）与回收通信（Combine）互相抢占全部算力，引擎把总流多处理器（SM）切分为通信配额与计算配额，并利用设备端细粒度【空1】实现分块边算边发；同时 SBO 还可把不依赖跨卡路由的【空2】计算与通信阶段重叠隐藏。",
+        "blanks": [
+          {
+            "ph": "空1：协调双流边算边发的同步原语名",
+            "std": "信号量",
+            "accept": [
+              "信号量",
+              "完成信号量",
+              "设备信号量",
+              "combine_signal",
+              "signal",
+              "信号数组",
+              "信号"
+            ]
+          },
+          {
+            "ph": "空2：所有词元必经、无须跨卡分发的专家类型",
+            "std": "共享专家",
+            "accept": [
+              "共享专家",
+              "shared experts",
+              "shared_experts",
+              "共享专家层",
+              "shared expert"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "TBO 双批次计算通信重叠通过在模型层操作序列中插入【空1】将单层前向切分为多阶段，驱动微批 A 与 B 错峰交替执行；在处理极度不均衡的预填充批次时，若中点双块劈分导致子批 A 出现【空2】，则必须自动回退至请求边界切分以防底层核崩溃。",
+        "blanks": [
+          {
+            "ph": "空1：切分 TBO 执行阶段的占位操作名",
+            "std": "让渡点",
+            "accept": [
+              "让渡点",
+              "yieldoperation",
+              "yield_operation",
+              "yield",
+              "让渡操作",
+              "挂起点"
+            ]
+          },
+          {
+            "ph": "空2：违背规划器不变量的退化条件",
+            "std": "批大小大于查询词元数",
+            "accept": [
+              "批大小大于查询词元数",
+              "请求数大于查询词元数",
+              "batch_size>num_q_tokens",
+              "child_a_batch_size>child_a_num_q_tokens",
+              "bs>num_q_tokens",
+              "bs>tok",
+              "请求数多于词元数"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "EPLB 动态负载均衡通过引入额外的【空1】槽位来复制热点逻辑专家以分摊计算波峰；在每个周期评估时，若当前统计窗口内的平均 GPU 利用率已经大于【空2】，管理器会直接跳过本次重平衡以避免不必要的迁移开销。",
+        "blanks": [
+          {
+            "ph": "空1：用于复制热点专家的额外显存槽名称",
+            "std": "冗余物理专家",
+            "accept": [
+              "冗余物理专家",
+              "冗余专家",
+              "冗余物理",
+              "冗余",
+              "redundant experts",
+              "冗余槽位"
+            ]
+          },
+          {
+            "ph": "空2：决定是否跳过迁移的阈值名称",
+            "std": "最低重平衡利用率阈值",
+            "accept": [
+              "最低重平衡利用率阈值",
+              "最低利用率阈值",
+              "重平衡利用率阈值",
+              "eplb_min_rebalancing_utilization_threshold",
+              "利用率阈值",
+              "最小重平衡阈值"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在 Elastic EP 在线缩容九态机中，退役节点在越过第一轮排空屏障后、宣布离场前必须再次确认【空1】以防在途请求随进程退出而丢失；紧随 NIXL 退役屏障完成之后的原子切换状态为【空2】，将退役节点的活跃位统一清零后存活卡与退役卡随即分叉收尾。",
+        "blanks": [
+          {
+            "ph": "空1：退役卡宣布离场前需二次复核的状态",
+            "std": "本地空闲",
+            "accept": [
+              "本地空闲",
+              "local_idle",
+              "localidle",
+              "彻底空闲",
+              "无在途请求",
+              "空闲状态",
+              "本地无请求"
+            ]
+          },
+          {
+            "ph": "空2：把退役卡活跃位清零的状态名",
+            "std": "FLIP_MASK",
+            "accept": [
+              "flip_mask",
+              "flipmask",
+              "翻转掩码",
+              "掩码翻转",
+              "切换掩码"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "Elastic EP 缩容截断物理专家映射表时必须执行显式【空1】而非浅切片视图，以免单层连续张量原址改写污染现役表；当孤儿专家权重重载失败时，引擎必须立即抛出【空2】致命异常终止当前工作进程，杜绝映射与显存权重脱节。",
+        "blanks": [
+          {
+            "ph": "空1：防止原址写穿现役表的张量操作",
+            "std": "深拷贝",
+            "accept": [
+              "深拷贝",
+              "clone",
+              "clone()",
+              "克隆",
+              "拷贝复制",
+              "复制"
+            ]
+          },
+          {
+            "ph": "空2：映射与权重失配时抛出的致命异常名",
+            "std": "ElasticLayoutFatal",
+            "accept": [
+              "elasticlayoutfatal",
+              "致命布局异常",
+              "布局致命异常",
+              "弹性布局致命异常"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "title": "大规模 MoE 通信瓶颈治理：SBO 与 TBO 的适用边界与底层实现深度辨析",
+        "prompt": "某团队在 16 卡（Hopper 与 Blackwell 各有一套集群）上部署 DeepSeek-V3 大规模专家并行服务（EP=16, DeepEP）。请你深入辨析：\n（1）在生产流量中，为什么预填充大吞吐阶段与解码低延迟小批量阶段往往需要分别侧重 TBO 与 SBO？二者的核心切分对象与硬件并行维度有何本质区别？\n（2）解释 SBO 如何通过“SM 配额划分 + 信号量轮询”把 Down GEMM 与 Combine 重叠起来，为什么该优化在 DeepEP 的 normal 模式下会自动退出？\n（3）说明 TBO 的双微批执行引擎（execute_overlapped_operations）如何通过 YieldOperation 与独立子上下文防止微批 A 与 B 互相踩踏 DP 缓冲和注意力元数据？",
+        "demo": "（1）TBO 与 SBO 的场景分工与本质区别：\n• 场景分工：高吞吐预填充或大并发解码批次规模充足，劈成两个子微批后每个子批仍能吃满 GPU 矩阵核心，适合用 TBO 换取近 2 倍吞吐；而低延迟小批量解码若再拆成两半会令单个矩阵乘算力密度严重下滑，此时更适合保持单批完整的 SBO；\n• 本质区别：TBO 在“批次数据维度”把 1 个大请求批切为 A/B 两个微批，通过错峰阶段乒乓让两批的通信与计算宏观交错；SBO 则在“单批内部与 GPU 硬件 SM 维度”将单批的 SM 切为计算配额与通信配额，通过共享专家插缝和分块级信号量实现单批内微秒级边算边发。\n（2）SBO 信号量流水与跳过 normal 模式原因：\n• 信号量流水：将总 SM 划出固定通信 SM（Blackwell 默认 32、Hopper 默认 3）给辅助流，剩余 SM 给主计算流跑 Down GEMM；主计算流每算完一个本地专家（Blackwell uint32 信号）或每 64 行分块（Hopper int32 信号）即更新设备端信号量，辅助流上的 Combine 核轮询到信号达计算 SM 阈值便立刻回传对应结果，实现边算边发；\n• 跳过 normal 模式原因：该信号量与按专家/定长分块发包逻辑严格依赖 DeepEP 低延迟模式的三维静态掩码布局 (num_local_experts, num_tokens_static, hidden_dim)；normal 预填充模式产出的是二维平面变长张量，接收布局完全不同，无法拆包分块信号同步，因此代码显式检测 is_deepep_normal() 直接退出。\n（3）TBO 上下文与缓冲隔离机制：\n• YieldOperation 将每层操作序列切分为多个阶段，引擎先令 A 领先步差 delta_stage 推进，再于主循环交替调用 A/B 的 next()；\n• TboAttnBackend 为 A、B 各自维护独立的子注意力后端上下文（child_ctx_a/b），且每个阶段执行前 _StageExecutor.next() 均动态刷新当前子批的局部/全局 DP 缓冲长度，配合禁止覆盖与清零校验的阶段状态字典，确保补齐长度与批次元数据不同的双微批零串扰、零内存泄漏。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】精准区分 TBO（大批/数据微批维度乒乓）与 SBO（小批低延迟/SM 算力与单批内流水）的场景分工与本质差异"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】讲清 SBO 通信/计算 SM 切分（32 vs 3）、信号量粒度（专家 vs 64行块）及因三维掩码布局依赖而跳过 DeepEP normal 模式的原因"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】阐明 YieldOperation 切段错峰交替机制，以及独立子注意力上下文、动态刷新 DP 缓冲长与状态字典防泄漏保护"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K4"
+        ],
+        "title": "Elastic EP 在线活体扩容准入架构与缩容九态机并发防死锁剖析",
+        "prompt": "某云厂商计划基于 SGLang Elastic EP 打造支持潮汐流量自动扩缩容的 MoE 推理池（在 16 卡与 32 卡间动态伸缩）。请作为架构师回答以下四个关键问题：\n（1）为什么必须提前在启动参数中设置 `--max-ep-size 32`？控制器与状态管理器在启动时会围绕这个上限提前做哪些资源预留？\n（2）开启活体扩容（`--elastic-ep-live-scale`）叠加计算图复用（`--elastic-ep-reuse-cuda-graph`）时，有哪些硬性底座、并行拓扑与特性排斥约束？若扩容在“准备启动前目标协商超时”与“准备启动后中途失败”两种时刻出错，运维处置有何本质区别？\n（3）说明缩容九态机为什么必须采用“逐调度步非阻塞轮询 TCPStore 屏障”而不是直接阻塞等待，以及退役卡为何在越过排空屏障后还必须二次复核本地空闲？\n（4）在线扩容或缩容刚结束时，EPLB 如何在已变动的活跃集群上安全重新均衡专家布局而不被退役节点拖入通信死锁？",
+        "demo": "（1）最大上限预留机制：\n为了避免动态扩容时破坏既有进程的静态槽位与连接拓扑，启动时必须指定 `--max-ep-size 32`：① DataParallelController 提前按最大可扩容 DP 槽位数预绑定全部 ZMQ 推送套接字并广播端口清单（新卡加入直接接管既有空槽，缩容退役后也保留套接字绑定供下次再扩容）；② ElasticEPStateManager 按最大上限 32 分配活跃掩码张量，将初始 16 位标 1、预留 16 位标 0，实现扩缩容时原子翻位门控。\n（2）活体扩容 + 图复用约束与故障分界：\n• 硬性底座与拓扑约束：需 Mooncake PG + 支持活连接的 NIXL EP ≥ 1.5.0；硬性要求 Attn-TP=1、Attn-CP=1、DCP=1、PP=1；不支持 TBO、图池借用、跳过调度全收集与投机解码；开启图复用还要求密集层 TP=1、DP 词表输出头且分发算法非 LP（原卡保留解码图、新卡本地自捕）；\n• 故障分界处置：准备启动前在目标协商阶段超时，后台尚未建立新数据面连接，仅令本次扩容请求失败，原有 16 卡毫发无损继续正常服务；但若准备已开始后中途失败或超时，后台 NIXL 连接可能仍在途且状态不可控，必须重启整套部署而不能继续带病运行。\n（3）缩容九态机非阻塞轮询与二次复核：\n• 非阻塞轮询理由：排空期间存活节点仍在正常接收和推理线上请求，每步都需要参与全局同步循环；若在屏障处阻塞等待，会直接把存活卡的解码推理循环堵死甚至触发集合通信死锁，故改由每个调度滴答非阻塞探测 TCPStore 屏障推进状态；\n• 二次空闲复核理由：在第一轮排空屏障等待期间，可能仍有在途请求刚刚送达退役节点；宣布离场前再次复核本地彻底空闲，可确保零请求随退役进程退出而丢失。\n（4）扩缩容后 EPLB 安全重排：\n扩缩容挂起期间 EPLB 主动跳过避免触发旧 WORLD 集合通信死锁；扩缩容落定后执行 reshuffle_for_scale，绕开包含已退役节点的旧 WORLD 组，改由全局 0 号卡单主基于缩容前导出的计数快照规划新布局，经 TCPStore 共享给所有活跃成员，并在维度、布局、元数据与每块迁移后通过 TCPStore 执行全员投票同步。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】讲清 max_ep_size 驱动控制器预绑最大 ZMQ 套接字（退役保活）与状态机预留活跃掩码（前1后0）的机制"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】准确列出活体扩容+图复用的底座/拓扑/排斥限制，并精准区分准备前超时（旧卡续服）与准备后失败（必须重启）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】阐明非阻塞轮询防堵死存活卡同步解码循环，以及二次空闲复核防排空期在途请求随退出丢失的原理"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】说明扩缩容期间 EPLB 避让，以及完成后 0 号单主规划 + TCPStore 共享 + 逐块全员投票绕开旧 WORLD 组的机制"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4",
+          "K6"
+        ],
+        "title": "【看图排障】TBO 退化崩核、EPLB 震荡分裂与孤儿权重失配三联生产事故诊断",
+        "prompt": "请结合上方故障情景图中的事故 A、事故 B 与事故 C，逐一给出深度根因定位、潜在线上危害以及 SGLang 源码级正确工程修复方案：\n（1）事故 A（极短扩展批启用双块中点劈分导致子批 A 出现 bs=1, tok=0）：为何会击穿底层核不变量？SGLang 如何精准判定并回退？\n（2）事故 B（周期 200 步 < 环形缓冲 500 步；分块热迁移第 2 块某卡异常未全员投票）：两项错误各自会导致什么严重后果？应如何修复？\n（3）事故 C（缩容产生 3 个孤儿专家后热备断连且磁盘重载失败）：说明若运维强行吞掉异常让存活节点继续服务会发生什么隐蔽灾难？并简述正确处置流程与分布式 DRAM 热备加速方案。",
+        "svg": "<svg viewBox=\"0 0 760 185\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"177\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">故障情景图：某大型 MoE 集群同时折腾 TBO、EPLB 与 Elastic EP 缩容，现场爆出三类事故</text>\n\n  <rect x=\"18\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"30\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">事故 A：TBO 退化批核崩</text>\n  <text x=\"30\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">某 DP 同步微批仅含 1 条</text>\n  <text x=\"30\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">长 1 词元的极短扩展请求，</text>\n  <text x=\"30\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">强行启用双块中点劈分后</text>\n  <text x=\"30\" y=\"148\" font-size=\"12\" fill=\"var(--error)\">子批 A 出现 bs=1, tok=0！</text>\n\n  <rect x=\"264\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"276\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">事故 B：EPLB 震荡与分裂</text>\n  <text x=\"276\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">① 设重平衡周期 200 步，</text>\n  <text x=\"276\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">但统计环形缓冲为 500 步；</text>\n  <text x=\"276\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">② 分块热迁移第 2 块某卡</text>\n  <text x=\"276\" y=\"148\" font-size=\"12\" fill=\"var(--warning)\">异常退出未全员投票同步</text>\n\n  <rect x=\"510\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"522\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">事故 C：缩容孤儿权重错乱</text>\n  <text x=\"522\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">缩容截断产生 3 个孤儿专家</text>\n  <text x=\"522\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">并改标供体槽，但热备断连</text>\n  <text x=\"522\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">且磁盘重载失败，运维若捕获</text>\n  <text x=\"522\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">异常强行继续服务会怎样？</text>\n</svg>",
+        "demo": "（1）事故 A 根因与修复：\n• 根因与危害：双块中点劈分按总词元数整除 2 切割（1 // 2 = 0），令子批 A 涵盖了第 0 条序列（batch_size = 1）却只拿到 0 个查询词元（num_q_tokens = 0），直接违背底层压缩规划器 batch_size <= num_q_tokens 的硬不变量，导致核函数越界崩溃；\n• 修复：在启用双块中点劈分前增设严格守卫检查 child_a_batch_size > child_a_num_q_tokens；一旦命中退化立即返回 False，安全回退至按完整请求边界切分（每条序列至少贡献 1 词元，绝不出现有计数无词元的畸形子批）。\n（2）事故 B 根因与修复：\n• ① 周期 200 < 缓冲 500：每 200 步重平衡时，500 步长的环形缓冲里仍有 300 步属于上一轮旧布局时期的陈旧统计，导致算法反复依据过时热点做错误迁移，引发持续抖动震荡；修复：严格遵守断言 eplb_rebalance_num_iterations >= expert_distribution_recorder_buffer_size（将间隔调大至 ≥ 500 或缩小缓冲至 ≤ 200）；\n• ② 缺逐块全员投票：第 2 块某卡异常退出而其余卡已安装第 2 块新专家表，继续推送第 3 块点对点传输会令存活卡永久死锁，甚至让集群带着互相矛盾的路由表运行；修复：在每块迁移后强制执行 cohort_vote_via_store 全员投票（捕获异常延迟至块屏障后），任一卡失败即全员抛出 ExpertLayoutDivergence 致命异常停服。\n（3）事故 C 危害、红线处置与热备方案：\n• 强行续服的隐蔽灾难：shrink_expert_metadata 在重载前已将新映射表安装落位（把供体槽改标为孤儿专家），但显存里此时装的仍然是旧供体专家的权重；若吞掉重载异常继续服务，系统不会立刻报错，却会在路由到这 3 个孤儿专家时把旧供体权重当孤儿专家去算，引发全线隐蔽精度崩溃与乱码！\n• 正确处置与热备加速：重载失败必须立即抛出 ElasticLayoutFatal 强制终止该进程绝不带病服务；同时在线上部署每节点独立的 ExpertBackupManager，启动时将全模型路由专家均分加载至连续主机内存并注册进 Mooncake RDMA（先 PULL 等齐客户端再 PUB 指针表），恢复时按缺失专家名称过滤器毫秒级 RDMA 定向拉取，热备不可用时再回退磁盘过滤增量加载。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准定位中点整除致 child_a_bs > child_a_tok 击穿 batch_size <= num_q_tokens 核不变量，并给出回退请求边界切分方案"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】答清周期 < 缓冲致旧计数污染震荡与无逐块投票致 P2P 死锁/映射分裂，给出断言修正与每块全员投票抛 ExpertLayoutDivergence 修复"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】透彻阐明新映射已装但显存仍为旧供体权重的“挂羊头卖狗肉”静默错算灾难，明确必须抛 ElasticLayoutFatal 停服"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】说明分布式 DRAM 热备（连续主机内存 + Mooncake RDMA + PULL/PUB 同步 + 名称过滤定向拉取）及磁盘过滤回退体系"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K2",
+          "K4"
+        ],
+        "title": "孤儿专家确定性修复容量规划与分布式 DRAM 热备架构设计演练",
+        "prompt": "某 MoE 模型每层包含 64 个逻辑路由专家，集群以初始 EP=16 启动，运维希望该集群未来在突发故障或低谷缩容时最低能够安全缩至 EP=8 继续服务。\n（1）若要求每张卡物理专家槽数均等且缩至 EP=8 时绝不因槽位不足触发拒缩报错，每张物理卡至少需要配置多少个物理专家槽位？初始 EP=16 时全集群至少需要配置多少个冗余物理专家槽位？请写出完整推导；\n（2）假设缩容截断时没有使用 `.clone()` 深拷贝而是直接对单 MoE 层映射做了切片修改，会引发什么严重并发/一致性隐患？\n（3）在 4 台服务器（每台 8 卡，总路由专家 64 个）上拉起分布式专家热备守护进程（ExpertBackupManager）时，每台节点的守护进程各自备份哪几号专家？为何将所有选中参数拷贝进一块连续字节缓冲区再向 Mooncake 注册，而不是逐个参数零散注册？",
+        "demo": "（1）最小冗余物理专家槽位容量推导：\n• 缩容至最小规模 EP=8 时，为保证 64 个逻辑专家人人至少拥有 1 份物理副本，存活的 8 张卡总物理槽位数必须 ≥ 64，因此每张卡至少须持有 64 / 8 = 8 个物理专家槽位；\n• 由于每张物理卡的槽位数在启动期即固定（均为 8 个），在初始 EP=16 时，全集群总物理专家槽位数 = 16 × 8 = 128 个；\n• 扣除模型固有 64 个逻辑专家后，初始 EP=16 时全集群至少需要配置 128 − 64 = 64 个冗余物理专家槽位（即每逻辑专家平均 2 份副本），才能确保砍半缩容至 EP=8 时仍满足 new_num_physical (64) >= num_logical (64)。\n（2）未用深拷贝（.clone()）的隐患：\n当模型仅含单个 MoE 层（或内存本就连续的切片）时，常规切片与 `.contiguous()` 返回的是与原映射共享底层存储的视图而非新内存！后续 repair_orphan_logicals 原地改写供体槽标签时，会直接写穿并污染此时仍在服役的旧全局专家映射表；一旦修复中途校验失败或发生异常，现役映射已被不可逆破坏。\n（3）分布式热备分工与连续缓冲注册理由：\n• 节点备份分工：ExpertBackupManager 按 n_routed_experts // nnodes 均匀切分，64 / 4 = 16 个专家/节点——节点 0 备专家 0~15，节点 1 备 16~31，节点 2 备 32~47，节点 3 备 48~63；\n• 单一连续字节缓冲注册理由：RDMA 网卡的内存区域注册表（MR）条目数有限且每次注册均有昂贵的内核态锁页与网卡页表写入开销；将全部专家参数展平紧凑拷贝至一块连续 uint8 主机内存后，只需调用 1 次 register_memory 注册整块基址与总长，客户端凭借目录表中的偏移指针与字节长度即可零开销直读任意单个缺失专家！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确推导出每卡至少 8 个物理槽、EP=16 总物理槽 128 个、至少需 64 个冗余物理专家槽位"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】讲透单层连续切片/contiguous() 共享底层存储导致原地修复写穿现役旧映射表的一致性灾难"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】正确算出 4 节点各自均分备份 16 个路由专家（0~15、16~31、32~47、48~63）"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】从 RDMA 内存注册开销/MR 资源限制与按基址偏移精准单专家直读两方面阐明连续缓冲单次注册的工程价值"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：五阶段 EP 框架、SBO SM 信号量重叠与 TBO 让渡点乒乓（精解 Q1、Q2、Q3、Q7、Q8、Q9、Q13、Q14、Q15、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">图文解析 1：SBO 单批次重叠 vs TBO 双批次重叠核心机制与避坑指南</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SBO 单批次重叠（低延迟解码小批）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 适用布局：仅限 DeepEP 低延迟三维掩码布局，</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">  normal 平面布局直接返回空重叠参数不启用</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件切分：总 SM 划 K 个给通信（Blackwell 32，</text>\n  <text x=\"34\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  Hopper 等 3），其余 N−K 个跑 Down GEMM</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">• 细粒度信号：Blackwell 按专家 uint32，Hopper 按</text>\n  <text x=\"34\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">  MIN_BLOCK_M=64 分块 int32，达阈值边算边发</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">TBO 双批次乒乓重叠（高吞吐大批）</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 编排引擎：YieldOperation 切分阶段，按步差错峰</text>\n  <text x=\"432\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  交替步进 A/B，A 通信时 GPU 全速算 B</text>\n  <text x=\"432\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 子批隔离：独立 TboAttnBackend 子上下文 + 每次</text>\n  <text x=\"432\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  next() 刷新 DP 缓冲长，防元数据互踩</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" fill=\"var(--error)\">• 退化批防崩：若中点劈分致 child_a_bs &gt; tok，</text>\n  <text x=\"432\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">  立即回退请求边界切分守住 bs ≤ num_q_tokens</text>\n</svg>",
+      "svg_caption": "解析图 11.3-A SBO 单批次 SM 信号量流水与 TBO 双批次让渡点乒乓核心对比与防崩红线",
+      "body_html": "<p><strong>核心辨析口诀：</strong>“<strong>大批拆双跑 TBO，小批拆 SM 跑 SBO；混合 EP 小于 TP 只走 none，DeepEP 低延迟三维掩码才启 SBO！</strong>”</p><ul><li><strong>Q1（✗）、Q7（ABC）与 Q13（normal；low_latency）</strong>：仅默认 <code>none</code> 通信后端支持 <code>EP &lt; TP</code>，DeepEP/Mooncake/NIXL 等主流全对全后端均要求 <code>EP == TP</code>；融合函数与重排函数并存时常规优先融合，但 LoRA 场景主动跳过融合回退重排；昇腾蚂蚁搬家同时支持分发与回收两阶段。</li><li><strong>Q2（✗）、Q8（B）与 Q14（信号量；共享专家）</strong>：SBO 的 Down GEMM + Combine 双流重叠严格限定 DeepEP <strong>低延迟三维掩码布局</strong>（normal 布局自动跳过）；默认通信 SM 配额 Blackwell 为 32（本地专家粒度 uint32 信号）、非 Blackwell 为 3（64 行分块粒度 int32 信号）。</li><li><strong>Q3（✗）、Q9（B）、Q15（让渡点；批大小大于查询词元数）与 Q19（10 分）</strong>：3 阶段、步差 1 的 TBO 序列为 A0 → A1 → B0 → A2 → B1 → B2；遇到退化短批导致中点劈分出现 <code>child_a_bs &gt; child_a_tok</code> 必须自动回退请求边界切分。</li></ul>"
+    },
+    {
+      "title": "专题二：EPLB 四大工程门禁与缩容孤儿专家确定性修复（精解 Q4、Q6、Q10、Q12、Q16、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">图文解析 2：EPLB 动态均衡四大安全门禁 &amp; 缩容孤儿专家确定性修复分镜</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">EPLB 四大工程安全门禁</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">1. 周期约束：重平衡周期 ≥ 统计环形缓冲长度</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">2. 弹性避让：弹性扩缩容挂起期间主动跳过防死锁</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">3. 利用率门槛：均值利用率 &gt; 最低阈值则免迁移</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">4. 逐块群体投票：扩缩容重排由 0 号卡单主提出，</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">   每块后全员 TCPStore 投票；失败必抛</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">   ExpertLayoutDivergence 禁带分歧继续服役</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">【例题分镜】EP=3→2 孤儿修复（槽0..3: L0,L1,L0,L2）</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 统计频次：L0=2, L1=1, L2=1, L3=0 → 孤儿 = L3</text>\n  <text x=\"432\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 从左扫描首个副本数 ≥ 2 的槽位：命中槽 0（L0）！</text>\n  <text x=\"432\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• 确定性改标：[L3, L1, L0, L2]（4 专家全覆盖）</text>\n  <text x=\"432\" y=\"158\" font-size=\"12\" fill=\"var(--warning)\">• 必做收尾：先安装新映射，再立刻拉取 L3 权重覆写</text>\n  <text x=\"432\" y=\"178\" font-size=\"12\" fill=\"var(--muted-foreground)\">  槽 0（因为槽 0 物理显存里装的还是供体 L0 权重！）</text>\n  <text x=\"432\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">• 重载失败 → 必抛 ElasticLayoutFatal 终止服务</text>\n</svg>",
+      "svg_caption": "解析图 11.3-B EPLB 四大工程安全门禁及 EP=3→2 孤儿专家确定性修复分镜推演",
+      "body_html": "<p><strong>高频失分点警示：</strong>做孤儿专家修复题切记两条铁律——① 供体槽扫描严格<strong>从左到右（槽号升序）找第一个副本数 ≥ 2 的槽位</strong>，绝不挑最后一个；② 改标后<strong>槽位物理显存里还是旧供体权重</strong>，必须先装表再重载真实权重，且重载失败必抛 <code>ElasticLayoutFatal</code> 停服！</p><ul><li><strong>Q4（✓）、Q10（B）与 Q16（冗余物理专家；最低重平衡利用率阈值）</strong>：重平衡间隔必须 ≥ 环形统计缓冲长度防旧数据污染；平均利用率高于门槛直接免迁移；扩缩容后重排由 0 号卡单主规划经 TCPStore 共享并逐块全员投票，块投票失败立刻抛 <code>ExpertLayoutDivergence</code>。</li><li><strong>Q6（✓）、Q12（A）与 Q18（深拷贝；ElasticLayoutFatal）</strong>：Q12 截断保留 [L0, L1, L0, L2] 中 L3 频次为 0，升序扫中槽 0（L0 频次为 2），改标为 [L3, L1, L0, L2] 并立刻重载 L3 权重覆写槽 0；ExpertBackupManager 用 PULL 等齐客户端后再 PUB 防止慢订阅者丢目录。</li><li><strong>Q22（12 分）容量推导核对</strong>：64 逻辑专家最低缩至 EP=8 → 每卡至少 64/8 = 8 物理槽 → 初始 EP=16 总物理槽 = 16×8 = 128 → 至少需配置 128 − 64 = 64 个冗余物理专家槽位！</li></ul>"
+    },
+    {
+      "title": "专题三：Elastic EP 活体扩容准入、失败分界与九态缩容并发治理（精解 Q5、Q11、Q17、Q20、Q21）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">图文解析 3：Elastic EP 活体扩容准入矩阵、失败分类与缩容回退边界</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">活体扩容（Live Scale-Up）准入与故障分类</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 基础底座：Mooncake PG + NIXL EP ≥ 1.5.0 + 预留 max_ep</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 拓扑硬限：Attn-TP=1, Attn-CP=1, DCP=1, PP=1</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 排斥项：不支持 TBO、图池借用、投机解码、LP 分发</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--success)\">• 准备前目标一致超时 → 仅扩容失败，旧卡继续服务</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--error)\">• 准备开始后失败/超时 → 必须重启部署（防在途 NIXL）</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 注意：故障恢复加入（Recovery）走同步接纳不走活体</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">缩容九态机回退分水岭与热备恢复双保障</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--success)\">✓ 可安全放弃（can_abandon=True）：PREPARE、DRAIN、</text>\n  <text x=\"432\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  及尚未提交 NIXL 退役屏障前（必释放句柄重置到达计）</text>\n  <text x=\"432\" y=\"134\" font-size=\"12\" fill=\"var(--error)\">✗ 跨过 NIXL 退役屏障后不可中途放弃，须走完掩码翻转</text>\n  <text x=\"432\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">• 热备设计：ExpertBackupManager 均分路由专家到连续</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">  主机内存并注册 Mooncake RDMA，先 PULL 等齐再 PUB</text>\n  <text x=\"432\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 恢复优先级：DRAM RDMA 过滤拉取 → 磁盘过滤重载</text>\n</svg>",
+      "svg_caption": "解析图 11.3-C Elastic EP 活体扩容准入与故障分类、九态缩容回退边界及 DRAM 热备双保障",
+      "body_html": "<p><strong>核心并发逻辑总括：</strong>Elastic EP 之所以能在不中断或极短暂停下伸缩集群，全靠“<strong>预留最大上限 + 非阻塞轮询不卡解码循环 + 不可回退分水岭原子翻掩码</strong>”三位一体。</p><ul><li><strong>Q5（✗）与 Q11（ABC）</strong>：活体扩容硬性要求 Mooncake PG + NIXL EP ≥ 1.5.0 且 Attn-TP=1, Attn-CP=1, DCP=1, PP=1（排斥 TBO、投机解码与图池借用）；准备开始前协商超时可让旧卡续服，但<strong>准备已开始后中途失败或超时必须重启部署</strong>；缩容九态机跨过 <code>NIXL_RETIRE</code> 屏障提交后即不可中途放弃回退。</li><li><strong>Q17（本地空闲；FLIP_MASK）</strong>：退役卡越过首轮排空屏障后必须二次复核本地空闲拦截在途请求，随后在 <code>FLIP_MASK</code> 原子清零退役位并分叉走存活重配与退役退出。</li><li><strong>Q20（12 分）与 Q21（12 分）阅卷提示</strong>：回答弹性扩缩容大题时，务必把“为什么排空要非阻塞轮询（防卡死存活卡每步集合通信）”“为什么退役卡进入 NIXL 退役屏障后反而要改阻塞（防向已重配对端发多余集合通信）”与“重载失败必停服防隐蔽错算”讲透，即可稳拿高分。</li></ul>"
+    }
+  ]
+}

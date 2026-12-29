@@ -1,0 +1,901 @@
+{
+  "id": "ch02_04",
+  "chapter": 2,
+  "section": "2.4",
+  "title": "多任务输出头（向量/重排序/决策模型）与新模型扩展规范",
+  "subtitle": "打通文本生成、向量嵌入、重排序/奖励与打包决策五大任务输出头，系统掌握原生模型注册扩展规范与 HuggingFace 通用兼容兜底后端。",
+  "stars": "★★★☆☆",
+  "prerequisites": [
+    "2.1 模型配置抽象、权重加载管线与权重缓存守护",
+    "2.2 主干网络层源码剖析（嵌入、RMSNorm、超连接与 RoPE）",
+    "2.3 注意力机制演进（MHA/GQA/MLA）与混合专家基础组件"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "生成式对数几率处理器与末词元裁剪",
+      "summary": "预填充末词元裁剪防词表矩阵爆炸，支持自动调优跳过、分片投机验证与多模式打分分流。"
+    },
+    {
+      "id": "K2",
+      "name": "向量嵌入池化与套娃维度截断",
+      "summary": "末词元/首词元/单精度前缀和均值池化，以及严格“先套娃截断、后 L2 归一化”顺序铁律。"
+    },
+    {
+      "id": "K3",
+      "name": "重排序、分类与多条目/集合式打分头",
+      "summary": "标准池化打分、交叉编码器池化、MIS 分隔符前一位批量打分与集合式锚点原位一次过头。"
+    },
+    {
+      "id": "K4",
+      "name": "决策模型与共享状态打包读出机制",
+      "summary": "非因果双向注意力与三类校准决策标签，以及“共享状态+多问题”打包布局校验与单次读出。"
+    },
+    {
+      "id": "K5",
+      "name": "原生新模型扩展规范与注册发现机制",
+      "summary": "模块入口类自动扫描、外部模型包延迟启动加速、自定义配置注册表与上下文长度推导。"
+    },
+    {
+      "id": "K6",
+      "name": "HuggingFace 通用兼容后端热手术改造",
+      "summary": "注册表自动兜底、RadixAttention 注入、递归替换并行线性层/RMSNorm 与 PP 占位属性保留。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "01 · 生成式输出头：对数几率处理器与裁剪分流",
+      "title": "为何不能把预填充全部隐藏态直接乘上 15 万词表输出头？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n            <p>当一个包含 8 条请求、合计 32,768 个提示词元的预填充批次跑完最后一层解码器与均方根归一化后，摆在语言模型输出头面前的是一张形如 [32768, 4096] 的庞大隐藏状态矩阵。如果此时贸然将整张矩阵直接与 15 万行的并行输出头权重相乘，仅这一张临时对数几率张量就需要消耗近 10 吉字节（半精度）乃至 19 吉字节（单精度）显存，并且还要在张量并行各卡之间做跨卡全汇集通信！然而对于常规文本生成而言，除了每条请求<strong>最后一个提示词元</strong>用于预测首个生成词元之外，前面 32,760 个提示词元的词表预测结果完全用不上。</p>\n            <p>为此，SGLang 在并行输出头之外封装了极其精密的<strong>对数几率处理器（LogitsProcessor）</strong>，它远不只是做一次矩阵乘法，而是整个生成式推理末端的流量调度中枢。在常规前向流中，它的第一道核心优化便是<strong>预填充隐状态裁剪</strong>：在调用输出头线性投影之前，先依据各请求的序列长度精准摘出需要采样的末尾词元行（上述例子瞬间从 32,768 行压减为 8 行），将后续矩阵计算量、临时显存与跨卡通信量同时压缩数千倍；只有在用户显式请求返回输入提示词元的对数概率时，才会对相应区间执行分块对数概率计算以平滑显存占用。</p>\n            <p>此外，现代推理场景还赋予了对数几率处理器五项关键协同机制：① <strong>自动调优空跑短路</strong>——当底层算子库执行自动调优虚拟运行且标记不跑输出头时，处理器直接短路返回空结果，防止在数据并行注意力下把全员批次词表汇集撑爆显存；② <strong>层归一化序列并行退出汇集</strong>——若解码器主干开启了序列并行，进入输出头前先将分散在各卡的序列维度汇集还原，因输出头本身不参与序列并行；③ <strong>仅预填充多位置/多条目优先分流</strong>——一旦检测到仅预填充请求携带了集合式锚点位置表或跨条目分隔符索引，直接跳过常规末词元裁剪，转入专属位置对数概率读出路径（且集合式锚点优先级高于分隔符路径，两者在生成模式下互斥）；④ <strong>投机解码词表分片验证</strong>——在目标模型验证草稿词元且采样策略允许时，跳过跨卡全词表全汇集，直接保留每张卡本地的词表分片对数几率及布局描述交由下游分片验证器处理，省去高昂的全汇集通信延迟；⑤ <strong>对数几率缩放与软截断融合</strong>——支持按模型配置执行缩放与双曲正切软截断，并将对齐填充出的无效词表尾列强制屏蔽为负无穷，严防采样器误抽到无意义的填充词元。</p>\n            ",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "02 · 向量嵌入、套娃截断与重排序/分类/奖励多任务头",
+      "title": "一套推理主干如何通吃 Embedding、Rerank、Classify 与 Reward 四大任务？",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "\n            <p>大模型推理引擎绝不仅限于聊天续写。检索增强生成（RAG）需要高并发的<strong>向量嵌入（Embedding）</strong>与<strong>交叉编码重排序（Rerank）</strong>，内容风控需要<strong>文本分类（Classify）</strong>，强化学习人类反馈训练则离不开高吞吐的<strong>奖励模型（Reward）</strong>。在 SGLang 中，这四类任务全部复用了与生成模型完全相同的分页显存池、前缀缓存与高性能主干算子，唯一的区别只是把最末端的词表输出头替换成了轻量级的<strong>池化器（Pooler）</strong>或<strong>评分分类头</strong>。</p>\n            <p>对于<strong>向量嵌入任务</strong>，打包在一起的一维连续隐藏状态必须按各请求的实际长度聚合为每条请求一条定长向量。池化器支持三种标准聚合范式：<strong>末词元池化（LAST）</strong>通过请求长度累计和减一摘取末尾位置，最契合单向因果注意力架构的嵌入模型；<strong>首词元池化（CLS）</strong>摘取每条序列第 0 号分类位，契合双向编码器架构；<strong>均值池化（MEAN）</strong>对每条请求的全部词元隐状态求算术平均。在均值池化的工程实现中，SGLang 解决了一个极易被忽视的浮点数值灾难：在不支持专用打包融合核的通用路径下，均值池化通常借助整批一次全局前缀和再首尾相减来避免 Python 循环——但如果在半精度（FP16/BF16）下直接累加前缀和，当批内排在前面的长请求（例如 8,000 词元）把前缀和推高到数千量级时，半精度尾数步长变得极其粗糙，紧跟其后的短请求（例如 5 词元）的微小隐藏值加进去会被彻底吞噬舍入，导致首尾相减后短请求的向量严重失真甚至全变为零！因此 SGLang 强制在<strong>单精度浮点（FP32）</strong>下计算全局前缀和并求均值，最后才转回原激活精度。</p>\n            <p>针对前沿检索模型广泛采用的<strong>套娃表示学习（Matryoshka Representation Learning）</strong>——即允许不同用户在同一批请求中分别只要前 256 维、512 维或 1024 维短向量以节省向量数据库成本——池化器严格遵守一条不可颠倒的数学顺序铁律：<strong>必须先按每条请求的目标维数执行切片截断，然后再对截断后的短向量执行 L2 单位球归一化！</strong>若颠倒顺序先全维归一化再截断，截断后丢弃了后半维度的平方和，所得短向量的 L2 模长将严格小于 1，破坏余弦相似度等价于点积的前提。工程上，若批内所有请求指定同一目标维数，池化器保持单个紧凑张量切片输出；若批内各请求指定了不同目标维数，则优雅转为张量列表逐条截断并各自归一化。</p>\n            <p>对于<strong>重排序、分类与奖励打分任务</strong>，SGLang 提供统一的评分池化管线与交叉编码器池化器，覆盖三条高效通路：① <strong>标准路径</strong>先按池化类型聚合成每请求一行，再一次性过打分线性头（若请求需要返回原始池化特征，同步附上过头前的隐状态）；② <strong>多条目打分路径（MIS）</strong>专为“一条查询 + 数十篇候选文档”的 RAG 重排序而生——系统将查询与所有候选文档用特殊分隔符拼接成单条长序列一次预填充（查询前缀只算一遍！），随后利用异步拷贝上卡的分隔符索引，专门提取每个分隔符<strong>前一位</strong>（下标减一）的隐藏状态，拼接成紧凑矩阵只过一次打分头再拆回各请求，彻底省去对数万个无关正文词元跑分类头的浪费（即便首分隔符位于位置 0 导致减一回卷，也会被结果后处理器统一丢弃首项）；③ <strong>集合式多位置读出路径（Setwise）</strong>则允许调用方直接传入任意锚点位置列表，精确提取<strong>锚点原位</strong>（绝不做减一偏移、绝不丢弃首项）合并过一次打分头后按请求拆回。而交叉编码器重排序池化器还会自动根据模型配置匹配默认的交叉编码激活函数（如 Sigmoid），直接吐出规范化的相关性得分。</p>\n            ",
+      "svg": "<svg viewBox=\"0 0 860 305\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"289\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">统一 Transformer 主干 + 五大任务专属输出头分流全景</text>\n\n  <!-- Backbone -->\n  <rect x=\"24\" y=\"64\" width=\"160\" height=\"190\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"104\" y=\"96\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">共享高性能主干</text>\n  <text x=\"104\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">词表并行嵌入</text>\n  <text x=\"104\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多层注意力/MoE</text>\n  <text x=\"104\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">均方根归一化</text>\n  <rect x=\"38\" y=\"186\" width=\"132\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"104\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">打包连续隐状态</text>\n  <text x=\"104\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[总词元数 T, D]</text>\n\n  <!-- Connectors -->\n  <line x1=\"184\" y1=\"90\" x2=\"230\" y2=\"78\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"184\" y1=\"136\" x2=\"230\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"184\" y1=\"182\" x2=\"230\" y2=\"194\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"184\" y1=\"228\" x2=\"230\" y2=\"250\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Head 1: Causal LM -->\n  <rect x=\"234\" y=\"50\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"250\" y=\"71\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 文本生成（LogitsProcessor + ParallelLMHead）</text>\n  <text x=\"250\" y=\"91\" font-size=\"12\" fill=\"var(--foreground)\">预填充仅裁剪每请求末词元 → 词表投影 + 跨卡全汇集（支持分片验证与软截断）→ 交付采样器</text>\n\n  <!-- Head 2: Embedding -->\n  <rect x=\"234\" y=\"110\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"250\" y=\"131\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 向量嵌入（Pooler：LAST / CLS / FP32 均值前缀和）</text>\n  <text x=\"250\" y=\"151\" font-size=\"12\" fill=\"var(--foreground)\">按序列长度聚合 → 先执行每请求套娃维度截断（Matryoshka）→ 最后 L2 单位球归一化</text>\n\n  <!-- Head 3: Rerank / Classify / Reward -->\n  <rect x=\"234\" y=\"170\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"250\" y=\"191\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 重排序 / 分类 / 奖励（score_and_pool / CrossEncodingPooler）</text>\n  <text x=\"250\" y=\"211\" font-size=\"12\" fill=\"var(--foreground)\">标准池化打分 ｜ MIS 多条目仅在分隔符前一位批量打分 ｜ 集合式读出在锚点原位一次过打分头</text>\n\n  <!-- Head 4: Decision -->\n  <rect x=\"234\" y=\"230\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"250\" y=\"251\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">④ 决策模型（NemotronForDecision / 裸主干决策头）</text>\n  <text x=\"250\" y=\"271\" font-size=\"12\" fill=\"var(--foreground)\">双向非因果或“状态不见问题”打包注意力 → 单次预填充在各问题末尾掩码槽读出校准标签概率</text>\n</svg>",
+      "svg_caption": "图 2.4-1 共享 Transformer 推理主干与五大任务专属输出头（生成/嵌入/重排序/决策）分流全景"
+    },
+    {
+      "badge": "03 · 决策模型（Decision Model）与打包共享状态读出",
+      "title": "单次预填充并发评估多个决策问题：非因果注意力与打包布局协议",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n            <p>在智能体编排、自动化评测、多候选路由和策略打分场景中，系统经常需要基于同一份很长的环境上下文（共享状态），快速回答多个离散决策问题（例如多选判断、分段打分或二元真假判定）。如果沿用传统自回归聊天模型，不仅需要为每个问题重复发送冗长上下文，还要逐个词元串行解码再做文本解析，延迟高且难以保证概率校准质量。为此，SGLang 原生引入了对<strong>决策模型（Decision Model）</strong>的全链路支持，涵盖专用架构（如 NemotronForDecision）以及在裸语言主干之上挂载决策读出头的轻量检查点。</p>\n            <p>决策模型在配置层与注意力层展现出两项鲜明特征：首先，它通过独立的决策配置文件声明三类结构化决策任务——<strong>选择类、评分类、二元是否类</strong>——各自严格校验非空互异标签集合与有限正值温度校准系数（且二元是否类严格锁定先假后真的固定顺序），确保读出概率分布语义无歧义；其次，决策模型往往要求<strong>非因果双向全注意力</strong>（让整个提示词全局互看）或定制的<strong>状态隔离打包注意力</strong>。如果推理引擎忽略了检查点里的注意力模式声明而静默按默认单向因果注意力执行，模型不会崩溃却会悄悄吐出完全错误的决策答案！因此 SGLang 在加载决策配置时对协议版本号、注意力模式与池化方式实施白名单硬校验，任何未实现的模式一律直接报错拒绝启动。</p>\n            <p>决策模型最具威力的高吞吐优化是<strong>打包决策读取（Packed Decision Read）</strong>。面对“1 份超长共享状态 + K 个并发待判问题”，它采用独特的“<strong>状态看不见任何问题</strong>”注意力布局：共享状态段内部可以双向互看，但被严格屏蔽不可偷看后面的任意问题段（确保共享状态表征与问题数量及顺序无关），而每个问题段既能看见完整共享状态、又彼此隔离不互相串扰。提交请求时，客户端传入一段由正整数组成的长度划分清单（第一项为共享状态长度，其余各项为各个问题长度），引擎在入口处执行五道铁壁校验：① 长度清单至少含 1 段状态加 1 个问题、问题数不超过模型上限、所有段长之和严格等于输入词元总数；② 唯一的状态结束词元必须恰好落在共享状态段最后一位且全文仅出现一次；③ 全文出现的所有掩码词元位置必须严格与每个问题段的最后一位槽位一一重合；④ 请求必须处于仅预填充模式、从头开启对数概率并返回指定候选标签词元的对数概率，且池化锚点列表与全部问题掩码槽精确相等；⑤ 不得与多条目分隔符打分或有状态会话同时混用，且打包读出运行于支持该特性的 CUDA 与 FlashInfer 环境下。校验通过后，引擎仅用<strong>单次预填充前向</strong>即可共享状态算力，同时在所有 K 个掩码锚点槽位原位读出全部决策概率。</p>\n            ",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "04 · 新模型扩展规范与 HuggingFace 兼容兜底后端",
+      "title": "原生极速接入与 Day-0 通用热手术改造双轨体系",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n            <p>大模型生态日新月异，几乎每周都有全新的开源架构发布。SGLang 之所以能做到“头部旗舰模型极致压榨算力、长尾新模型发布当天零等待上线”，依靠的是一套优雅解耦的<strong>原生扩展 + 通用兜底双轨接入体系</strong>。</p>\n            <p><strong>第一轨是原生模型注册与配置扩展规范</strong>。要在 SGLang 中新增一款深度定制的高性能模型，开发者无需四处修改调度器或引擎主循环，只需遵守三步极简约定：① 在模型目录新增实现文件，使用 SGLang 的并行线性层、融合归一化、RadixAttention 与对数几率处理器/池化器搭建网络并实现权重加载方法；② 在文件末尾通过模块级<strong>入口类声明</strong>导出单个模型类或模型类列表——启动时全局<strong>模型注册表</strong>会自动扫描整个模型包，把所有入口类按类名注册进查找表（重名直接断言拦截，支持通过环境变量跳过被禁用的架构；对于拥有私有外部模型包的部署，还可启用外部包优先加载并延迟导入内置百余模型，显著压缩冷启动时间）；③ 若新模型使用了上游社区库尚未收录的新配置类型，只需在统一兼容辅助层将其配置类注册进自定义配置表（例如同源架构可通过轻量子类别名挂载新模型类型键），同时借助统一优先级键表配合旋转缩放因子自动推导上下文长度，并在必要时为缺失结束标记的检查点自动附加额外停止词元编号。</p>\n            <p><strong>第二轨则是 HuggingFace Transformers 通用兼容兜底后端</strong>。当用户尝试启动一个 SGLang 尚未编写原生代码的新架构（或显式指定强制使用兼容实现）时，模型注册表在规范化架构列表的过程中，只要发现原列表存在未收录架构，就会自动在候选列表队尾追加通用兼容入口类作为兜底。SGLang 将通用基类与<strong>因果生成、向量嵌入、混合专家、多模态</strong>四大混入能力正交组合，一次性覆盖了因果语言模型、密集/稀疏混合专家模型、多模态理解、向量嵌入与序列分类共 12 类通用包装架构。</p>\n            <p>这套兼容后端最令人拍案叫绝之处，在于它并非低效地直接裸跑原生库前向，而是对加载进来的原生 HuggingFace 模型实施了一套自动化<strong>“热手术”改造</strong>，让任意新模型零手写代码即可享受到 SGLang 推理引擎的大部分核心红利：</p>\n            <div class=\"tb-table-wrap\">\n              <table class=\"tb-table\">\n                <thead>\n                  <tr><th>兼容后端热手术环节</th><th>具体改造动作</th><th>工程边界与防错护栏</th></tr>\n                </thead>\n                <tbody>\n                  <tr><td><strong>注意力算子接管</strong></td><td>通过注册定制注意力函数钩子，把原生注意力调用透明重定向至 SGLang 的 RadixAttention。</td><td>零修改原生前向流即刻获得分页显存池、连续批处理与前缀缓存。</td></tr>\n                  <tr><td><strong>递归并行与算子替换</strong></td><td>按模型声明的张量并行计划正则匹配，递归把普通线性层替换为列并行/行并行/复制线性层，并把所有以 RMSNorm 结尾的模块替换为 SGLang 融合均方根归一化。</td><td>当张量并行度大于 1 但原模型未声明任何张量并行计划时，立即抛出异常拒绝启动。</td></tr>\n                  <tr><td><strong>流水线并行缺失层占位</strong></td><td>把不属于当前流水线阶段的解码层替换为轻量缺失占位层，彻底省去无关层显存占用。</td><td>替换时必须把原层的非张量普通属性元数据（如逐层注意力类型）拷贝到占位层，防止原生前向循环读取元属性时报错。</td></tr>\n                  <tr><td><strong>动态图编译兼容性检查</strong></td><td>扫描文本配置的旋转位置编码类型。</td><td>若检测到动态缩放旋转编码（含数据依赖控制流，无法捕获单一静态图），自动禁用编译模式以保稳定。</td></tr>\n                </tbody>\n              </table>\n            </div>\n            ",
+      "svg": "<svg viewBox=\"0 0 860 280\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"264\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">SGLang 模型发现双轨机制与 HuggingFace 兼容后端“热手术”改造</text>\n\n  <!-- Registry lookup -->\n  <rect x=\"24\" y=\"54\" width=\"188\" height=\"154\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"118\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">ModelRegistry 路由</text>\n  <text x=\"118\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 查外部模型包(极速)</text>\n  <text x=\"118\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 扫描内置 EntryClass</text>\n  <text x=\"118\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 架构命中 → 原生类</text>\n  <text x=\"118\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">4. 未命中架构自动追加</text>\n  <text x=\"118\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Transformers 兜底后端</text>\n\n  <line x1=\"212\" y1=\"96\" x2=\"254\" y2=\"86\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"212\" y1=\"168\" x2=\"254\" y2=\"168\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- Track 1: Native -->\n  <rect x=\"258\" y=\"54\" width=\"576\" height=\"58\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"276\" y=\"77\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">轨一 · 原生模型扩展：导出 EntryClass + 按需注册自定义配置类</text>\n  <text x=\"276\" y=\"99\" font-size=\"12\" fill=\"var(--foreground)\">直用 SGLang 极致融合算子（MLA 吸收、超连接延迟融合、分组偏置 MoE），追求最高生产吞吐</text>\n\n  <!-- Track 2: HF Backend Surgery -->\n  <rect x=\"258\" y=\"124\" width=\"576\" height=\"128\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"276\" y=\"146\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">轨二 · HuggingFace 兼容后端（12 个正交混入包装类 · Day-0 零等待支持）</text>\n\n  <rect x=\"274\" y=\"158\" width=\"168\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"358\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 注意力函数接管</text>\n  <text x=\"358\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注入 RadixAttention</text>\n  <text x=\"358\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零改动获前缀缓存与池化</text>\n\n  <line x1=\"442\" y1=\"198\" x2=\"462\" y2=\"198\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"466\" y=\"158\" width=\"172\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"552\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 递归模块热替换</text>\n  <text x=\"552\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 TP 计划换并行 Linear</text>\n  <text x=\"552\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">自动替换融合 RMSNorm</text>\n\n  <line x1=\"638\" y1=\"198\" x2=\"658\" y2=\"198\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"662\" y=\"158\" width=\"156\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"740\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ PP 占位与编译护栏</text>\n  <text x=\"740\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">缺失层保留普通属性</text>\n  <text x=\"740\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">动态 RoPE 自动关编译</text>\n</svg>",
+      "svg_caption": "图 2.4-2 模型注册表双轨解析与 HuggingFace 通用兼容后端三步热手术改造架构"
+    }
+  ],
+  "sandbox": {
+    "title": "统一推理主干切换五大输出头与 Day-0 兼容后端热手术全场景推演",
+    "subtitle": "依次演练生成末词元裁剪、FP32 均值与套娃截断、MIS/Setwise 重排序、打包决策读出与兼容后端热替换 5 大典型场景",
+    "steps": [
+      {
+        "badge": "步骤 1 · 生成末词元裁剪",
+        "title": "长提示预填充进入 LogitsProcessor：裁剪 99.97% 无关词元后再乘词表",
+        "desc": "8 条各长 4096 词元的提示词完成主干计算后，处理器先退出序列并行汇集，仅精准裁剪出 8 行末词元隐状态再做 15 万词表投影与跨卡全汇集。",
+        "metrics": [
+          {
+            "label": "主干输出行数",
+            "value": "32,768 行",
+            "tone": "warning"
+          },
+          {
+            "label": "裁剪后投影行数",
+            "value": "8 行（缩 4096×）",
+            "tone": "success"
+          },
+          {
+            "label": "词表投影显存",
+            "value": "19 GiB → 4.8 MiB",
+            "tone": "success"
+          },
+          {
+            "label": "自动调优空跑",
+            "value": "支持短路跳过",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "8 条请求的首词元对数几率已算出并屏蔽填充尾列，正式交付采样器。",
+        "points": [
+          "投机解码目标验证满足条件时，还可跳过跨卡全汇集直接交付本卡词表分片对数几率。",
+          "仅当请求显式开启输入对数概率时，才对提示区间执行分块计算以防显存溢出。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：生成任务预填充——LogitsProcessor 末词元裁剪防词表矩阵爆炸</text>\n  <rect x=\"26\" y=\"54\" width=\"212\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"132\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">未裁剪主干输出</text>\n  <text x=\"132\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8 条请求 × 4096 提示词元</text>\n  <text x=\"132\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">形状：[32768, 4096]</text>\n  <text x=\"132\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">全乘 15 万词表 → 需 19 GiB！</text>\n  <line x1=\"238\" y1=\"113\" x2=\"278\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"282\" y=\"54\" width=\"218\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"391\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">末词元精准裁剪</text>\n  <text x=\"391\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅保留每条请求末词元行</text>\n  <text x=\"391\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">裁剪后形状：[8, 4096]</text>\n  <text x=\"391\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先退出 LayerNorm SP 汇集</text>\n  <line x1=\"500\" y1=\"113\" x2=\"540\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"544\" y=\"54\" width=\"190\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"639\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">词表投影与分流</text>\n  <text x=\"639\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅算 [8, 151936]</text>\n  <text x=\"639\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">显存压至 4.8 MiB！</text>\n  <text x=\"639\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空跑调优时直接跳过 LM Head</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 向量池化与套娃",
+        "title": "长短混批向量嵌入：单精度前缀和均值池化 + 先套娃截断后 L2 归一化",
+        "desc": "8000 词长请求与 5 词短请求同批打包进入池化器，先在 FP32 下求全局前缀和并做差算均值防止大数吞噬短请求，再按各自目标维（512 / 256）先截断后逐条 L2 归一化。",
+        "metrics": [
+          {
+            "label": "前缀和累加精度",
+            "value": "强制 FP32 防吞噬",
+            "tone": "primary"
+          },
+          {
+            "label": "批内目标维度",
+            "value": "512 维 &amp; 256 维",
+            "tone": "warning"
+          },
+          {
+            "label": "截断与归一顺序",
+            "value": "先截断 → 后 L2",
+            "tone": "success"
+          },
+          {
+            "label": "输出模长校验",
+            "value": "两向量均为 1.0",
+            "tone": "success"
+          }
+        ],
+        "status_line": "混维向量已安全以张量列表形式返回，均严格落在对应维度的单位球面上。",
+        "points": [
+          "若全批请求目标维度一致，直接切片保持单张紧凑张量，无需拆分为列表。",
+          "先归一化后截断会导致丢弃后半维度的模长平方，使短向量模长小于 1 破坏余弦点积。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：向量嵌入池化——FP32 前缀和均值 + 套娃先截断后归一化</text>\n  <rect x=\"26\" y=\"54\" width=\"214\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"133\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① FP32 前缀和均值池化</text>\n  <text x=\"133\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求1(8000词) + 请求2(5词)</text>\n  <text x=\"133\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">强制 FP32 累加防吞噬短请求</text>\n  <text x=\"133\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">首尾相减除以各自长度得均值</text>\n  <line x1=\"240\" y1=\"113\" x2=\"278\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"282\" y=\"54\" width=\"216\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"390\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② 套娃可变维度截断</text>\n  <text x=\"390\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求1 要前 512 维</text>\n  <text x=\"390\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求2 要前 256 维</text>\n  <text x=\"390\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">维数不同 → 拆为张量列表</text>\n  <line x1=\"498\" y1=\"113\" x2=\"536\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"540\" y=\"54\" width=\"194\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"637\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ 截断后再 L2 归一化</text>\n  <text x=\"637\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐条计算 ||v||₂ = 1.0</text>\n  <text x=\"637\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">保证短向量仍落单位球面</text>\n  <text x=\"637\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（先归一后截断会破坏模长）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 重排序与多位置读出",
+        "title": "RAG 多条目打分（MIS）与集合式多位置读出：精准定位零浪费",
+        "desc": "对比两种批量打分路径：MIS 在每个分隔符前一位（−1 偏移）提取隐状态合并过一次打分头并丢弃首边界项；集合式读出则在调用方指定锚点原位（无偏移、不丢弃）一次过头再拆回。",
+        "metrics": [
+          {
+            "label": "MIS 提取偏移",
+            "value": "delimiter − 1",
+            "tone": "warning"
+          },
+          {
+            "label": "集合式提取偏移",
+            "value": "精确原位（0 偏移）",
+            "tone": "primary"
+          },
+          {
+            "label": "打分头调用次数",
+            "value": "全批合并仅 1 次",
+            "tone": "success"
+          },
+          {
+            "label": "分流优先级",
+            "value": "集合式 > MIS",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "仅对关键评分位计算分类头，完全省去对数万个无关正文词元的无效矩阵乘法。",
+        "points": [
+          "开启返回池化隐状态标志时，两条路径均同步保存过打分头之前的原始隐状态特征。",
+          "交叉编码器池化器在打分头之后自动套用模型配置对应的激活函数输出相关性分。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：RAG 多条目打分（MIS）与集合式多位置读出精准对比</text>\n  <rect x=\"26\" y=\"52\" width=\"346\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"199\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">模式 A：MIS 多条目分隔符打分</text>\n  <text x=\"42\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">序列：[Query] &lt;d&gt; [Doc1] &lt;d&gt; [Doc2] &lt;d&gt;</text>\n  <text x=\"42\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">提取下标：每个分隔符下标减 1（delimiter − 1）</text>\n  <text x=\"42\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">特点：仅对目标位合并过一次打分头，首项边界丢弃</text>\n  <text x=\"42\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">收益：一份查询前缀零重复计算，跳过正文无效打分</text>\n\n  <rect x=\"388\" y=\"52\" width=\"346\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"561\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">模式 B：Setwise 集合式多位置读出</text>\n  <text x=\"404\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">调用方显式指定每条请求的锚点位置表</text>\n  <text x=\"404\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">提取下标：严格在锚点原位（无 −1 偏移，无丢弃项）</text>\n  <text x=\"404\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">特点：拼成单张矩阵一次性过打分头后按条拆回</text>\n  <text x=\"404\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">优先级：同时出现时集合式锚点优先于 MIS 分隔符</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 打包决策模型读出",
+        "title": "共享状态 + 3 问题打包：五道铁壁校验与单次预填充并发决策",
+        "desc": "1 份长共享状态（末位唯一状态结束符）拼接 3 个带末尾掩码槽的问题进入 Nemotron Decision 模型，采用“状态不见问题”布局一次预填充，在 3 个掩码原位直接读出校准概率。",
+        "metrics": [
+          {
+            "label": "共享状态算力复用",
+            "value": "1 次算供 3 题",
+            "tone": "success"
+          },
+          {
+            "label": "掩码锚点校验",
+            "value": "3 / 3 精准对齐",
+            "tone": "success"
+          },
+          {
+            "label": "注意力模式",
+            "value": "状态不见问题",
+            "tone": "warning"
+          },
+          {
+            "label": "解码步数需求",
+            "value": "0 步（仅预填充）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "3 个决策问题在单次前向中全部完成读出并按各自任务温度校准完毕。",
+        "points": [
+          "若状态结束符不在首段末尾、全文出现多次或掩码位置不匹配各问题末位，请求入口立即拦截报错。",
+          "打包决策读出要求 CUDA + FlashInfer 且激活为半精度，不可混用有状态会话或 MIS 分隔符。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：Nemotron 打包决策读取——共享状态 + 多问题单次预填充</text>\n  <rect x=\"26\" y=\"56\" width=\"236\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"144\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">共享状态段（长 L0）</text>\n  <text x=\"144\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">末位必为唯一状态结束符</text>\n\n  <rect x=\"272\" y=\"56\" width=\"146\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"345\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">问题 1（长 L1）</text>\n  <text x=\"345\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">末位 = 掩码槽 1</text>\n\n  <rect x=\"428\" y=\"56\" width=\"146\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"501\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">问题 2（长 L2）</text>\n  <text x=\"501\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">末位 = 掩码槽 2</text>\n\n  <rect x=\"584\" y=\"56\" width=\"150\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"659\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">问题 3（长 L3）</text>\n  <text x=\"659\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">末位 = 掩码槽 3</text>\n\n  <rect x=\"26\" y=\"132\" width=\"708\" height=\"50\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"380\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">严格校验：L0+L1+L2+L3 = 总长 ｜ 仅 1 个状态结束符在 L0−1 ｜ 全文掩码位置精准对齐 3 个槽位</text>\n  <text x=\"380\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注意力布局“状态不见问题”：单次仅预填充在 3 个掩码槽直接读出 choice/score/noul 温度校准概率</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 兼容后端热手术上线",
+        "title": "Day-0 未收录新模型启动：注册表兜底切入 HF 兼容后端自动化改造",
+        "desc": "新发布的开源架构尚未在内置模型包中注册 入口类声明，注册表自动在队尾追加通用兼容类；加载原生模型后递归替换并行线性层与融合 RMSNorm、注入 RadixAttention 并接管流水线占位。",
+        "metrics": [
+          {
+            "label": "手写模型代码量",
+            "value": "0 行（自动兜底）",
+            "tone": "success"
+          },
+          {
+            "label": "线性层/归一化",
+            "value": "递归热替换完成",
+            "tone": "primary"
+          },
+          {
+            "label": "前缀缓存与分页池",
+            "value": "Radix 透明赋能",
+            "tone": "success"
+          },
+          {
+            "label": "动态 RoPE 检查",
+            "value": "自动禁用编译护航",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "Day-0 新模型已在数秒内具备张量/流水线并行与 RadixAttention 能力并投入服务。",
+        "points": [
+          "多卡张量并行要求原模型声明 张量并行计划，缺失时立即报错而非静默按单卡错误运行。",
+          "流水线缺失层占位会完整保留原层非张量普通属性，避免原生前向循环读元数据崩溃。"
+        ],
+        "svg": "<svg viewBox=\"0 0 760 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"744\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"380\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：Day-0 新模型接入——注册表兜底切入 HF 兼容后端执行热手术</text>\n  <rect x=\"26\" y=\"54\" width=\"196\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"124\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">未收录新架构名</text>\n  <text x=\"124\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">ModelRegistry 未找到</text>\n  <text x=\"124\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自动队尾追加通用包装</text>\n  <text x=\"124\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">TransformersForCausalLM</text>\n  <line x1=\"222\" y1=\"113\" x2=\"262\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"266\" y=\"54\" width=\"246\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"389\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">recursive_replace 热手术</text>\n  <text x=\"389\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 注意力 → 注入 RadixAttention</text>\n  <text x=\"389\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• Linear → 按 TP 计划换并行层</text>\n  <text x=\"389\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• *RMSNorm → 换融合归一化</text>\n  <text x=\"389\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无 TP 计划且 TP&gt;1 直接报错</text>\n  <line x1=\"512\" y1=\"113\" x2=\"552\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"556\" y=\"54\" width=\"178\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"645\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">零代码立即上线</text>\n  <text x=\"645\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">立刻享用 Radix 前缀缓存</text>\n  <text x=\"645\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">PP 缺失层保留元属性</text>\n  <text x=\"645\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">动态 RoPE 自动关编译</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "系统学完多任务输出头与双轨模型扩展架构的纯中文原理后，下面直接进入 SGLang 仓库真实源码，核对池化器、对数几率处理器与通用兼容后端的关键实现。",
+    "dictionary": [
+      {
+        "concept": "对数几率处理器与输出结构",
+        "symbol": "LogitsProcessor / LogitsProcessorOutput",
+        "file": "python/sglang/srt/layers/logits_processor.py",
+        "note": "编排自动调优跳过、序列并行还原、集合式/MIS 优先分流、末词元裁剪与分片验证。"
+      },
+      {
+        "concept": "向量嵌入池化与评分管线",
+        "symbol": "Pooler / pool_hidden_states / score_and_pool",
+        "file": "python/sglang/srt/layers/pooler.py",
+        "note": "实现 LAST/CLS/FP32 均值前缀和、套娃先截断后归一化、MIS 减一偏移与集合式原位打分。"
+      },
+      {
+        "concept": "交叉编码重排序池化器",
+        "symbol": "CrossEncodingPooler",
+        "file": "python/sglang/srt/layers/pooler.py",
+        "note": "面向交叉编码器重排序模型，聚合句子对特征经分类头与默认激活函数输出相关性分。"
+      },
+      {
+        "concept": "Nemotron 打包决策配置与校验",
+        "symbol": "load_nemotron_decision_config / validate_packed_decision_layout",
+        "file": "python/sglang/srt/configs/nemotron_decision.py",
+        "note": "校验三类决策标签与温度，以及共享状态结束符与多问题末尾掩码槽的打包布局。"
+      },
+      {
+        "concept": "模型自动发现与兜底注册表",
+        "symbol": "ModelRegistry / import_model_classes",
+        "file": "python/sglang/srt/models/registry.py",
+        "note": "扫描模块 EntryClass 声明、支持外部模型包延迟启动并在未命中时追加 HF 兜底类。"
+      },
+      {
+        "concept": "HF 通用兼容后端与配置助手",
+        "symbol": "TransformersBase / _CONFIG_REGISTRY / get_context_length",
+        "file": "python/sglang/srt/models/transformers.py",
+        "note": "递归替换并行线性层与融合 RMSNorm，配合 hf_transformers/common.py 统一配置与上下文推导。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "① 均值 FP32 与套娃截断",
+        "title": "pool_hidden_states 单精度前缀和均值与 Pooler 先截断后 L2 归一化",
+        "file": "python/sglang/srt/layers/pooler.py",
+        "lines": "L67-L87, L272-L298",
+        "explain_html": "<strong>核心设计解析：</strong>输入为打包的二维隐藏状态与前向批次信息；在 <code>MEAN</code> 池化分支中，CUDA 平台先尝试调用零中间前缀和的 <code>packed_mean_pool</code> 融合核，通用路径则强制以 <code>dtype=torch.float32</code> 执行整批 <code>torch.cumsum</code>，避免前面超长请求的大累加和在半精度下吞噬后续短请求的微小增量；随后在 <code>Pooler.forward</code> 中，若请求携带套娃目标维度 <code>dimensions</code>，先判断全批是否同维（同维直接切片，异维转为列表逐条切片），最后才对截断后的结果执行 L2 归一化，确保每个输出向量模长恒为 1。",
+        "code": "# MEAN 池化：优先融合核，通用路径强制 FP32 前缀和防长请求吞噬短请求 (L67-L87)\nelif pooling_type == PoolingType.MEAN:\n    prompt_lens = forward_batch.extend_seq_lens\n    if hidden_states.is_cuda and torch.version.hip is None:\n        if can_use_packed_mean_pool(hidden_states, prompt_lens):\n            return packed_mean_pool(hidden_states, prompt_lens)  # 逐序列融合均值核\n    end_indices = torch.cumsum(prompt_lens, dim=0) - 1\n    # 必须用 fp32 累加：半精度批内全局前缀和会让排在长请求后的短请求严重丢精度\n    cumulative_hidden_states = torch.cumsum(hidden_states, dim=0, dtype=torch.float32)\n    sums = cumulative_hidden_states[end_indices]\n    preceding_sums = torch.zeros_like(sums)\n    preceding_sums[1:] = cumulative_hidden_states[end_indices[:-1]]\n    return ((sums - preceding_sums) / prompt_lens.unsqueeze(-1)).to(hidden_states.dtype)\n\n# Pooler.forward：严格遵守“先套娃维度截断 → 后 L2 归一化”顺序 (L272-L298)\ndef forward(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> EmbeddingPoolerOutput:\n    pooled_data = pool_hidden_states(self.pooling_type, hidden_states, forward_batch)\n    if forward_batch.dimensions is not None:\n        all_same_dimensions = len(set(forward_batch.dimensions)) == 1\n        if all_same_dimensions:  # 全批目标维一致，保持单张紧凑张量\n            pooled_data = pooled_data[..., : forward_batch.dimensions[0]]\n        else:                    # 批内各请求维度不同，拆分为变宽张量列表\n            pooled_data = [tensor[..., :dim] for tensor, dim in zip(pooled_data, forward_batch.dimensions)]\n    if self.normalize:  # 必须在截断之后执行 L2 归一化，保证截短向量仍在单位球面上\n        if isinstance(pooled_data, list):\n            pooled_data = [nn.functional.normalize(t, p=2, dim=-1) for t in pooled_data]\n        else:\n            pooled_data = nn.functional.normalize(pooled_data, p=2, dim=-1)\n    return EmbeddingPoolerOutput(embeddings=pooled_data)"
+      },
+      {
+        "tab_label": "② LogitsProcessor 分流裁剪",
+        "title": "LogitsProcessor.forward：空跑短路、多位置打分分流与末词元裁剪",
+        "file": "python/sglang/srt/layers/logits_processor.py",
+        "lines": "L931-L1000",
+        "explain_html": "<strong>核心设计解析：</strong>输入为词元编号、主干隐藏态、并行输出头及前向批次元数据；<code>forward</code> 按严密优先级执行分流：① 若处于自动调优虚拟运行且标记关闭输出头（严格判 <code>is False</code>），立即短路返回空结果防显存爆炸；② 若启用了层归一化序列并行，先通过 <code>layernorm_sp.maybe_exit_gather</code> 汇集完整序列；③ 对仅预填充请求，依次分流至集合式锚点位置打分（优先级更高）或 MIS 多条目分隔符打分；④ 其余常规生成路径统一调用 <code>_get_pruned_states</code> 裁剪出每条请求的末词元隐状态，把后续庞大的词表矩阵乘法降到最低。",
+        "code": "# LogitsProcessor.forward 主调度分流与裁剪管线 (L931-L1000 精简)\n# 1. 自动调优虚拟运行短路（严格判 is False，None 表示正常推理不可跳过）\nif _autotune_run_lm_head is False:\n    return LogitsProcessorOutput(next_token_logits=None)\n\n# 2. 退出层归一化序列并行：将序列分片的隐状态汇集还原后再进入 LM Head\nhidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(\n    hidden_states=hidden_states, hidden_states_before_norm=hidden_states_before_norm,\n    input_ids=input_ids, forward_mode=logits_metadata.forward_mode,\n)\n\n# 3. 集合式多位置读出（优先级高于 MIS，直接读出锚点位置对数概率）\nif token_indices_to_pool is not None and logits_metadata.is_prefill_only:\n    return self.compute_logprobs_at_positions(\n        input_ids, hidden_states, lm_head, logits_metadata, token_indices_to_pool\n    )\n\n# 4. 多条目分隔符打分（仅预填充，仅在分隔符前一位计算词表对数概率）\nif multi_item_delimiter_indices is not None and logits_metadata.is_prefill_only:\n    return self.compute_logprobs_for_multi_item_scoring(\n        input_ids, hidden_states, lm_head, logits_metadata, multi_item_delimiter_indices\n    )\n\n# 5. 常规生成主路径：在乘 LM Head 前裁剪隐藏态，仅保留待采样末词元行\n(pruned_states, pruned_states_before_norm, aux_pruned_states,\n sample_indices, input_logprob_indices, token_to_seq_idx) = self._get_pruned_states(\n    hidden_states, hidden_states_before_norm, aux_hidden_states, logits_metadata\n)"
+      },
+      {
+        "tab_label": "③ HF 兼容后端递归热手术",
+        "title": "TransformersBase.recursive_replace 并行线性层与融合 RMSNorm 替换",
+        "file": "python/sglang/srt/models/transformers.py",
+        "lines": "L774-L815, L833-L845",
+        "explain_html": "<strong>核心设计解析：</strong>输入为已加载的原生 HuggingFace 模型树与模型声明的张量并行计划；<code>recursive_replace</code> 先检查若 <code>tp_size > 1</code> 却缺乏并行计划则立即报错拒绝；随后递归遍历整棵子模块树：对每个普通 <code>nn.Linear</code> 按正则匹配并行计划风格（列并行/行并行/复制）替换为 SGLang 并行量化线性层，对类名以 <code>RMSNorm</code> 结尾的模块替换为融合均方根归一化层。而在流水线并行路径下，<code>_make_pp_missing_layer</code> 替换掉非本阶段层时，会主动把原层的全部非张量普通属性复制到占位层，保证原生前向循环安全运行。",
+        "code": "# 递归遍历原生 HF 模型树，按 TP 计划热替换并行线性层与融合 RMSNorm (L774-L815)\ndef recursive_replace(self):\n    tp_size = get_parallel().tp_size\n    tp_plan = self._normalize_tp_plan(self._get_model_tp_plan())\n    if not tp_plan and tp_size > 1:  # 开启多卡张量并行却无并行计划时直接报错防错算\n        raise ValueError(f\"{type(self.model)} does not support tensor parallel yet!\")\n    prefixed_plan = {maybe_prefix(\"model\", k): v for k, v in tp_plan.items()}\n\n    def _recursive_replace(module: nn.Module, prefix: str):\n        for child_name, child_module in module.named_children():\n            qual_name = maybe_prefix(prefix, child_name)\n            new_module = child_module\n            if isinstance(child_module, nn.Linear):  # 按正则命中风格替换列/行/复制并行线性层\n                pattern = next((p for p in prefixed_plan if re.match(p, qual_name)), None)\n                style = prefixed_plan.get(pattern, \"replicate\")\n                new_module = replace_linear_class(child_module, style, self.quant_config, prefix=qual_name)\n            elif child_module.__class__.__name__.endswith(\"RMSNorm\"):  # 替换为融合 RMSNorm\n                new_module = replace_rms_norm_class(child_module, self.text_config.hidden_size)\n            else:\n                _recursive_replace(child_module, prefix=qual_name)\n            if new_module is not child_module:\n                setattr(module, child_name, new_module)  # 原地挂回替换后的高性能模块\n    _recursive_replace(self.model, prefix=\"model\")\n\n# 流水线并行缺失层占位构造：保留原层非张量普通属性元数据 (L833-L845)\n@staticmethod\ndef _make_pp_missing_layer(original: nn.Module) -> PPMissingLayer:\n    replacement = PPMissingLayer()\n    for key, value in original.__dict__.items():\n        if key.startswith(\"_\") or isinstance(value, (nn.Module, nn.Parameter, torch.Tensor)):\n            continue\n        setattr(replacement, key, value)  # 如保留逐层 attention_type 供 HF 循环读取\n    return replacement"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在常规文本生成的预填充阶段，对数几率处理器（LogitsProcessor）会先对全部输入提示词元都乘完词表输出头矩阵，再从庞大的词表结果中切出每条请求的最后一个词元。",
+        "ans": "F",
+        "ok": "判断正确！恰恰相反，处理器会先在隐藏状态阶段精准裁剪出每条请求的最后一个词元，再做词表矩阵投影与全汇集，从而避免词表矩阵乘法显存爆炸。",
+        "bad": "判断错误。必须在乘输出头矩阵之前先裁剪隐藏状态，只保留每条请求的末词元行再做投影，否则长提示词元会导致严重的显存与算力爆炸。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在均值池化（MEAN）的通用全局前缀和实现中，可以直接在半精度（BF16/FP16）下做整批累加，因为最终结果本身也要输出为半精度。",
+        "ans": "F",
+        "ok": "判断正确！半精度批内全局前缀和会让排在长请求后面的短请求增量被大数尾数截断吞噬，因此必须强制在单精度（FP32）下做前缀和累加再转回原精度。",
+        "bad": "判断错误。若在半精度下做批内全局前缀和，前面长请求的巨大累加值会彻底吞噬后面短请求的微小增量，必须强制用 FP32 累加。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "多条目打分（MIS）提取每个分隔符前一位（下标减一）的隐藏状态并丢弃首个边界项，而集合式多位置读出（Setwise）则严格在调用方指定的锚点原位提取且不丢弃任何一项。",
+        "ans": "T",
+        "ok": "判断正确！两者偏移与边界语义迥异：MIS 是 delimiter − 1 且丢弃首查询尾项，集合式读出是精确原位提取且全员保留。",
+        "bad": "判断错误。该表述精准区分了 MIS 分隔符打分与集合式多位置锚点读出的核心差异，应判为正确。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Nemotron 打包决策读取请求中，如果共享状态段内部额外出现了一个状态结束词元，或者某个待判问题末尾缺失了掩码词元，引擎仍会自动补齐并继续执行。",
+        "ans": "F",
+        "ok": "判断正确！打包决策布局校验极其严格：状态结束词元必须全文唯一且位于首段末尾，且全文所有掩码词元位置必须与各问题末位槽严格一一重合，违规立刻报错拒绝。",
+        "bad": "判断错误。打包决策读取不会静默修补错误布局，任何状态结束符重复/错位或掩码槽不对齐都会立即抛出异常拦截。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "当部署环境配置了外部私有模型包环境变量时，模型注册表会优先加载外部模型包并延迟导入内置的上百个默认模型文件，以加快服务冷启动速度。",
+        "ans": "T",
+        "ok": "判断正确！延迟加载默认模型包是注册表的真实冷启动加速机制，只要请求的架构已命中外部模型包即可直接返回而无需扫描百余内置文件。",
+        "bad": "判断错误。配置外部模型包环境变量后，注册表确实会将默认模型导入标志置假以实现延迟按需加载，显著加快启动，应判为正确。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "HuggingFace 通用兼容后端在开启多卡张量并行（TP > 1）加载一个未声明张量并行计划（tp_plan）的模型时，会自动把所有线性层按列切分强行启动。",
+        "ans": "F",
+        "ok": "判断正确！胡乱切分线性层必然导致维度错配或算错结果，因此当 TP > 1 且未查到并行计划时，兼容后端会直接抛出 ValueError 拒绝启动。",
+        "bad": "判断错误。没有张量并行计划且 TP > 1 时，兼容后端会立刻抛出错误明确告知该模型暂不支持张量并行，绝不会盲目切分。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": true,
+        "text": "关于生成式对数几率处理器（LogitsProcessor）的工程机制，下列哪些说法是正确的？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在算子库自动调优空跑且显式禁用输出头时，处理器会直接短路返回空结果，避免数据并行大批次词表汇集引发显存溢出"
+          },
+          {
+            "v": "B",
+            "t": "B. 若解码器主干启用了层归一化序列并行，进入输出头前会先执行序列汇集还原完整隐状态"
+          },
+          {
+            "v": "C",
+            "t": "C. 当仅预填充请求同时存在多位置锚点与多条目分隔符判断分支时，集合式多位置读出分支排在 MIS 分隔符分支之前"
+          },
+          {
+            "v": "D",
+            "t": "D. 为保证兼容任意模型，对齐词表多出来的无效填充尾列会保持原始随机数值不做任何屏蔽"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 均逐条对应真实源码；D 错误，无效词表填充尾列必须屏蔽为负无穷以防采样器误抽中填充编号。",
+        "bad": "多选有误。A、B、C 均正确；D 错误，超出有效词表大小的填充尾列会被屏蔽为 −∞，绝不能保留随机值。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图某向量申请套娃截断至前 2 维并开启归一化的两种流程对比，下列哪项判断完全正确？",
+        "svg": "<svg viewBox=\"0 0 740 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"728\" height=\"153\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"370\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 4 维原始向量 [3, 4, 0, 12] 申请套娃截断至前 2 维并 L2 归一化的两种错误/正确顺序对比</text>\n  <rect x=\"28\" y=\"48\" width=\"330\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"193\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">流程甲：先截断 → 再 L2 归一化</text>\n  <text x=\"193\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 截断前 2 维得 [3, 4]（模长 = 5）</text>\n  <text x=\"193\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. L2 归一化得 [0.6, 0.8]，模长 = 1.0 ✓</text>\n\n  <rect x=\"382\" y=\"48\" width=\"330\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"547\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">流程乙：先 L2 归一化 → 再截断</text>\n  <text x=\"547\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 全维模长 13，归一化得 [3/13, 4/13, 0, 12/13]</text>\n  <text x=\"547\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2. 截断前 2 维得 [3/13, 4/13]，模长 = 5/13 ≠ 1 ✗</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 流程甲与流程乙在余弦相似度检索下完全等价，因为两者方向相同且模长均为 1"
+          },
+          {
+            "v": "B",
+            "t": "B. 必须采用流程甲（先截断后 L2 归一化），否则如流程乙先归一化再截断会令短向量模长缩水至 5/13，破坏单位球面性质"
+          },
+          {
+            "v": "C",
+            "t": "C. 必须采用流程乙（先 L2 归一化后截断），以保留被截断维度对向量模长的衰减信息"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要同一批次内各请求指定了不同的套娃目标维度，池化器就会自动关闭 L2 归一化"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "判断精准！先截断后 L2 归一化才能确保任意套娃维度输出的向量模长都严格等于 1.0；即使批内目标维不同，池化器也会转为列表逐条完成 L2 归一化。",
+        "bad": "答错了。流程乙截断后模长缩水为 5/13 ≠ 1，破坏了向量检索中点积等价于余弦相似度的前提，必须先截断后 L2 归一化（流程甲）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 RAG 场景下使用多条目打分（MIS）对“1 条查询 + 50 篇候选文档”拼接序列进行重排序打分时，为什么 SGLang 选择先用 pool_at_delimiter_positions 抽取隐状态、拼成一个小矩阵再调用一次打分头，而不是对全序列每个词元都先跑打分头再切出分隔符位置？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为打分线性头不支持二维张量输入"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为正文绝大部分词元根本不产出最终分数，先抽出仅有的分隔符前一位隐状态再合并一次过打分头，可避免海量无效计算同时保持单次核调用高效率"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为分隔符位置的索引无法从主机异步传输到 GPU"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为先跑打分头会导致前缀缓存彻底失效"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "透彻理解！MIS 序列中往往包含数万正文词元，但最终只需要约 50 个分隔符前一位的分数；先提取目标位隐状态、拼成一行紧凑张量只调一次打分头再按条拆回，兼顾了算力零浪费与核启动极简。",
+        "bad": "答错了。核心原因在于只对真正需要打分的极少数分隔符前一位位置执行分类头计算，免去对数万个无关正文词元的算力浪费，且拼接一次过头能最大化 GPU 利用率。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Nemotron 打包决策模型的“state_sees_no_questions（状态不见问题）”注意力布局下，下面哪项关于共享状态段与多个问题段之间注意力可见性的描述是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 共享状态段可以看到后续所有问题段，以提前针对问题调整状态表征"
+          },
+          {
+            "v": "B",
+            "t": "B. 共享状态段看不到任何问题段（保证状态表征独立复用），各问题段可以看到共享状态但互不干扰，最终在每个问题末尾掩码槽读出决策概率"
+          },
+          {
+            "v": "C",
+            "t": "C. 每个问题段只能看见前一个问题段，不能看见共享状态段"
+          },
+          {
+            "v": "D",
+            "t": "D. 该布局与标准单向因果掩码完全相同，不需要特殊校验"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全正确！“状态不见问题”正是为了让共享状态表征不随打包的问题集合而漂移，同时让多个问题在单次预填充内并发共享该状态且互不串扰。",
+        "bad": "答错了。名字本身即揭示机制：共享状态不能看到任何问题，从而保持状态表征的独立性与可复用性；各问题可看共享状态并在各自末尾掩码槽独立读出。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "关于 SGLang 的模型自动发现注册（ModelRegistry）与统一配置兼容层（hf_transformers/common.py），下列哪些说法是正确的？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 模型文件通过在模块级声明 EntryClass（支持单个类或类列表）即可被扫描注册，若出现同名架构重复注册会直接断言报错"
+          },
+          {
+            "v": "B",
+            "t": "B. 推导模型上下文长度时，会按固定优先级键列表依次查找并结合旋转缩放因子计算；但若旋转缩放含原始最大位置字段或为 llama3 类型，则缩放乘数置为 1 防重复相乘"
+          },
+          {
+            "v": "C",
+            "t": "C. 某些模型检查点缺失对话轮次终止标记元数据时，统一兼容层可从新增词表中识别并自动附加额外停止词元编号"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要在注册表扫描到未收录架构名，系统会立刻抛出不支持错误，绝不会回退到任何通用后端"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 精准命中真实源码细节；D 错误，模型注册表在规范化架构列表发现未收录架构时，会自动在队尾追加 TransformersForCausalLM 作为通用兼容兜底。",
+        "bad": "多选有误。A、B、C 均正确；D 错误，注册表会自动在末尾追加 TransformersForCausalLM 作为兜底后端，不会直接放弃。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 HuggingFace 通用兼容后端（TransformersBase）启用流水线并行（PP）时，为什么把非本阶段负责的解码层替换为缺失占位层（PPMissingLayer）时，不能直接创建一个空占位对象了事，而必须把原层的普通属性拷贝过来？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为需要把原层的权重张量完整复制过来参与计算"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为原生 HuggingFace 模型的前向循环常会读取每一层的非张量元数据属性（如逐层 attention_type），不拷贝会导致运行时属性缺失报错"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为缺失占位层需要执行完整的自注意力计算"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 PyTorch 禁止在 ModuleList 中放入没有参数的模块"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击源码精髓！原生 HuggingFace 解码循环（如 Qwen2/混合窗口模型）常直接读取每一层的普通元数据属性（例如 attention_type），占位层特意过滤掉模块、参数与张量，仅保留普通属性，既省显存又不破坏原生循环逻辑。",
+        "bad": "答错了。拷贝非张量、非模块的普通属性（如 attention_type）是为了让原生 HF 前向循环读取逐层元数据时不报 AttributeError，同时不占任何权重显存。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fi1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "生成式对数几率处理器在预填充阶段会先（空1）隐藏状态仅保留待采样末词元行再乘输出头矩阵；在投机解码目标验证且采样条件允许时，还支持跳过跨卡词表全汇集而直接交付（空2）对数几率。",
+        "blanks": [
+          {
+            "ph": "空1：降维/削减操作",
+            "std": "裁剪",
+            "accept": [
+              "裁剪",
+              "剪枝",
+              "摘取",
+              "提取",
+              "pruned",
+              "筛选"
+            ]
+          },
+          {
+            "ph": "空2：局部词表形式",
+            "std": "词表分片",
+            "accept": [
+              "词表分片",
+              "分片",
+              "本卡词表分片",
+              "vocab_shards",
+              "vocab shard"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "向量池化器在执行均值池化通用前缀和时必须强制使用（空1）精度以防长请求吞噬短请求；对于支持套娃可变维度截断的请求，必须先截断至目标维度再执行（空2）归一化。",
+        "blanks": [
+          {
+            "ph": "空1：浮点精度",
+            "std": "单精度",
+            "accept": [
+              "单精度",
+              "FP32",
+              "fp32",
+              "float32",
+              "单精度浮点"
+            ]
+          },
+          {
+            "ph": "空2：范数归一化类型",
+            "std": "L2",
+            "accept": [
+              "L2",
+              "l2",
+              "二范数",
+              "单位球",
+              "L2范数"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "多条目打分（MIS）按分隔符下标（空1）的位置提取候选文档隐状态；而集合式多位置读出则精确在调用方指定的（空2）位置提取，不施加偏移也不丢弃首项。",
+        "blanks": [
+          {
+            "ph": "空1：偏移方式",
+            "std": "减1",
+            "accept": [
+              "减1",
+              "减一",
+              "-1",
+              "前一位",
+              "前一个"
+            ]
+          },
+          {
+            "ph": "空2：提取位置描述",
+            "std": "锚点原位",
+            "accept": [
+              "锚点原位",
+              "原位",
+              "锚点",
+              "指定位置",
+              "锚点本身"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "Nemotron 打包决策读取请求在共享状态段末尾必须有且仅有一个（空1），且每个待判问题段的末尾必须严格对应全文全部（空2）的位置。",
+        "blanks": [
+          {
+            "ph": "空1：状态封口词元",
+            "std": "状态结束词元",
+            "accept": [
+              "状态结束词元",
+              "状态结束符",
+              "state_end_token_id",
+              "state_end_token"
+            ]
+          },
+          {
+            "ph": "空2：问题读出槽词元",
+            "std": "掩码词元",
+            "accept": [
+              "掩码词元",
+              "掩码槽",
+              "mask_token_id",
+              "mask_token",
+              "掩码符"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "向 SGLang 新增原生模型时，只需在模块末尾导出（空1）声明即可被模型注册表自动发现；若某未收录架构未命中任何原生实现，注册表会在候选列表末尾自动追加（空2）作为兼容兜底。",
+        "blanks": [
+          {
+            "ph": "空1：导出符号名",
+            "std": "EntryClass",
+            "accept": [
+              "EntryClass",
+              "入口类",
+              "入口类声明"
+            ]
+          },
+          {
+            "ph": "空2：默认兜底包装类名",
+            "std": "TransformersForCausalLM",
+            "accept": [
+              "TransformersForCausalLM",
+              "Transformers后端",
+              "HF兼容后端"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fi6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "HuggingFace 通用兼容后端在热手术改造中，会将原生注意力透明接管为（空1），并在检测到旋转位置编码类型为（空2）时自动禁用图编译以防数据依赖控制流导致捕获失败。",
+        "blanks": [
+          {
+            "ph": "空1：SGLang 核心注意力类",
+            "std": "RadixAttention",
+            "accept": [
+              "RadixAttention",
+              "基数注意力"
+            ]
+          },
+          {
+            "ph": "空2：不兼容编译的 RoPE 类型",
+            "std": "dynamic",
+            "accept": [
+              "dynamic",
+              "动态",
+              "动态缩放",
+              "动态RoPE"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "生成式 LogitsProcessor 与向量 Pooler 的显存及数值稳定性对比",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "同样承接主干网络输出的打包连续隐藏态 [T, D]，生成式对数几率处理器（LogitsProcessor）与向量嵌入池化器（Pooler）各自面临不同的核心工程陷阱。请深入分析：① 常规预填充下，LogitsProcessor 如何通过隐状态裁剪和调优空跑短路化解显存爆炸，并在序列并行及投机分片验证下保持通信正确与高效？② 在支持长短混批与套娃可变维度（如批内同时出现 256 维与 1024 维）的 MEAN 池化任务中，Pooler 如何规避半精度吞噬与模长失真两大数值陷阱？",
+        "svg": null,
+        "demo": "1. LogitsProcessor 显存防爆与通信协同：\n   - 预填充末词元裁剪：常规生成只依赖每条请求最后一个提示词元的预测分布，因此先根据序列长度裁剪隐藏态（如 32,768 行缩至 8 行），再与并行词表输出头相乘并跨卡全汇集，将算力与显存直降数千倍；无效词表填充尾列屏蔽为 −∞。\n   - 调优空跑短路：当自动调优虚拟运行显式关闭输出头时直接返回空结果，防止数据并行注意力下汇集全员大批次词表撑爆显存。\n   - 序列并行与分片验证：解码主干开启层归一化序列并行时，先汇集还原序列再进输出头；在投机解码目标验证且采样条件允许时，跳过跨卡词表全汇集直接返回本卡词表分片对数几率及布局描述，降低通信延迟。\n2. Pooler 两大数值陷阱与防线：\n   - 陷阱一（半精度全局前缀和吞噬短请求）：通用 MEAN 池化用批内全局 cumsum 做差算各请求均值，若在 BF16/FP16 下累加，前面超长请求把累加和推高后，后面短请求的微小增量会被粗尾数彻底截断甚至相减归零。防线：CUDA 下优先走逐序列独立归约的 packed_mean_pool 融合核，通用路径强制使用 FP32 做全局 cumsum 算完均值后再转回原精度。\n   - 陷阱二（套娃截断与 L2 归一化顺序颠倒）：若先全维 L2 归一化再截断前 256 维，短向量模长会小于 1，破坏余弦相似度点积等价性。防线：严格先截断至每条请求的目标维度（同维单张量切片，异维转为张量列表逐条截断），最后对截断后的短向量逐条执行 L2 归一化。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "（4分）答全预填充末词元裁剪、调优空跑短路、序列并行退出汇集及投机分片验证机制"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "（4分）讲透半精度批内全局前缀和导致长请求吞噬短请求的机理，以及融合核+FP32 累加对策"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "（4分）讲清先套娃截断（含异维拆列表）后 L2 归一化的顺序铁律及其单位球面几何理由"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "高并发 RAG 重排序（MIS）与打包决策读取（Packed Decision）架构设计",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "某智能体平台既需要高吞吐的 RAG 重排序（1 条长查询配 40 篇候选文档），又需要部署 Nemotron 打包决策模型（1 份长环境状态并发判定 6 个离散问题）。请系统比较这两种“单次预填充多点读出”范式：① MIS 分隔符打分与集合式锚点读出在提取下标偏移、首项边界处理及触发优先级上有何区别？② 打包决策读取如何借助注意力布局与五道入口校验确保结果既高效又绝不静默算错？",
+        "svg": null,
+        "demo": "1. MIS 与集合式多位置读出的三点核心区别：\n   - 提取下标偏移：MIS（pool_at_delimiter_positions）提取每个分隔符前一位（delimiter − 1）的隐状态；集合式多位置读出（pool_at_positions）精确提取调用方指定锚点原位（无 −1 偏移）。\n   - 首项边界处理：MIS 中第一个分隔符位于查询末尾（即使空查询下标 0 减一回卷至 −1），其首项结果会被后处理器统一丢弃；集合式读出每个锚点均对应有效读出，绝不丢弃任何一项。\n   - 分流优先级：在 score_and_pool 与 LogitsProcessor 中，集合式多位置锚点路径均优先于 MIS 分隔符路径，且两者在打包决策请求校验中明确互斥。共性是两者均先抽取极少数目标位置拼成紧凑矩阵一次性过打分头，再按请求拆分返回，避免对无关词元浪费算力。\n2. 打包决策读取的注意力布局与安全校验：\n   - 注意力布局与配置防呆：采用“state_sees_no_questions（状态不见问题）”布局，使共享状态表征不受打包问题集合干扰且在一次预填充中由 6 个问题共享；决策配置文件白名单硬校验版本、注意力模式、标签互异及正有限温度，避免引擎静默按因果掩码算错。\n   - 五道入口布局校验：① 长度划分清单至少 2 段、问题数不超上限、段长之和等于总词元数；② 唯一状态结束词元恰好位于首段末尾且全文唯一；③ 全文全部掩码词元下标与 6 个问题末位槽严格重合；④ 必须仅预填充、从位置 0 开启对数概率、指定候选词元对数概率且池化锚点与掩码槽精确相等；⑤ 禁止与 MIS 分隔符或有状态会话混用，且校验 CUDA + FlashInfer + 半精度硬件前提。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "（4分）准确对比 MIS（delimiter−1、丢首项）与集合式读出（锚点原位、不丢项、优先级更高）及一次过头优势"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "（4分）阐明“状态不见问题”注意力隔离原理及决策配置文件白名单硬校验防静默算错"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "（4分）完整答出打包布局校验（段长和、唯一状态结束符、全掩码槽对齐、仅预填充禁会话/MIS）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Day-0 新模型接入工程选型：原生扩展 vs HuggingFace 兼容后端",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "公司刚刚开源了一款全新的多模态混合专家模型，研发团队面临两阶段上线诉求：第一天（Day-0）要在 2 小时内跑通 4 卡张量并行 + 2 级流水线并行上线灰度；两周内要将吞吐优化至原生极限。请结合 SGLang 的 ModelRegistry、hf_transformers 配置兼容层与 Transformers 兼容后端源码机理，设计分阶段落地路线并指出第一天最容易踩的三大工程坑及规避办法。",
+        "svg": null,
+        "demo": "1. Day-0 极速上线阶段（走 HuggingFace 兼容兜底后端）：\n   - 路由与组合包装：因架构尚未在内置模型包注册，ModelRegistry 规范化架构时会自动兜底至 Transformers 通用兼容体系（多模态 + MoE 对应 TransformersMultiModalMoEForCausalLM）。\n   - 热手术赋能：兼容后端自动把注意力接管为 RadixAttention 立即获得前缀缓存与分页显存池；按模型声明的 tp_plan 递归把 nn.Linear 替换为列/行/复制并行线性层，并将 *RMSNorm 替换为融合归一化；按 pp_plan 用 PPMissingLayer 替换非本阶段解码层。\n   - 第一天三大避坑点：① 必须在原生模型配置/类中正确声明 tp_plan，否则 TP=4 会直接抛 ValueError 拒绝启动；② 流水线缺失层占位须确保保留了原层非张量普通属性（SGLang 的 _make_pp_missing_layer 已自动处理），且检查模型动态 RoPE 标志（若为 dynamic 会自动关闭 torch.compile 防图捕获失败）；③ 若模型定义了自定义新 model_type 或特殊对话停止词元，需在 hf_transformers/common.py 中补齐配置类映射与额外停止词元，并核实上下文长度推导（避免重复乘缩放因子）。\n2. 两周原生极致优化阶段（原生扩展接入）：\n   - 编写原生模型类，采用 SGLang 融合投影、MLA/分组偏置 MoE/超连接延迟融合等极致算子，并在文件末尾导出 EntryClass 列表交由 ModelRegistry 自动发现（外部部署可配 SGLANG_EXTERNAL_MODEL_PACKAGE 延迟导入内置百余模型提速冷启动）；\n   - 切出兼容兜底后端，完成全量权重加载完整性校验与生产吞吐压测验收。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "（4分）说清 Day-0 走注册表兜底切入 HF 兼容后端，详述 RadixAttention 注入与递归热替换并行线性层/RMSNorm"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "（4分）精准点出 TP>1 缺 tp_plan 报错、PP 缺失层保留普通属性、动态 RoPE 自动关编译三大坑"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "（4分）给出原生扩展三步规范（EntryClass 导出、自定义配置与停止词元登记、外部包延迟启动加速）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "跨配置细节排查：上下文长度翻倍错判与多模态纯文本剥离",
+        "pts": 10,
+        "ks": [
+          "K5",
+          "K1"
+        ],
+        "prompt": "某团队部署了一款基于 Llama-3 旋转缩放策略的新模型，其原生配置中同时写有 max_position_embeddings = 131072 与 rope_scaling = {\"rope_type\": \"llama3\", \"factor\": 8.0}。此外该模型检查点还漏配了对话轮次结束标记。请结合 hf_transformers/common.py 与 LogitsProcessor 机制回答：① SGLang 的 get_context_length 如何避免把该模型的上下文上限错算成 131072 × 8 = 1048576？② 缺失额外停止词元与无效词表填充尾列分别会在哪个阶段、通过何种机制得到兜底保护？",
+        "svg": null,
+        "demo": "1. 上下文长度防重复相乘机理：hf_transformers/common.py 中的 get_context_length 按固定优先级顺序（max_sequence_length → seq_length → max_seq_len → model_max_length → max_position_embeddings）查找基础长度，并默认乘以 rope_scaling 中的 factor。但对于两类现代配置——包含 original_max_position_embeddings 字段（说明配置里的 max_position_embeddings 已经是扩展后的最终上限）或 rope_type 为 \"llama3\"——函数会强制将有效缩放乘数重置为 1。因此该模型最终准确推导出 1 × 131072 = 131072，彻底避免错算成 8 倍导致显存池规划失控或位置越界。\n2. 额外停止词元与无效词表填充尾列的双阶段兜底：\n   - 分词器初始化阶段（hf_transformers/common.py）：attach_additional_stop_token_ids 会扫描分词器的新增词表，自动识别并挂载检查点遗漏的常见轮次结束标记（如 <|eom_id|> 等，或在特定对话模板下自动挂载 <|assistant|>）到额外停止词元集合，防止模型答完后继续无限自说自话。\n   - 输出头推理阶段（LogitsProcessor）：因为词表并行需要向上对齐到 64 的倍数，对齐多出的无效列并不对应真实词元，LogitsProcessor 通过 valid_vocab_size 将超出真实词表大小的填充尾列对数几率统一屏蔽为 −∞，保证采样器概率为零、绝不会采出非法填充词元编号。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "（4分）准确说出优先级键序以及遇到 original_max_position_embeddings 或 llama3 时缩放因子置 1 防重复相乘"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "（3分）指出初始化阶段通过扫描新增词表自动附加额外停止词元编号兜底终止生成"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "（3分）指出 LogitsProcessor 将对齐多出的无效词表填充尾列屏蔽为 −∞ 防采样越界"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：LogitsProcessor 裁剪分流与 Pooler 精度防线（对应 判断1-2、多选1、单选2、填空1-2、解答1）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：MEAN 池化前缀和为什么必须用 FP32 累加？（防长请求吞噬短请求）</text>\n  <rect x=\"26\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"213\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">错误做法：BF16 直接做批内前缀和 cumsum</text>\n  <text x=\"42\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 请求 1 长 8192 词，累加前缀和达 ~8192.0（BF16 步长 = 64！）</text>\n  <text x=\"42\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 请求 2 仅 4 词，隐状态之和仅 ~2.0</text>\n  <text x=\"42\" y=\"136\" font-size=\"12\" fill=\"var(--error)\">• 8192.0 + 2.0 在 BF16 下被直接四舍五入吞掉成 8192.0！</text>\n  <text x=\"42\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ 做差 8192.0 − 8192.0 = 0.0，短请求向量彻底归零！</text>\n\n  <rect x=\"420\" y=\"50\" width=\"374\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"607\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">SGLang 正确做法：FP32 累加或融合打包核</text>\n  <text x=\"436\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 路径 1（CUDA）：优先调用 packed_mean_pool 逐序列独立归约</text>\n  <text x=\"436\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 路径 2（通用）：强制以 float32（24 位尾数）做全局 cumsum</text>\n  <text x=\"436\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• 8192.0 + 2.0 = 8194.0 精准保留，首尾做差准确得 2.0</text>\n  <text x=\"436\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 除以各自长度后再转回原精度，长短混批互不干扰！</text>\n</svg>",
+      "svg_caption": "解析图 2.4-1 MEAN 均值池化在 BF16 与 FP32 批内全局前缀和下的精度对比",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 1 选 <strong>✗</strong>（必须先裁剪末词元隐状态再乘输出头矩阵）；判断 2 选 <strong>✗</strong>（半精度全局前缀和会被长请求大数吞噬，必须强制 FP32 累加）；多选 1 选 <strong>A、B、C</strong>（无效填充尾列必须屏蔽为 −∞，D 错）；单选 2 选 <strong>B</strong>（必须先套娃截断再 L2 归一化）。</p>\n            <p><strong>填空与解答要点：</strong>填空 1 为<strong>裁剪</strong>、<strong>词表分片</strong>；填空 2 为<strong>单精度</strong>、<strong>L2</strong>。解答题 1 是一道极高质量的工程数值综合题，阅卷重点核查“为什么 BF16 全局 cumsum 会让短请求归零”与“为什么先归一后截断破坏单位球面模长”这两条底层数学直觉。</p>\n            "
+    },
+    {
+      "title": "专题二：MIS/Setwise 重排序打分与打包决策模型（对应 判断3-4、单选3-4、填空3-4、解答2）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：多条目打分（MIS）与集合式多位置读出（Setwise）偏移辨析</text>\n  <rect x=\"26\" y=\"52\" width=\"374\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"213\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">MIS 多条目分隔符打分（pool_at_delimiter_positions）</text>\n  <text x=\"42\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 偏移公式：indices + (offset − 1)（取分隔符前一位）</text>\n  <text x=\"42\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 边界特例：若首分隔符位于 0（空查询），0−1 回卷至 −1</text>\n  <text x=\"42\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 安全保障：首个分隔符对应查询尾项会被后处理一律丢弃</text>\n  <text x=\"42\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">适用：查询 + N 篇候选文档拼接的高吞吐 RAG 重排序</text>\n\n  <rect x=\"420\" y=\"52\" width=\"374\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"607\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">集合式锚点读出（pool_at_positions）</text>\n  <text x=\"436\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 偏移公式：indices + offset（精确取锚点原位，绝不减 1）</text>\n  <text x=\"436\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 边界特例：每一个锚点位置都对应真实结果，绝不丢弃首项</text>\n  <text x=\"436\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 在 LogitsProcessor 与 score_and_pool 中均优先于 MIS</text>\n  <text x=\"436\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适用：打包决策掩码槽读出、集合式多锚点并行评分</text>\n</svg>",
+      "svg_caption": "解析图 2.4-2 MIS 分隔符前一位打分与集合式锚点原位读出对比辨析",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 3 选 <strong>✓</strong>（MIS 减 1 丢首项 vs Setwise 原位全保留）；判断 4 选 <strong>✗</strong>（打包决策布局校验零容忍，违规则立即抛错拒绝）；单选 3 选 <strong>B</strong>（仅对目标位置抽取后合并一次过打分头，兼顾零无效算力与单核高效）；单选 4 选 <strong>B</strong>（共享状态看不到任何问题，各问题独立共享状态并在末尾掩码槽读出）。</p>\n            <p><strong>填空与解答要点：</strong>填空 3 为<strong>减1</strong>、<strong>锚点原位</strong>；填空 4 为<strong>状态结束词元</strong>、<strong>掩码词元</strong>。解答题 2 建议对照解析图 2.4-2 逐条核对 MIS 与 Setwise 的三项差异，以及打包决策的五道入口校验。</p>\n            "
+    },
+    {
+      "title": "专题三：新模型自动注册与 HF 兼容后端热手术改造（对应 判断5-6、多选5、单选6、填空5-6、解答3-4）",
+      "svg": "<svg viewBox=\"0 0 820 205\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"189\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：HF 兼容后端在 TP/PP 并行与编译下的三大工程防坑指南</text>\n  <rect x=\"26\" y=\"52\" width=\"244\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"148\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 张量并行计划校验</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">按模型 tp_plan 正则匹配</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">替换列/行/复制并行线性层</text>\n  <text x=\"40\" y=\"138\" font-size=\"12\" fill=\"var(--error)\">若 TP &gt; 1 却无 tp_plan：</text>\n  <text x=\"40\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">直接抛 ValueError 拒绝</text>\n\n  <rect x=\"288\" y=\"52\" width=\"244\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"410\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">2. 流水线缺失层属性保留</text>\n  <text x=\"302\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">非本阶段层换 PPMissingLayer</text>\n  <text x=\"302\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">须拷贝原层非张量普通属性</text>\n  <text x=\"302\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">（如逐层 attention_type）</text>\n  <text x=\"302\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">防止 HF 循环读属性报错</text>\n\n  <rect x=\"550\" y=\"52\" width=\"244\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"672\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">3. 动态 RoPE 编译拦截</text>\n  <text x=\"564\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">检测 rope_type == \"dynamic\"</text>\n  <text x=\"564\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">动态缩放含数据依赖分支</text>\n  <text x=\"564\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">无法捕获单一静态计算图</text>\n  <text x=\"564\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">自动禁用 torch.compile</text>\n</svg>",
+      "svg_caption": "解析图 2.4-3 HuggingFace 兼容后端在 TP、PP 与动态 RoPE 下的三大工程防坑机制",
+      "body_html": "\n            <p><strong>客观题核对：</strong>判断 5 选 <strong>✓</strong>（配置外部模型包后延迟导入内置百余模型加速启动）；判断 6 选 <strong>✗</strong>（TP > 1 且缺 tp_plan 直接抛错拒绝）；多选 5 选 <strong>A、B、C</strong>（注册表未命中架构会自动在队尾追加 TransformersForCausalLM 兜底，D 错）；单选 6 选 <strong>B</strong>（PPMissingLayer 拷贝非张量普通属性防止原生循环读逐层元数据报错）。</p>\n            <p><strong>填空与解答要点：</strong>填空 5 为<strong>EntryClass</strong>、<strong>TransformersForCausalLM</strong>；填空 6 为<strong>RadixAttention</strong>、<strong>dynamic</strong>。解答题 3 与解答题 4 紧密结合真实开源接入实践，务必掌握“Day-0 兼容兜底三步热手术 + 两周原生 EntryClass 极速接入”的双轨方法论以及 llama3 上下文防重复相乘规则。</p>\n            "
+    }
+  ]
+}

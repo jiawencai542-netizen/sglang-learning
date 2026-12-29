@@ -1,0 +1,900 @@
+{
+  "id": "ch14_01",
+  "chapter": 14,
+  "section": "14.1",
+  "title": "迭代去噪理论与扩散大语言模型（dLLM）并行解码",
+  "subtitle": "突破“每步仅吐一词”的自回归串行天花板：系统剖析分块双向注意力、双范式显存账本、块级准入控制、五大并行去噪算法及 FDFO 异步前瞻执行引擎",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.3 预填充与解码及键值缓存",
+    "3.3 基数树前缀匹配机制",
+    "4.3 分块预填充与准入预算",
+    "5.3 CUDA 计算图捕获与重放"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "分块双向注意力与前缀对齐红线",
+      "summary": "理解扩散语言模型由串行自回归转向块级迭代去噪的数学本质：块间因果、块内全双向注意力，以及前缀缓存必须向下整除对齐整块边界的硬性约束。"
+    },
+    {
+      "id": "K2",
+      "name": "两类块扩散范式与显存账本差异",
+      "summary": "区分“混合块原地留存键值缓存”与“独立因果上下文编码＋画布用完即弃”两类模型架构在 KV 持久化前向、尾部释放与前缀复用上的本质差异。"
+    },
+    {
+      "id": "K3",
+      "name": "分块准入控制、四态生命周期与过载防死锁",
+      "summary": "掌握输出块宽跨度预留、四态请求阶段划分、暂存优先与已持 KV 复用策略，以及显存全占停滞时的单行回撤与会话豁免保护机制。"
+    },
+    {
+      "id": "K4",
+      "name": "基于置信度的并行去噪解码算法族",
+      "summary": "精通低置信度阈值、联合阈值自纠错、增删裂变编辑（InDel）、软嵌入重加噪与因果种子高精度扩散五大算法的状态演化与收敛防环设计。"
+    },
+    {
+      "id": "K5",
+      "name": "同步批去噪、先完先出（FDFO）与一步前瞻重叠",
+      "summary": "剖析同步批次木桶效应与 FDFO 单步解耦提交机制，以及利用可变掩码必然再跑一轮的确定性实现主机与计算流零气泡重叠及缓冲防踩踏。"
+    },
+    {
+      "id": "K6",
+      "name": "dLLM 致密打包注意力加速与工程边界",
+      "summary": "理解 SM100 架构上分页 KV 致密打包调用 FA4 与滑动窗口双图变体切换条件，以及 dLLM 绕过常规采样器与基数树缓存时的系统约束边界。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块 1 · 范式跃迁（K1）",
+      "title": "从“逐词串行”到“分块迭代去噪”：块内双向注意力与前缀对齐红线",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>传统自回归大语言模型受限于严格的因果依赖（Causal Dependency）：生成第 <i>t</i> 个词元时，必须先把前 <i>t</i>−1 个词元依次算完。这种机制在长文本解码阶段使图形处理器长期困于显存带宽瓶颈——每次搬运数十亿参数却只换来单个词元的产出。</p><p><strong>扩散大语言模型（Diffusion Large Language Model，简称 dLLM）</strong>将图像扩散模型中的“从全噪声画布逐步去噪”思想引入离散文本空间，并在推理系统中广泛演化为<strong>半自回归分块扩散（Block Diffusion）</strong>架构：将输出序列按固定块宽（例如 4、32 或 256 个词元）划分为连续的块，采取<strong>“块间因果、块内全双向”</strong>的混合注意力模式。</p><ul><li><strong>块间保持因果秩序</strong>：已经定稿的历史块可以像自回归模型一样把键值缓存（KV Cache）固化在显存池中，供后续所有新块单向读取，避免全序列重算的平方级复杂度。</li><li><strong>块内打开双向视野</strong>：正在去噪的当前块内关闭因果掩码，所有位置——无论已填入的词元还是尚待揭晓的掩码占位符（Mask Token）——彼此之间均可互相注意。模型一次前向传播即可同时输出块内全部位置的词表概率分布，并一次性并行揭开多个高置信度槽位，从而用远少于块长的步数生成整块文本。</li></ul><p>然而，块内双向注意力带来了一条极易被忽视的<strong>前缀缓存对齐红线</strong>：当一条新请求携带提示词查询基数树前缀缓存时，即便缓存树中已经存有长达 10 个词元的匹配前缀（假设块长为 4），推理系统也<strong>绝不能</strong>直接复用前 10 个词元的键值张量，而必须将可复用长度<strong>向下整除截断至块长的整数倍</strong>（即仅复用完整的块 0 与块 1，共计 8 个词元）。原因有二：</p><ol><li><strong>双向依赖污染</strong>：残缺块中的第 8、9 号位置在先前写入缓存时，是通过块内双向注意力“看过”当时位于第 10、11 号位置的词元才算出的键与值；如今新请求的第 10、11 号位置变成了待去噪的合成掩码，先前缓存的第 8、9 号键值在数学上已不再等价，必须放入新块重新计算。</li><li><strong>字面掩码误匹配防御</strong>：系统为了触发去噪，会在提示词尾部追加人工合成的掩码词元；如果历史提示词中本身就出现过字面相同的掩码编号，匹配边界必须严格被已提交真实词元末尾与上下文边界共同夹紧，禁止让人工合成掩码意外命中缓存树里的历史节点。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 290\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"分块双向注意力掩码与块对齐前缀匹配原理图\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"278\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"30\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">自回归全因果 vs 块级扩散“块间因果 + 块内全双向”注意力结构与前缀对齐边界</text>\n\n  <!-- Left: Autoregressive causal matrix -->\n  <rect x=\"24\" y=\"46\" width=\"230\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"139\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">传统自回归：严格下三角</text>\n  <text x=\"139\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每步仅解码 1 词元（串行受限）</text>\n  <g transform=\"translate(64,98)\">\n    <!-- 6x6 causal grid -->\n    <rect x=\"0\" y=\"0\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"22\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"24\" y=\"22\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"44\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"24\" y=\"44\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"48\" y=\"44\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"66\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"24\" y=\"66\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"48\" y=\"66\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"72\" y=\"66\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"88\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"24\" y=\"88\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"48\" y=\"88\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"72\" y=\"88\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"96\" y=\"88\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"24\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"48\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"72\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"96\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"120\" y=\"110\" width=\"24\" height=\"22\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.35\" stroke=\"var(--border)\"/>\n    <rect x=\"0\" y=\"0\" width=\"144\" height=\"132\" fill=\"none\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.2\"/>\n  </g>\n  <text x=\"139\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">右上角全部屏蔽：前词不可见后词</text>\n\n  <!-- Middle: Block Diffusion Matrix -->\n  <rect x=\"272\" y=\"46\" width=\"268\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"406\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">块级扩散：块间因果 + 块内双向</text>\n  <text x=\"406\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">当前块关闭因果掩码，同步预测多槽</text>\n  <g transform=\"translate(328,98)\">\n    <!-- Block 0 (2x2) -->\n    <rect x=\"0\" y=\"0\" width=\"48\" height=\"44\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n    <text x=\"24\" y=\"26\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块0</text>\n    <!-- Block 1 attending to Block 0 + Block 1 -->\n    <rect x=\"0\" y=\"44\" width=\"48\" height=\"44\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--border)\"/>\n    <rect x=\"48\" y=\"44\" width=\"48\" height=\"44\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n    <text x=\"72\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">块1</text>\n    <!-- Block 2 attending to 0, 1, 2 (active denoising block) -->\n    <rect x=\"0\" y=\"88\" width=\"96\" height=\"44\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--border)\"/>\n    <rect x=\"96\" y=\"88\" width=\"48\" height=\"44\" fill=\"var(--warning)\" fill-opacity=\"0.28\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n    <text x=\"120\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">当前块</text>\n    <text x=\"120\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">双向互见</text>\n    <!-- Masked future blocks -->\n    <rect x=\"48\" y=\"0\" width=\"96\" height=\"44\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n    <rect x=\"96\" y=\"44\" width=\"48\" height=\"44\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"96\" y=\"26\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">屏蔽未来块</text>\n    <rect x=\"0\" y=\"0\" width=\"144\" height=\"132\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  </g>\n  <text x=\"406\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">历史块 KV 固化复用 · 活跃块全员双向交互</text>\n\n  <!-- Right: Prefix Matching Alignment Rule -->\n  <rect x=\"558\" y=\"46\" width=\"280\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"698\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">前缀缓存整块对齐红线（块长 = 4）</text>\n  <text x=\"698\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已提交提示词 10 个词元，命中如何截断？</text>\n\n  <!-- Blocks strip -->\n  <rect x=\"574\" y=\"102\" width=\"76\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"612\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块0 [0..3]</text>\n  <rect x=\"656\" y=\"102\" width=\"76\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"694\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块1 [4..7]</text>\n  <rect x=\"738\" y=\"102\" width=\"84\" height=\"36\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\" stroke-width=\"1.5\" stroke-dasharray=\"4 2\"/>\n  <text x=\"780\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">残块 [8,9]</text>\n  <text x=\"780\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">+2 掩码</text>\n\n  <!-- Cut line -->\n  <line x1=\"735\" y1=\"96\" x2=\"735\" y2=\"174\" stroke=\"var(--error)\" stroke-width=\"2\" stroke-dasharray=\"5 3\"/>\n  <text x=\"654\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">可安全复用前 8 词元</text>\n  <text x=\"784\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">必须重算</text>\n\n  <rect x=\"574\" y=\"182\" width=\"248\" height=\"74\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"584\" y=\"202\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">为何不能按 10 词元复用？</text>\n  <text x=\"584\" y=\"222\" font-size=\"12\" fill=\"var(--muted-foreground)\">1. 块内双向注意使位置 8/9 依赖 10/11</text>\n  <text x=\"584\" y=\"242\" font-size=\"12\" fill=\"var(--muted-foreground)\">2. 向下整除取块边界，防合成掩码误命中</text>\n</svg>",
+      "svg_caption": "图 14.1-1 自回归严格下三角掩码、块级扩散“块间因果+块内双向”结构以及前缀缓存整块向下截断原则"
+    },
+    {
+      "badge": "板块 2 · 双轨架构（K2）",
+      "title": "两类块扩散执行范式：混合块原地留存 vs 独立因果上下文编码",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>在 SGLang 统一支持的多种扩散大语言模型中，不同模型在训练期对“提示词上下文如何与首个去噪块衔接”以及“定稿块键值如何进入历史缓存”的设计并不相同，从而分化为两大截然不同的运行时范式。</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>对比维度</th><th>范式一：混合块原地留存 KV</th><th>范式二：独立因果上下文编码</th></tr></thead><tbody><tr><td><strong>代表模型与典型块宽</strong></td><td>LLaDA2 混合专家模型（块宽 32）、SDAR 稠密与专家模型（块宽 4）</td><td>DiffusionGemma 块扩散模型（默认画布块宽 256）、Nemotron 扩散模型</td></tr><tr><td><strong>提示词与首块衔接</strong></td><td>提示词末尾未凑满整块的残余词元与人工掩码直接拼入同一个混合块，通过受保护的提示掩码标记防止修改提示部分</td><td>严格两阶段分离：先以标准因果预填充模式完整编码全部提示上下文；再开启全新纯去噪画布块，从位置零开始生成</td></tr><tr><td><strong>块去噪完成时的提交时机</strong></td><td><strong>必须多跑一次 KV 持久化前向</strong>：某步刚把最后几个掩码揭开时，显存池里写入的仍是该步输入（含旧掩码）算出的键值；必须用最终定稿词元再执行一次前向把真实键值写入显存池后，才能宣告完成并提交</td><td><strong>达标当步即可立即吐出</strong>：因为双向画布在去噪期间算出的键值仅服务于画布内部迭代，不会被后续块当作因果历史直接继承，无需额外固化前向</td></tr><tr><td><strong>块提交后的显存池处理</strong></td><td>当前块占用的显存槽原封不动留在请求映射表中，整条请求完成后还可整体沉降入基数树供后续请求前缀共享</td><td>立即释放画布尾段对应的分页显存，将请求有效显存行长截断回退到原上下文终点；下一轮调度时，再将刚提交的新词元按标准因果模式重新编码写入历史键值池</td></tr><tr><td><strong>系统配置联动约束</strong></td><td>支持块对齐后的基数树前缀复用，可平滑衔接现有前缀缓存与混合预填充预算</td><td>启动阶段由算法规则强制关闭基数树缓存与分块预填充，确保因果编码段与去噪画布段语义绝对隔离</td></tr></tbody></table></div><p>这一双轨分野深刻揭示了扩散推理引擎的底层真相：<strong>词元定稿不等于键值缓存定稿</strong>。在混合块留存范式中，若忽略最后那次持久化前向而贸然将新词元提交给下一个块，后续块就会一直注意力聚焦在“掩码幽灵”留下的陈旧键值向量上，导致生成质量断崖式崩塌；而在独立上下文范式中，虽然省去了画布尾部固化前向，但每提交一块后必须经历“丢弃双向画布页 → 因果重编码新提交块”的回环，这正是用额外一次因果重算换取画布内纯双向自由建模的经典权衡。</p>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 3 · 准入与防死锁（K3）",
+      "title": "分块准入控制、四态请求阶段机与显存停滞恢复防线",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>常规自回归调度器只需按“每次解码新增 1 个词元槽位”来估算显存消耗，但扩散语言模型每次前向必须为活跃请求提供<strong>一整块</strong>的连续逻辑槽位。为此，SGLang 为扩散调度引入了专门的块跨度计算、四态生命周期管理与防死锁准入机制。</p><p><strong>一、输出块跨度与尾块对齐预留</strong>：假设块宽为 32，混合块范式下若输入提示长为 40（占据 1 个整块 32 外加第 2 块的前 8 槽），用户要求生成 30 个词元，则逻辑终点落于当前首输出块起点后的第 38 槽，向上取整至块宽倍数将占满两个完整块（64 槽），扣除提示尾已占的 8 槽，系统必须按 56 个键值槽位而非 30 个槽位核算显存跨度。更极端地，哪怕用户请求的剩余输出预算为 0，只要请求尚未结束，仍至少需要一个完整块宽的容纳空间才能走完首块判定流程。</p><p><strong>二、四态请求阶段划分与两阶段准入</strong>：所有进入扩散管理器的请求（上限受最大并发运行请求数约束）按“来源（新入队 vs 已暂存）”与“任务（预填充上下文 vs 去噪解码）”划分为四个互斥阶段：<strong>新入预填充态、暂存预填充态、新入解码态、暂存解码态</strong>。每轮组批遵循三条铁律：</p><ol><li><strong>预填充与解码分批隔离，暂存态永远优先于新入态</strong>：调度器先检查是否存在预填充请求；同阶段内先接纳已持有部分进度的暂存请求，只有在暂存请求全部顺利放行且尚有块词元配额余额时，才扫描接纳新入队请求，避免半途而废导致显存碎片化。</li><li><strong>已持块 KV 复用免重复扣费与反向兜底</strong>：在先完先出模式下，某条未完成去噪的块在下一轮重入时，其当前块的显存槽位本就握在自己手里（复用已有块 KV），因此无需重新申请新显存即可直接放行。当预填充请求因显存紧张全部受阻时，调度器不会原地空转，而是立即回退去调度已经持有键值缓存的暂存解码请求——让它们尽快算完并释放所占显存，反哺受阻的预填充队列。</li><li><strong>重试保护与停滞单行回撤</strong>：一旦系统中存在此前被回撤后等待重放的请求，准入器扫描新入请求时会主动为其余尚未被选中的活跃持有者预留“下一轮解码块”的显存配额，防止重放请求一口气把显存抢光引发连环饥饿。倘若本轮一个请求都放不进去、在途运行批次为空且确认卡死在键值显存不足上，系统将启动<strong>停滞单行回撤</strong>：若全机仅剩 1 条活跃请求，重放只会重演相同的缺口，因此直接报错中止；若有多条活跃请求，则从队尾反向寻找第一条<strong>不属于有状态会话</strong>的普通请求执行回撤，保留其已提交的生成文本、清空其显存行供同伴突围；若全部活跃行都属于有状态会话且无法推进，也只能中止队尾会话来打破死锁。</li></ol>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 4 · 解码算法族（K4）",
+      "title": "五大并行去噪解码算法：从置信度揭掩、词元纠错到增删裂变与软嵌入重加噪",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>扩散大语言模型之所以能以少量步数生成高质量文本，核心在于每步前向后由<strong>去噪解码算法</strong>决定“哪些位置可以落子定型、哪些位置继续保持掩码或需要推倒重来”。SGLang 在插件化算法注册表中实现了五大代表性并行去噪策略：</p><p><strong>1. 低置信度阈值法（掩码到词元 M2T）</strong>：对块内所有非提示掩码位取贪心预测词元及其归一化最大概率（置信度）。凡置信度超过设定阈值（默认 0.95）的掩码位在同一步内<strong>全部并行揭开</strong>；若本步所有掩码位均未达到阈值，则强制挑选置信度最高的那 1 个掩码位进行<strong>保底揭露</strong>，确保每步至少消除 1 个掩码、最坏不超过块长步数必然收敛。所有更新通过原地张量拷贝写回输入缓冲，严格保持底层显存地址不变以兼容计算图重放。</p><p><strong>2. 联合阈值自纠错法（M2T ＋ T2T）</strong>：纯揭掩算法一旦在早期上下文尚不完整时填错词元，后续便无法反悔。联合阈值法在揭开掩码（M2T，默认主阈值 0.5）的同时，允许对块内<strong>已揭开但非只读提示</strong>的词元执行“词元到词元（T2T）”覆写：只要新预测词元与当前词元不同且置信度高于编辑阈值，即刻纠正。为抑制扩散并行生成时容易出现的相邻叠词，算法还可在前向对数几率上对紧邻前一位的相同词元施加负向惩罚项；待块内全部掩码清零后，引入<strong>后编辑步数上限</strong>（默认 16 步）控制最多允许微调的轮次，一旦某轮没有任何位置发生修改或预算耗尽，立即认定收敛——且由于该终止步并未改动词元，当轮前向已自然固化最终键值，可直接提交无需多跑一步！</p><p><strong>3. 增删裂变编辑法（InDel 弹性块结构）</strong>：固定槽位去噪难以处理“某处多写了一个赘字”或“某处漏掉了一个短语”的结构性错位。该算法引入两个专用结构编辑词元：<strong>删除词元（DELETE）</strong>在后处理时直接抹去该槽位并将尾部整体左移、末尾以新掩码补齐块长；<strong>裂变词元（SPLIT）</strong>则在保留原词元的同时，于其左侧插入 1 个新掩码槽位（超出块长的尾部自动截断），使序列得以在局部弹性拉长。为防止反复裂变引入新掩码导致死循环，算法设计了四重安全锁：</p><ul><li><strong>双轨掩码追踪与鸽巢强推进</strong>：严格区分块初始化时自带的“原始掩码”与编辑过程中“新引入的掩码”。只要原始掩码尚未归零，每步至少强制揭开 <strong>1 ＋ 当前引入掩码总数</strong> 个掩码位——由鸽巢原理，即便选完所有引入掩码也必然至少消灭 1 个原始掩码，保证原始掩码单调递减；且在非终轮清理阶段屏蔽原始掩码位重新预测出掩码自身的可能。</li><li><strong>累计后编辑预算不重置</strong>：原始掩码归零后每轮扣减后编辑预算，即便后续裂变再次冒出新掩码，预算也绝不归零重算。</li><li><strong>确定性防循环重采样</strong>：记录该块曾出现过的完整词元序列指纹及每个槽位曾采样过的历史词元；一旦块状态重演历史形成振荡环，自动挑选本步变动位置中置信度最低的一处，屏蔽其历史已选词元后改选次优词，以最小质量代价破环。</li><li><strong>终轮清理禁词净化</strong>：当后编辑预算耗尽或达到最大常规步数进入终轮清理时，屏蔽掩码、删除与裂变三个特殊词元，强行产出合法自然语言词元，若该轮改动了输入则多跑一次前向固化键值。</li></ul><p><strong>4. 软嵌入重加噪法与因果种子高精度扩散</strong>：面对独立上下文范式的 DiffusionGemma，解码不再采用离散掩码，而是从全词表均匀随机词元画布出发：每步按线性退火温度计算整块概率分布与逐词信息熵，将概率分布直接与词嵌入矩阵相乘构造连续的<strong>软嵌入自条件信号</strong>喂入下一步（张量并行下先按本卡词表分片切片再矩阵乘与全归约，大幅省显存）；同时按信息熵升序排列所有槽位，仅保留累积熵未超上限的低熵槽位采样结果，其余高熵不确定槽位重新注入均匀随机噪声。收敛采用<strong>双条件自适应早停</strong>：全块平均信息熵低于置信度门槛，且整块最高概率词元序列已连续若干步完全不变，或者耗尽最大去噪步数。至于 Nemotron 扩散模型，则在因果上下文编码结束时直接截取末尾预测的下一个词元作为新块第 0 号位置的<strong>确定性种子</strong>，其余位置填满掩码，并在后处理阶段对接近判定阈值的边界概率采用双精度与高精度十进制复核，杜绝浮点舍入导致的误揭掩与平台分歧。</p>",
+      "svg": "<svg viewBox=\"0 0 860 276\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"扩散大语言模型并行去噪解码算法族机制对比图\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"264\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"30\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">SGLang 扩散大语言模型并行去噪解码算法族核心演化机制</text>\n\n  <!-- Col 1: LowConfidence -->\n  <rect x=\"20\" y=\"46\" width=\"195\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"117\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 低置信度阈值法</text>\n  <text x=\"117\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅执行掩码到词元（M2T）</text>\n  <rect x=\"34\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"53\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">提示</text>\n  <rect x=\"76\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"95\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">0.98</text>\n  <rect x=\"118\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"137\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">0.61</text>\n  <rect x=\"160\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"179\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">0.96</text>\n  <text x=\"32\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 置信度 &gt; 0.95 批量揭掩</text>\n  <text x=\"32\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 若全不达标：保底揭最高分</text>\n  <text x=\"32\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 已揭槽位永不反悔修改</text>\n  <text x=\"32\" y=\"216\" font-size=\"12\" fill=\"var(--primary)\">• 原地拷贝写入保图身份</text>\n  <text x=\"32\" y=\"240\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：LLaDA2 / SDAR 等</text>\n\n  <!-- Col 2: JointThreshold -->\n  <rect x=\"228\" y=\"46\" width=\"195\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"325\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 联合阈值自纠错法</text>\n  <text x=\"325\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">M2T 揭掩 + T2T 重写修正</text>\n  <rect x=\"242\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"261\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">提示</text>\n  <rect x=\"284\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.25\" stroke=\"var(--warning)\"/>\n  <text x=\"303\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">改写</text>\n  <rect x=\"326\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"345\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">揭掩</text>\n  <rect x=\"368\" y=\"98\" width=\"38\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"387\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">留掩</text>\n  <text x=\"240\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 掩码位按主阈值并行揭露</text>\n  <text x=\"240\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 非提示词元支持 T2T 修正</text>\n  <text x=\"240\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 邻接重复惩罚抑连续叠词</text>\n  <text x=\"240\" y=\"216\" font-size=\"12\" fill=\"var(--success)\">• 设后编辑步上限防死循环</text>\n  <text x=\"240\" y=\"240\" font-size=\"12\" fill=\"var(--muted-foreground)\">无变更即直接收敛提交</text>\n\n  <!-- Col 3: JointThresholdInDel -->\n  <rect x=\"436\" y=\"46\" width=\"195\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"533\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 增删裂变编辑法</text>\n  <text x=\"533\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">引入 DELETE 与 SPLIT 词元</text>\n  <rect x=\"450\" y=\"98\" width=\"44\" height=\"28\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"472\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">删槽</text>\n  <line x1=\"498\" y1=\"112\" x2=\"514\" y2=\"112\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"518\" y=\"98\" width=\"98\" height=\"28\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"567\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">裂变 [掩,原词]</text>\n  <text x=\"448\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• DELETE 删位，尾补掩码</text>\n  <text x=\"448\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• SPLIT 前插新掩码扩写</text>\n  <text x=\"448\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 揭 1+引入数 保原掩必减</text>\n  <text x=\"448\" y=\"216\" font-size=\"12\" fill=\"var(--warning)\">• 查重防环 + 终轮禁三特词</text>\n  <text x=\"448\" y=\"240\" font-size=\"12\" fill=\"var(--muted-foreground)\">打破固定长度槽位束缚</text>\n\n  <!-- Col 4: Gemma4Renoise & Nemotron -->\n  <rect x=\"644\" y=\"46\" width=\"196\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"742\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">④ 独立画布与重加噪法</text>\n  <text x=\"742\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先因果编码上下文再绘新块</text>\n  <rect x=\"658\" y=\"98\" width=\"80\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"698\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">软嵌入反馈</text>\n  <rect x=\"744\" y=\"98\" width=\"82\" height=\"28\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"785\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">低熵保留</text>\n  <text x=\"656\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 软概率加权词嵌入自条件</text>\n  <text x=\"656\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 累积熵限内保采样，余重噪</text>\n  <text x=\"656\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 平均熵+连续稳定步双早停</text>\n  <text x=\"656\" y=\"216\" font-size=\"12\" fill=\"var(--error)\">• Nemotron：因果首词种子</text>\n  <text x=\"656\" y=\"240\" font-size=\"12\" fill=\"var(--muted-foreground)\">画布 KV 丢弃 · 下轮重编码</text>\n</svg>",
+      "svg_caption": "图 14.1-2 SGLang 四大类扩散并行去噪算法（M2T / M2T+T2T / InDel / 软嵌入重加噪）机制与安全防线对比"
+    },
+    {
+      "badge": "板块 5 · 批调度与重叠（K5）",
+      "title": "同步批去噪、先完先出（FDFO）与一步前瞻设备重叠执行",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>当多条请求并发进入同一批次进行块去噪时，由于不同文本片段的语义确定性迥异，有的块 3 步就能全部揭开，有的块却要走满 16 步。如何组织跨请求的批去噪循环，直接决定吞吐量与首字/逐块延迟。</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>执行模式</th><th>批循环粒度</th><th>快慢请求协同特征</th><th>状态保存与适用场景</th></tr></thead><tbody><tr><td><strong>同步批去噪模式</strong></td><td>一次调度内由算法内部循环跑完整个块（最多迭代数十步）才返回调度器</td><td>存在显著<strong>木桶效应</strong>：先完成的请求必须留在批次内反复空转陪跑，直至同批最慢的块全部收敛后才统一提交与流式吐字</td><td>状态仅存留于单次调用栈内，逻辑简单，适合单请求低并发或离线吞吐验证</td></tr><tr><td><strong>先完先出模式（FDFO）</strong></td><td>每次调度仅推进 <strong>1 个去噪步</strong>即返回调度器，逐请求独立上报完成标志</td><td>彻底打破木桶效应：本步达标的请求立即提交增量词元、流式吐字并跨入下一块或腾出并发槽；未达标者原样保留块内未完成词元、算法状态与已持显存槽，下轮与新插入的请求无缝混批继续去噪</td><td>算法状态按行拆分绑定到各自请求对象，支持跨轮次任意批次重排，是高并发在线服务的首选模式（如 Nemotron 强制要求开启）</td></tr><tr><td><strong>一步前瞻重叠模式</strong></td><td>在 FDFO 基础上解耦主机调度与设备计算：主机无需等待第 <i>N</i> 步结果拷回内存即可提前发射第 <i>N</i>+1 步</td><td>彻底隐藏主机调度、词元拷回与拷贝流同步延迟，大幅提升计算流满载率</td><td>仅对“确定必然再跑一步”的行放行提前发射；若某行本步<strong>可能结束</strong>，则须等待决策位同步，防止误发无效步或错乱流式提交</td></tr></tbody></table></div><p><strong>一步前瞻的核心安全证明</strong>极为精妙：在混合块留存范式（如低置信度法与联合阈值法）中，只要某请求当前块的有效生成区里<strong>还存在至少一个可变掩码</strong>，那么这一步前向最多只能把掩码改写为词元，还远未将定稿后的词元送入模型持久化其键值缓存——也就是说，它<strong>百分百保证至少还需要下一次前向传播</strong>！因此主机侧可以安全断言“本步绝不可能结束”，直接跳过结果回读，在设备侧就地接力发射第 <i>N</i>+1 步。反之，一旦块内掩码已清零（或重加噪法进入最后一步 / 满足早停前置条件），主机便将其标记为“可能结束”，转而在继续发射前先同步极轻量的完成标志位：只要全批皆未停止就全员放行续跑，若有任何一行停下则走常规提交与补位通道。</p><p>更关键的是<strong>并发拷贝流防踩踏设计</strong>：在重叠执行下，当主机组装第 <i>N</i>+1 步输入张量时，拷贝流可能仍在异步读取第 <i>N</i> 步保存在各请求块视图中的词元张量以回传给主机。因此无论批次内请求顺序是否发生变化，组装器都必须把各行设备张量<strong>堆叠复制到一块全新的可写显存缓冲区</strong>中，绝不原地复用上一轮的缓冲，从而彻底杜绝前向流改写正在被拷贝流读取的数据这一隐蔽竞态。</p>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 6 · 底层加速与边界（K6）",
+      "title": "SM100 致密打包 FA4 注意力加速、滑动窗口双图变体与系统工程边界",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>块级扩散解码在单次前向中需要同时对整块（如 32 或 256 个查询词元）执行非因果注意力计算，且查询头维度在新型模型（如 DiffusionGemma）中可达 256 乃至 512。如何把 SGLang 原生的分页显存池与极致性能的注意力内核、静态计算图捕获无缝衔接，是发挥扩散高吞吐潜力的最后一公里。</p><ul><li><strong>分页前缀＋当前块致密打包工作区</strong>：针对具备 SM100 架构特性的新一代 GPU，SGLang 专门打造了扩散版 FlashAttention-4 执行器。当网络层头维度为 256 或 512 且精度为半精度浮点或脑浮点时，执行器先调用专用打包算子，将分散在分页显存池中的历史前缀键值与当前块的即时键值连续拼接进一块预分配的<strong>致密键值工作区</strong>（其尾部自动零填充，防止异步张量内存加速器 TMA 越界预读产生脏值），随后按需派发至 512 维专属分组查询注意力算子或变长 FA4 内核。在静态图捕获模式下，工作区按最大图槽位数与最大词元数一次性锁定常驻地址，确保后续扩大容量时先前已捕获计算图引用的显存绝不被提前回收。</li><li><strong>滑动窗口双计算图变体切换</strong>：对于包含局部滑动窗口注意力层的扩散模型，如果在短前缀阶段与长前缀阶段共用同一套变长索引逻辑，会浪费掉长序列下“每条请求历史前缀均已完全填满窗口”的规整性。为此，引擎为每个批次规模同时捕获两套图变体：<strong>变长索引图变体</strong>与<strong>满窗直通图变体</strong>。运行时只要检测到当前批为扩散扩展模式、块宽规整且<strong>批内最短序列扣除当前块长后仍大于等于滑动窗口长度</strong>，即刻自动切换至满窗直通图——将键值直接重塑为规整三维批次张量，免去变长累积指针查找，零掩码高速直通 FA4 内核。</li><li><strong>不可忽视的工程约束边界</strong>：由于扩散去噪步骤直接在算法层消费全块对数几率，<strong>完全绕过了常规自回归采样器</strong>，因此所有依赖逐词元历史统计的采样特性——包括频率惩罚、存在惩罚、重复惩罚、最小生成词元数与采样掩码返回——均在请求入口准入校验时被显式拒绝。对于 DiffusionGemma 与 Nemotron 等独立上下文扩散算法，更进一步禁用了结构化文法约束、对数概率返回、量化权重加载及流水线/上下文并行等特性，且前者的全量预填充计算图捕获严格依赖 FA4 预填充后端，后者使用 FA4 时则要求 Hopper（SM90）及以上架构，老旧显卡须回退至 FlashInfer 后端。</li></ul>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "块级扩散（dLLM）全生命周期动态推演沙盘",
+    "subtitle": "以块宽 = 4、双请求并发（请求 A 提示 6 词、请求 B 提示 4 词）、FDFO ＋ 一步前瞻模式为例，全景追踪准入对齐、并行揭掩、KV 持久化与过载防死锁",
+    "steps": [
+      {
+        "badge": "步骤 1 · 准入对齐",
+        "title": "块边界前缀截断与输出跨度显存预留",
+        "desc": "请求 A（提示 6 词）与请求 B（提示 4 词）进入扩散调度器。尽管缓存树存有 A 的全部 6 词提示，但因块内双向依赖，前缀匹配必须向下整除至块长 4 的倍数；同时输出跨度按完整尾块向上取整预留显存。",
+        "svg": "<svg viewBox=\"0 0 640 260\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤1：请求准入与块边界前缀匹配\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"252\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：准入配额裁决与整块前缀对齐（块长 = 4，提示 = 6 词元）</text>\n  <!-- Req A -->\n  <text x=\"24\" y=\"58\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">请求 A（提示 6 词，拟生成 4 词）</text>\n  <rect x=\"24\" y=\"68\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"104\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块0 [P0 P1 P2 P3] 命中复用</text>\n  <rect x=\"192\" y=\"68\" width=\"84\" height=\"34\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"234\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">P4 P5（提示尾）</text>\n  <rect x=\"280\" y=\"68\" width=\"84\" height=\"34\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"322\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">[M] [M]（掩码）</text>\n  <rect x=\"372\" y=\"68\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"452\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">块2 预留跨度（含尾2空槽）</text>\n\n  <!-- Req B -->\n  <text x=\"24\" y=\"132\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">请求 B（提示 4 词，拟生成 4 词）</text>\n  <rect x=\"24\" y=\"142\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"104\" y=\"163\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">块0 [Q0 Q1 Q2 Q3] 命中复用</text>\n  <rect x=\"192\" y=\"142\" width=\"172\" height=\"34\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"278\" y=\"163\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">块1 [M] [M] [M] [M]（纯掩码块）</text>\n\n  <!-- Alignment & Quota box -->\n  <rect x=\"24\" y=\"192\" width=\"592\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"38\" y=\"213\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">准入器核心算式：</text>\n  <text x=\"150\" y=\"213\" font-size=\"12\" fill=\"var(--foreground)\">请求 A 虽命中 6 词前缀，仍须向下整除截断至 4 词（整块 0）；块 1 含 2 提示+2 掩码</text>\n  <text x=\"38\" y=\"233\" font-size=\"12\" fill=\"var(--muted-foreground)\">输出块跨度按完整块宽向上取整预留显存：A 尚余 2 词需跨至块 2，共计预留 6 槽而非 4 槽</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "A 实际复用前缀",
+            "value": "4 词（整块 0）",
+            "tone": "success"
+          },
+          {
+            "label": "A 当前混合块构成",
+            "value": "2 提示 + 2 掩码",
+            "tone": "primary"
+          },
+          {
+            "label": "A 输出预留槽位",
+            "value": "6 槽（含尾块空槽）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：双请求均通过块级准入校验，已分配显存槽位并构建块 1 双向画布。",
+        "points": [
+          "提示词末尾残余的 2 个词元（P4、P5）不可沿用旧缓存键值，必须与 2 个掩码同处块 1 重新参与双向注意。",
+          "系统自动为 P4、P5 打上只读提示掩码标记，确保后续无论何种揭掩或纠错算子都绝不会篡改原始提示词。",
+          "请求 A 拟输出 4 词，块 1 仅余 2 槽，余下 2 词跨入块 2 须预留完整块 2 的 4 槽，故总跨度计为 6 槽而非 4 槽。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 并行揭掩",
+        "title": "第 1 步全双向块前向与置信度阈值/保底揭露",
+        "desc": "推理引擎在扩散扩展模式下关闭块内因果掩码执行前向。请求 A 的 2 个掩码置信度均超阈值 0.85 被一次性并行揭开；请求 B 四个槽位均未达标，触发保底策略揭开最高置信度槽位。",
+        "svg": "<svg viewBox=\"0 0 640 260\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤2：首次全双向块前向与M2T高置信度并行揭掩\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"252\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：第 1 步全双向块前向 + 置信度阈值（0.85）并行揭掩</text>\n\n  <!-- Req A Block 1 -->\n  <text x=\"24\" y=\"56\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">请求 A 块 1（前 2 位受提示掩码锁死不可改）</text>\n  <rect x=\"24\" y=\"66\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"79\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">槽0: P4</text>\n  <text x=\"79\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">提示只读</text>\n  <rect x=\"142\" y=\"66\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"197\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">槽1: P5</text>\n  <text x=\"197\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">提示只读</text>\n  <rect x=\"260\" y=\"66\" width=\"170\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"345\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">槽2: [M] → “模型” (p=0.93)</text>\n  <text x=\"345\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">超阈值 0.85 · 本步揭开 ✓</text>\n  <rect x=\"438\" y=\"66\" width=\"178\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"527\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">槽3: [M] → “推理” (p=0.89)</text>\n  <text x=\"527\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">超阈值 0.85 · 同轮并行揭开 ✓</text>\n\n  <!-- Req B Block 1 -->\n  <text x=\"24\" y=\"136\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">请求 B 块 1（4 槽均未超阈值 0.85，触发最高分保底揭掩）</text>\n  <rect x=\"24\" y=\"146\" width=\"142\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.24\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"95\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">槽0: [M]→“扩散” 0.78</text>\n  <text x=\"95\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">最高分保底揭开 ★</text>\n  <rect x=\"174\" y=\"146\" width=\"142\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"245\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽1: [M] (0.52)</text>\n  <text x=\"245\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">维持掩码</text>\n  <rect x=\"324\" y=\"146\" width=\"142\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"395\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽2: [M] (0.64)</text>\n  <text x=\"395\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">维持掩码</text>\n  <rect x=\"474\" y=\"146\" width=\"142\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"545\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽3: [M] (0.41)</text>\n  <text x=\"545\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">维持掩码</text>\n\n  <rect x=\"24\" y=\"204\" width=\"592\" height=\"40\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"229\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">注意：请求 A 虽已填满文字，但本次前向写入 KV 池的仍是旧掩码张量，故尚未标记“完成”！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "请求 A 本步揭掩",
+            "value": "2 / 2 槽（并行）",
+            "tone": "success"
+          },
+          {
+            "label": "请求 B 本步揭掩",
+            "value": "1 / 4 槽（保底）",
+            "tone": "warning"
+          },
+          {
+            "label": "本步提交状态",
+            "value": "A 未完成 · B 未完成",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：A 虽已无掩码但尚未持久化真 KV，B 尚余 3 掩码，两者均通过原地拷贝刷新输入缓冲。",
+        "points": [
+          "单次前向中请求 A 一次性产出 2 个词元，直观展现了扩散语言模型突破“每步仅 1 词”的并行解码优势。",
+          "若全块无任何掩码超阈值（如请求 B），保底揭露最高分单槽机制保证每步严格推进，杜绝停滞死循环。",
+          "关键细节：在混合块留存范式下，本步显存池写入的是输入含旧掩码时算出的 KV，故请求 A 本步尚不能宣告完成！"
+        ]
+      },
+      {
+        "badge": "步骤 3 · FDFO 分化",
+        "title": "定稿 KV 持久化前向与先完先出异步提交",
+        "desc": "进入第 2 步前向：请求 A 携带已定稿的完整块 1 词元跑完最后一次前向，将真实 KV 写入显存池后立即宣告完成并流式输出；请求 B 同轮再揭 2 槽，尚余 1 个掩码留在池中等待下一轮。",
+        "svg": "<svg viewBox=\"0 0 640 260\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤3：KV持久化前向与FDFO异速分化\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"252\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：第 2 步前向——请求 A 持久化最终 KV 率先提交，请求 B 继续去噪</text>\n\n  <!-- Req A done -->\n  <rect x=\"24\" y=\"46\" width=\"592\" height=\"72\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.1\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"38\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">请求 A（FDFO 率先毕业 ✓）：携带最终定稿词元重跑 1 次前向写入真 KV</text>\n  <rect x=\"38\" y=\"78\" width=\"120\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"98\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">P4 · P5</text>\n  <rect x=\"166\" y=\"78\" width=\"160\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"246\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">“模型” · “推理”</text>\n  <line x1=\"336\" y1=\"92\" x2=\"386\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"392\" y=\"76\" width=\"210\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"497\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">立即提交增量后缀 + 流式输出</text>\n\n  <!-- Req B continues -->\n  <rect x=\"24\" y=\"132\" width=\"592\" height=\"74\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.1\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"38\" y=\"154\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">请求 B（尚未完成，保留块 KV 与算法状态进入下一轮 FDFO）</text>\n  <rect x=\"38\" y=\"164\" width=\"125\" height=\"30\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"100\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">槽0: “扩散” (定)</text>\n  <rect x=\"171\" y=\"164\" width=\"135\" height=\"30\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"238\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">槽1: “生成” (0.91✓)</text>\n  <rect x=\"314\" y=\"164\" width=\"135\" height=\"30\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"381\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">槽2: “加速” (0.88✓)</text>\n  <rect x=\"457\" y=\"164\" width=\"145\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"529\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">槽3: [M] (0.71 留掩)</text>\n\n  <text x=\"320\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">对比同步模式：若关闭 FDFO，请求 A 必须空转陪跑直到请求 B 全部去噪完毕才能推进下一块</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "请求 A 块 1 状态",
+            "value": "已完成并提交 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "请求 B 剩余掩码",
+            "value": "1 槽（续持 KV）",
+            "tone": "warning"
+          },
+          {
+            "label": "木桶空转浪费",
+            "value": "0 步（FDFO 解耦）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：FDFO 将两请求彻底解耦，请求 A 无需等待 B 即可立即流式返词并跨入块 2。",
+        "points": [
+          "请求 A 提交时精确剔除块首的 P4、P5 提示词，仅将新增的 2 个生成词元记入输出队列并推送流式响应。",
+          "请求 B 将未完成的 4 槽词元序列与自身算法状态挂载回请求对象，且继续持有当前块显存槽，下轮复用无需重新扣费。",
+          "若未开启 FDFO（同步模式），请求 A 将被迫跟随请求 B 多空转 2 步直至 B 全部完结，白白浪费算力与首块延迟。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 前瞻重叠",
+        "title": "一步前瞻零气泡重叠发射与新缓冲防踩踏",
+        "desc": "请求 A 进入全掩码块 2，与仍含 1 个掩码的请求 B 组成第 N 步批次。由于主机确认两块输入均含可变掩码、必然至少再跑一轮，CPU 无需等待第 N 步设备拷回完成即可提前发射第 N+1 步。",
+        "svg": "<svg viewBox=\"0 0 640 260\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤4：一步前瞻重叠调度与新请求无缝插队\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"252\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：请求 A 跨入块 2 + 一步前瞻重叠消除主机等待气泡</text>\n\n  <!-- Timeline -->\n  <text x=\"24\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">CPU 调度流</text>\n  <rect x=\"108\" y=\"44\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"183\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">发射第 N 步（A块2 + B块1）</text>\n  <line x1=\"258\" y1=\"59\" x2=\"280\" y2=\"59\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"284\" y=\"44\" width=\"186\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"377\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">预判仍有掩码→提前发射 N+1</text>\n  <line x1=\"470\" y1=\"59\" x2=\"492\" y2=\"59\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"496\" y=\"44\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"556\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同步回读结果</text>\n\n  <text x=\"24\" y=\"114\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">GPU 计算流</text>\n  <rect x=\"128\" y=\"96\" width=\"185\" height=\"34\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.25\" stroke=\"var(--primary)\"/>\n  <text x=\"220\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">前向 N + 设备侧就地去噪</text>\n  <rect x=\"319\" y=\"96\" width=\"195\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.25\" stroke=\"var(--success)\"/>\n  <text x=\"416\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">无缝衔接前向 N+1（零气泡）</text>\n\n  <text x=\"24\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">设备拷贝流</text>\n  <rect x=\"319\" y=\"144\" width=\"145\" height=\"28\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"391\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">异步拷回 N 步输出</text>\n\n  <!-- Explanation box -->\n  <rect x=\"24\" y=\"186\" width=\"592\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"38\" y=\"207\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">一步前瞻安全定理：</text>\n  <text x=\"160\" y=\"207\" font-size=\"12\" fill=\"var(--foreground)\">只要某块输入中仍存在可变掩码，本步最多揭开掩码但尚未持久化其 KV，</text>\n  <text x=\"38\" y=\"229\" font-size=\"12\" fill=\"var(--muted-foreground)\">因此必然还需至少 1 次前向！CPU 无需苦等拷贝完成即可立即入队下一步，且重组批次时堆叠新张量避免踩踏拷贝流。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "可否一步前瞻",
+            "value": "全员放行（均含掩码）",
+            "tone": "success"
+          },
+          {
+            "label": "GPU 计算流气泡",
+            "value": "接近 0 ms",
+            "tone": "success"
+          },
+          {
+            "label": "输入张量组装",
+            "value": "堆叠至全新缓冲",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：前向流执行第 N+1 步的同时，拷贝流正并行回传第 N 步结果，双流零冲突。",
+        "points": [
+          "前瞻安全条件严格只检查有效生成后缀是否含掩码，绝不被只读提示中可能存在的字面掩码词元误导。",
+          "组装第 N+1 步输入时即使批次顺序未变，也必须将各行设备张量堆叠进全新分配的存储，严防覆写拷贝流正在读取的旧数据。",
+          "当第 N+1 步某请求块内已无掩码（标记为“可能结束”）时，调度器会自动切回同步完成位检查，确保提交精确无误。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 收尾与兜底",
+        "title": "双范式显存回收路径与过载停滞单行回撤",
+        "desc": "对比混合块留存范式与独立上下文范式在块完结后的显存池收尾动作；并推演高负载下全体活跃请求同时卡死在显存不足时的单行回撤与幸存者块配额保护防线。",
+        "svg": "<svg viewBox=\"0 0 640 260\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤5：块KV留存与独立画布回退及过载防死锁\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"252\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：两类范式收尾动作对比 &amp; 显存停滞单行回撤防线</text>\n\n  <!-- Top left: Mixed block -->\n  <rect x=\"22\" y=\"46\" width=\"286\" height=\"92\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"165\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">混合块留存范式（如 LLaDA2 / SDAR）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 块完成即保留其真实 KV 留在池中</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 整条请求结束后可挂入基数树复用</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--success)\">• 下一块直接向后追加，无重编码开销</text>\n\n  <!-- Top right: Separate context -->\n  <rect x=\"332\" y=\"46\" width=\"286\" height=\"92\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"475\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">独立上下文范式（如 Gemma4 / Nemotron）</text>\n  <text x=\"344\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 块去噪结束后立即释放画布尾段 KV 页</text>\n  <text x=\"344\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 将请求行长度截断回退至原上下文末尾</text>\n  <text x=\"344\" y=\"130\" font-size=\"12\" fill=\"var(--primary)\">• 下轮以因果预填充重编码刚提交的新词</text>\n\n  <!-- Bottom: Deadlock retraction -->\n  <rect x=\"22\" y=\"152\" width=\"596\" height=\"92\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"36\" y=\"174\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">显存过载停滞恢复机制（防全体持卡互锁死锁）</text>\n  <text x=\"36\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">1. 若本轮无任何请求可准入、在途批次为空且确认受阻于 KV 不足，触发单行回撤检查</text>\n  <text x=\"36\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">2. 仅剩余 1 条活跃请求时重放无济于事→直接中止；多条时从队尾挑选非会话普通请求回撤</text>\n  <text x=\"36\" y=\"236\" font-size=\"12\" fill=\"var(--muted-foreground)\">3. 被回撤请求保留已提交输出回到队列，且为幸存持有者预留下一解码块配额，防止重试抢空显存</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "混合块留存收尾",
+            "value": "保留 KV · 终可入树",
+            "tone": "success"
+          },
+          {
+            "label": "独立上下文收尾",
+            "value": "释放画布尾页回退",
+            "tone": "primary"
+          },
+          {
+            "label": "死锁兜底策略",
+            "value": "队尾非会话单行回撤",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：全生命周期闭环完成，兼顾并行吞吐、显存守恒与极端过载下的系统存活率。",
+        "points": [
+          "独立上下文范式（如 Gemma4 / Nemotron）在画布结束时按页对齐释放尾段槽位并回退行长，待下轮由因果预填充补齐真实历史 KV。",
+          "显存全满引发准入停滞时，系统优先从队尾回撤非会话普通请求（保留已产出文本待重试），避免错杀独占行位的有状态会话。",
+          "一旦队列中出现被回撤请求，系统在扫描新入请求前主动为幸存活跃持有者预留下一解码块显存，彻底切断反复回撤震荡。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "在彻底建立分块双向注意力、双范式显存账本、块准入控制与并行去噪算法族的原理直觉后，下面将这些纯中文概念逐一锚定到 SGLang 仓库 python/sglang/srt/dllm/ 目录的真实工程实现中。",
+    "dictionary": [
+      {
+        "concept": "dLLM 顶层配置与架构参数校验",
+        "symbol": "DllmConfig / DllmConfig.from_server_args",
+        "file": "python/sglang/srt/dllm/config.py",
+        "note": "解析模型架构对应的默认块宽、掩码编号、增删裂变特殊词元及算法专属 YAML 参数，执行块长与词表合法性启动校验。"
+      },
+      {
+        "concept": "块对齐前缀边界、输出跨度与单步规划",
+        "symbol": "match_limit / OutputBlocks / DllmStep",
+        "file": "python/sglang/srt/dllm/blocks.py",
+        "note": "强制前缀命中向下对齐整块边界，按完整块宽计算输出显存跨度，并判定下一步采用因果 EXTEND 还是双向 DLLM_EXTEND。"
+      },
+      {
+        "concept": "分块准入控制与已持 KV 复用裁决",
+        "symbol": "DllmAdmission / block_quota",
+        "file": "python/sglang/srt/dllm/admission.py",
+        "note": "在通用 PrefillAdder 之上叠加块宽边界约束，区分新入与暂存请求，优先复用到手块 KV 并核算多模态补丁与剩余解码跨度。"
+      },
+      {
+        "concept": "并行去噪算法基类与五大解码策略",
+        "symbol": "DllmAlgorithm / DeviceStepAlgorithm / LowConfidence / JointThreshold / JointThresholdInDel / Gemma4Renoise / NemotronFastDiffuser",
+        "file": "python/sglang/srt/dllm/algorithm/base.py",
+        "note": "基类统一托管同步循环（_run_sync）与先完先出循环（_run_fdfo）；各子类只需专注单步去噪决策与设备状态演化。"
+      },
+      {
+        "concept": "一步前瞻设备块视图与安全重叠执行",
+        "symbol": "DllmBlock / resolve_dllm_inputs / run_overlap",
+        "file": "python/sglang/srt/dllm/overlap.py",
+        "note": "为每条请求维护免疫批次重排的设备块视图，基于可变掩码判定是否允许提前发射，并堆叠新输入缓冲防范拷贝流数据踩踏。"
+      },
+      {
+        "concept": "dLLM 调度混入、四态阶段与停滞回撤",
+        "symbol": "SchedulerDllmMixin / DllmManager / DllmReqPhase / DllmFlashAttention",
+        "file": "python/sglang/srt/dllm/mixin/scheduler.py",
+        "note": "在调度器中编排四态分组准入、画布尾页释放、显存停滞单行回撤；attention.py 则提供 SM100 致密打包 FA4 与满窗双图变体。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 块边界与跨度",
+        "title": "前缀整块对齐、输出块跨度与单步执行模式判定（blocks.py）",
+        "file": "python/sglang/srt/dllm/blocks.py",
+        "lines": "L15-L78",
+        "explain_html": "<p><strong>核心设计逻辑</strong>：本文件是扩散大语言模型最底层的“数学刻度尺”，仅用七十余行不可变结构体代码就统一了两大范式的所有边界换算。</p><ul><li><strong>输入</strong>：dLLM 全局配置、基数树键长度上限、已提交真实词元终点、上下文编码终点，以及请求的逻辑输出词元预算。</li><li><strong>核心处理</strong>：（1）<code>match_limit</code> 先在独立上下文模式下夹紧至上下文终点，再与已提交终点取小后按块宽向下整除取整，从根源阻断残块双向污染与人工掩码误命中；（2）<code>OutputBlocks.span</code> 把当前混合块已占提示尾宽与目标输出相加并向上取整到完整块宽，精确算出需占用的 KV 槽数；（3）<code>DllmStep.at_prefix</code> 根据范式与前缀偏移自动决定走因果 <code>EXTEND</code> 还是块内双向 <code>DLLM_EXTEND</code>。</li><li><strong>输出</strong>：合法对齐的前缀匹配长度、精确显存预留跨度与不可变单步描述对象，供准入器与请求状态机直接消费。</li></ul>",
+        "code": "def match_limit(\n    config: DllmConfig, *, key_limit: int, committed_end: int, context_end: int\n) -> int:\n    # 独立上下文范式下，前缀匹配不得越过上下文编码终点\n    if config.requires_separate_context_encoding:\n        key_limit = min(key_limit, context_end)\n    # 残缺双向块依赖块内后续槽位，且合成掩码不可匹配历史字面掩码，故向下整除对齐整块\n    return min(key_limit, committed_end) // config.block_size * config.block_size\n\nclass OutputBlocks(msgspec.Struct, frozen=True):\n    width: int  # 单个扩散块的固定宽度\n    used: int   # 首去噪块内已被提示词尾部占据的槽位数\n\n    @classmethod\n    def at_input(cls, config: DllmConfig, input_tokens: int) -> OutputBlocks:\n        # 独立上下文范式画布从 0 起算；混合块范式则记录提示长对块宽的余数\n        used = (\n            0\n            if config.requires_separate_context_encoding\n            else input_tokens % config.block_size\n        )\n        return cls(width=config.block_size, used=used)\n\n    def span(self, requested: int) -> int:\n        # 即便 requested 为 0 也至少按 1 词推进首块，并向上取整包入尾块全部槽位\n        end = self.used + max(1, requested)\n        return -(-end // self.width) * self.width - self.used\n\nclass DllmStep(msgspec.Struct, frozen=True, kw_only=True):\n    start: int\n    end: int\n    is_prefill: bool\n    mode: ForwardMode\n\n    @classmethod\n    def at_prefix(\n        cls, config: DllmConfig, *, start: int, committed_end: int, context_end: int\n    ) -> DllmStep:\n        separate = config.requires_separate_context_encoding\n        # 独立上下文范式且尚未编完提示上下文时，走标准因果预填充 EXTEND\n        causal = separate and start < context_end\n        end = context_end if causal else start + config.block_size\n        return cls(\n            start=start,\n            end=end,\n            is_prefill=causal if separate else end <= committed_end,\n            mode=ForwardMode.EXTEND if causal else ForwardMode.DLLM_EXTEND,\n        )"
+      },
+      {
+        "tab_label": "卡片 2 · 置信度并行去噪",
+        "title": "设备侧全并行置信度揭掩与保底推进（low_confidence.py）",
+        "file": "python/sglang/srt/dllm/algorithm/low_confidence.py",
+        "lines": "L12-L57",
+        "explain_html": "<p><strong>核心设计逻辑</strong>：本卡片展示 SGLang 最简洁且完全运行在 GPU 设备侧（零 CPU-GPU 同步点、兼容静态 CUDA 图重放与一步前瞻重叠）的并行去噪内核。</p><ul><li><strong>输入</strong>：当前前向批次（包含展平后的块词元与可选的只读提示掩码）、模型输出的整块全词表对数几率，以及设备状态字典。</li><li><strong>核心处理</strong>：先定位块内处于掩码态且不属于只读提示的位置，若该行已无任何可变掩码则直接置完成位 <code>done=True</code>（意味着本轮前向刚刚把定稿词元的真实 KV 持久化完毕！）；接着并行计算贪心预测与最大概率置信度，将非掩码槽置信度置为负无穷防止误选；然后并行筛选所有超过阈值的位置，若某行全未达标则通过 <code>argmax</code> 选中最高置信度单槽保底推进；最后用 <code>copy_</code> 就地回写输入张量以保持张量内存地址恒定。</li><li><strong>输出</strong>：布尔张量 <code>done</code>，指示批次中哪些请求的当前块已经完成 KV 持久化、可以立刻提交。</li></ul>",
+        "code": "class LowConfidence(DeviceStepAlgorithm):\n    # 只要有效后缀仍含掩码，就必然还要再跑至少一次前向（满足一步前瞻条件）\n    can_lookahead = staticmethod(while_masked)\n\n    def __init__(self, config: DllmConfig):\n        super().__init__(config)\n        self.threshold = config.algorithm_config.get(\"threshold\", 0.95)\n\n    def step_device(\n        self, forward_batch: ForwardBatch, full_logits: torch.Tensor, state: DeviceState\n    ) -> torch.Tensor:\n        batch_size = forward_batch.batch_size\n        vocab_size = full_logits.shape[-1]\n        logits = full_logits.view(batch_size, self.block_size, vocab_size)\n        input_ids = forward_batch.input_ids.view(batch_size, self.block_size)\n        # 找出当前块中所有掩码位置，并排除只读提示中可能出现的字面掩码\n        block_mask_index = input_ids == self.mask_id\n        prompt_mask = forward_batch.dllm_prompt_mask\n        if prompt_mask is not None:\n            block_mask_index = torch.where(prompt_mask, False, block_mask_index)\n        # 关键：在更新前判定 done！只有进本步前已无掩码的行，本步前向才算固化了最终 KV\n        done = block_mask_index.sum(dim=1) == 0\n\n        # 贪心取最大对数几率词元，并从 softmax 分布中提取对应概率作为置信度\n        x = torch.argmax(logits, dim=-1)\n        probs = torch.nn.functional.softmax(logits, dim=-1)\n        confidence = torch.gather(probs, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)\n        # 将非掩码位置置信度屏蔽为负无穷，避免保底策略选到已定稿位置\n        confidence = torch.where(block_mask_index, confidence, -float(\"inf\"))\n\n        # 并行揭开所有超阈槽位；若某行无一达标，则退化为保底揭开置信度最高的 1 槽\n        transfer_index = confidence > self.threshold\n        has_transfer = transfer_index.sum(dim=1) > 0\n        top1_indices = torch.argmax(confidence, dim=1)\n        top1_mask = torch.arange(self.block_size, device=confidence.device) == (\n            top1_indices.unsqueeze(1)\n        )\n        transfer_index = torch.where(\n            has_transfer.unsqueeze(-1), transfer_index, top1_mask\n        )\n\n        x = torch.where(block_mask_index, x, input_ids)\n        new_input_ids = torch.where(transfer_index, x, input_ids)\n        # 必须原地 copy_ 写回，保留 input_ids 张量地址以保证 CUDA 图重放安全\n        forward_batch.input_ids.copy_(new_input_ids.view(-1))\n        return done"
+      },
+      {
+        "tab_label": "卡片 3 · 暂存准入与重叠组装",
+        "title": "暂存块 KV 复用优先准入与设备重叠输入安全组装（admission.py / overlap.py）",
+        "file": "python/sglang/srt/dllm/admission.py",
+        "lines": "L78-L145",
+        "explain_html": "<p><strong>核心设计逻辑</strong>：本卡片呈现暂存请求的块级准入裁决如何巧妙处理“已持块 KV 零新增开销复用”与“跨步显存停滞信号上报”。</p><ul><li><strong>输入</strong>：待调度的暂存请求列表，以及承载了剩余块词元配额与显存预算的通用预填充准入器。</li><li><strong>核心处理</strong>：<code>add_staged_reqs</code> 故意不因前一条请求受拒就立刻中断循环，因为排在后面的某条未完成 FDFO 请求可能正在复用自己手里的块 KV（<code>reuses_kv=True</code>），即使新显存耗尽依然能推进；单条判定 <code>add_staged</code> 中，独立因果上下文步骤最低只需 1 个配额即可切分推进，而双向去噪块必须满足整块宽度 <code>step.width</code> 才能放行；若非复用请求拿不到新块显存且自身正占据显存行，立即置位 <code>blocked_on_kv=True</code> 供调度器在全体卡死时触发单行回撤。</li><li><strong>输出</strong>：准入结果枚举（继续扫描新入请求或终止扩张），并把获批暂存块提交至本轮可执行列表。</li></ul>",
+        "code": "    def add_staged_reqs(self, reqs: list[Req]) -> AddReqResult:\n        # 即使前一条请求受阻也不提前 break：后续某条 FDFO 请求可能复用已有块 KV\n        result = AddReqResult.CONTINUE\n        for req in reqs:\n            if self.add_staged(req) == AddReqResult.NO_TOKEN:\n                result = AddReqResult.NO_TOKEN\n        return result\n\n    @capacity_decision\n    def add_staged(self, req: Req) -> AddReqResult:\n        memory = self.adder.memory_budget\n        # 若该请求处于未完成去噪块续跑阶段，直接复用原块槽位免重新扣费\n        reuses_kv = reuses_block_kv(req)\n        memory.prepare_block_for_pricing(req)\n        step = req.next_dllm_step()\n        context = step.mode == ForwardMode.EXTEND\n        # 因果上下文可按任意正数切分；双向扩散块必须整块原子准入\n        minimum = 1 if context else step.width\n        if self.adder.rem_block_tokens < minimum:\n            return AddReqResult.NO_TOKEN\n        limit = step.width if reuses_kv else self._fresh_limit(req, step)\n        if limit <= 0:\n            # 若该持有显存的请求无法扩张，标记 blocked_on_kv 以备死锁回撤判断\n            if req.kv.holds_kv:\n                self.blocked_on_kv = True\n            return AddReqResult.NO_TOKEN\n\n        length = len(req.full_untruncated_fill_ids) - req.prefix_len\n        if req.dllm_incomplete_ids:\n            length = len(req.dllm_incomplete_ids)\n        elif context:\n            length = min(length, step.width)\n        extend = min(length, limit)\n        # 仅预留超出当前块的后续输出跨度，未编完上下文前不提前预扣解码槽\n        decode_tokens = (\n            max(0, req.seqlen + self._output_span(req) - (req.prefix_len + extend))\n            if extend == length\n            else 0\n        )\n        self.adder.commit_staged_block(\n            req, extend_len=extend, max_new_tokens=decode_tokens, reuses_kv=reuses_kv\n        )\n        if not self._can_try_incoming(req, step):\n            return AddReqResult.NO_TOKEN\n        return AddReqResult.CONTINUE"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在块级扩散语言模型中，若块宽为 32 且某条新请求的提示词在基数树前缀缓存中精确命中了 50 个词元，调度器可以直接复用这 50 个词元的键值缓存，仅从第 51 个位置起追加掩码开始去噪。",
+        "ans": "F",
+        "ok": "判断正确！块内采用双向注意力，第 32~49 号位置在原缓存中的键值依赖当时同块后半段的词元，新请求后缀变为掩码后不再等价，必须向下整除对齐整块边界（仅复用前 32 个词元）。",
+        "bad": "判断错误。前缀缓存命中必须向下整除对齐到块宽整数倍（50 // 32 * 32 = 32），残缺的 18 个提示词元必须与合成掩码拼入新块重新计算双向注意力。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在采用“混合块原地留存键值缓存”范式的模型（如 LLaDA2）运行低置信度阈值法时，只要某一步算法将块内最后一个掩码揭开，即可在当步直接宣告该块完成并推进至下一块，无需额外前向传播。",
+        "ans": "F",
+        "ok": "判断正确！当步前向写入显存池的是揭掩前（仍含旧掩码）的键值张量；必须用全部定稿后的真实词元再跑一次前向持久化真实键值，才能宣告完成。",
+        "bad": "判断错误。混合块原地留存范式要求“最终定稿词元写入 KV 池”后才能提交，因此在最后一个掩码被揭开后还必须多执行一次持久化前向；只有画布用完即弃的独立上下文范式才可在达标当步直接吐出。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在扩散调度器的准入控制中，若某条请求剩余计划输出词元数为 0，它仍然至少需要预留一个完整块宽的显存容量才能推进首个去噪判定块。",
+        "ans": "T",
+        "ok": "判断正确！输出跨度计算会将请求量与 1 取大后再向上整除到完整块宽，确保即使零输出预算也具备运行首块的完整槽位空间。",
+        "bad": "判断错误。该表述正确：扩散模型以整块为原子执行单位，输出跨度算式对目标生成数取 max(1, requested) 并按整块宽向上取整，哪怕剩余预算为 0 也必须为首块保留完整槽位。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在增删裂变编辑算法（JointThresholdInDel）中，只要原始掩码一度归零后因 SPLIT 裂变操作又引入了新掩码，算法会自动将已消耗的后编辑步数计数器清零重置，以给予更充分的润色机会。",
+        "ans": "F",
+        "ok": "判断正确！后编辑步数预算是严格累计的，即便后续裂变再次引入掩码也绝不重置，这是防止模型反复增删导致永不收敛的重要防线。",
+        "bad": "判断错误。源码中明确规定后编辑步数预算为累计消耗且永不因新掩码重现而重置，否则模型可能通过不断插入再消除掩码无限延长解码周期。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在开启 FDFO 与一步前瞻重叠执行时，若本步批次内请求的排列顺序与上一步完全一致，组装器可以直接原地复用上一步的输入张量缓冲区，以省去一次张量堆叠拷贝开销。",
+        "ans": "F",
+        "ok": "判断正确！哪怕批次顺序完全未变，异步拷贝流此时仍可能在读取上一步缓冲区回传主机；必须堆叠到全新可写存储中，防止前向流原地去噪覆盖拷贝流正在读取的词元。",
+        "bad": "判断错误。重叠模式下拷贝流与前向流并发运行，原地复用旧缓冲会导致第 N+1 步的就地更新踩踏第 N 步尚未拷回主机的词元，因此无论顺序变不变都必须堆叠进全新张量。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "SGLang 的扩散大语言模型去噪步骤直接在算法层消费整块对数几率，绕过了常规自回归采样器，因此不支持频率惩罚、存在惩罚与重复惩罚等请求级采样惩罚参数。",
+        "ans": "T",
+        "ok": "判断正确！基类请求校验会直接拦截任何启用采样惩罚或采样掩码返回的请求，因为维护惩罚历史的自回归采样器并未参与块去噪循环。",
+        "bad": "判断错误。该表述正确：扩散解码在算法步内直接处理全块对数几率并绕过常规采样器，入口校验会明确拒绝包含频率/存在/重复惩罚与最小新词元参数的请求。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "某混合块范式扩散模型（块宽 = 8）收到一条提示词长为 22 的请求，假设基数树中完整命中了这 22 个词元，且其中第 10 号位置恰好包含一个字面上的掩码词元编号。关于前缀匹配截断与首块构造，以下说法正确的是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 复用前 22 个词元，新块由 8 个新合成掩码组成，无需区分字面掩码"
+          },
+          {
+            "v": "B",
+            "t": "B. 复用前 16 个词元（整块 0 与块 1），新块由提示词末尾 6 个词元＋2 个合成掩码组成，且须对前 6 位打上只读提示掩码标记"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为提示词第 10 号位置含字面掩码，前缀匹配必须在位置 10 截断，只能复用前 8 个词元"
+          },
+          {
+            "v": "D",
+            "t": "D. 复用前 16 个词元，新块仅含 6 个提示词元，无需追加任何合成掩码"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！22 按块宽 8 向下整除得 16（整块 0、1）；残余 6 词与 2 个合成掩码组成块 2，并通过只读提示掩码标记保护前 6 位（哪怕里面出现字面掩码也不会被误当成待去噪位）。",
+        "bad": "回答错误。正确答案是 B：22 // 8 * 8 = 16，位置 10 属于已提交提示词，可随整块 1 安全复用；残余 6 词需与 2 个合成掩码同入块 2，并用只读提示掩码保护提示部分。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "【多选】以下关于“独立因果上下文编码范式”（如 DiffusionGemma 与 Nemotron 扩散模型）在 SGLang 中运行机制的描述，哪些是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 启动配置解析阶段会强制关闭基数树缓存与分块预填充，以隔离因果编码段与双向画布段"
+          },
+          {
+            "v": "B",
+            "t": "B. 画布去噪收敛并提交词元后，会立即按页释放画布尾段对应的 KV 显存，将请求行长截断回退至原上下文终点"
+          },
+          {
+            "v": "C",
+            "t": "C. 下一轮调度时，刚提交的新生成块将按标准因果预填充模式重新编码写入历史键值池"
+          },
+          {
+            "v": "D",
+            "t": "D. 必须像混合块留存范式一样，在画布收敛后额外再跑一次双向去噪前向以持久化画布 KV"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "回答正确！A、B、C 准确概括了独立上下文范式的启动约束、画布丢弃回收与下轮因果重编码机制；D 是混合块留存范式的要求，独立画布达标当步即可直接吐出。",
+        "bad": "回答错误。正确答案是 A、B、C：独立上下文范式会强制关闭基数树与分块预填充、画布结束即释放尾页回退并由下轮因果重编码，无需额外运行画布 KV 持久化前向（D 错）。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "当扩散调度器在某轮调度中发现：所有待处理的预填充请求均因显存池空间不足而被拒绝准入，此时队列里还有若干处于“暂存解码态”且已经持有部分 KV 的请求。调度器接下来会如何处理？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 立即报错中止所有预填充请求并清空等待队列"
+          },
+          {
+            "v": "B",
+            "t": "B. 回退去调度已持有显存的暂存解码请求（且关闭视觉补丁配额限制），推进它们尽快完工并释放显存"
+          },
+          {
+            "v": "C",
+            "t": "C. 强行驱逐所有有状态会话占用的显存行，优先保证新入预填充请求运行"
+          },
+          {
+            "v": "D",
+            "t": "D. 原地空转等待外部新请求到来后再统一重新组批"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！受阻的预填充可能需要正在解码的请求释放 KV，因此调度器会回退放行持卡的暂存解码请求（并利用其已有块 KV 推进完工），彻底打破互等僵局。",
+        "bad": "回答错误。正确答案是 B：当预填充全部受阻时，调度器回退尝试准入持卡的暂存解码请求，让解码侧推进释放显存；若仍无任何进展且全机停滞，才会进入非会话优先的单行回撤兜底。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "【看图辨析】根据下方增删裂变编辑（JointThresholdInDel）某步的块输入与模型决策示意图（块长 = 6，前 2 位为只读提示词），经过编辑操作并按块长截断或补齐后，新块 0..5 号槽位的内容依次为：",
+        "svg": "<svg viewBox=\"0 0 680 180\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"JointThresholdInDel 块编辑前后槽位演化题干图\">\n  <rect x=\"4\" y=\"4\" width=\"672\" height=\"172\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"340\" y=\"26\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某块长 = 6（前 2 位为只读提示词），本步预测出 DELETE 与 SPLIT 后的槽位变换</text>\n\n  <text x=\"20\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">输入块：</text>\n  <rect x=\"86\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"128\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">0: P0(提示)</text>\n  <rect x=\"178\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"220\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">1: P1(提示)</text>\n  <rect x=\"270\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"312\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2: 词A</text>\n  <rect x=\"362\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"404\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3: 词B</text>\n  <rect x=\"454\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"496\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4: 词C</text>\n  <rect x=\"546\" y=\"44\" width=\"84\" height=\"30\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"588\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">5: [MASK]</text>\n\n  <text x=\"20\" y=\"108\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">本步决策：</text>\n  <text x=\"312\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ DELETE</text>\n  <text x=\"404\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ SPLIT</text>\n  <text x=\"496\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">→ 词C(不变)</text>\n  <text x=\"588\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 词D(揭掩)</text>\n\n  <rect x=\"86\" y=\"124\" width=\"544\" height=\"38\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"358\" y=\"148\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">问题：经编辑操作并对齐块长 = 6 后，新块槽位 0..5 依次是什么？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. [P0, P1, 词B, MASK, 词C, 词D]"
+          },
+          {
+            "v": "B",
+            "t": "B. [P0, P1, MASK, 词B, 词C, 词D]"
+          },
+          {
+            "v": "C",
+            "t": "C. [P0, P1, 词A, MASK, 词B, 词C]"
+          },
+          {
+            "v": "D",
+            "t": "D. [P0, P1, MASK, 词C, 词D, MASK]"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！前 2 位提示直拷 [P0, P1]；槽 2 预测 DELETE 被移除；槽 3 预测 SPLIT 在原词 B 左侧插入新 MASK 展开为 [MASK, 词B]；槽 4 保留词C、槽 5 揭掩为词D，总长恰为 6，即 [P0, P1, MASK, 词B, 词C, 词D]。",
+        "bad": "回答错误。正确答案是 B：关键要牢记 SPLIT 展开规则是在原词元之前插入新掩码（即 [MASK, 原词]），配合槽 2 DELETE 删位后，最终 6 槽恰为 [P0, P1, MASK, 词B, 词C, 词D]。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "在 FDFO 与一步前瞻重叠执行模式下，以下哪一条件能够数学保证某条处于混合块留存范式的请求在当前第 N 步前向后“绝不可能结束”，从而允许 CPU 跳过结果同步直接发射第 N+1 步？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 该请求当前块的前半段提示词中包含字面上的掩码词元编号"
+          },
+          {
+            "v": "B",
+            "t": "B. 该请求当前块尚未达到算法允许的最大步数上限"
+          },
+          {
+            "v": "C",
+            "t": "C. 该请求当前块扣除只读提示与重放输出后的可变后缀中，仍至少存在一个掩码词元"
+          },
+          {
+            "v": "D",
+            "t": "D. 同批次中存在其他请求尚未完成去噪"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "回答正确！只要可变后缀里还有至少一个掩码，本步前向最多将其揭开但尚未持久化新词元的真实 KV，因此确定必然还需要至少 1 次前向，可安全前瞻。",
+        "bad": "回答错误。正确答案是 C：A 错在字面掩码位于只读提示区不算待去噪位；B 错在阈值法可能提前收敛；D 错在 FDFO 各行独立完成，唯有自身可变后缀含掩码才保证必跑下一步。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "【多选】关于扩散版 FlashAttention-4（DllmFlashAttention）的致密打包工作区与滑动窗口双图变体设计，以下哪些描述与真实机制相符？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 仅当注意力层查询/键与值头维度相等且为 256 或 512、精度为半精度或脑浮点时才走致密打包 FA4 路径，否则自动回退至通用扩展注意力算子"
+          },
+          {
+            "v": "B",
+            "t": "B. 致密键值工作区在分配时须初始化为零，防止异步张量内存加速器（TMA）加载越过打包序列尾部的掩码区域时引入未定义垃圾值"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅当批内所有序列扣除当前块宽后的最短前缀长度大于等于滑动窗口大小时，才切换至满窗直通图变体（DLLM_FULL_WINDOW）"
+          },
+          {
+            "v": "D",
+            "t": "D. 在计算图捕获模式下，若后续批次需要更大工作区容量，会立刻释放并覆盖早期已捕获计算图使用的旧工作区以节省显存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "回答正确！A、B、C 完全命中底层工程要点；D 错误，图捕获模式下必须将旧工作区保留在列表内确保早先捕获的 CUDA 图指针悬空不崩。",
+        "bad": "回答错误。正确答案是 A、B、C：D 错误，CUDA 图记录了显存物理地址，扩容时必须把早期图捕获用到的旧工作区继续保活，绝不能立刻释放覆盖。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "半自回归块级扩散模型采用“块间【空1】、块内【空2】”的混合注意力模式，既能固化复用历史块的键值缓存，又能在一轮前向内并行预测活跃块的多个词元。",
+        "blanks": [
+          {
+            "ph": "填入块间注意力属性",
+            "std": "因果",
+            "accept": [
+              "因果",
+              "因果注意力",
+              "单向因果",
+              "下三角因果",
+              "因果掩码",
+              "causal"
+            ]
+          },
+          {
+            "ph": "填入块内注意力属性",
+            "std": "全双向",
+            "accept": [
+              "全双向",
+              "双向",
+              "双向注意力",
+              "非因果",
+              "无因果掩码",
+              "bidirectional"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "对于采用独立上下文编码范式的扩散模型（如 DiffusionGemma），一个去噪画布收敛提交后，调度器会立即释放画布尾段对应的分页显存并将行长截断回退至【空1】终点，随后在下一轮以【空2】模式重新编码刚提交的新词元。",
+        "blanks": [
+          {
+            "ph": "填入回退基准位置",
+            "std": "原上下文",
+            "accept": [
+              "原上下文",
+              "上下文",
+              "上下文编码",
+              "提示上下文",
+              "原上下文编码",
+              "context_end",
+              "dllm_block_offset"
+            ]
+          },
+          {
+            "ph": "填入下一轮重编码模式",
+            "std": "因果预填充",
+            "accept": [
+              "因果预填充",
+              "因果",
+              "标准因果",
+              "因果扩展",
+              "因果编码",
+              "EXTEND",
+              "ForwardMode.EXTEND"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "某混合块扩散模型块宽为 16，一条请求的输入提示长度为 20，计划最大生成 15 个词元。则首输出块内已被提示尾部占据【空1】个槽位，系统为其计算的输出跨度应预留【空2】个键值槽位。",
+        "blanks": [
+          {
+            "ph": "填入整数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4个",
+              "四",
+              "4槽"
+            ]
+          },
+          {
+            "ph": "填入整数",
+            "std": "28",
+            "accept": [
+              "28",
+              "28个",
+              "28槽"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "在增删裂变编辑法中，只要原始掩码尚未清零，每步至少强制请求揭开【空1】个掩码位，由鸽巢原理确保原始掩码严格单调减少；在软嵌入重加噪法（Gemma4Renoise）中，收敛早停需同时满足全块平均信息熵低于置信度门槛，以及最高概率词元序列连续若干步【空2】。",
+        "blanks": [
+          {
+            "ph": "填入数学表达式",
+            "std": "1 + 引入掩码数",
+            "accept": [
+              "1+引入掩码数",
+              "1 + 引入掩码数",
+              "引入掩码数+1",
+              "1+新引入掩码数",
+              "1+introduced_mask_count",
+              "introduced_mask_count+1"
+            ]
+          },
+          {
+            "ph": "填入稳定条件关键词",
+            "std": "完全不变",
+            "accept": [
+              "完全不变",
+              "保持不变",
+              "稳定不变",
+              "不再变化",
+              "一致",
+              "无变化",
+              "连续稳定"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "同步批去噪模式因同批快慢请求互相牵制存在严重的【空1】效应；开启【空2】（填简称或中文全称）模式后，每次调度仅推进一步去噪，先收敛的请求立即提交并腾出槽位。",
+        "blanks": [
+          {
+            "ph": "填入瓶颈现象名称",
+            "std": "木桶",
+            "accept": [
+              "木桶",
+              "木桶效应",
+              "短板",
+              "短板效应",
+              "长尾等待",
+              "陪跑"
+            ]
+          },
+          {
+            "ph": "填入调度模式名称",
+            "std": "FDFO（先完先出）",
+            "accept": [
+              "FDFO",
+              "先完先出",
+              "先完成先输出",
+              "FDFO（先完先出）",
+              "先完先出模式",
+              "first_done_first_out"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "扩散版 FlashAttention-4 在 SM100 GPU 上运行时，先通过打包算子将分页前缀与当前块连续拼接到【空1】中；而在 Nemotron 扩散模型中，若选择 FA4 注意力后端，则要求显卡计算能力不低于【空2】架构，否则需回退至 FlashInfer。",
+        "blanks": [
+          {
+            "ph": "填入内存区域名称",
+            "std": "致密键值工作区",
+            "accept": [
+              "致密键值工作区",
+              "致密工作区",
+              "连续键值工作区",
+              "致密KV工作区",
+              "DenseKVWorkspace"
+            ]
+          },
+          {
+            "ph": "填入架构代号或版本号",
+            "std": "Hopper（SM90）",
+            "accept": [
+              "Hopper",
+              "SM90",
+              "Hopper（SM90）",
+              "Hopper(SM90)",
+              "sm90",
+              "90"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "前缀对齐边界与混合块 KV 持久化诊断",
+        "prompt": "某团队部署 LLaDA2 混合专家扩散模型（块宽 32，属混合块原地留存范式）时进行了两项“激进优化”：① 为了提高缓存命中率，把基数树匹配截断改为精确匹配任意提示长度（不再向下对齐 32）；② 为了省去一次前向开销，在低置信度法将块内最后一个掩码揭开的当步就直接标记该块完成并切入下一块。请分别剖析这两项改动引发的数学失真机理，并给出正确的设计准则。",
+        "demo": "1. 关于改动①（取消整块向下对齐）：块级扩散在活跃块内部关闭了因果掩码、采用全双向注意力。若提示词长为非 32 整数倍（如 50 词），历史上缓存在基数树中的第 32~49 号位置键值是在当时的完整块（含第 50~63 号原词元）双向视野下算出的；当新请求第 50 号起变为待去噪合成掩码时，原第 32~49 号键值在数学上已被旧后缀污染、不再等价。同时若不夹紧至已提交边界并整块对齐，新追加的合成掩码还可能误命中历史提示中的字面掩码。正确准则：前缀匹配必须先受已提交终点限制，再按块宽向下整除取整，仅复用完整历史块。\n2. 关于改动②（揭完最后掩码当步直接提交）：在低置信度法中，第 k 步前向传播执行时，模型输入里仍包含尚未揭开的掩码词元，因此本步写入显存池的 KV 缓存反映的是“含旧掩码的残缺语义”；揭掩动作发生在本步前向之后。若此时直接切入下一块，后续所有块都会去注意这些“掩码幽灵”留下的陈旧键值，导致语义严重漂移。正确准则：在混合块留存范式下，必须在步首（更新前）判定掩码已归零，确保利用最终定稿词元额外执行一次 KV 持久化前向后再宣告完成（唯有像联合阈值法那样某步未做任何修改的终止步，才可免去额外前向）。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 5,
+            "label": "【K1 · 5分】阐明块内双向注意力导致残块前缀键值受历史后缀依赖污染（及字面掩码误命中风险），指出必须向下整除对齐整块边界。"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 5,
+            "label": "【K2 · 5分】揭示混合块留存范式下“揭掩发生在本步前向之后”，当步写入显存池的仍是含掩码的陈旧 KV，必须用定稿词元再跑一次前向持久化真 KV 方可提交。"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3"
+        ],
+        "title": "高并发显存过载与停滞恢复全链路推演",
+        "prompt": "某在线扩散服务开启 FDFO（块宽 16），当前显存池几乎耗尽，队列中同时存在：2 条刚到达的新入预填充请求、3 条暂存解码请求（其中 1 条正处于未完成去噪块续跑中，另 2 条刚提交完上一块准备开新块），以及 1 条处于活跃持卡状态的普通请求与 1 条有状态会话请求。请分析：（1）准入器在遍历暂存请求列表时，为什么即使前一条新开块请求因无显存被拒也不能提前终止循环？（2）若预填充全部受阻，调度器如何联动解码队列解套？（3）若极端情况下全机无任何请求可准入且在途批次为空，系统应如何安全选择回撤牺牲者并防范重试抢占死循环？",
+        "demo": "1. 暂存列表不可提前中断的原因：处于未完成 FDFO 去噪块续跑的请求，其当前块的 KV 显存槽位在上一轮已经分配并握在手中（复用已有块 KV），本轮续跑不消耗任何新增显存槽。若因排在前面的“准备开新块”请求申请新显存失败就立即 break 终止扫描，就会错失让已持槽续跑请求推进并尽快完工释放显存的机会。\n2. 预填充受阻后的反向解套联动：调度器按阶段优先扫描预填充队列；若无任何预填充请求获批，立刻关闭视觉补丁配额约束，回退扫描已持有显存的暂存解码请求并尝试放行，促使其推进完工释放所占 KV 行，从源头缓解显存瓶颈。\n3. 停滞单行回撤与防重试震荡机制：当本轮获批列表为空、运行批次为空、存在因 KV 受阻的持卡请求且无待释放块时，触发停滞回撤：（a）若全机仅剩 1 条活跃持卡请求，重放无法创造额外空间，直接报错中止；（b）若有多条持卡请求，从队尾反向优先挑选非有状态会话的普通请求执行回撤，保留其已提交输出文本以便稍后重放，保护昂贵的会话上下文（仅当全体均为会话时才中止队尾会话）；（c）一旦存在被回撤请求待重试，后续扫描新入请求时会主动为其余尚未被选中的活跃持有者各预留 1 个解码块的显存配额，防止重试请求把刚腾出的显存抢光引发连环回撤震荡。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【K3 · 4分】指出 FDFO 未完成块可复用已有块 KV 零新增开销推进，故暂存循环遇阻不可提前中断。"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【K3 · 4分】说明预填充全受阻时会回退调度持卡的暂存解码请求以加速显存回流。"
+          },
+          {
+            "id": "r2_3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【K3 · 4分】完整答出单行回撤判定条件、队尾优先回撤非会话普通请求（独苗直接中止）及为幸存持有者预留下一解码块配额防重试抢占。"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K4"
+        ],
+        "title": "并行去噪算法防死循环与收敛稳定性综合设计",
+        "prompt": "相比自回归单调向右推进，允许事后纠错（T2T）、增删裂变（InDel）或随机重加噪（Renoise）的扩散解码算法面临天然的“振荡不收敛”或“漏清特殊控制词元”风险。请分别说明：（1）联合阈值自纠错法（JointThreshold）如何界定后编辑收敛且省去多余前向？（2）增删裂变法（JointThresholdInDel）依靠哪三道防线根除无限裂变、状态振荡环及特殊控制词元泄露？（3）软嵌入重加噪法（Gemma4Renoise）如何平衡高不确定槽位探索与自适应早停？",
+        "demo": "1. 联合阈值自纠错法收敛机制：当块内全部掩码清零后进入后编辑期，每轮累加后编辑步数；一旦某轮既无掩码揭露也无任何词元被 T2T 改写，或累计步数超出上限，即宣告收敛。由于该终止步对输入词元没有任何修改，本步前向写入显存池的 KV 恰好就是最终定稿词元的真实 KV，因此可在当步直接提交而无需额外持久化前向。\n2. 增删裂变法三道防线：（a）原始掩码单调递减防线：双轨追踪原始掩码与新引入掩码，只要原始掩码未归零，每步至少强制揭开“1 + 当前引入掩码数”个槽位（鸽巢原理保证至少消除 1 个原始掩码），且累计后编辑预算永不因新掩码重现而重置；（b）确定性防循环重采样：用集合记录历史完整块指纹与各槽历史采样词元，一旦块状态重现形成振荡环，精准选取本步变化位置中置信度最低的一处，屏蔽其历史已选词元改选次优词破环；（c）终轮清理净化：预算耗尽或达常规步上限进入终轮清理时，将 MASK、DELETE、SPLIT 三个特殊词元的对数几率置负无穷强行产出合法文本词元，若改动了块内容则再跑一轮固化 KV。\n3. 软嵌入重加噪法平衡机制：每步将全块按逐词信息熵升序排列，仅在累积熵不超过预算门槛的低熵稳定槽位保留采样词元，其余高熵槽位重新注入均匀随机噪声以维持探索，同时把全词表概率加权词嵌入作为连续软自条件传给下一步；当全块平均信息熵低于置信度门槛且整块最大概率预测序列连续达到规定稳定步数时（或步数耗尽），触发自适应早停并仅提交最高概率定稿词元。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【K4 · 4分】讲清联合阈值法以后编辑步上限＋无变更终止收敛，并指出无变更终止步已自然持久化真实 KV、免额外前向。"
+          },
+          {
+            "id": "r3_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【K4 · 4分】完整答出 InDel 的“1+引入掩码数”鸽巢强推进（及累计预算不重置）、历史指纹防环最低置信度重采样、终轮禁三特词清理。"
+          },
+          {
+            "id": "r3_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【K4 · 4分】阐明重加噪法按累积信息熵预算分流保留与重噪、软嵌入自条件传递，以及平均熵＋连续稳定步双条件自适应早停。"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "FDFO 重叠执行与 SM100 计算图加速协同架构设计",
+        "prompt": "为了将块级扩散大语言模型（如带局部滑动窗口的 DiffusionGemma 或 LLaDA2）在 SM100 GPU 集群上的吞吐推向极限，需要同时打通 FDFO 一步前瞻重叠调度、CUDA 静态图捕获与扩散版 FlashAttention-4。请从系统工程视角论述：（1）在一步前瞻重叠中，为何低置信度法与独立上下文重加噪法对“是否需要等待决策位”的判定逻辑不同，且跨步张量缓冲为何严禁原地复用？（2）在 CUDA 图捕获与 FA4 协同中，如何兼顾致密打包内存安全、滑动窗口满窗双图变体切换以及图内输入准备（软嵌入融合）？",
+        "demo": "1. 一步前瞻与双流并发安全：（a）混合块留存范式（如低置信度法）下，只要可变后缀里还有掩码，本步最多揭掩而未固化 KV，必然再跑至少 1 步，因此 CPU 可直接无阻塞提前发射 N+1 步；而独立上下文重加噪法（Gemma4Renoise）达标当步即可立即吐出，因此每步都必须重新评估剩余步数与历史稳定长度——一旦进入可能早停窗口（剩余步 ≤ 1 或历史稳定数达标），调度器会先同步极轻量的完成标志事件：若全批均未停则整体继续前瞻，只要有任意一行停下便走常规提交补位路径，避免拆批错误。（b）无论批次顺序是否改变，异步拷贝流可能仍在读取第 N 步各行块视图回传主机，因此前瞻组装器必须将各行设备张量堆叠到全新可写缓冲区，绝不原地复用旧缓冲，防止前向流覆盖拷贝流数据。\n2. FA4 致密工作区与双图变体协同：（a）针对头维 256/512 的层，在图捕获前按最大图槽位数与最大词元数分配零初始化致密工作区（防止 TMA 越界读尾产生脏值），且扩容时保留早期工作区不回收以防已捕获图悬空指针；前向时先由专用打包算子将分页前缀与当前块连续装入工作区。（b）针对滑动窗口层，同时捕获变长图与满窗直通图两套变体；运行时只要批内最短前缀（总长减块宽）大于等于窗口长度且为规整扩散块，即切入满窗直通图免去变长索引直调三维规则张量 FA4。（c）对于需计算软嵌入自条件的模型，开启图内输入准备可将自条件状态拷贝与词嵌入融合一并收入静态图内重放，进一步消除主机下发间隙。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K5",
+            "pts": 6,
+            "label": "【K5 · 6分】对比混合块掩码必续跑前瞻与独立画布同步完成位防拆批机制，并精准阐明叠放新缓冲区防范拷贝流数据踩踏的原因。"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 6,
+            "label": "【K6 · 6分】答出致密工作区零初始化防 TMA 越界及扩容保活、滑动窗口“最短前缀 ≥ 窗长”切换满窗直通图变体，以及图内输入准备协同要点。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：块级双向注意力、前缀对齐与双范式 KV 账本（覆盖 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 248\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图1：两类块扩散范式KV池生命周期与尾块跨度标尺\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"236\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图文解析 ①：混合块留存 vs 独立上下文编码双轨 KV 生命周期对比</text>\n\n  <!-- Track A -->\n  <rect x=\"20\" y=\"44\" width=\"800\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"65\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">轨道 A：混合块原地留存（LLaDA2 / SDAR）——“最后再跑一轮前向固化真 KV”</text>\n  <rect x=\"34\" y=\"76\" width=\"150\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"109\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">1. 混合块[提示尾+掩码]</text>\n  <line x1=\"184\" y1=\"95\" x2=\"212\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"216\" y=\"76\" width=\"166\" height=\"38\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"299\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">2. 多轮双向去噪揭满词元</text>\n  <line x1=\"382\" y1=\"95\" x2=\"410\" y2=\"95\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"414\" y=\"76\" width=\"196\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.24\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"512\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 定稿词元额外前向→真 KV</text>\n  <line x1=\"610\" y1=\"95\" x2=\"638\" y2=\"95\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"642\" y=\"76\" width=\"164\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"724\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">4. 留存 KV · 推进下一块</text>\n\n  <!-- Track B -->\n  <rect x=\"20\" y=\"142\" width=\"800\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"163\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">轨道 B：独立上下文编码（Gemma4 / Nemotron）——“画布用完即弃，下轮因果补算”</text>\n  <rect x=\"34\" y=\"174\" width=\"150\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"109\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">1. 因果 EXTEND 编提示</text>\n  <line x1=\"184\" y1=\"193\" x2=\"212\" y2=\"193\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"216\" y=\"174\" width=\"166\" height=\"38\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"299\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">2. 双向画布去噪达标即吐</text>\n  <line x1=\"382\" y1=\"193\" x2=\"410\" y2=\"193\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"414\" y=\"174\" width=\"196\" height=\"38\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"512\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3. 立即释放画布尾页退回偏移</text>\n  <line x1=\"610\" y1=\"193\" x2=\"638\" y2=\"193\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"642\" y=\"174\" width=\"164\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"724\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">4. 下轮因果编码新提交块</text>\n</svg>",
+      "svg_caption": "图解 14.1-A：混合块原地留存与独立上下文编码两类范式的 KV 生命周期与额外前向必要性对照",
+      "body_html": "<p><strong>核心破题口</strong>：牢记两条铁律——第一，<strong>块内双向破坏局部因果独立性</strong>，所以前缀缓存绝不能在半块处截断（Q1 选 F，Q7 选 B：22 按块宽 8 向下整除得 16，残余 6 词与 2 掩码共组块 2 并加只读提示保护）；第二，<strong>词元定稿与 KV 定稿异步</strong>，混合块留存范式揭完最后掩码时 KV 池仍是旧掩码算出的，必须多跑一次持久化前向（Q2 选 F，Q19 第一、二采分点）。</p><p><strong>逐题精解</strong>：Q8 多选 A、B、C（独立上下文范式强制关闭基数树与分块预填充，画布结束即释尾页回退至原上下文终点并在下轮因果重编码，无需额外画布持久化前向，故排除 D）；Q13 填【因果】【全双向】；Q14 填【原上下文】【因果预填充】。</p>"
+    },
+    {
+      "title": "专题解析二：分块准入跨度核算与高并发过载防死锁（覆盖 Q3, Q9, Q15, Q20）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "<p><strong>数值精算核对（Q15）</strong>：块宽 = 16，输入提示长 = 20，则首输出块内被提示尾部占据的槽位数 = 20 mod 16 = <strong>4</strong>；拟生成 15 个词元后，相对首输出块起点的逻辑终点 = 4 + 15 = 19，按块宽 16 向上取整至完整块边界 = ⌈19 / 16⌉ × 16 = 32；扣除首块提示尾已占的 4 槽，系统需预留的输出跨度 = 32 − 4 = <strong>28</strong> 个槽位！切忌误填 15 或 32。</p><p><strong>调度闭环要点</strong>：Q3 选 T（零输出预算也需至少 1 整块空间走完首块）；Q9 选 B（预填充全受阻时回退调度持卡暂存解码请求释放显存）；Q20 答题务必覆盖三层递进：① 暂存列表不因前拒而 break（保护可复用块 KV 的未完成 FDFO 请求）；② 预填充受阻回退解码队列；③ 全体停滞时独苗直接中止、多行时从队尾回撤非会话普通请求，并为幸存持有者预留下一解码块配额防重试抢空显存。</p>"
+    },
+    {
+      "title": "专题解析三：五大并行去噪解码算法演化与 InDel 鸽巢防线（覆盖 Q4, Q10, Q16, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 246\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图2：InDel 编辑算子变换与原始掩码必减鸽巢证明图\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"234\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图文解析 ②：增删裂变编辑（DELETE/SPLIT）槽位映射与“1 + 引入掩码数”强推进原理</text>\n\n  <!-- Left: Step-by-step InDel transformation for Q10 -->\n  <rect x=\"20\" y=\"44\" width=\"446\" height=\"182\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"243\" y=\"65\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 10 题逐槽变换过程（块长 = 6，前 2 位提示直拷）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 槽 0, 1（提示）：原样保留 → [P0, P1]</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--error)\">• 槽 2（词A → DELETE）：跳过删除，不写入结果列表</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--warning)\">• 槽 3（词B → SPLIT）：展开为 [新MASK, 原词B]（前插新掩码！）</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 槽 4（词C）、槽 5（词D）：顺次追加 → [词C, 词D]</text>\n  <rect x=\"34\" y=\"172\" width=\"418\" height=\"40\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"243\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最终结果（恰满 6 槽，无需截断或补掩）：[P0, P1, MASK, 词B, 词C, 词D]</text>\n\n  <!-- Right: Pigeonhole principle proof -->\n  <rect x=\"480\" y=\"44\" width=\"340\" height=\"182\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"650\" y=\"65\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">鸽巢原理：为何强制揭开 1 + 引入掩码数？</text>\n  <rect x=\"496\" y=\"78\" width=\"136\" height=\"34\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"564\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原始掩码（k 个）</text>\n  <rect x=\"644\" y=\"78\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"724\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">引入掩码（m 个）</text>\n  <text x=\"496\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">若本步任选 m+1 个掩码位进行揭露：</text>\n  <text x=\"496\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">即使最坏情况下把全部 m 个引入掩码都选完，</text>\n  <text x=\"496\" y=\"178\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">也必然至少命中 1 个原始掩码！</text>\n  <text x=\"496\" y=\"204\" font-size=\"12\" fill=\"var(--muted-foreground)\">从而彻底杜绝反复裂变导致原始掩码永不收敛</text>\n</svg>",
+      "svg_caption": "图解 14.1-B：JointThresholdInDel 逐槽编辑变换追踪（第 10 题详解）与“1 + 引入掩码数”鸽巢原理证明",
+      "body_html": "<p><strong>看图题破译（Q10）</strong>：严格按编辑算子顺序扫描后缀槽位 2..5：槽 2 为 DELETE 直接删去；槽 3 为 SPLIT 展开为 <code>[新MASK, 原词B]</code>（注意新掩码插在原词之前，而非之后！故排除 A）；槽 4 保留词 C，槽 5 揭掩为词 D。拼上前 2 位只读提示恰满 6 槽，锁定 <strong>B</strong>。</p><p><strong>算法防环考点</strong>：Q4 选 F（InDel 后编辑预算严格累计，新掩码重现绝不重置）；Q16 填【1 + 引入掩码数】【完全不变】；Q21 解答需分三大算法精准踩点——联合阈值法无变更即收敛且免额外前向、InDel 三道防线（鸽巢强推进＋历史指纹最低置信度破环＋终轮禁三特词）、重加噪法累积熵分流＋软嵌入自条件＋双条件早停。</p>"
+    },
+    {
+      "title": "专题解析四：FDFO 一步前瞻防踩踏与 SM100 FA4 双图加速（覆盖 Q5, Q6, Q11, Q12, Q17, Q18, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 248\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图3：FDFO前瞻调度与FA4致密打包滑动窗口双图切换决策图\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"236\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图文解析 ③：FDFO 一步前瞻批重组防御 &amp; FA4 滑动窗口双图变体切换判据</text>\n\n  <!-- Left: Overlap buffer safety -->\n  <rect x=\"20\" y=\"46\" width=\"390\" height=\"184\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">设备侧前瞻重组：为何必须堆叠到新存储？</text>\n  <rect x=\"36\" y=\"80\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"119\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">上一轮输出张量行</text>\n  <text x=\"119\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">拷贝流正异步读取中</text>\n  <line x1=\"202\" y1=\"102\" x2=\"232\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"236\" y=\"80\" width=\"158\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"315\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">堆叠为新连续张量</text>\n  <text x=\"315\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">供前向流安全原地写</text>\n  <text x=\"36\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">• 哪怕批次顺序未变，也严禁复用旧张量缓冲</text>\n  <text x=\"36\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">• 否则前向流第 N+1 步就地去噪会覆盖第 N 步</text>\n  <text x=\"36\" y=\"192\" font-size=\"12\" fill=\"var(--error)\">  尚未拷回主机内存的词元，引发静默数据错乱！</text>\n  <text x=\"36\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 每行独立携带设备块视图，天然免疫批次重排</text>\n\n  <!-- Right: FA4 window graph variant -->\n  <rect x=\"430\" y=\"46\" width=\"390\" height=\"184\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">FA4 滑动窗口双图变体切换条件</text>\n  <rect x=\"448\" y=\"82\" width=\"354\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"625\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">判据：批内最短序列长 − 块宽 ≥ 滑动窗口长度</text>\n  <line x1=\"535\" y1=\"118\" x2=\"535\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"715\" y1=\"118\" x2=\"715\" y2=\"146\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"448\" y=\"150\" width=\"170\" height=\"66\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"533\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">满足 → 满窗图变体</text>\n  <text x=\"533\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全批统一规则三维张量</text>\n  <text x=\"533\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">免变长索引直通 FA4</text>\n  <rect x=\"632\" y=\"150\" width=\"170\" height=\"66\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"717\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">不满足 → 变长图变体</text>\n  <text x=\"717\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按每条实际前缀长打包</text>\n  <text x=\"717\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">带累积长度索引计算</text>\n</svg>",
+      "svg_caption": "图解 14.1-C：重叠模式堆叠新缓冲防拷贝流踩踏机理与 FA4 滑动窗口双图变体切换判据",
+      "body_html": "<p><strong>高频失分雷区</strong>：Q5 极易误判为正确！很多读者以为只要批次顺序不变就能省去堆叠拷贝，殊不知异步拷贝流正在并发读取上一步输出缓冲回传主机，原地复写会直接污染上一轮未拷完的数据（选 F）。Q11 选 C（唯自身有效可变后缀含掩码才能保证必跑下一步）。Q12 多选 A、B、C（排除 D，因为 CUDA 图硬绑定物理地址，扩容时必须保活旧工作区）。</p><p><strong>工程边界速览</strong>：Q6 选 T（dLLM 绕过常规采样器，拒绝频率/重复惩罚与采样掩码）；Q17 填【木桶】【FDFO（先完先出）】；Q18 填【致密键值工作区】【Hopper（SM90）】；Q22 答题须将“混合块必续跑 vs 独立画布同步完成位防拆批”、“新缓冲防拷贝流踩踏”以及“致密工作区零填充/保活＋满窗直通图切换判据”三大工程主线有机串联。</p>"
+    }
+  ]
+}

@@ -1,0 +1,878 @@
+{
+  "id": "ch00_03",
+  "chapter": 0,
+  "section": "0.3",
+  "title": "预填充与解码的计算特征及键值缓存原理",
+  "subtitle": "建立大模型推理性能工程的底层基石：KV 缓存、屋顶线算术强度、TTFT/TPOT 权衡与两级池化显存管理",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.1 文本数字化表示与自回归生成",
+    "0.2 张量运算与 Transformer 单层前向传播"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "自回归冗余重算与键值缓存原理",
+      "summary": "理解无缓存自回归的二次方重算浪费，以及利用因果不变性驻留历史每层 K 与 V 实现“空间换时间”的原理。"
+    },
+    {
+      "id": "K2",
+      "name": "预填充与解码两阶段的本质分野",
+      "summary": "掌握预填充（一次性并行 GEMM 建立初始 KV）与解码（逐词 GEMV 读回全部历史 KV 与模型权重）的计算模式差异。"
+    },
+    {
+      "id": "K3",
+      "name": "算术强度与 GPU 屋顶线模型",
+      "summary": "掌握算术强度定义与硬件拐点，解释预填充为何计算受限、单请求解码为何访存受限，以及批处理抬升算术强度的机制。"
+    },
+    {
+      "id": "K4",
+      "name": "推理延迟指标与吞吐权衡",
+      "summary": "准确区分首字延迟（TTFT）、单字生成间隔（TPOT）与系统总吞吐量，理解并发批大小在延迟与吞吐间的博弈。"
+    },
+    {
+      "id": "K5",
+      "name": "键值缓存显存占用七因子精算",
+      "summary": "熟练运用七因子公式精确计算单词元与整批请求的 KV 显存占用，评估长上下文、GQA 与低比特量化带来的容量变化。"
+    },
+    {
+      "id": "K6",
+      "name": "静态连续碎片痛点与两级池化架构",
+      "summary": "理解传统按最大长度连续预分配的内部/外部碎片顽疾，掌握 SGLang 逻辑映射表与物理 KV 显存池解耦的设计思想。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 空间换时间的必由之路",
+      "title": "无缓存自回归的算力黑洞与键值缓存（KV Cache）的诞生",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>回顾 0.1 节的自回归生成循环：为了写出第 501 个词元，模型输入前 500 个词元；写出第 502 个词元时，输入变成前 501 个词元……如果我们不做任何记忆留存，每推进 1 步都要把前面全部几百上千个历史词元从头到尾重新送进几十层网络，再算一遍它们的键向量（K）和值向量（V）。随着序列长度拉长，生成完整回答的总计算量将随序列长度以平方乃至立方级爆炸式攀升！</p>\n<p>此时，0.1 节与 0.2 节共同建立的<strong>下三角因果掩码</strong>提供了一个极具威力的数学捷径：因为任何一个历史词元在计算自身表示时，都严格被屏蔽了所有排在它后面的未来位置，所以只要前文内容保持不变，<strong>历史词元在每一层算出来的键向量 K 和值向量 V，在未来所有生成步骤中都是恒定不变的！</strong>唯一真正需要新算的，仅仅是刚刚追加到末尾的那 1 个新词元的查询向量 Q、键向量 K 和值向量 V。</p>\n<p>于是现代推理引擎无一例外地启用了<strong>键值缓存（KV Cache）</strong>技术：在生成过程中，系统把每一层已经算好的历史键向量 K 与值向量 V 持久驻留在高速 GPU 显存中。下一轮生成新词元时，模型只需把这 1 个新词元送入网络，算出它自己的 Q、K、V，将新 K 和新 V 追加写入该层的缓存区，再用新 Q 与显存里存好的全部历史 K、V 完成一次注意力汇总即可。这是一种典型的<strong>“以显存空间换取计算时间”</strong>策略，直接把每步前向传播中重复计算历史投影的开销彻底清零，将单步注意力复杂度从序列长度的平方级降至线性级。</p>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块二 · 推理性能的根本分野",
+      "title": "预填充与解码的两副面孔：算术强度与 GPU 屋顶线模型",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>一旦启用了键值缓存，一条推理请求的生命周期便自然分裂为计算特征截然相反的两个阶段：</p>\n<ol>\n<li><strong>预填充阶段（Prefill）</strong>：刚收到用户发来的整段提示词（例如 1,024 个词元），此时键值缓存还是空的。系统将这 1,024 个词元一次性组成二维矩阵 <code>[1024 × d]</code> 并行穿过全部解码层，同时填满所有历史词元的键值缓存，并采样输出第 1 个回答词元。该阶段所有线性投影都是<strong>矩阵乘矩阵（GEMM）</strong>。</li>\n<li><strong>解码阶段（Decode）</strong>：从生成第 2 个词元开始直到命中结束符，由于自回归串行依赖，单个请求每一步只能送入 <strong>1 个新词元</strong>（形状 <code>[1 × d]</code>）。它必须从显存把全部模型权重和全部历史键值缓存通读一遍，却只算出 1 个新词元。此时线性投影退化为<strong>矩阵乘向量（GEMV）</strong>。</li>\n</ol>\n<p>要从底层硬件透视这两阶段的速度差异，必须引入计算机体系结构中最核心的分析工具——<strong>算术强度（Arithmetic Intensity）与屋顶线模型（Roofline Model）</strong>。一块 GPU 有两项硬性物理上限：一是计算核心每秒最多能做多少次浮点运算，称为<strong>峰值算力</strong>（例如 1,000 万亿次/秒）；二是显存总线每秒最多能向计算核心输送多少字节数据，称为<strong>显存带宽</strong>（例如 3.35 太字节/秒）。两者的比值称为该硬件的<strong>算术强度拐点</strong>（本例约为 300 次浮点运算/字节）。</p>\n<p>某个计算任务每从显存搬运 1 字节数据所执行的浮点运算次数，称为该任务的<strong>算术强度</strong>：</p>\n<ul>\n<li>在<strong>预填充阶段</strong>，从显存搬运 1 遍半精度权重矩阵（每参数占 2 字节），可供整段 L = 1,024 个词元同时共享计算（每参数参与 2 × 1,024 次乘加），因此算术强度高达约 1,024 次运算/字节，远超 300 的硬件拐点。任务落入屋顶线右侧的<strong>计算受限区（Compute-Bound）</strong>，GPU 算力核心全速满载。</li>\n<li>在<strong>单请求解码阶段（批大小 B = 1）</strong>，从显存搬运同样 1 遍权重矩阵（2 字节/参数），却仅仅乘以 1 个词元（2 次乘加），算术强度断崖式跌至约 <strong>1 次运算/字节</strong>！任务深陷屋顶线最左侧的<strong>访存受限区（Memory-Bound）</strong>，超过 99% 的时间里昂贵的 GPU 算力核心都在闲置等待显存总线搬运数据。</li>\n</ul>\n<div class=\"tb-callout tint-primary\"><strong>破解访存瓶颈的第一把钥匙：增大解码并发批大小 B</strong><br/>如果把 64 条处于解码阶段的不同用户请求打包成一个批次同时推进，线性层权重从显存搬运 1 遍，就能同时服务 64 个词元，线性投影的算术强度瞬间从约 1 跃升至约 64 运算/字节！在触及硬件拐点之前，系统总产出速率随批大小几乎线性暴涨，而每个用户感知到的单字等待时间却只轻微增加。</div>",
+      "svg": "<svg viewBox=\"0 0 840 265\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"253\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">GPU 屋顶线模型（Roofline）：预填充（计算受限）与解码（访存受限）的本质分野</text>\n\n  <!-- Left: Roofline chart -->\n  <rect x=\"26\" y=\"46\" width=\"494\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <!-- Axes -->\n  <line x1=\"78\" y1=\"208\" x2=\"496\" y2=\"208\" stroke=\"var(--foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"78\" y1=\"208\" x2=\"78\" y2=\"64\" stroke=\"var(--foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"290\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--muted-foreground)\">算术强度 = 总浮点运算量 ÷ 显存搬运字节数（对数标尺）</text>\n  <text x=\"44\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--muted-foreground)\" transform=\"rotate(-90 44 138)\">实际算力性能</text>\n\n  <!-- Shaded regions -->\n  <polygon points=\"78,208 292,208 292,92\" fill=\"var(--error)\" fill-opacity=\"0.08\"/>\n  <rect x=\"292\" y=\"92\" width=\"194\" height=\"116\" fill=\"var(--success)\" fill-opacity=\"0.08\"/>\n\n  <!-- Roofline polyline -->\n  <polyline points=\"78,208 292,92 486,92\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"3\"/>\n  <line x1=\"292\" y1=\"92\" x2=\"292\" y2=\"208\" stroke=\"var(--warning)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>\n\n  <!-- Region Labels -->\n  <text x=\"192\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">访存受限区（斜坡受带宽限制）</text>\n  <text x=\"390\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">计算受限区（平顶达峰值算力）</text>\n  <text x=\"292\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">硬件拐点 ≈ 300 运算/字节</text>\n\n  <!-- Point 1: Decode B=1 -->\n  <circle cx=\"112\" cy=\"190\" r=\"6\" fill=\"var(--error)\"/>\n  <text x=\"122\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">单请求解码 (B=1)</text>\n\n  <!-- Point 2: Decode B=64 -->\n  <circle cx=\"222\" cy=\"130\" r=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"130\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">批量解码 (B=64)</text>\n  <line x1=\"120\" y1=\"186\" x2=\"214\" y2=\"135\" stroke=\"var(--warning)\" stroke-width=\"1.5\" stroke-dasharray=\"3 2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Point 3: Prefill -->\n  <circle cx=\"408\" cy=\"92\" r=\"6.5\" fill=\"var(--success)\"/>\n  <text x=\"408\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">预填充阶段 (GEMM)</text>\n  <text x=\"408\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">吃满 GPU 算力天花板</text>\n\n  <!-- Right: Summary comparison box -->\n  <rect x=\"536\" y=\"46\" width=\"282\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"677\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">两阶段瓶颈诊断对照</text>\n\n  <rect x=\"550\" y=\"84\" width=\"254\" height=\"68\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"562\" y=\"104\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">预填充（Prefill）→ 算力决定 TTFT</text>\n  <text x=\"562\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">一次读入权重可复用给整段 L 个词元，</text>\n  <text x=\"562\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">矩阵×矩阵（GEMM）算术强度极高。</text>\n\n  <rect x=\"550\" y=\"162\" width=\"254\" height=\"68\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"562\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">解码（Decode）→ 带宽决定 TPOT</text>\n  <text x=\"562\" y=\"202\" font-size=\"12\" fill=\"var(--foreground)\">每吐 1 词要搬运全套权重+历史 KV，</text>\n  <text x=\"562\" y=\"220\" font-size=\"12\" fill=\"var(--foreground)\">算力严重闲置，须靠批处理复用权重。</text>\n</svg>",
+      "svg_caption": "图 0.3-1：GPU 屋顶线模型下的预填充（计算受限）、单请求解码（访存受限）与批量解码右移规律"
+    },
+    {
+      "badge": "板块三 · 线上服务质量与容量账本",
+      "title": "TTFT、TPOT 与总吞吐量，以及 KV 缓存七因子显存精算",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>在实际部署大模型在线服务时，运维与架构师通常围绕三个核心性能指标评估系统体验与成本：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n<thead><tr><th>核心指标</th><th>中文全称与定义</th><th>主导阶段与底层瓶颈</th><th>用户体验感知</th></tr></thead>\n<tbody>\n<tr><td><strong>TTFT</strong></td><td>首字延迟（Time To First Token）：从请求到达至吐出第 1 个词元耗时</td><td>排队时间 + <strong>预填充阶段</strong>（计算受限）</td><td>发完问题后等待“开始蹦字”的焦虑感</td></tr>\n<tr><td><strong>TPOT / ITL</strong></td><td>单字生成延迟（Time Per Output Token）：相邻两个生成词元之间的平均间隔</td><td><strong>解码阶段</strong>（显存带宽受限）</td><td>文字像打字机流式刷出的流畅速度（需快于人眼阅读）</td></tr>\n<tr><td><strong>系统总吞吐</strong></td><td>Throughput：整个服务每秒合计产出的总词元数（约等于并发批大小 B ÷ TPOT）</td><td>由最大可持续并发批大小 B 与显存容量决定</td><td>直接决定单张昂贵 GPU 的算力利用率与推理单位成本</td></tr>\n</tbody></table></div>\n<p>既然增大解码并发批大小 B 能大幅拉高吞吐，那是不是把 B 开到上千就能白赚无穷吞吐？绝对不行！因为除了权重搬运，每个并发请求都必须在 GPU 显存里持久持有自己完整的<strong>键值缓存（KV Cache）</strong>。一旦批大小过大或上下文过长，显存立刻告急甚至触发内存溢出（OOM）崩溃。因此，精确估算 KV 缓存显存容量是每一位推理系统工程师的必备技能，其通用<strong>七因子连乘公式</strong>如下：</p>\n<p><strong>总 KV 显存（字节） = 2 × 模型总层数 × 键值头数 × 每头维度 × 单元素字节数 × 序列长度 × 并发批大小</strong></p>\n<p>请务必牢记该公式的两大易错点：第一，开头的系数 <strong>2</strong> 代表必须同时保存 K 和 V 两份张量，漏乘 2 会直接少算一半显存；第二，乘的是<strong>键值头数</strong>而非查询头数，这也直观印证了 0.2 节中分组查询注意力（GQA）为何如此宝贵。以经典 8B 模型为例（32 层、8 个键值头、每头 128 维、BF16 精度占 2 字节）：每保存 1 个词元的 KV 缓存需消耗 <code>2 × 32 × 8 × 128 × 2 = 131,072 字节 = 128 KB</code>。若一条长文档请求长达 8,192 词元，仅单条请求就需要整整 <strong>1 GB</strong> KV 显存；如果同时并发 32 条这样的长请求，光 KV 缓存就高达 32 GB，甚至远超模型权重本身（约 16 GB）！如果把 KV 缓存从 BF16（2 字节）量化到 FP8（1 字节），显存占用则直接腰斩，瞬间让可承载并发量翻倍。</p>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块四 · 从显存碎片到两级池化管理",
+      "title": "为何不能按最大长度连续预分配？——SGLang 两级显存池思想启蒙",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>算清了 KV 缓存的庞大体积后，一个更棘手的系统编程问题摆在眼前：<strong>在请求刚到达时，引擎根本不知道模型最终会写出 20 个字还是 4,000 个字！</strong>如果沿用早期粗放的显存管理方式，为每条进入系统的请求一次性按模型最大上下文长度（例如 8,192 词元）切出一整块物理连续的显存切片，立刻会引发灾难性的显存碎片：</p>\n<ul>\n<li><strong>严重内部碎片</strong>：某用户只问了一句“1+1等于几”，最终总长度仅 30 个词元，却死死霸占着 8,192 词元对应的 1 GB 连续显存，其余 99.6% 的预留空间直到请求彻底结束才能释放，期间任何其他请求都无法借用。</li>\n<li><strong>严重外部碎片</strong>：多条长短不一的请求陆续进入又陆续退出后，显存被切得支离破碎，虽然所有零散空洞加起来仍有十几 GB，却凑不出一整块足够长的连续显存来接纳一条新来的长请求，白白触发显存不足报错。</li>\n</ul>\n<p>为了彻底终结显存碎片，现代高性能推理引擎（源自操作系统虚拟内存分页思想，并在 SGLang 中演进为更加精巧的<strong>两级显存池架构</strong>）将“请求的逻辑连续视图”与“显存的物理离散存储”彻底解耦：</p>\n<ol>\n<li><strong>第一级：请求到槽位映射账本</strong>。引擎在启动时开辟一张轻量的二维整数索引表，每一行代表一条活跃请求，第 j 列只存放一个 32 位整数，记录该请求第 j 个逻辑词元实际住在物理显存池的第几号槽位。SGLang 还在表首特意留出<strong>0 号安全填充行</strong>，专门用于吸收计算图批量补齐时的哑读写，防止误伤有效数据。</li>\n<li><strong>第二级：全局预分配物理 KV 显存池</strong>。引擎启动时直接把扣除模型权重后的全部可用显存一次性预分配为一个整齐的全局槽位数组（每一层的 K 与 V 张量均按总槽位数、键值头数与每头维度整齐排列，并同样预留保护槽位）。每当请求推进生成 1 个新词元，只需从空闲槽位栈中现领 1 个空闲物理编号写入一级映射表即可，完全不要求物理地址相邻！</li>\n</ol>\n<p>这一两级解耦设计不仅把外部碎片清零、将显存利用率从不足 30% 拉升至接近 100%，还带来了意想不到的“架构红利”：如果两条不同请求开头拥有一模一样的系统提示词，只需让它们的一级映射表前半段<strong>指向同一批物理槽位编号</strong>，就能零拷贝共享 KV 缓存！这正是我们将在第 3 章深入学习的 SGLang 招牌绝技——RadixAttention 前缀缓存的物理基石。</p>",
+      "svg": "<svg viewBox=\"0 0 840 250\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"238\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">静态连续预分配显存碎片困境 vs SGLang 两级解耦显存池架构</text>\n\n  <!-- Left: Static Contiguous Allocation -->\n  <rect x=\"22\" y=\"48\" width=\"370\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"207\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 传统静态连续预分配（按最大长度硬切）</text>\n\n  <!-- Req A bar -->\n  <text x=\"36\" y=\"100\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">请求 A</text>\n  <rect x=\"86\" y=\"84\" width=\"64\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.30\" stroke=\"var(--primary)\"/>\n  <text x=\"118\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已用</text>\n  <rect x=\"150\" y=\"84\" width=\"224\" height=\"24\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"262\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">预留空置（内部碎片浪费）</text>\n\n  <!-- Req B bar -->\n  <text x=\"36\" y=\"138\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">请求 B</text>\n  <rect x=\"86\" y=\"122\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.30\" stroke=\"var(--primary)\"/>\n  <text x=\"141\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已用</text>\n  <rect x=\"196\" y=\"122\" width=\"178\" height=\"24\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"285\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">空置不可借出</text>\n\n  <!-- External gap -->\n  <rect x=\"86\" y=\"158\" width=\"288\" height=\"24\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"230\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">零散空洞塞不下新长请求（外部碎片）</text>\n  <text x=\"207\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">显存实际利用率常不足 30%，并发数被严重卡死</text>\n\n  <!-- Right: Two-level Pooled KV Cache -->\n  <rect x=\"410\" y=\"48\" width=\"408\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"614\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ SGLang 两级池化：逻辑映射表 + 非连续物理池</text>\n\n  <!-- Level 1: ReqToTokenPool -->\n  <rect x=\"424\" y=\"84\" width=\"164\" height=\"104\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"506\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">一级：请求映射账本</text>\n  <text x=\"506\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">行 0：安全填充保护行</text>\n  <text x=\"506\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求A → [1, 2, 5]</text>\n  <text x=\"506\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求B → [1, 2, 3, 4]</text>\n\n  <line x1=\"588\" y1=\"136\" x2=\"620\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Level 2: Physical KV Pool -->\n  <rect x=\"624\" y=\"84\" width=\"180\" height=\"104\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"714\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">二级：物理 KV 显存池</text>\n  <rect x=\"636\" y=\"114\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.25\" stroke=\"var(--success)\"/>\n  <text x=\"659\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽1共</text>\n  <rect x=\"690\" y=\"114\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.25\" stroke=\"var(--success)\"/>\n  <text x=\"713\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽2共</text>\n  <rect x=\"744\" y=\"114\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"767\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽3 B</text>\n\n  <rect x=\"636\" y=\"148\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"659\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽4 B</text>\n  <rect x=\"690\" y=\"148\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.24\" stroke=\"var(--warning)\"/>\n  <text x=\"713\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽5 A</text>\n  <rect x=\"744\" y=\"148\" width=\"46\" height=\"24\" rx=\"3\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"767\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽6空</text>\n\n  <text x=\"614\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">按需现领物理槽位，彻底消除连续碎片，且天然支持 A/B 共享前缀槽 1、2！</text>\n</svg>",
+      "svg_caption": "图 0.3-2：传统静态连续预分配的碎片困境 vs SGLang 两级映射解耦池化架构与前缀共享红利"
+    }
+  ],
+  "sandbox": {
+    "title": "交互推演沙盘：从算力黑洞到两级池化——一条推理请求的性能与显存演进",
+    "subtitle": "标尺：GPU 峰值算力 1000 TFLOPS / 带宽 3.35 TB/s（拐点 ≈ 300 运算/字节），8B 模型（权重 16 GB，每词元 KV 128 KB）",
+    "steps": [
+      {
+        "badge": "步骤 1 · 无缓存重算",
+        "title": "没有键值缓存时，自回归每步都在疯狂重复算历史 K/V",
+        "desc": "输入 500 词元后每新生成 1 词都从头完整重算前文所有词元的 K 和 V；推进到第 1000 词时，99.9% 的计算都在重复生成完全相同的历史矩阵。",
+        "metrics": [
+          {
+            "label": "历史重算比例",
+            "value": "高达 99.9%",
+            "tone": "warning"
+          },
+          {
+            "label": "KV 显存占用",
+            "value": "0 MB",
+            "tone": "primary"
+          },
+          {
+            "label": "单步计算复杂度",
+            "value": "随序列二次方增长",
+            "tone": "warning"
+          },
+          {
+            "label": "优化突破口",
+            "value": "历史 K/V 因果不变",
+            "tone": "success"
+          }
+        ],
+        "status_line": "诊断：因果掩码保证了历史 K/V 恒定不变，重复计算完全是纯浪费",
+        "points": [
+          "因为下三角因果掩码禁止偷看未来，过去算出的 K 和 V 永远不受新词影响。",
+          "将每层历史 K、V 驻留显存即可彻底消除冗余重算，开启空间换时间优化。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"223\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：无缓存朴素自回归——每吐 1 词都重算全部历史 K/V</text>\n\n  <rect x=\"28\" y=\"52\" width=\"584\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 1 步（长 500）：计算 词0..词499 的 K 和 V → 预测 词500</text>\n\n  <rect x=\"28\" y=\"98\" width=\"584\" height=\"36\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 2 步（长 501）：<tspan font-weight=\"700\" fill=\"var(--error)\">全部重算 词0..词499</tspan> + 算 词500 的 K 和 V → 预测 词501</text>\n\n  <rect x=\"28\" y=\"144\" width=\"584\" height=\"36\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"320\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 500 步（长 999）：<tspan font-weight=\"700\" fill=\"var(--error)\">99.9% 的算力都在白白重复算一模一样的历史 K 和 V！</tspan></text>\n\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">数学根因：因果掩码保证了历史词元永远看不见未来，其历史 K、V 在后续步骤中恒定不变</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 预填充满载",
+        "title": "启用 KV 缓存，1024 词元提示词以高强度 GEMM 并行预填充",
+        "desc": "一次性将 1024 个提示词并行推过全部 32 层网络，算出并写入 128 MB 初始 KV 缓存，同时吐出第 1 个新词元。",
+        "metrics": [
+          {
+            "label": "算术强度",
+            "value": "≈ 512 运算/字节",
+            "tone": "success"
+          },
+          {
+            "label": "瓶颈归属",
+            "value": "计算受限 (GEMM)",
+            "tone": "success"
+          },
+          {
+            "label": "生成 KV 显存",
+            "value": "128 MB (1024词)",
+            "tone": "primary"
+          },
+          {
+            "label": "主导延迟指标",
+            "value": "TTFT（首字延迟）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：算术强度远超 300 拐点，GPU 浮点算力近乎满载，首字即刻产出",
+        "points": [
+          "单词元 KV 显存精算：2 × 32层 × 8键值头 × 128维 × 2字节 = 128 KB；1024 词即 128 MB。",
+          "预填充把一次搬运的 16 GB 权重分摊给了 1024 个词元，硬件效率极高。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"223\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：启用键值缓存，完成高并行预填充阶段（决定 TTFT）</text>\n\n  <rect x=\"24\" y=\"54\" width=\"170\" height=\"124\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"109\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">整段提示词并行输入</text>\n  <text x=\"109\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">[1024 × 4096]</text>\n  <text x=\"109\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">一次读取权重矩阵</text>\n  <text x=\"109\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">供 1024 词元共享计算</text>\n\n  <line x1=\"194\" y1=\"116\" x2=\"230\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"234\" y=\"54\" width=\"180\" height=\"124\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"324\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">高算术强度 GEMM</text>\n  <text x=\"324\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">算术强度 ≈ 512 运算/B</text>\n  <text x=\"324\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">远超 300 拐点 → 计算受限</text>\n  <text x=\"324\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">GPU 算力接近 100% 满载</text>\n\n  <line x1=\"414\" y1=\"116\" x2=\"448\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"452\" y=\"54\" width=\"166\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"535\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">双产物同步落地</text>\n  <text x=\"535\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 写入 1024 词历史 KV</text>\n  <text x=\"535\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">占显存：128 MB</text>\n  <text x=\"535\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 产出第 1 个新词元</text>\n\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">预填充耗时直接构成用户的首字延迟（TTFT），此阶段瓶颈在于 GPU 绝对浮点算力</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 单请求解码",
+        "title": "进入单请求解码（B=1），算术强度断崖跌落至 1 运算/字节",
+        "desc": "每生成 1 个新词元只需算这 1 词的新投影并读取 128 MB 历史 KV，但仍必须把 16 GB 模型权重完整从显存搬进核心，GPU 严重空转。",
+        "metrics": [
+          {
+            "label": "算术强度",
+            "value": "≈ 1 运算/字节",
+            "tone": "warning"
+          },
+          {
+            "label": "瓶颈归属",
+            "value": "访存受限 (GEMV)",
+            "tone": "warning"
+          },
+          {
+            "label": "GPU 算力利用率",
+            "value": "不足 1%",
+            "tone": "warning"
+          },
+          {
+            "label": "主导延迟指标",
+            "value": "TPOT ≈ 5 毫秒/词",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：深陷屋顶线最左侧访存斜坡，搬运 16 GB 权重耗时 ≈ 16GB/3.35TBps ≈ 4.8ms",
+        "points": [
+          "解码单字间隔 TPOT 几乎完全由“（模型权重字节 + 历史 KV 字节）÷ 显存带宽”决定。",
+          "提升 GPU 峰值算力对此阶段毫无帮助，必须设法提高权重搬运的复用次数。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"223\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：单请求解码（B=1）跌入显存带宽陷阱（访存受限）</text>\n\n  <rect x=\"24\" y=\"54\" width=\"176\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">仅输入 1 个新词元</text>\n  <text x=\"112\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">[1 × 4096]</text>\n  <text x=\"112\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只算新词的 Q、K、V</text>\n  <text x=\"112\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">免去历史 K/V 重算 ✓</text>\n\n  <line x1=\"200\" y1=\"116\" x2=\"234\" y2=\"116\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"238\" y=\"54\" width=\"194\" height=\"124\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"335\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">矩阵 × 向量（GEMV）</text>\n  <text x=\"335\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每步须从 HBM 搬运一遍：</text>\n  <text x=\"335\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">16 GB 权重 + 128 MB KV</text>\n  <text x=\"335\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">算术强度 ≈ 1 运算/字节</text>\n\n  <line x1=\"432\" y1=\"116\" x2=\"462\" y2=\"116\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"466\" y=\"54\" width=\"150\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"541\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">算力严重空转</text>\n  <text x=\"541\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">算力利用 &lt; 1%</text>\n  <text x=\"541\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单字延迟 TPOT ≈ 5 ms</text>\n  <text x=\"541\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">瓶颈 = 显存搬运带宽</text>\n\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">搬运 16 GB 权重只服务 1 个词元，99% 的时间计算核心都在干等显存总线把参数送过来</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 批量解码提效",
+        "title": "将 64 条并发请求打包解码（B=64），吞吐暴涨但 KV 显存飙升",
+        "desc": "64 条请求共用 1 次 16 GB 权重搬运，线性层算术强度飙升 64 倍，系统总吞吐大幅拉高；但 64 条请求的 KV 缓存总量同步攀升至 8 GB。",
+        "metrics": [
+          {
+            "label": "并发批大小 B",
+            "value": "64 请求",
+            "tone": "primary"
+          },
+          {
+            "label": "线性层强度",
+            "value": "1 → 64 运算/字节",
+            "tone": "success"
+          },
+          {
+            "label": "累计 KV 显存",
+            "value": "8.0 GB (64×128MB)",
+            "tone": "warning"
+          },
+          {
+            "label": "系统总吞吐",
+            "value": "跃升数十倍 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：权重搬运被成功摊薄，KV 缓存容量正式接棒成为并发上限的头号瓶颈",
+        "points": [
+          "在到达硬件算术强度拐点之前，扩大批大小能让系统总吞吐大幅攀升而 TPOT 仅轻微上浮。",
+          "如果显存被碎片白白浪掉，最大并发批大小 B 就会被迫砍半，直接损失一半系统吞吐。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"223\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：扩大并发批大小 B = 64，摊薄权重搬运拯救吞吐</text>\n\n  <rect x=\"24\" y=\"54\" width=\"186\" height=\"124\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"117\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">64 条请求组批解码</text>\n  <text x=\"117\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">[64 × 4096]</text>\n  <text x=\"117\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">线性层权重仍只读 1 遍！</text>\n  <text x=\"117\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">16 GB 权重被 64 词摊薄</text>\n\n  <line x1=\"210\" y1=\"116\" x2=\"244\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"248\" y=\"54\" width=\"184\" height=\"124\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"340\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">算术强度右移跃升</text>\n  <text x=\"340\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">线性层强度：1 → 64 运算/B</text>\n  <text x=\"340\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">总吞吐暴涨数十倍！</text>\n  <text x=\"340\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">注意：KV 缓存线性增至 8 GB</text>\n\n  <line x1=\"432\" y1=\"116\" x2=\"462\" y2=\"116\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"466\" y=\"54\" width=\"150\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"541\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">新瓶颈浮出水面</text>\n  <text x=\"541\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单字延迟仅小幅增加</text>\n  <text x=\"541\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">KV 缓存总显存成为</text>\n  <text x=\"541\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">限制最大批大小的天花板</text>\n\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">推论：谁能管好 KV 缓存显存、省掉显存碎片，谁就能开大并发批大小 B，成倍抬升系统吞吐！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 两级显存池化",
+        "title": "启用逻辑映射账本 + 物理 KV 显存池，彻底消除碎片并开启共享",
+        "desc": "不再按最大长度硬切连续块，每条请求通过一级映射表按需领取零散物理槽位；不同请求的公共前缀直接指向相同槽位，零冗余支撑超高并发。",
+        "metrics": [
+          {
+            "label": "外部碎片率",
+            "value": "0%",
+            "tone": "success"
+          },
+          {
+            "label": "显存有效利用率",
+            "value": "接近 100%",
+            "tone": "success"
+          },
+          {
+            "label": "相同前缀存储",
+            "value": "零拷贝复用槽位",
+            "tone": "success"
+          },
+          {
+            "label": "0 号保护行",
+            "value": "兜底安全哑写",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "圆满闭环：两级间接寻址既榨干了每一兆显存，又为前缀缓存打下根基",
+        "points": [
+          "请求逻辑上连续编号 0,1,2…，但在二级物理池中可以离散存放在任意空闲槽位。",
+          "请求完结后只需归还物理槽位编号即可立刻供新请求复用，完全无需搬迁整理显存。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"223\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：SGLang 两级池化破局——按需散落分配，零碎片承接大并发</text>\n\n  <rect x=\"24\" y=\"54\" width=\"246\" height=\"124\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">一级账本：请求到槽位映射表</text>\n  <text x=\"147\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">行 0（保护行）：吸收填充哑写</text>\n  <text x=\"147\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求1（短）：[12, 13, 48]</text>\n  <text x=\"147\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求2（长）：[12, 13, 95, 96, …]</text>\n  <text x=\"147\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">逻辑连续，物理可任意离散</text>\n\n  <line x1=\"270\" y1=\"116\" x2=\"310\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"314\" y=\"54\" width=\"302\" height=\"124\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"465\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">二级物理池：全局预分配 KV 显存池</text>\n  <text x=\"465\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">启动时一次性划好全部剩余显存为槽位池</text>\n  <text x=\"465\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每层 K/V 形状：[总槽位数, 键值头数, 头维]</text>\n  <text x=\"465\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 零外部碎片 · 极低内部浪费</text>\n  <text x=\"465\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">✓ 相同前缀直接指向相同物理槽位（如 12,13）</text>\n\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">两级间接寻址不仅消灭碎片，还为第 3 章 RadixAttention 前缀缓存复用铺平了道路</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "SGLang 在 `memory_pool.py` 的文件头注释中一语道破了其核心两级显存池设计：“ReqToTokenPool 映射请求到词元位置，TokenToKVPoolAllocator 管理物理索引，KVCache 持有物理键值显存”。下面对照真实源码精读这两级核心实现。",
+    "dictionary": [
+      {
+        "concept": "第一级账本：请求到物理词元槽位池",
+        "symbol": "ReqToTokenPool",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "note": "维护二维整数表 req_to_token，将每条活跃请求的逻辑词元位置映射到物理 KV 槽位编号。"
+      },
+      {
+        "concept": "一级池尾部 O(1) 槽位分配",
+        "symbol": "ReqToTokenPool.alloc_rows",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "note": "从空闲行列表尾部切片弹出所需请求行号（跳过 0 号保护行），并递增代际计数防误用。"
+      },
+      {
+        "concept": "第二级物理池：标准多头/GQA 键值显存池",
+        "symbol": "MHATokenToKVPool",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "note": "按模型层数一次性预分配全部物理 K/V 张量缓冲，支持 NHD、HND 等多物理排布。"
+      },
+      {
+        "concept": "物理 KV 张量形状生成器",
+        "symbol": "MHATokenToKVPool._kv_buffer_shapes",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "note": "根据 NHD 或 HND 布局计算单层物理缓冲维度，并额外加 1 个保护页吸收哑写。"
+      },
+      {
+        "concept": "按物理槽位索引写入/读取 KV 缓存",
+        "symbol": "set_kv_buffer / get_kv_buffer",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "note": "接收物理槽位索引 loc，把当前层新算出的 K/V 张量直接散列写入预分配显存缓冲。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1：第一级账本 ReqToTokenPool",
+        "title": "二维逻辑映射表、0 号安全填充行与 O(k) 尾部行分配",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "lines": "L537-L630",
+        "explain_html": "<p><strong>中文设计逻辑说明：</strong>这是 SGLang 两级显存管理的第一级“逻辑索引账本”。<strong>输入</strong>为最大并发请求数 <code>size</code>、单行最大上下文槽位宽 <code>row_width</code> 以及目标 GPU 设备；<strong>核心设计步骤</strong>：① 分配总行数特意设为 <code>size + 1</code>，把第 0 行固定保留为安全填充保护行，用来吸收计算图批量补齐时产生的无害哑读写，真正可分配的空闲行号列表从 1 开始；② 在 GPU 显存中开辟一张 <code>int32</code> 二维表 <code>req_to_token</code>，表的第 <code>i</code> 行第 <code>j</code> 列存储第 <code>i</code> 号请求的第 <code>j</code> 个词元在二级物理池里的槽位下标；③ 分配新行 <code>alloc_rows</code> 时特意从 <code>free_slots</code> 列表<strong>尾部切片弹出</strong>，避免头部弹出触发 <code>O(N)</code> 搬移，同时递增 <code>req_generation</code> 版本号方便排查陈旧句柄。<strong>输出</strong>为每个新请求绑定的独占行号列表。</p>",
+        "code": "class ReqToTokenPool:\n    \"\"\"第一级显存池：记录每条请求在逻辑位置 j 对应的物理 KV 槽位编号。\"\"\"\n\n    def __init__(self, size: int, row_width: int, device: str, enable_memory_saver: bool):\n        self.size = size\n        # 关键细节：+1 留出 0 号保护行，专门吸收 CUDA 图批量填充时的哑读写而不污染真请求\n        self._alloc_size = size + 1\n        self.device = device\n        # 在 GPU 上预分配二维整数映射表：[最大请求数+1, 最大上下文槽位宽]\n        self.req_to_token = torch.zeros(\n            (self._alloc_size, row_width), dtype=torch.int32, device=device\n        )\n        # 空闲请求行号从 1 开始（0 号行永不分配给真实请求）\n        self.free_slots = list(range(1, self._alloc_size))\n        # 每行附带代际版本号，重用时递增以便检测悬空引用\n        self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)\n\n    def alloc_rows(self, need_size: int) -> Optional[List[int]]:\n        if need_size > len(self.free_slots):\n            return None                           # 空闲请求槽不足，触发调度器背压\n        if need_size == 0:\n            return []                             # 防止 free_slots[-0:] 误返回整个列表\n        # 从列表尾部弹出：时间复杂度 O(need_size)，避免头部删除 O(len) 搬移\n        select_index = self.free_slots[-need_size:]\n        del self.free_slots[-need_size:]\n        self.req_generation[select_index] += 1\n        return select_index"
+      },
+      {
+        "tab_label": "卡 2：第二级物理池 MHATokenToKVPool",
+        "title": "按层预分配物理 KV 张量形状（NHD/HND）与按槽位散列写入",
+        "file": "python/sglang/srt/mem_cache/memory_pool.py",
+        "lines": "L3118-L3215, L3488-L3629",
+        "explain_html": "<p><strong>中文设计逻辑说明：</strong>这是真正承载海量 KV 浮点数据的第二级物理显存池。<strong>输入</strong>是总词元槽位数 <code>size</code>、分页大小 <code>page_size</code>、模型键值头数 <code>head_num</code>、每头维度 <code>head_dim</code> 及总层数 <code>layer_num</code>；<strong>核心处理步骤</strong>：① <code>_kv_buffer_shapes</code> 决定单层物理缓冲张量形状——默认 NHD 布局下形状为 <code>(总槽位 + 1个保护页, 键值头数, 头维)</code>，其中总槽位按 GQA 键值头数分配，精确印证了七因子显存公式；② <code>_create_buffers_normal</code> 在支持条件下把每层的 K 和 V 合并进一块对齐分配的两半中（<code>(2, padded, ...)</code>），再切出独立的 <code>k_buffer</code> 与 <code>v_buffer</code> 视图，方便分页注意力核函数通过单基址快速寻址；③ 前向推进中调用 <code>set_kv_buffer</code> 时，根据物理槽位下标 <code>loc</code> 把刚算出的 <code>cache_k</code> 与 <code>cache_v</code> 直接写入对应层缓冲，供后续所有解码步骤零重算直接读取。</p>",
+        "code": "# 1. 计算每层物理 KV 缓冲张量的精准形状（默认 NHD 布局 vs 分页 HND 布局）\ndef _kv_buffer_shapes(self):\n    if self.use_hnd:\n        # HND 布局：(总页数, 键值头数, 页大小, 每头维度)\n        return (\n            (self.num_pages, self.head_num, self.page_size, self.head_dim),\n            (self.num_pages, self.head_num, self.page_size, self.v_head_dim),\n        )\n    # NHD 布局：额外加 1 个保护页吸收填充哑写，形状为 (总槽位数, 键值头数, 每头维度)\n    rows = self.size + self.page_size\n    return (\n        (rows, self.head_num, self.head_dim),\n        (rows, self.head_num, self.v_head_dim),\n    )\n\n# 2. 启动期一次性按层预分配完整物理显存，杜绝运行期动态碎片\nk_shape, v_shape = self._kv_buffer_shapes()\nrows = k_shape[0]\npadded = rows if self.use_hnd else ceil_align(rows, self.page_size)\n# 每层将 K 与 V 合并在一块连续底池的两半 (2, padded, H_kv, D_h) 中并切出视图\nfused = self._allocate_layer_buffers([(2, padded, *k_shape[1:])] * self.layer_num)\nself.k_buffer = [buf[0, :rows] for buf in fused]\nself.v_buffer = [buf[1, :rows] for buf in fused]\n\n# 3. 读写接口：按层号取出物理池，或按物理槽位索引 loc 将新算出的 K/V 散列写入\ndef get_kv_buffer(self, layer_id: int):\n    return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)\n\ndef set_kv_buffer(self, layer, loc_info, cache_k, cache_v, ...):\n    loc, _, _ = unwrap_write_loc(loc_info)\n    # 异步越界巡检，提前截获失效槽位下标防止静默踩坏其他请求的 KV 缓存\n    maybe_detect_oob(loc, 0, self.size + self.page_size, \"set_kv_buffer (MHA)\")\n    # 将新词元刚算出的 K/V 直接写入指定物理槽位 loc\n    self._store_kv_layer(layer_id - self.start_layer, loc, cache_k, cache_v)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "键值缓存（KV Cache）之所以能够正确复用历史词元的键向量和值向量而无需重算，其根本数学前提是因果掩码保证历史词元在后续步骤中看不到未来新词，因此其历史 K 与 V 恒定不变。",
+        "ans": "T",
+        "ok": "判断正确！因果单向性保证了历史表示的绝对不变性，这正是 KV 缓存完全无损的数学基石。",
+        "bad": "判断有误。正因为下三角因果掩码令历史词元永远无法依赖未来词元，历史层算出的 K 和 V 才恒定不变，可以安全无损地缓存复用。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在标准自回归解码阶段，因为启用了键值缓存免去了历史重算，模型每生成一个新词元时已经不再需要从显存读取模型权重参数。",
+        "ans": "F",
+        "ok": "判断正确！KV 缓存省掉的是重复计算历史词元的投影，但每新生成 1 个词元，这个新词元本身仍必须完整穿过全网所有层，因此仍要通读一遍全部模型权重！",
+        "bad": "判断有误。每步新产出的词元都必须依次乘遍所有解码层的 QKV、O 与 SwiGLU 权重矩阵，因此解码阶段每一步都必须把全部模型权重从显存搬运一遍。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "当某个推理任务的算术强度远低于 GPU 的硬件拐点（峰值算力 ÷ 显存带宽）时，该任务处于访存受限状态，此时单纯提高 GPU 的浮点算力上限几乎无法加速该任务。",
+        "ans": "T",
+        "ok": "判断正确！在屋顶线左侧的访存受限斜坡上，实际速度被显存带宽死死卡住，只有提升显存带宽、压缩数据体积或靠批处理拉高算术强度才能真正提速。",
+        "bad": "判断有误。处于访存受限区时，瓶颈完全在显存总线搬运数据速度而非算力核心，盲目堆高算力天花板毫无作用。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "首字延迟（TTFT）主要反映解码阶段逐词生成的显存带宽速度，而单字生成间隔（TPOT）主要反映预填充阶段处理长提示词的浮点算力速度。",
+        "ans": "F",
+        "ok": "判断正确！两者正好写反了：TTFT 由排队与预填充（计算受限）主导，TPOT 由解码阶段（访存带宽受限）主导。",
+        "bad": "判断有误。切勿混淆：首字延迟 TTFT 主要由预填充阶段（算力主导）决定，而吐出后续每个词元的间隔 TPOT 由解码阶段（带宽主导）决定。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在计算采用分组查询注意力（GQA）模型的 KV 缓存总显存时，应当乘以模型的查询头数（H_q），并且因为只需存一份合并状态，不需要乘以系数 2。",
+        "ans": "F",
+        "ok": "判断正确！一错再错的经典陷阱题：既必须乘以系数 2（分别保存 K 与 V 两份），又必须乘以键值头数（H_kv）而非查询头数（H_q）！",
+        "bad": "判断有误。标准 KV 缓存必须同时存储 K 与 V 两份（必乘系数 2），且头数维度对应的是键值头数 H_kv 而非查询头数 H_q。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的两级显存池设计中，一条请求逻辑上相邻的第 5 个词元与第 6 个词元，在底层的物理 KV 显存池中可以存放在互不相邻的任意空闲槽位上。",
+        "ans": "T",
+        "ok": "判断正确！借助第一级请求到槽位映射账本，逻辑连续与物理离散彻底解耦，从而彻底消灭外部碎片。",
+        "bad": "判断有误。两级池化最核心的破局点就是通过映射表屏蔽物理地址离散性，让逻辑相邻的词元可以散落存放在物理池的任意空闲槽位。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在一条已经完成 1,000 个词元预填充的请求进入解码第 1 步（生成第 1,002 个词元）时，借助键值缓存，单层自注意力子层需要为几个词元执行 Q、K、V 线性投影计算？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1,001 个词元（必须全部重算）"
+          },
+          {
+            "v": "B",
+            "t": "B. 1,000 个历史词元（仅重算历史）"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅 1 个新词元（算出新 Q/K/V 后将新 K/V 追加进缓存，再与全部历史 K/V 做注意力）"
+          },
+          {
+            "v": "D",
+            "t": "D. 0 个词元（直接从缓存复制上次的注意力输出）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "回答正确！历史 1,000 个词元的 K/V 均已稳妥留在显存，只需对刚刚追加的 1 个新词元执行投影并更新缓存即可。",
+        "bad": "选择有误，正确答案为 C。启用 KV 缓存后，每步解码只对最新输入的 1 个词元算 Q、K、V，随后用新 Q 读取并关注全部历史与当前的 K、V。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的 GPU 屋顶线模型（硬件拐点为 400 运算/字节）。图中标注了作业甲（算术强度 2）与作业乙（算术强度 600）。关于这两个作业的归属与优化策略，下列判断完全正确的是：",
+        "svg": "<svg viewBox=\"0 0 720 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"708\" height=\"163\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"360\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 GPU 屋顶线简图（峰值算力 1000 TFLOPS，显存带宽 2.5 TB/s，硬件拐点 = 400 运算/字节）</text>\n  <line x1=\"66\" y1=\"142\" x2=\"660\" y2=\"142\" stroke=\"var(--foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"66\" y1=\"142\" x2=\"66\" y2=\"44\" stroke=\"var(--foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <polyline points=\"66,142 360,60 640,60\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"2.6\"/>\n  <line x1=\"360\" y1=\"60\" x2=\"360\" y2=\"142\" stroke=\"var(--warning)\" stroke-width=\"1.4\" stroke-dasharray=\"4 3\"/>\n  <text x=\"360\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">拐点 400</text>\n  <circle cx=\"135\" cy=\"122\" r=\"6\" fill=\"var(--error)\"/>\n  <text x=\"155\" y=\"114\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">作业甲（强度 2）</text>\n  <circle cx=\"520\" cy=\"60\" r=\"6\" fill=\"var(--success)\"/>\n  <text x=\"520\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">作业乙（强度 600）</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 作业甲对应预填充阶段，属于计算受限；应优先堆高 GPU 算力"
+          },
+          {
+            "v": "B",
+            "t": "B. 作业甲对应小批量解码阶段，属于访存受限；应优先增大并发批大小或采用低比特量化减少搬运字节"
+          },
+          {
+            "v": "C",
+            "t": "C. 作业乙对应单请求解码阶段，属于访存受限；应优先提升显存带宽"
+          },
+          {
+            "v": "D",
+            "t": "D. 作业甲与作业乙都已跑满 1000 TFLOPS 峰值算力，无需优化"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图识态完全精准！作业甲（强度 2 < 400）深陷访存斜坡，正是小批量解码；作业乙（强度 600 > 400）处于平顶计算受限区，正是预填充。",
+        "bad": "选择有误，正确答案为 B。算术强度小于硬件拐点 400 的作业甲落于访存受限斜坡（典型小批量解码），应通过批处理复用权重或量化降带宽压力。"
+      },
+      {
+        "id": "mc3",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）对比大模型推理中的预填充（Prefill）与解码（Decode）两个阶段，下列哪些说法准确刻画了它们的差异？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 预填充一次性并行计算整段提示词，线性层呈现高算术强度的矩阵乘矩阵（GEMM）特征"
+          },
+          {
+            "v": "B",
+            "t": "B. 单请求解码每步只推进 1 个新词元，线性层退化为低算术强度的矩阵乘向量（GEMV）特征"
+          },
+          {
+            "v": "C",
+            "t": "C. 扩大并发批大小 B 可让多个解码请求复用同一遍权重搬运，从而显著拉高线性投影算术强度"
+          },
+          {
+            "v": "D",
+            "t": "D. 预填充阶段不会写入任何键值缓存，只有解码阶段才会写入键值缓存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选全对！预填充不仅产出首字，最核心任务之一就是为整段提示词一次性填满初始键值缓存，故 D 错误。",
+        "bad": "多选有误，正确答案为 A、B、C。预填充阶段恰恰是建立整段提示词初始 KV 缓存的阶段，故 D 错误。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "某单卡推理服务在 BF16 下部署了一个 14B 模型（权重占约 28 GB），GPU 有效显存带宽约为 2.8 TB/s。假设当前只有 1 位用户在线提问（批大小 B = 1），且上下文极短（KV 缓存搬运时间可忽略），仅考虑每步搬运一遍模型权重，该用户能达到的理论最快单字生成延迟（TPOT）极限下界约为：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 0.1 毫秒"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 1.0 毫秒"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 10 毫秒（即每秒至多约 100 词元）"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 100 毫秒"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "物理直觉满分！28 GB ÷ 2,800 GB/s = 0.01 秒 = 10 毫秒，单请求最快每秒约 100 词元，这是显存带宽定律定死的物理天花板。",
+        "bad": "计算有误，正确答案为 C。单请求解码每吐 1 词必须至少搬运 1 遍 28 GB 权重：28 GB ÷ 2.8 TB/s = 0.01 秒 = 10 毫秒。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "已知某大语言模型配置为：40 层、8 个键值头（32 个查询头）、每头维度 128、使用 BF16 精度（每元素 2 字节）。请问保存单个词元的完整 KV 缓存需要占用多少显存？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 80 KB"
+          },
+          {
+            "v": "B",
+            "t": "B. 160 KB"
+          },
+          {
+            "v": "C",
+            "t": "C. 320 KB"
+          },
+          {
+            "v": "D",
+            "t": "D. 640 KB"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精算无误！2 × 40 × 8 × 128 × 2 = 163,840 字节 = 160 KB（163,840 ÷ 1024 = 160）。",
+        "bad": "计算有误，正确答案为 B。代入七因子公式（L=1, B=1）：2(K/V) × 40(层) × 8(键值头) × 128(头维) × 2(字节) = 163,840 字节 = 160 KB。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）关于 SGLang 两级显存池（ReqToTokenPool + MHATokenToKVPool）相比传统静态连续预分配的优势与工程细节，下列哪些表述正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 按需为新词元动态领取空闲物理槽位，彻底消除按最大长度硬切带来的严重内部与外部碎片"
+          },
+          {
+            "v": "B",
+            "t": "B. 不同请求若拥有相同前缀词元，可通过一级映射表直接指向同一批物理槽位实现零拷贝缓存共享"
+          },
+          {
+            "v": "C",
+            "t": "C. SGLang 在一级映射表首部保留 0 号安全填充行，在物理池预留保护页，用于安全吸收计算图批量补齐产生的哑写"
+          },
+          {
+            "v": "D",
+            "t": "D. 每次生成新词元时都需要现场向操作系统申请一块新的 GPU 显存块并把旧 KV 全量拷贝过去"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选全对！SGLang 在启动期一次性预分配全部物理 KV 池，运行期零动态显存申请与零拷贝搬迁，故 D 错误。",
+        "bad": "多选有误，正确答案为 A、B、C。物理 KV 池在服务启动时即一次性预分配完毕，运行期只需从空闲栈领取索引号，绝不会逐词向操作系统申请与全量拷贝显存，故 D 错误。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "键值缓存的本质策略是“以（空1）换取（空2）”，通过将各层已算出的历史键向量与值向量持久驻留显存，彻底省去每步解码对历史词元的重复投影计算。",
+        "blanks": [
+          {
+            "ph": "空1：付出的资源",
+            "std": "显存空间（空间）",
+            "accept": [
+              "显存空间",
+              "空间",
+              "显存",
+              "显存容量",
+              "显存空间（空间）"
+            ]
+          },
+          {
+            "ph": "空2：节省的开销",
+            "std": "计算时间（时间/算力）",
+            "accept": [
+              "计算时间",
+              "时间",
+              "算力",
+              "计算量",
+              "计算时间（时间/算力）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "大模型单条请求的推理分为两阶段：一次性并行消化整段提示词的（空1）阶段主要执行矩阵乘矩阵（GEMM）；随后逐词续写的（空2）阶段在单请求下退化为矩阵乘向量（GEMV）。",
+        "blanks": [
+          {
+            "ph": "空1：第一阶段名称",
+            "std": "预填充（Prefill）",
+            "accept": [
+              "预填充",
+              "Prefill",
+              "prefill",
+              "预填充（Prefill）"
+            ]
+          },
+          {
+            "ph": "空2：第二阶段名称",
+            "std": "解码（Decode）",
+            "accept": [
+              "解码",
+              "Decode",
+              "decode",
+              "解码（Decode）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "衡量任务计算密度与访存压力之比的核心物理量称为（空1），其计算方式为总浮点运算量除以显存搬运字节数；在屋顶线模型中，单请求解码因该值极低而深陷（空2）受限区。",
+        "blanks": [
+          {
+            "ph": "空1：核心物理量术语",
+            "std": "算术强度",
+            "accept": [
+              "算术强度",
+              "计算强度",
+              "Arithmetic Intensity"
+            ]
+          },
+          {
+            "ph": "空2：受限区域类型",
+            "std": "访存（显存带宽）",
+            "accept": [
+              "访存",
+              "显存带宽",
+              "内存带宽",
+              "带宽",
+              "访存（显存带宽）",
+              "访存受限"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在线推理服务中，从收到请求到产出第一个新词元的耗时称为（空1），主要由预填充阶段主导；相邻两个生成词元之间的平均间隔称为（空2），主要由解码阶段显存带宽主导。",
+        "blanks": [
+          {
+            "ph": "空1：首字延迟简称或全称",
+            "std": "TTFT（首字延迟）",
+            "accept": [
+              "TTFT",
+              "首字延迟",
+              "ttft",
+              "TTFT（首字延迟）",
+              "首词元延迟"
+            ]
+          },
+          {
+            "ph": "空2：单字间隔简称或全称",
+            "std": "TPOT（单字生成延迟）",
+            "accept": [
+              "TPOT",
+              "ITL",
+              "单字生成延迟",
+              "单字延迟",
+              "单字间隔",
+              "tpot",
+              "TPOT（单字生成延迟）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "KV 缓存七因子显存精算公式中，最前面的系数 2 代表必须同时保存（空1）两份张量；如果将 KV 缓存的存储精度从 BF16（2 字节）无损压缩量化为 FP8（1 字节），同等显存空间可承载的最大总词元容量将变为原来的（空2）倍。",
+        "blanks": [
+          {
+            "ph": "空1：两类缓存张量",
+            "std": "K 和 V（键与值）",
+            "accept": [
+              "K和V",
+              "KV",
+              "键和值",
+              "键与值",
+              "K、V",
+              "K 和 V（键与值）"
+            ]
+          },
+          {
+            "ph": "空2：倍数数值",
+            "std": "2",
+            "accept": [
+              "2",
+              "2倍",
+              "两",
+              "两倍"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "传统按最大上下文长度静态连续切分 KV 显存，会同时引发未用完的（空1）碎片与零散空洞无法拼接的外部碎片；SGLang 通过建立一级（空2）映射账本与二级物理 KV 显存池，实现了逻辑连续与物理离散的彻底解耦。",
+        "blanks": [
+          {
+            "ph": "空1：预留未用完的碎片类型",
+            "std": "内部",
+            "accept": [
+              "内部",
+              "内部碎片"
+            ]
+          },
+          {
+            "ph": "空2：一级池映射关系",
+            "std": "请求到槽位（ReqToTokenPool）",
+            "accept": [
+              "请求到槽位",
+              "请求到词元槽位",
+              "ReqToTokenPool",
+              "逻辑槽位",
+              "请求映射",
+              "请求到槽位（ReqToTokenPool）"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "屋顶线定量推演：为什么单请求解码“大卡跑不出高速度”，扩大批大小就能起飞？",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3",
+          "K4"
+        ],
+        "prompt": "某公司花重金采购了一张 BF16 峰值算力 1000 TFLOPS、显存带宽 3.2 TB/s 的顶级 GPU 部署 8B 模型（权重 16 GB，BF16）。测试工程师只开了 1 个终端做单并发测试，却惊讶发现每秒只吐出约 180 个词元，监控显示 GPU 算力利用率不到 1%，于是怀疑买到了假卡。请用算术强度与屋顶线模型定量解释这一现象，并说明如何通过批处理把吞吐提上去以及提速的物理极限在哪里。",
+        "demo": "1. 硬件拐点计算：该 GPU 的算术强度拐点 = 1000 TFLOPS ÷ 3.2 TB/s = 312.5 次浮点运算/字节。\n2. 单请求解码为何算力不足 1%：在单并发（B=1）解码下，模型每吐出 1 个词元都必须把 16 GB 权重完整从显存搬运一遍，仅执行约 2 × 80亿 = 160亿次浮点运算，算术强度仅约 160亿 ÷ 160亿字节 = 1 运算/字节，远低于 312.5 拐点！因此完全被显存带宽卡死：理论单步搬运耗时 ≈ 16 GB ÷ 3.2 TB/s = 5 毫秒，理论极限正是 200 词元/秒（扣除 KV 搬运与开销实测 180 词元/秒完全正常，并非假卡），此时理论算力利用率仅 ≈ 1 / 312.5 ≈ 0.32%。\n3. 批处理提效原理与极限：当并发批大小提升至 B=64 或 128 时，搬运 1 遍 16 GB 权重同时服务 B 个词元，线性投影算术强度同比抬升 B 倍，系统总吞吐接近线性暴涨，而单字延迟 TPOT 仅小幅上升。但批处理受两大天花板约束：一是当 B 超过拐点（约 300）后步入计算受限区，吞吐触顶且 TPOT 开始线性变差；二是随着 B 增大，所有请求累计的 KV 缓存总显存与注意力读写带宽同步膨胀，最终受限于单卡可用显存容量与用户的 TPOT 延迟红线。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准算出硬件拐点（312.5 运算/字节）及单请求解码算术强度（≈1 运算/字节），证明处于严重访存受限区。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】定量算出理论带宽耗时 16GB÷3.2TB/s=5ms（上限约 200 词/秒），证伪“假卡”误判并说明 TPOT 由带宽决定。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】清晰阐述批处理复用权重抬升算术强度的机制，以及触及计算拐点与 KV 缓存显存容量两大上限。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "显存容量规划实战：单张 80 GB 显存 GPU 最多能并发多少条 8K 长上下文请求？",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "现有一张 80 GB 显存的 GPU，计划部署一个 70B 参数的现代 GQA 大模型（80 层、64 查询头、8 键值头、每头维度 128），推理采用 FP8 权重量化（权重与运行时框架固定开销合计占用 44 GB 显存，剩余 36 GB 全部划归 KV 缓存池）。若线上平均每条请求总序列长度（输入 + 输出）为 8,192 个词元，请分步骤精确计算：\n（1）当 KV 缓存保持 BF16（2 字节）存储时，单词元 KV 显存、单条 8K 请求 KV 显存以及最大理论并发请求数；\n（2）如果把 KV 缓存改为 FP8（1 字节）存储，同时结合 SGLang 两级显存池消除碎片，最大并发数会如何变化？",
+        "demo": "1. BF16 KV 缓存精算：\n   - 单词元 KV 显存 = 2(K/V) × 80(层) × 8(键值头) × 128(头维) × 2(字节) = 327,680 字节 = 320 KB。\n   - 单条 8,192 词元请求的 KV 显存 = 320 KB × 8,192 = 2,621,440 KB = 2,560 MB = 2.5 GB。\n   - 在 36 GB 可用 KV 显存池下，最大理论并发数 = ⌊36 GB ÷ 2.5 GB⌋ = 14 条并发请求。\n2. 开启 FP8 KV 缓存 + 两级显存池的变化：\n   - 精度从 2 字节减半为 1 字节，单词元 KV 降至 160 KB，单条 8K 请求 KV 降至 1.25 GB，最大理论并发数翻倍为 ⌊36 ÷ 1.25⌋ = 28 条。\n   - 更关键的是，若采用传统静态连续预分配（按最大支持长度如 32K 硬切），每条请求需预占 5 GB 甚至 10 GB，实际并发会骤降至 3~7 条；而 SGLang 的两级显存池按实际已生成词元数动态领取物理槽位，零外部碎片，并且若多条请求共享系统提示词还能进一步压缩物理槽位，使实际并发数轻松逼近甚至超越理论值 28 条。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确代入七因子公式（含系数 2 与键值头数 8）算出单词元 KV = 320 KB，单条 8K 请求 = 2.5 GB。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】正确算出 BF16 下最大理论并发为 14 条，FP8（1字节）下翻倍为 28 条。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】对比静态连续预分配的巨大碎片折损，指出两级池化按需领槽与前缀共享能让实际并发逼近乃至超越理论值。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "架构对比题：剖析 SGLang 两级显存池与操作系统虚拟内存分页的异同及安全设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K6"
+        ],
+        "prompt": "为什么说 SGLang 的两级 KV 显存池（一级请求映射账本 + 二级物理 KV 显存池）与计算机操作系统的“虚拟内存页表”有异曲同工之妙？同时请结合 SGLang 源码中的细节，说明为何要在逻辑表里专门空出 0 号行并在物理池里多留 1 个保护页。",
+        "demo": "1. 与操作系统虚拟内存的同源思想：\n   - 一级请求到槽位映射账本（ReqToTokenPool）等价于进程的“页表”，为每条请求提供从 0 到 L-1 逻辑连续的视角；\n   - 二级全局预分配物理 KV 显存池（MHATokenToKVPool）等价于物理内存帧池，彻底允许同一条请求的逻辑相邻词元分散存储在不连续的物理槽位中，从而消除外部碎片、按需领槽消除内部浪费；\n   - 如同操作系统多进程通过页表映射同一物理页实现“写时复制/共享只读代码段”，SGLang 让拥有相同前缀的多条请求将映射表前段指向相同物理 KV 槽位，实现零拷贝前缀缓存共享。\n2. 0 号保护行与物理保护页的安全工程意义：\n   - 为了利用 GPU 计算图（CUDA Graph）消除调度开销，推理引擎经常需要把不齐整的小批次用“哑请求/填充词元”补齐到固定批量大小，这些哑槽位的默认索引值恰好是 0。\n   - 通过在一级账本保留永不分配给真请求的 0 号保护行、在物理池多开 1 个保护页，所有批量补齐产生的多余读/写都会无害落入 0 号缓冲黑洞中，既不用在高速 GPU 核函数里写昂贵的分支判断，又绝对不会踩坏真实用户请求的 KV 数据。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】精准类比“逻辑映射表↔页表”“物理 KV 池↔物理内存帧”，阐明消除碎片与多请求前缀共享机制。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K1",
+            "pts": 5,
+            "label": "【5分】清楚解释 0 号保护行与物理保护页用于吸收计算图批量填充的哑读写，免去核函数分支判断并保护有效 KV 数据。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "线上架构权衡：长文预填充拖垮在线对话单字延迟（TTFT vs TPOT 冲突）诊断",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3",
+          "K4"
+        ],
+        "prompt": "某线上聊天机器人平时回复丝滑（TPOT 稳定在 25 毫秒）。某天一位用户一次性粘贴了一篇长达 32,000 词元的年报要求总结，瞬间导致同一张 GPU 上正在流畅聊天的另外 30 位用户全部卡死整整 2 秒钟一字不出！请运用本节“预填充计算受限 vs 解码访存受限”的底层原理剖析这一卡顿风暴的成因，并前瞻性地提出两种系统级化解思路。",
+        "demo": "1. 卡顿风暴成因剖析：\n   - 32,000 词元的长提示词进入预填充阶段，属于极高算术强度的计算受限重负载（且注意力本身随长度呈二次方计算增长），单次整段前向就需要独占整张 GPU 的全部浮点算力长达约 2 秒钟。\n   - 如果调度器将这篇 32K 长文一次性完整预填充，期间 GPU 算力队列被彻底占满，另外 30 位正处于解码阶段（原本每 25 毫秒即可飞快推进 1 词）的在线用户被强行阻塞在门外无法调度，导致他们的单字间隔 TPOT 瞬间飙升 80 倍至 2,000 毫秒，表现为全员“卡死”。\n2. 两种系统级化解思路（为后续章节埋下伏笔）：\n   - 思路一（单机时间切分——分块预填充 Chunked Prefill）：把 32,000 词元切分成若干小块（例如每次只算 2,048 或 4,096 词元），每算完一小块就穿插推进一轮在线用户的解码步，甚至将小块预填充与解码混在同一批次执行，用略微拉长长文 TTFT 换取全站解码 TPOT 丝滑稳定。\n   - 思路二（集群空间隔离——预填充与解码分离 PD Disaggregation）：将物理 GPU 集群划分为专门的预填充计算节点与解码带宽节点，长文预填充在专用卡上全速算完后，通过高速网络把生成的 KV 缓存直接传给解码卡继续吐字，彻底根除两阶段相互抢占干扰。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准定位根因：32K 长提示词整段预填充是极重计算受限任务，长时间独占 GPU 导致解码用户被饥饿阻塞。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】清晰指出该冲突本质是重预填充（TTFT 导向）与高频解码（TPOT 导向）在同一硬件上的资源抢占矛盾。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】提出分块预填充（时间切分混批）与预填充-解码分离（空间隔离传 KV）等合理解法思路。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：KV 缓存不变性、GEMM vs GEMV 与屋顶线诊断（精讲 Q1~Q3, Q7~Q9, Q13~Q15, Q19）",
+      "svg": "<svg viewBox=\"0 0 820 190\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"178\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">预填充 GEMM 与解码 GEMV 的权重搬运复用效率直观对比</text>\n\n  <rect x=\"24\" y=\"48\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\"/>\n  <text x=\"212\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">预填充（GEMM）：1 次搬运，L 次复用</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 从显存搬 1 遍权重 [K×N]（2KN 字节，BF16）</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 同时乘以 L=1024 个词元 → 2×1024×K×N 运算</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 算术强度 ≈ L = 1024（权重搬运开销被摊薄千倍）</text>\n\n  <rect x=\"420\" y=\"48\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"608\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">单请求解码（GEMV）：1 次搬运，仅算 1 词</text>\n  <text x=\"436\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 同样从显存搬 1 遍权重 [K×N]（2KN 字节，BF16）</text>\n  <text x=\"436\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 只乘以 1 个新词元 → 仅 2×1×K×N 次运算</text>\n  <text x=\"436\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 算术强度 ≈ 1 运算/字节（算力 99% 在空等带宽）</text>\n</svg>",
+      "svg_caption": "解析图 0.3-A：预填充 GEMM 与单请求解码 GEMV 在权重搬运复用效率上的悬殊差异",
+      "body_html": "<p><strong>客观题逐题核对：</strong></p>\n<ul>\n<li><strong>Q1（判断 · 正确）、Q7（单选 · C）与 Q13（填空）</strong>：因果掩码保证了历史词元永远看不见未来，因此历史 K、V 恒定不变。解码推进时只对最新 1 个词元算 Q/K/V，然后把新 K/V 写入显存池。Q13 标答为【显存空间（空间）】【计算时间（时间/算力）】。</li>\n<li><strong>Q2（判断 · 错误）、Q9（多选 · A、B、C）与 Q14（填空）</strong>：KV 缓存只免去历史重算，每步新词元本身仍须通读全套模型权重；预填充阶段的核心任务之一正是填满整段提示词的初始 KV 缓存（故 Q9 排除 D）。Q14 标答为【预填充（Prefill）】【解码（Decode）】。</li>\n<li><strong>Q3（判断 · 正确）、Q8（看图单选 · B）与 Q15（填空）</strong>：硬件拐点 = 峰值算力 ÷ 显存带宽。作业甲算术强度 2 远小于拐点 400，深陷访存受限斜坡（典型小批量解码），优化核心是扩大批大小复用权重或采用低比特量化。Q15 标答为【算术强度】【访存（显存带宽）】。</li>\n</ul>\n<p><strong>解答题 Q19 阅卷点拨：</strong>高分必须落地定量计算——拐点 312.5 运算/字节、单并发算术强度 ≈ 1、物理带宽耗时 16GB÷3.2TB/s=5ms（对应上限 200 词/秒），用硬核物理公式直接粉碎“买到假卡”的直觉误区。</p>"
+    },
+    {
+      "title": "专题二：KV 缓存七因子显存精算与容量规划（精讲 Q5, Q11, Q17, Q20）",
+      "svg": "<svg viewBox=\"0 0 820 190\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"178\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">KV 缓存显存七因子连乘公式分解标尺（单机容量速算模板）</text>\n\n  <rect x=\"24\" y=\"50\" width=\"90\" height=\"58\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"69\" y=\"74\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">2</text>\n  <text x=\"69\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">K 与 V 两份</text>\n\n  <text x=\"124\" y=\"84\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--muted-foreground)\">×</text>\n\n  <rect x=\"134\" y=\"50\" width=\"96\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"182\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">层数 N_L</text>\n  <text x=\"182\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：32 层</text>\n\n  <text x=\"240\" y=\"84\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--muted-foreground)\">×</text>\n\n  <rect x=\"250\" y=\"50\" width=\"106\" height=\"58\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"303\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">键值头 H_kv</text>\n  <text x=\"303\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GQA 核心省点</text>\n\n  <text x=\"366\" y=\"84\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--muted-foreground)\">×</text>\n\n  <rect x=\"376\" y=\"50\" width=\"96\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"424\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">头维 d_h</text>\n  <text x=\"424\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：128</text>\n\n  <text x=\"482\" y=\"84\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--muted-foreground)\">×</text>\n\n  <rect x=\"492\" y=\"50\" width=\"96\" height=\"58\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"540\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">精度字节 b</text>\n  <text x=\"540\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">BF16=2, FP8=1</text>\n\n  <text x=\"598\" y=\"84\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--muted-foreground)\">×</text>\n\n  <rect x=\"608\" y=\"50\" width=\"188\" height=\"58\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"702\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">序列长 L × 批大小 B</text>\n  <text x=\"702\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">总活跃词元槽位数</text>\n\n  <rect x=\"24\" y=\"124\" width=\"772\" height=\"44\" rx=\"6\" fill=\"var(--secondary)\"/>\n  <text x=\"410\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">避坑铁律：① 切莫漏乘最前面的系数 2（K 与 V 两份）；② 乘的是“键值头数 H_kv”而非“查询头数 H_q”！</text>\n  <text x=\"410\" y=\"161\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代入标尺（32层, 8键值头, 128维, BF16=2B）：单词元 KV = 2×32×8×128×2 = 131,072 字节 = 128 KB。</text>\n</svg>",
+      "svg_caption": "解析图 0.3-B：KV 缓存七因子连乘公式拆解标尺与两大高频失分避坑提示",
+      "body_html": "<p><strong>客观题逐题核对：</strong></p>\n<ul>\n<li><strong>Q5（判断 · 错误）、Q11（单选 · B）与 Q17（填空）</strong>：七因子公式最常踩的两颗雷是“漏乘系数 2（K 和 V 两份）”以及“误乘查询头数 H_q 而非键值头数 H_kv”。Q11 精算：<code>2 × 40 × 8 × 128 × 2 = 163,840 字节 = 160 KB</code>（选 B）。将精度从 BF16（2字节）量化为 FP8（1字节）直接令 KV 容量减半，同等显存可承载槽位数翻倍为 2 倍。Q17 标答为【K 和 V（键与值）】【2】。</li>\n</ul>\n<p><strong>解答题 Q20 阅卷点拨：</strong>本题是生产集群容量规划的经典实务算题：先算出 70B GQA 模型单词元 BF16 占 320 KB → 单条 8K 请求占 2.5 GB → 36 GB 池装 14 条；再推 FP8 减半为 1.25 GB → 装 28 条；最后结合两级池化消除静态碎片与前缀复用，将理论数学与系统工程完美衔接。</p>"
+    },
+    {
+      "title": "专题三：TTFT/TPOT 性能权衡与两级显存池防碎片架构（精讲 Q4, Q6, Q10, Q12, Q16, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 820 190\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"178\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">端到端推理延迟拆解时间轴：TTFT vs TPOT 与两级查表寻址</text>\n\n  <!-- Timeline -->\n  <rect x=\"26\" y=\"54\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"131\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">排队 + 预填充 (Prefill)</text>\n  <text x=\"131\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">→ 决定首字延迟 TTFT</text>\n\n  <line x1=\"236\" y1=\"76\" x2=\"262\" y2=\"76\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"266\" y=\"54\" width=\"108\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">吐第 1 词</text>\n  <text x=\"320\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">TTFT 结束点</text>\n\n  <line x1=\"374\" y1=\"76\" x2=\"400\" y2=\"76\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"404\" y=\"54\" width=\"122\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"465\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">解码步 2</text>\n  <text x=\"465\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">间隔 = TPOT</text>\n\n  <line x1=\"526\" y1=\"76\" x2=\"552\" y2=\"76\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"556\" y=\"54\" width=\"122\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"617\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">解码步 3</text>\n  <text x=\"617\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">间隔 = TPOT</text>\n\n  <line x1=\"678\" y1=\"76\" x2=\"704\" y2=\"76\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"708\" y=\"54\" width=\"88\" height=\"44\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"752\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">… 直到结束</text>\n\n  <rect x=\"26\" y=\"114\" width=\"770\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"411\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">总响应时间 ≈ TTFT + (生成词元数 − 1) × TPOT；单请求吞吐感知 = 1 ÷ TPOT，系统总吞吐 = 并发批大小 B ÷ TPOT。</text>\n  <text x=\"411\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">两级显存池寻址：由请求槽位表查出物理下标 loc，再一次性去全局预分配 KV 池的对应行读写，0 号保护行安全兜底哑写入。</text>\n</svg>",
+      "svg_caption": "解析图 0.3-C：请求端到端延迟时间轴（TTFT 与 TPOT 的物理归属）与两级寻址机制",
+      "body_html": "<p><strong>客观题逐题核对：</strong></p>\n<ul>\n<li><strong>Q4（判断 · 错误）、Q10（单选 · C）与 Q16（填空）</strong>：TTFT 对应首字吐出（排队 + 预填充计算受限），TPOT 对应逐词间隔（解码显存带宽受限）。Q10 单并发 14B 模型权重 28 GB ÷ 带宽 2.8 TB/s = 10 毫秒（选 C）。Q16 标答为【TTFT（首字延迟）】【TPOT（单字生成延迟）】。</li>\n<li><strong>Q6（判断 · 正确）、Q12（多选 · A、B、C）与 Q18（填空）</strong>：SGLang 启动期一次性预分配物理池（绝非运行期逐词向系统申请并全量拷贝，故 Q12 排除 D），借助一级映射表实现物理离散存储与前缀槽位零拷贝共享，并用 0 号保护行和保护页吸收批量填充的哑读写。Q18 标答为【内部】【请求到槽位（ReqToTokenPool）】。</li>\n</ul>\n<p><strong>解答题 Q21 与 Q22 阅卷点拨：</strong>Q21 除准确类比操作系统页表外，答出“0 号保护行吸收 CUDA 图批量填充哑读写”这一真实工程暗点即可稳拿高分；Q22 针对“32K 长文预填充卡死 30 个解码用户”的经典线上故障，清晰道出两阶段算力/带宽冲突根源，并给出“分块预填充（时间切分）”和“PD 分离（空间隔离）”两条架构演进路线，完美承接后续第 4 章与第 11 章！</p>"
+    }
+  ]
+}

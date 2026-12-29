@@ -1,0 +1,887 @@
+{
+  "id": "ch08_04",
+  "chapter": 8,
+  "section": "8.4",
+  "title": "权重与键值缓存低比特量化全栈（INT4/FP8/NVFP4/MXFP8）",
+  "subtitle": "打通单机显存容量与访存带宽双重极限：全景剖析 INT8/AWQ/GPTQ/Marlin 整数量化、FP8 二维块级缩放、OCP MXFP4/MXFP8 与 NVIDIA NVFP4 微缩放浮点标准，以及 FP8/FP4 量化键值缓存的物理布局与精度边界。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.3 预填充与解码的计算特征及键值缓存原理",
+    "2.1 模型配置抽象、权重加载管线与权重缓存守护",
+    "3.1 两级键值显存池架构与分页显存分配器"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "低比特量化基础与离/在线范式分野",
+      "summary": "理解量化同时击破显存容量墙与解码带宽墙的原理，掌握离线校准量化与在线动态量化的核心差异以及“预量化模型禁叠在线标志”铁律。"
+    },
+    {
+      "id": "K2",
+      "name": "整数量化体系：W8A8 INT8 与 AWQ/GPTQ/Marlin",
+      "summary": "掌握 GPTQ 二阶海森误差补偿与 AWQ 激活感知通道保护的差异，理解 Marlin W4A16 权重重排与片上融合反量化张量核机理及 W8A8 INT8。"
+    },
+    {
+      "id": "K3",
+      "name": "FP8 数值格式与二维块级缩放（Blockwise FP8）",
+      "summary": "区分 E4M3 与 E5M2 精度/动态范围权衡，掌握 DeepSeek 风格 [128,128] 权重块 × [1,128] 动态激活组隔离离群值原理与跨平台算子派发。"
+    },
+    {
+      "id": "K4",
+      "name": "微缩放浮点标准：MXFP8、MXFP4 与 NVIDIA NVFP4",
+      "summary": "深入对比 OCP MXFP8/MXFP4（组宽 32 + 纯幂 UE8M0）与 NVIDIA NVFP4（组宽 16 + E4M3 块缩放 + FP32 全局双级缩放）及 Blackwell/Hopper 派发回退。"
+    },
+    {
+      "id": "K5",
+      "name": "FP8 键值缓存量化与融合反量化注意力核",
+      "summary": "掌握 FP8 KV 缓存逐张量缩放加载逻辑（-1.0 哨兵、缺省 1.0 风险、单缩放复制、AMD FNUZ 乘 2 修正）及注意力核融合反量化的性能铁律。"
+    },
+    {
+      "id": "K6",
+      "name": "FP4/NVFP4 键值缓存 3.56× 容量布局与实证选型",
+      "summary": "掌握 NVFP4 KV 缓存在线免校准缩放与 3.56× 精确容量推导、SM100 原生预填充与 V 缩放 4 词元交错排布，以及模型规模与任务难度对 KV4 精度的实证规律。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 量化本质与整数量化全栈（K1 / K2）",
+      "title": "1. 击破显存容量与带宽双墙：离线/在线量化及 INT8/AWQ/GPTQ/Marlin 全栈",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p><strong>一、为什么低比特量化是大模型单机部署的“第一倍增器”？</strong>一个 700 亿参数的大语言模型在常规 16 位半精度（BF16/FP16）下仅权重就需要约 140 GB 显存，单张 80 GB 旗舰卡连模型都装不下；而且在自回归解码阶段，每生成一个词元都要从高带宽显存（HBM）搬运一遍全部权重，显存带宽直接锁死了吐字速度。<strong>低比特量化</strong>将 16 位浮点数压缩至 8 位甚至 4 位，一口气同时击穿两大硬件天花板：显存占用直接降至原来的二分之一乃至四分之一（让原本需要四卡的模型挤进单卡或双卡，并腾出巨量剩余显存给键值缓存），同时解码阶段的权重搬运字节数成倍骤减，带来立竿见影的延迟下降与吞吐跃升！</p>\n<p><strong>二、离线量化与在线量化的分野及第一工程铁律。</strong>按缩放因子（Scale）的计算时机，量化分为两大范式：<strong>离线量化</strong>在部署前利用校准数据集统计权重与激活分布，预先算出并固化缩放参数与低比特权重（代表算法如 GPTQ、AWQ、ModelOpt 以及原生 FP8 训练产出的 DeepSeek-V3/R1），上线时直接加载，精度最高且启动极快；<strong>在线量化</strong>则在模型加载或前向运行时动态扫描最大值实时计算缩放因子（如对 BF16 模型动态施加在线 FP8、在线 MXFP8 或 Blackwell 专属在线 MoE NVFP4），胜在免除离线校准流程但略增启动/动态算力开销。SGLang 强调一条必须牢记的<strong>第一运维铁律</strong>：<strong>如果下载的模型检查点本身已经是离线预量化模型，启动服务时绝不要再叠加传入在线量化标志</strong>，引擎会自动从模型配置文件中识别解析其原生量化格式（仅在希望显式覆盖内核实现，例如强行选用 SGLang 专属 CUTLASS W8A8 核替换通用压缩张量核时例外）。</p>\n<p><strong>三、整数量化全栈对比：W8A8 INT8、GPTQ、AWQ 与 Marlin W4A16。</strong>早期的 4 比特与 8 比特量化以定点数整数为主，核心痛点在于大模型权重与激活中潜伏着极少数幅值比平均值大数十倍的<strong>离群值通道</strong>，强行均匀量化会毁掉其余 99% 正常参数的精度。围绕这一痛点演化出四类经典技术：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>整数量化方法</th>\n        <th>权重/激活位宽</th>\n        <th>核心保精度机理与零点特性</th>\n        <th>硬件后端与 SGLang 工程现状</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>W8A8 INT8 / 块级 INT8</strong></td>\n        <td>W8A8（权8位 × 活8位）</td>\n        <td>权重逐输出通道量化、激活逐词元动态量化（或分块量化），在支持 INT8 张量核心的 GPU 上兼具带宽减半与算力翻倍。</td>\n        <td>NVIDIA 与 AMD 均支持；分别由 CUTLASS 高性能核与 Triton 分块核执行。</td>\n      </tr>\n      <tr>\n        <td><strong>GPTQ</strong></td>\n        <td>W4A16（仅权重量化）</td>\n        <td>基于二阶海森矩阵信息逐列量化权重，把每列量化误差最优分摊补偿到尚未量化的剩余列中；常用带固定对称偏置的无零点格式。</td>\n        <td>NVIDIA 卡上已移除旧版慢速纯 GPTQ 核，统一由 <strong>Marlin</strong> 接管；AMD/昇腾/Intel AMX 仍保留专属路径。</td>\n      </tr>\n      <tr>\n        <td><strong>AWQ（激活感知）</strong></td>\n        <td>W4A16（仅权重量化）</td>\n        <td>敏锐发现真正决定精度的约 1% 显著权重通道恰与大幅值激活相对应，通过等价逐通道缩放放大显著权重后再做 4 位非对称量化（含运行时零点）。</td>\n        <td>无需反向传播且泛化强于 GPTQ；NVIDIA 支持 JIT CUDA 核及更快的 <strong>Marlin</strong> 核，AMD/昇腾亦全支持。</td>\n      </tr>\n      <tr>\n        <td><strong>Marlin 融合算子</strong></td>\n        <td>W4A16（兼容 INT4/FP8/FP4）</td>\n        <td>加载时把量化权重离线重排为完美贴合硬件张量核心指令的异步交错布局；前向时以极高并发从 HBM 读 4 位数据，在片上寄存器内瞬时反量化为 16 位直接喂给张量核心，反量化延迟被完全掩盖在访存时间内！</td>\n        <td><strong>CUDA SM80+ 专属</strong>；支持 INT4 分组 -1/32/64/128 及 FP4 分组 16/32，默认全局 FP32 归约保精度；同时担任 Ampere/Hopper 运行 NVFP4 的无痛回退利器。</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块二 · 浮点微缩放革命（K3 / K4）",
+      "title": "2. 从块级 FP8 到微缩放浮点前沿：MXFP8、MXFP4 与 NVIDIA NVFP4",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p><strong>一、为何工业界全面转向低比特浮点（FP8 / FP4）？</strong>与均匀间距的定点数整数（INT）不同，浮点数天然具有“零附近步长极密、大数区跨度宽广”的非均匀对数分布特征，与神经网络权重和激活的钟形高斯分布浑然天成。开放计算项目（OCP）定义了两种标准 8 位浮点格式：<strong>E4M3</strong>（1 位符号、4 位指数、3 位尾数，精度更高但动态范围较窄，标准版最大 ±448，AMD MI300 专用 FNUZ 变体为 ±240）与 <strong>E5M2</strong>（5 位指数、2 位尾数，动态范围极宽达 ±57344 但精度较低）。在推理前向中，权重与激活绝大多数采用 <strong>E4M3</strong>。</p>\n<p><strong>二、DeepSeek 引领的细粒度二维块级 FP8（Blockwise FP8）。</strong>传统的逐张量 FP8 让一整张数千万参数的权重矩阵共享唯一一个缩放因子，只要某一个通道冒出极端离群值，整张矩阵的小数值就会全军覆没；而纯逐通道量化又容易在矩阵乘内部归约维遇到极大激活波峰。以 DeepSeek-V3/R1 为代表的<strong>二维块级 FP8</strong> 给出了近乎无损的优雅解法：将权重矩阵切分为 <strong>[128 × 128]</strong> 的精细二维子块，每个子块独立持有一个 FP32 逆缩放因子；运行时在线将输入激活按 <strong>[1 × 128]</strong> 的逐词元分组方式动态量化为 FP8，并在矩阵乘内层每累加完 128 个元素便即时乘回对应块缩放。这一设计把离群值牢牢关进微小的 128 尺寸“隔离间”，几乎零损精度同时跑满 Hopper/Blackwell 的 W8A8 FP8 原生张量核心算力！同时，敏感层（如路由门控、词表头以及在线 FP8 下局部维度未按 16 对齐的层）会自动豁免保留在原 16 位高精度。</p>\n<p><strong>三、突破 4 比特精度魔咒：OCP MXFP4/MXFP8 与 NVIDIA NVFP4 深度对比。</strong>当位宽进一步腰斩至 4 比特（FP4 E2M1）时，每个数仅剩 1 位符号、2 位指数和 1 位尾数——正负方向各自只能表示区区 8 个离散幅值：<strong>{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}</strong>（两个 4 位值打包塞进 1 个无符号字节中）。如果还用 128 大小的大块缩放，4 比特的粗糙刻度立刻会导致模型胡言乱语。为此，硬件厂商携手推出了新一代<strong>微缩放浮点（Microscaling）</strong>家族：</p>\n<ul>\n  <li><strong>OCP MXFP8 与 MXFP4（开放跨平台标准）</strong>：强制将分组微缩至 <strong>32 个连续元素</strong>（即 [1, 32] 块），每 32 个元素共享 1 字节的 <strong>UE8M0</strong> 纯无符号指数缩放因子——它没有符号位也没有尾数位，只能表示 2 的整数次幂（其中字节值 127 代表中性缩放 1.0，字节值 255 专门保留表示非数值 NaN）。量化 MXFP4 时，取每 32 值的最大绝对值除以 E2M1 极值 6.0，提取其 2 的幂指数作为块缩放，移位对齐后直接查表映射为 4 位编码并两两打包。由于缩放是纯粹的 2 次幂指数，硬件张量核心只需做指数加法即可融合反缩放，计算极其轻巧，且获 NVIDIA Blackwell、AMD CDNA4、昇腾 950PR/DT 等多平台原生支持。</li>\n  <li><strong>NVIDIA NVFP4（双级精微缩放黑科技）</strong>：UE8M0 纯 2 次幂缩放存在一个天然精度折损——如果某 32 元素的最大值恰好刚过 2 的某次幂（比如 2.01），纯幂缩放就必须跳升到 4.0，瞬间浪费掉接近一半的 4 比特宝贵刻度空间！NVIDIA 在 Blackwell 架构推出的 <strong>NVFP4</strong> 一举做出两项精准升级：① 将微块宽度再腰斩一半至 <strong>仅 16 个元素</strong>，把离群值隔离粒度再细化一倍；② 把块缩放从无尾数的 UE8M0 升级为自带 3 位尾数的 <strong>FP8 E4M3</strong>，同时在最外层叠加一个 <strong>逐张量 FP32 全局缩放</strong>（形成“全局 FP32 × 细块 E4M3 × 4 位 E2M1”的双级缩放体系），让每 16 个数几乎严丝合缝铺满 4 比特全刻度，使 4 比特精度直逼甚至媲美 FP8！</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"283\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">现代低比特浮点量化演进三联图：块级 FP8 vs OCP MXFP4/MXFP8 vs NVIDIA NVFP4</text>\n\n  <!-- Panel 1: Blockwise FP8 -->\n  <rect x=\"18\" y=\"48\" width=\"256\" height=\"226\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"146\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 块级缩放 FP8（DeepSeek 风格）</text>\n\n  <rect x=\"34\" y=\"84\" width=\"106\" height=\"72\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"87\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">权重二维块</text>\n  <text x=\"87\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">[128 × 128]</text>\n  <text x=\"87\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">1个 FP32 缩放</text>\n\n  <rect x=\"150\" y=\"84\" width=\"110\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"205\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">激活一维组</text>\n  <text x=\"205\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">[1 × 128]</text>\n  <text x=\"205\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐词元动态算</text>\n\n  <text x=\"32\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 编码：E4M3（高精 ±448）</text>\n  <text x=\"32\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">• 消除跨通道离群值拖累</text>\n  <text x=\"32\" y=\"226\" font-size=\"12\" fill=\"var(--foreground)\">• 算子：DeepGEMM / FlashInfer</text>\n  <text x=\"32\" y=\"250\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• SM90 Hopper 即享近全速</text>\n\n  <!-- Panel 2: OCP MXFP4 / MXFP8 -->\n  <rect x=\"292\" y=\"48\" width=\"256\" height=\"226\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② OCP 微缩放 MXFP4 / MXFP8</text>\n\n  <rect x=\"308\" y=\"84\" width=\"224\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"420\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">固定微组大小 = 32 个连续元素</text>\n  <text x=\"420\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">共享 1 字节纯指数 UE8M0（2^e）</text>\n\n  <rect x=\"308\" y=\"136\" width=\"224\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">UE8M0 偏置 127=1.0 ｜ 0xFF=NaN</text>\n\n  <text x=\"306\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">• MXFP4 值域：E2M1 {0,0.5..6}</text>\n  <text x=\"306\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">• 两 4-bit 打包入 1 字节 uint8</text>\n  <text x=\"306\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">• 无尾数缩放：硬件移位极快</text>\n  <text x=\"306\" y=\"260\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 开放跨厂商标准（NV/AMD/昇腾）</text>\n\n  <!-- Panel 3: NVIDIA NVFP4 -->\n  <rect x=\"566\" y=\"48\" width=\"256\" height=\"226\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"694\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ NVIDIA NVFP4（双级精微缩放）</text>\n\n  <rect x=\"582\" y=\"84\" width=\"224\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">一级细块：仅 16 个连续元素</text>\n  <text x=\"694\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">块缩放升级为 FP8 E4M3（带尾数！）</text>\n\n  <rect x=\"582\" y=\"136\" width=\"224\" height=\"36\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"694\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">二级全局：逐张量 FP32 全局缩放</text>\n\n  <text x=\"580\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">• 块宽减半（32→16）+ 尾数保真</text>\n  <text x=\"580\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">• SM100 Blackwell 原生 FP4 算力</text>\n  <text x=\"580\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">• SM80–90 自动回退 Marlin W4A16</text>\n  <text x=\"580\" y=\"260\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 4-bit 精度直逼 FP8 标杆</text>\n</svg>",
+      "svg_caption": "图 8.4-1：块级 FP8（[128×128] 权块 × [1×128] 激活组）、OCP 微缩放 MXFP4/MXFP8（组宽 32 + UE8M0 纯幂）与 NVIDIA NVFP4（组宽 16 + E4M3 块缩放 + FP32 全局双级）核心结构对比。"
+    },
+    {
+      "badge": "板块三 · 算子派发与跨硬件生态（K3 / K4）",
+      "title": "3. SGLang 低比特矩阵乘后端派发全景与跨代硬件回退策略",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>有了优雅的量化格式，如果没有匹配硬件指令集的极致算子核，推理不仅不能加速，反而会因额外的反量化与重排开销变慢。SGLang 针对不同量化标准与芯片代际建立了精密的自动化后端派发体系：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>量化标准</th>\n        <th>Blackwell（SM100/120）</th>\n        <th>Hopper（SM90）与 Ampere（SM80）</th>\n        <th>AMD ROCm 与昇腾 NPU</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>块级 FP8（[128,128]）</strong></td>\n        <td>自动优先 DeepGEMM（含 UE8M0 幂缩放打包）→ FlashInfer TRTLLM → CUTLASS（SM120）→ Triton。</td>\n        <td>SM90 首选 JIT 编译的 DeepGEMM 或 FlashInfer（含小批交换 AB 优化）；SM80 可回退 Marlin W8A16。</td>\n        <td>AMD 走 AITER（支持 (16,16) 权重预重排与 2 次幂缩放快路径）或 Triton。</td>\n      </tr>\n      <tr>\n        <td><strong>MXFP8（组32 UE8M0）</strong></td>\n        <td>自动优先 FlashInfer CuTe DSL → FlashInfer CUTLASS（另可选 HALOps 核）。</td>\n        <td>SM90 走 DeepGEMM 路径。</td>\n        <td>AMD gfx950 原生支持，MI300（gfx942）无 MX 硬件则在加载时自动转为 [128,128] 块级 FP8；昇腾 950PR/DT 走 CANN 动态量化与分组矩阵乘核。</td>\n      </tr>\n      <tr>\n        <td><strong>NVIDIA NVFP4（组16 双级）</strong></td>\n        <td>SM100 默认 <strong>FlashInfer CuTe DSL</strong>（原生 FP4 算力，可选 TRTLLM/CUTLASS/cuDNN）；支持 MoE 在线 NVFP4 权重动态量化。</td>\n        <td>SM80–SM90 无原生 FP4 算力，自动无缝回退至 <strong>Marlin W4A16</strong>（仅权重量化，仍享 4× 权重带宽减免！）。</td>\n        <td>AMD MI250/MI300X/MI325X 加载 NVFP4 模型时自动切换至 <strong>Petit</strong> 内核。</td>\n      </tr>\n      <tr>\n        <td><strong>OCP MXFP4（组32 E2M1）</strong></td>\n        <td>支持 FlashInfer TRTLLM/CUTLASS/CuTe DSL MoE 核及 Marlin；支持将 MXFP4 权重无损提升为 E4M3（因 6.0×2⁶=384 &lt; 448）。</td>\n        <td>支持 SM90 混合精度交错核或 Marlin W4A16 回退，亦支持反量化至 BF16 走 Triton 兜底。</td>\n        <td>AMD CDNA3/CDNA4 走 AITER；昇腾 950PR/DT 支持 W4A4 MXFP4 与专属 W4A8 混合精度；Intel XPU 支持 W4A16 MoE。</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n<p><strong>一条极具价值的线上运维禁忌：</strong>在 Blackwell 架构上对 MXFP4 专家启用 <strong>FlashInfer CuTe DSL MoE 后端</strong>时，加载阶段会把专家缩放因子原地转换成高度交错的硬件张量核心（MMA）物理布局，该变换不可逆，因此<strong>严禁在该后端下执行强化学习在线权重局部热更新</strong>（引擎会在热更前显式报错拦截，需在线热更时应改选其他 MoE 执行器后端）。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块四 · 键值缓存低比特量化全栈（K5 / K6）",
+      "title": "4. 键值缓存低比特量化（FP8 / NVFP4 / INT8）：3.56× 容量推导与物理布局",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p><strong>一、长上下文与高并发的真正瓶颈转移：从权重转向 KV 缓存！</strong>把 70B 权重压缩至 4 位后，权重只占 35 GB，但只要线上并发跑起 64 条 32K 上下文的长对话，BF16 键值缓存就会瞬间吃掉上百 GB 显存，且解码阶段每步读取海量 KV 缓存的访存开销甚至反超权重读取！将键值缓存本身量化到 FP8 乃至 FP4，是解锁超长上下文与高并发吞吐的终极一环。</p>\n<p><strong>二、FP8 键值缓存（E4M3 / E5M2）的缩放管理与性能铁律。</strong>SGLang 支持将 KV 缓存设为精度更高的 <strong>FP8 E4M3</strong>（首选推荐）或动态范围更广的 <strong>FP8 E5M2</strong>。在底层实现中，每个注意力层都会在初始化时创建一对不参与训练的逐张量标量参数（键缩放与值缩放），并故意初始化为非法哨兵值 <strong>-1.0</strong>，以此严格区分“权重包里真的带了校准缩放”还是“压根没提供缩放”：</p>\n<ul>\n  <li><strong>三分支缩放后处理逻辑</strong>：如果检查点（或通过外部 JSON 校准文件按张量并行号和层号传入）同时提供了大于 0 的独立键缩放与值缩放，则分别保留最精准的双缩放；如果检查点只提供了一个共享的单一键值缩放，系统自动将其复制同步给键与值两方；如果两者均为非法非正值（完全缺失校准缩放），则回退采用默认值 <strong>1.0</strong>——此时必须高度警惕，因为未校准的默认 1.0 在狭窄的 E4M3 范围内极易引发截断溢出掉点！</li>\n  <li><strong>AMD FNUZ 平台乘 2 修正</strong>：由于 AMD MI300 系列硬件的 FP8 FNUZ 编码动态上限为 ±240（几乎只有标准 E4M3FN ±448 的一半），所有加载的合法正缩放因子都会在后处理阶段自动乘以 2 以对齐数值范围。</li>\n  <li><strong>融合反量化性能铁律</strong>：启用量化 KV 缓存时，所选注意力后端<strong>必须原生支持在注意力核函数内部融合反量化</strong>！若底层后端不支持融合，被迫先开临时显存把整个 KV 缓存反量化回 BF16 再算注意力，反倒额外多出一倍显存读写，吞吐会断崖式崩塌。</li>\n</ul>\n<p><strong>三、NVFP4 / FP4 键值缓存：免离线校准、3.56× 精确容量推导与 SM100 物理交错布局。</strong>与 FP8 依赖逐张量静态校准缩放截然不同，SGLang 提供的两种 E2M1 块大小为 16 的实验性 4 位 KV 缓存配方（<strong>NVFP4</strong> 与 <strong>块16兼容 FP4</strong>）全部在写入缓存时<strong>在线按 16 值细块动态计算 E4M3 缩放因子</strong>，完全不需要提前准备外部校准 JSON 文件！</p>\n<p>请务必牢记这道经典的量化容量计算题：为什么 BF16（16 位）压缩成 4 位 NVFP4 后，理论可缓存词元容量不是简单的 4 倍，而是 <strong>3.56 倍</strong>？因为每 16 个标量虽然只消耗 16 × 0.5 = 8 字节打包 FP4 数据，但还必须额外附带 1 个 1 字节的 E4M3 块缩放因子！均摊到每个逻辑标量上，实际占用 = <strong>0.5 + 1/16 = 0.5625 字节</strong>；与 BF16 的 2 字节相比，理论容量倍率 = <strong>2 ÷ 0.5625 ≈ 3.56×</strong>（与 FP8 1 字节相比为 <strong>1 ÷ 0.5625 ≈ 1.78×</strong>）。</p>\n<p>在物理显存布局层面，SGLang 为 NVIDIA Blackwell（SM100）打造了极致的<strong>原生 NVFP4 预填充与解码双配方</strong>：打包后的 4 位键值数据直接留在槽主序 NHD 池中，无需拷贝即暴露 HND 视图给 TRT-LLM 生成式多头注意力核；而缩放因子布局更为严苛——为了迎合硬件张量核心的连续访存规则，<strong>键（K）缩放在页内按词元顺序连续存储，而值（V）缩放必须执行 4 词元分组交错重排（Swizzle）</strong>，因此原生预填充模式强约束<strong>页大小必须被 4 整除且注意力头维度必须被 64 整除</strong>。相比之下，混合配方（SM120 默认，SM100 可选）会在预填充阶段借助一层共享的临时 FP8 反量化工作区并多存一份线性缩放副本，解码再直读物理 NVFP4；显存池容量规划器会自动把这些辅助工作区精确计入预算。此外，针对缺乏 FP8 KV 硬件的昇腾 910B（A2）及寒武纪 MLU，SGLang 还提供专属的 <strong>INT8 键值缓存</strong>配方（例如昇腾稀疏 MLA 将 512 维 INT8 潜向量、BF16 64 维旋转位置编码与每 128 元素 FP32 缩放打包为 656 字节记录，相比 BF16 的 1152 字节立省 43% 显存）。</p>\n",
+      "svg": "<svg viewBox=\"0 0 840 285\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"273\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">键值缓存低比特量化容量标尺（3.56× 精确推导）与 SM100 原生 NVFP4 物理布局</text>\n\n  <!-- Left: Byte-per-scalar ruler -->\n  <rect x=\"18\" y=\"48\" width=\"404\" height=\"218\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"220\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 单标量显存占用与可缓存词元容量倍率</text>\n\n  <!-- BF16 bar -->\n  <text x=\"32\" y=\"102\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">BF16 (基准)</text>\n  <rect x=\"128\" y=\"86\" width=\"210\" height=\"24\" rx=\"5\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.22\" stroke=\"var(--muted-foreground)\"/>\n  <text x=\"233\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">2.0000 字节/标量</text>\n  <text x=\"348\" y=\"102\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">1.00×</text>\n\n  <!-- FP8 bar -->\n  <text x=\"32\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FP8 E4M3</text>\n  <rect x=\"128\" y=\"126\" width=\"105\" height=\"24\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"180\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1.00 字节</text>\n  <text x=\"244\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">≈ 2.00×（逐张量缩放）</text>\n\n  <!-- NVFP4 bar -->\n  <text x=\"32\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">NVFP4 块16</text>\n  <rect x=\"128\" y=\"166\" width=\"53\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.26\" stroke=\"var(--success)\"/>\n  <rect x=\"182\" y=\"166\" width=\"14\" height=\"24\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.40\" stroke=\"var(--warning)\"/>\n  <text x=\"206\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">0.5 + 1/16 = 0.5625 B → 3.56×</text>\n\n  <rect x=\"30\" y=\"204\" width=\"380\" height=\"50\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"42\" y=\"224\" font-size=\"12\" fill=\"var(--foreground)\">精确推导：2 ÷ (0.5 + 1/16) = 2 ÷ 0.5625 ≈ 3.56×</text>\n  <text x=\"42\" y=\"244\" font-size=\"12\" fill=\"var(--muted-foreground)\">相对 FP8 倍率 = 1 ÷ 0.5625 ≈ 1.78×（含 E4M3 块缩放开销）</text>\n\n  <!-- Right: SM100 Native vs Mixed Workspace -->\n  <rect x=\"438\" y=\"48\" width=\"384\" height=\"218\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"630\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② SM100 NVFP4 预填充双配方与 V 缩放交错排布</text>\n\n  <rect x=\"452\" y=\"84\" width=\"356\" height=\"56\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"464\" y=\"104\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">原生配方（SM100 默认）：预填充与解码直读打包 NVFP4</text>\n  <text x=\"464\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">免 FP8 临时反量化工作区与线性缩放副本；需页大小%4=0, 头维%64=0</text>\n\n  <rect x=\"452\" y=\"148\" width=\"356\" height=\"52\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"464\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">混合配方（SM120 默认）：预填充临时反量化至 FP8 工作区</text>\n  <text x=\"464\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">额外保留线性缩放供预填充 + 物理缩放供解码，静态池按全层扣减预算</text>\n\n  <rect x=\"452\" y=\"208\" width=\"356\" height=\"46\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"464\" y=\"226\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">物理缩放排布铁律：K 缩放按页内词元连续，</text>\n  <text x=\"464\" y=\"244\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">V 缩放必须执行 4 词元交错重排以适配硬件 MMA 读取！</text>\n</svg>",
+      "svg_caption": "图 8.4-2：BF16、FP8 与 NVFP4 键值缓存单标量字节构成及 3.56× 容量倍率精确拆解（左）；SM100 原生 NVFP4 预填充与 FP8 混合反量化配方及 V 缩放 4 词元交错排布（右）。"
+    },
+    {
+      "badge": "板块五 · 实证精度边界与生产选型指南（K5 / K6）",
+      "title": "5. 键值缓存低比特量化的实证精度规律与线上架构选型指南",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p><strong>一、千万不要迷信“4 比特处处无损”：来自真实基准的三大实证规律。</strong>低比特权重压缩和低比特 KV 缓存压缩对精度的敏感度大相径庭——权重在离线阶段有充裕算力做全局校准与误差补偿，而 KV 缓存是推理途中随着长上下文动态生成、不断被后续注意力层反复叠加读取的活跃状态，量化噪声会随着思考链长度和上下文长度逐步放大。根据 SGLang 官方在 Qwen3-235B、DeepSeek-R1-0528 以及 GPT-OSS-120B 上的系统评测（覆盖小学数学 GSM8K、竞赛数学 AIME25 与博士级科学问答 GPQA-Diamond），生产选型必须牢记以下三条黄金实证规律：</p>\n<ol>\n  <li><strong>任务复杂度决定敏感度</strong>：在相对常规的数学与常识任务（如 GSM8K）上，不论模型大小，FP8（KV8）乃至 FP4（KV4）都能保持几乎与 BF16（KV16）持平的准确率（例如 Qwen3-235B 三者均为 0.917~0.919）；但在需要极深长链条精密符号推演的高难竞赛任务（AIME25）上，KV4 误差累积立刻显现——DeepSeek-R1 从 0.507 降至 0.400，Qwen3-235B 从 0.773 降至 0.600。</li>\n  <li><strong>模型参数规模越大，对 KV4 容错率越高</strong>：200B+ 超大规模模型的高维表征冗余度更强，在 GPQA 等综合推理上 KV4 仍能守住较高可用水位；但在较小规模模型（如 GPT-OSS-120B）的 AIME25 上，KV8（0.767）反而还略优于或持平 KV16（0.753），而 KV4 却发生断崖式暴跌（骤降至 0.353）！</li>\n  <li><strong>上下文长度越长，误差累积越不容小觑</strong>：在数万词元级超长文档检索或万词深度思考链中，注意力软最大化对微小键值扰动极度敏感，上线任何低比特 KV 缓存前，必须在目标业务真实长文样本集上执行端到端回归评测。</li>\n</ol>\n<p><strong>二、端到端生产量化选型决策速查：</strong>追求“近乎无损精度 + 翻倍容量与算力”的绝大多数线上主力服务，首选<strong>离线块级 FP8 权重 + FP8 E4M3 量化键值缓存（配合校准缩放与融合注意力后端）</strong>；在 NVIDIA Blackwell 旗舰卡上部署超大规模模型、追求极限单机并发吞吐时，可启用<strong>离线 NVFP4（ModelOpt）或 MXFP4 权重</strong>，并在通过目标业务精度基准验收后，于长上下文吞吐受限业务上按需启用 <strong>SM100 原生 NVFP4 键值缓存</strong>（同时注意其目前对投机解码仅兼容单链 EAGLE/MTP 与宽 1 的 N-gram，暂不支持分离式 PD 集群与分层缓存 HiCache）；而在 Ampere/Hopper 旧代卡上遭遇显存装不下大模型的窘境时，<strong>AWQ / GPTQ 搭配 Marlin W4A16</strong> 依然是兼顾极致解码带宽红利与成熟稳定性的不二之选。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：权重与键值缓存低比特量化全栈五步实战演进",
+    "subtitle": "从 W4A16 Marlin 片上反量化、块级 FP8 隔离离群值、MXFP4 vs NVFP4 微缩放编码，一路演进至 FP8/NVFP4 量化键值缓存的缩放校验与 3.56× 物理交错存储。",
+    "steps": [
+      {
+        "badge": "第1步 · Marlin W4A16",
+        "title": "AWQ/GPTQ 4-bit 权重量化与 Marlin 片上寄存器融合反量化",
+        "desc": "解码阶段面对 70B 权重带宽墙，离线 AWQ（激活感知护显著通道，带零点）或 GPTQ（二阶海森误差补偿，无零点）将权重压至 4 位并离线重排。前向时仅从 HBM 搬运 1/4 字节数，Marlin 算子在片上寄存器内边读边瞬间解回 16 位直接喂给张量核心，彻底消灭独立反量化显存往返。",
+        "svg": "<svg viewBox=\"0 0 600 290\" xmlns=\"http://www.w3.org/2000/svg\">\n      <rect x=\"4\" y=\"4\" width=\"592\" height=\"282\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n      <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：W4A16 权重量化与 Marlin 片上融合反量化流水线</text>\n\n      <rect x=\"20\" y=\"52\" width=\"166\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n      <text x=\"103\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">HBM 高带宽显存</text>\n      <text x=\"32\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">4-bit 离线重排权重</text>\n      <text x=\"32\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">(GPTQ 无零点 / AWQ 有)</text>\n      <text x=\"32\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">搬运字节数骤降 4×</text>\n\n      <line x1=\"188\" y1=\"104\" x2=\"218\" y2=\"104\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n      <rect x=\"224\" y=\"52\" width=\"168\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n      <text x=\"308\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Marlin 片上寄存器</text>\n      <text x=\"236\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">边读取边瞬时解包</text>\n      <text x=\"236\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">还原为 FP16/BF16</text>\n      <text x=\"236\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">零反量化写回 HBM！</text>\n\n      <line x1=\"394\" y1=\"104\" x2=\"424\" y2=\"104\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n      <rect x=\"430\" y=\"52\" width=\"150\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n      <text x=\"505\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tensor Core 矩阵乘</text>\n      <text x=\"442\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">× FP16/BF16 激活</text>\n      <text x=\"442\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">默认全局 FP32 归约</text>\n      <text x=\"442\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码延迟直降近 3.5×</text>\n\n      <rect x=\"20\" y=\"176\" width=\"560\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n      <text x=\"34\" y=\"200\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键差异辨析（GPTQ vs AWQ vs Marlin）：</text>\n      <text x=\"34\" y=\"224\" font-size=\"12\" fill=\"var(--foreground)\">• GPTQ 靠二阶海森矩阵迭代补偿量化误差（无运行时零点）；AWQ 按激活幅值放缩保护 1% 显著通道（带零点）。</text>\n      <text x=\"34\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• Marlin 是 CUDA SM80+ 专属融合算子，支持分组 32/64/128；在 NVIDIA 卡上已全面取代旧版纯 GPTQ 核。</text>\n    </svg>",
+        "metrics": [
+          {
+            "label": "权重 HBM 搬运量",
+            "value": "直降 4× (16→4 bit)",
+            "tone": "success"
+          },
+          {
+            "label": "反量化额外写回",
+            "value": "0 字节 (片上融合)",
+            "tone": "primary"
+          },
+          {
+            "label": "Marlin 硬件要求",
+            "value": "CUDA SM80+ 专属",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前阶段：小批量解码带宽受限区间逼近理论 3.5×+ 加速上限",
+        "points": [
+          "预量化离线模型直接加载即可自动解析配置，切勿再叠传在线量化标志。",
+          "在 NVIDIA 卡上已移除旧版慢速纯 GPTQ 核，统一由 Marlin 接管以释放满血吞吐。",
+          "Marlin 不仅加速 INT4，也在 Ampere/Hopper 卡上充当 NVFP4/FP8 权重的无缝 W4A16/W8A16 回退引擎。"
+        ]
+      },
+      {
+        "badge": "第2步 · 块级 FP8",
+        "title": "二维块级 FP8（[128×128] 权块 × [1×128] 激活组）精准隔离离群值",
+        "desc": "传统逐张量 FP8 遭遇单通道离群值 80.0 时会压扁其余 99% 正常权重；块级 FP8 把权重细切为 [128×128] 独立子块、运行时把激活按 [1×128] 逐词元动态分组量化，把离群值锁死在局部子块中，同时跑满 SM90/SM100 原生 W8A8 FP8 双倍算力。",
+        "svg": "<svg viewBox=\"0 0 600 290\" xmlns=\"http://www.w3.org/2000/svg\">\n      <rect x=\"4\" y=\"4\" width=\"592\" height=\"282\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n      <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：块级 FP8 量化如何隔离离群值并释放 Hopper/Blackwell 算力</text>\n\n      <!-- Left: Outlier problem -->\n      <rect x=\"20\" y=\"48\" width=\"268\" height=\"122\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n      <text x=\"154\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">粗粒度逐张量 FP8 痛点</text>\n      <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">整张权重共享 1 个缩放因子：</text>\n      <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--error)\">单个通道出现 80.0 极大离群值</text>\n      <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">→ 其余 99% 小权重被压扁成 0</text>\n      <text x=\"32\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">精度坍塌，长推理准确率骤降</text>\n\n      <line x1=\"292\" y1=\"108\" x2=\"314\" y2=\"108\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n      <!-- Right: Blockwise FP8 -->\n      <rect x=\"318\" y=\"48\" width=\"262\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n      <text x=\"449\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">二维块级 FP8（DeepSeek-V3/R1）</text>\n      <text x=\"330\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">权重切为 [128 × 128] 独立子块</text>\n      <text x=\"330\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">激活按 [1 × 128] 逐词元分组量化</text>\n      <text x=\"330\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">离群值被严密关在单一 128 子块内</text>\n      <text x=\"330\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">W8A8 原生 FP8 Tensor Core 双倍算力</text>\n\n      <rect x=\"20\" y=\"184\" width=\"560\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n      <text x=\"34\" y=\"208\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">自动后端路由与敏感层豁免保护：</text>\n      <text x=\"34\" y=\"230\" font-size=\"12\" fill=\"var(--foreground)\">• 自动派发顺序：DeepGEMM (SM90/100) → FlashInfer TRTLLM → CUTLASS (SM120) → AITER (AMD) → Triton。</text>\n      <text x=\"34\" y=\"252\" font-size=\"12\" fill=\"var(--warning)\">• 路由门控、输出头及维度未按 16 对齐的在线层自动保留在原高精度，避免精度崩溃或退化慢核。</text>\n    </svg>",
+        "metrics": [
+          {
+            "label": "权重/激活缩放粒度",
+            "value": "[128,128] × [1,128]",
+            "tone": "primary"
+          },
+          {
+            "label": "优先后端路由",
+            "value": "DeepGEMM / TRTLLM",
+            "tone": "success"
+          },
+          {
+            "label": "敏感层保护策略",
+            "value": "门控/未对齐层留 BF16",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前阶段：在近乎无损精度的同时实现权重减半与 W8A8 算力翻倍双丰收",
+        "points": [
+          "FP8 E4M3 尾数多精度高（±448），E5M2 指数宽动态范围大（±57344）；前向推理权重首选 E4M3。",
+          "块级 FP8 自动按 DeepGEMM → FlashInfer TRTLLM → CUTLASS → AITER → Triton 优先级派发最优核。",
+          "在线 FP8 模式下若某层局部张量维度未按 16 对齐，SGLang 会自动将其保持在原高精度防止退化或报错。"
+        ]
+      },
+      {
+        "badge": "第3步 · MXFP4 vs NVFP4",
+        "title": "4-bit 微缩放浮点决战：OCP 组 32 纯幂缩放 vs NVIDIA 组 16 双级缩放",
+        "desc": "同一段含局部峰值的权重向量分别用 4 位 E2M1（16 个离散值，极值 6.0）编码：OCP MXFP4 每 32 值共享 1 字节纯 2 次幂 UE8M0 缩放（127=1.0），硬件移位极快但易遇 2 次幂跳档浪费刻度；NVIDIA NVFP4 将块宽缩至 16 并采用带尾数的 E4M3 块缩放叠加 FP32 全局缩放，紧密贴合每组真实极值。",
+        "svg": "<svg viewBox=\"0 0 600 290\" xmlns=\"http://www.w3.org/2000/svg\">\n      <rect x=\"4\" y=\"4\" width=\"592\" height=\"282\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n      <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：4-bit 微缩放浮点实战——MXFP4（组32）vs NVFP4（组16双级）</text>\n\n      <rect x=\"20\" y=\"46\" width=\"560\" height=\"40\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n      <text x=\"300\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">底层 4-bit E2M1 共有 16 个离散值：±{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}（最大值 = 6.0）</text>\n\n      <!-- MXFP4 box -->\n      <rect x=\"20\" y=\"100\" width=\"272\" height=\"166\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.08\" stroke=\"var(--warning)\"/>\n      <text x=\"156\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">OCP MXFP4（组宽 32 + UE8M0）</text>\n      <text x=\"32\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">1. 每 32 值取最大幅值除以 6.0</text>\n      <text x=\"32\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">2. 仅保留 2 的整数次幂指数 exp</text>\n      <text x=\"32\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">   缩放存为单字节 uint8(exp + 127)</text>\n      <text x=\"32\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">3. 邻对 4-bit 打包入 1 字节</text>\n      <text x=\"32\" y=\"236\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">特征：动态范围靠 2^e 跳跃，</text>\n      <text x=\"32\" y=\"254\" font-size=\"12\" fill=\"var(--muted-foreground)\">最坏情况浪费近一半有效刻度空间</text>\n\n      <!-- NVFP4 box -->\n      <rect x=\"308\" y=\"100\" width=\"272\" height=\"166\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\"/>\n      <text x=\"444\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">NVIDIA NVFP4（组宽 16 + 双级）</text>\n      <text x=\"320\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">1. 先由逐张量 FP32 全局缩放定锚</text>\n      <text x=\"320\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">2. 块宽折半至 16，离群隔离翻倍</text>\n      <text x=\"320\" y=\"190\" font-size=\"12\" fill=\"var(--success)\">3. 块缩放用 E4M3（含 3 位尾数）</text>\n      <text x=\"320\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">   紧贴每 16 值真实极值不留空档</text>\n      <text x=\"320\" y=\"236\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">部署：SM100 走 CuTe DSL 原生 FP4，</text>\n      <text x=\"320\" y=\"254\" font-size=\"12\" fill=\"var(--primary)\">SM80–90 自动无缝回退 Marlin W4A16</text>\n    </svg>",
+        "metrics": [
+          {
+            "label": "MXFP4 组宽/缩放",
+            "value": "组 32 · UE8M0 纯幂",
+            "tone": "warning"
+          },
+          {
+            "label": "NVFP4 组宽/缩放",
+            "value": "组 16 · E4M3+FP32双级",
+            "tone": "success"
+          },
+          {
+            "label": "SM100 自动路由",
+            "value": "FlashInfer CuTe DSL",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前阶段：Blackwell 原生释放 W4A4 极致算力，旧代卡自动无缝切换 Marlin W4A16",
+        "points": [
+          "MXFP8 同样遵循 OCP 固定组宽 [1, 32] 与 UE8M0 缩放；在无 MX 硬件的 AMD MI300 上加载时自动转为块级 FP8。",
+          "4 位 E2M1 任意两相邻数值打包存入 1 个无符号字节，在权重加载与反量化时通过查表与移位高速解包。",
+          "注意 FlashInfer CuTe DSL MXFP4 MoE 后端会原地把专家缩放转为不可逆 MMA 布局，不支持在线局部权重热更。"
+        ]
+      },
+      {
+        "badge": "第4步 · FP8 KV 缓存",
+        "title": "FP8 键值缓存缩放加载哨兵校验、AMD 修正与融合注意力读取",
+        "desc": "注意力层初始化时先将键/值缩放置为哨兵 -1.0；权重加载后检查：双正值各自保留，单正值自动复制给 K/V，全缺失则退回 1.0（需警惕溢出掉点），AMD FNUZ 平台额外乘 2 对齐范围；推理时由原生融合反量化的注意力核直接读取 FP8 缓存，容量翻倍且无额外反量化写回开销。",
+        "svg": "<svg viewBox=\"0 0 600 290\" xmlns=\"http://www.w3.org/2000/svg\">\n      <rect x=\"4\" y=\"4\" width=\"592\" height=\"282\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n      <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：FP8 键值缓存校准缩放加载与融合反量化注意力读取</text>\n\n      <!-- Load stages -->\n      <rect x=\"20\" y=\"50\" width=\"166\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n      <text x=\"103\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 哨兵初始化</text>\n      <text x=\"32\" y=\"96\" font-size=\"12\" fill=\"var(--muted-foreground)\">k_scale = -1.0</text>\n      <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--muted-foreground)\">v_scale = -1.0</text>\n      <text x=\"32\" y=\"136\" font-size=\"12\" fill=\"var(--primary)\">区分是否载入真实值</text>\n\n      <line x1=\"188\" y1=\"98\" x2=\"212\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n      <rect x=\"216\" y=\"50\" width=\"174\" height=\"96\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n      <text x=\"303\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 权重后处理校验</text>\n      <text x=\"228\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 全缺失 → 退化 1.0 ⚠</text>\n      <text x=\"228\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 单缩放 → 复制给 K/V</text>\n      <text x=\"228\" y=\"134\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• AMD FNUZ → 乘 2 修正</text>\n\n      <line x1=\"392\" y1=\"98\" x2=\"416\" y2=\"98\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n      <rect x=\"420\" y=\"50\" width=\"160\" height=\"96\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n      <text x=\"500\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 融合注意力核</text>\n      <text x=\"432\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">片上即时反量化 K/V</text>\n      <text x=\"432\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">显存带宽减半</text>\n      <text x=\"432\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">容量近 2× 翻倍</text>\n\n      <!-- Warning box -->\n      <rect x=\"20\" y=\"164\" width=\"560\" height=\"104\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.07\" stroke=\"var(--error)\"/>\n      <text x=\"34\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">FP8 键值缓存两大高频生产雷区：</text>\n      <text x=\"34\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">1. 若注意力后端未原生融合反量化，强行先单独解回 BF16 再算注意力会让显存读写暴涨、吞吐反降！</text>\n      <text x=\"34\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">2. FP8 E4M3 精度优于 E5M2 但动态范围较窄，若检查点未提供缩放又未传 JSON 校准表，默认 1.0 极易溢出掉点。</text>\n      <text x=\"34\" y=\"256\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3. 对比：NVFP4 KV 缓存支持每 16 值在线动态算缩放，完全免除外部离线校准 JSON 文件！</text>\n    </svg>",
+        "metrics": [
+          {
+            "label": "KV 显存容量提升",
+            "value": "≈ 2.00× (相对 BF16)",
+            "tone": "success"
+          },
+          {
+            "label": "当前支持缩放粒度",
+            "value": "逐张量标量 (K/V)",
+            "tone": "primary"
+          },
+          {
+            "label": "未融合反量化风险",
+            "value": "吞吐严重倒退 ⚠",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前阶段：FP8 E4M3 成为兼顾长上下文容量翻倍与复杂推理无损精度的主力方案",
+        "points": [
+          "FP8 KV 缩放可来自预量化检查点（如 ModelOpt），也可通过外部 JSON 文件按并行号与层号显式注入。",
+          "若所用注意力后端不支持融合反量化，强行开启量化 KV 缓存会因频繁独立解包导致吞吐反降。",
+          "AMD MI300 的 FNUZ 格式上限仅 ±240，加载缩放后必须乘 2 才能与标准 ±448 标定对齐。"
+        ]
+      },
+      {
+        "badge": "第5步 · NVFP4 KV 缓存",
+        "title": "NVFP4 键值缓存在线动态打包、V 缩放 4 词元交错与 3.56× 容量实战",
+        "desc": "以 128 维注意力头为例，原始 BF16 占 256 字节；在线动态量化为 NVFP4 后，打包数据仅占 64 字节，8 组 16 值对应的 E4M3 块缩放仅占 8 字节，合计 72 字节实现精确 3.56× 词元容量！写入 SM100 原生物理池时，K 缩放页内连续存储，V 缩放按 4 词元分组交错重排以直喂 TRT-LLM 生成式注意力核。",
+        "svg": "<svg viewBox=\"0 0 600 290\" xmlns=\"http://www.w3.org/2000/svg\">\n      <rect x=\"4\" y=\"4\" width=\"592\" height=\"282\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n      <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：NVFP4 键值缓存在线写入、V 缩放 4 词元交错与 3.56× 容量实战</text>\n\n      <rect x=\"20\" y=\"48\" width=\"268\" height=\"134\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n      <text x=\"154\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">128 维注意力头动态打包写入</text>\n      <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 原始 BF16 占用：128 × 2 = 256 字节</text>\n      <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">• 打包 E2M1 数据：128 ÷ 2 = 64 字节</text>\n      <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--warning)\">• E4M3 块缩放：128 ÷ 16 = 8 字节</text>\n      <text x=\"32\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合计 72 字节 → 256 ÷ 72 = 3.56×</text>\n\n      <line x1=\"292\" y1=\"115\" x2=\"314\" y2=\"115\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n      <rect x=\"318\" y=\"48\" width=\"262\" height=\"134\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n      <text x=\"449\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SM100 原生缩放布局差异</text>\n      <text x=\"330\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 打包 K/V：驻留槽主序 NHD 池，</text>\n      <text x=\"330\" y=\"114\" font-size=\"12\" fill=\"var(--muted-foreground)\">  零拷贝暴露 HND 视图给注意力核</text>\n      <text x=\"330\" y=\"136\" font-size=\"12\" fill=\"var(--primary)\">• K 缩放：页内按词元顺序连续存储</text>\n      <text x=\"330\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• V 缩放：按 4 词元分组交错重排！</text>\n      <text x=\"330\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">（硬约束：页大小%4=0, 头维%64=0）</text>\n\n      <rect x=\"20\" y=\"196\" width=\"560\" height=\"72\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\"/>\n      <text x=\"34\" y=\"218\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">线上精度选型实证黄金法则：</text>\n      <text x=\"34\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">• 200B+ 超大模型及常规任务（GSM8K）对 KV4 容忍度高；但小模型与高难竞赛推理（AIME25）KV4 掉点明显，</text>\n      <text x=\"34\" y=\"258\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  高难推理首选 FP8 E4M3 键值缓存，极致长文高并发场景按业务评测后启用 NVFP4！</text>\n    </svg>",
+        "metrics": [
+          {
+            "label": "每标量实际字节",
+            "value": "0.5625 B (0.5+1/16)",
+            "tone": "primary"
+          },
+          {
+            "label": "相对 BF16 容量倍率",
+            "value": "3.56× (相对 FP8 1.78×)",
+            "tone": "success"
+          },
+          {
+            "label": "SM100 原生硬约束",
+            "value": "页大小%4=0, 头维%64=0",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前阶段：单卡可承载 3.56 倍超长上下文与并发，但须结合模型规模与任务难度严控精度边界",
+        "points": [
+          "NVFP4 KV 缓存逐块在线动态计算缩放，彻底摆脱外部离线 JSON 校准文件依赖。",
+          "SM100 默认原生直读免除 FP8 反量化工作区，而 SM120 默认混合配方会在预填充保留 FP8 工作区与线性缩放。",
+          "官方基准证明：200B+ 大模型及常规任务对 KV4 容忍极佳，但小模型与高难竞赛推理（AIME25）KV4 掉点显著，切勿盲目一刀切。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "量化系统最核心的工程魔鬼全藏在“缩放因子类型与对齐转换、4-bit 打包/解包位操作以及注意力 KV 缩放的边界防御”之中。下面对照 SGLang 仓库中的三大真实量化核心文件展开逐行精读。",
+    "dictionary": [
+      {
+        "concept": "FP8 与 MXFP8 统一量化配置及派发",
+        "symbol": "Fp8Config / Fp8LinearMethod",
+        "file": "python/sglang/srt/layers/quantization/fp8.py",
+        "note": "解析块级 FP8 与 MXFP8（强制 [1,32]）配置，执行在线形状 16 对齐检查、敏感层豁免、AITER 权重预重排及块级到 MXFP8 缩放转换。"
+      },
+      {
+        "concept": "FP4 到 FP8 无损升维转换函数",
+        "symbol": "cast_e2m1fn_to_e4m3fn",
+        "file": "python/sglang/srt/layers/quantization/fp8.py",
+        "note": "利用 6.0 × 2^6 = 384 < 448 的数值特性，将组 32 的 E2M1 打包权重无损升格为 128 块 E4M3 权重以便复用 FP8 核。"
+      },
+      {
+        "concept": "OCP MXFP4 编解码与配置入口",
+        "symbol": "quantize_to_mxfp4 / _dequant_mxfp4_to_bf16_torch / Mxfp4Config",
+        "file": "python/sglang/srt/layers/quantization/mxfp4.py",
+        "note": "完整实现组宽 32 + UE8M0（偏置 127、0xFF=NaN）的 E2M1 4-bit 量化打包与反量化，并管理多平台 MXFP4 专家执行器路由。"
+      },
+      {
+        "concept": "NVFP4 GEMM 后端枚举与自动路由",
+        "symbol": "Fp4GemmRunnerBackend / initialize_fp4_gemm_config",
+        "file": "python/sglang/srt/layers/quantization/fp4_utils.py",
+        "note": "实现 auto 策略：SM100 选 flashinfer_cutedsl、SM80–90 回退 marlin W4A16、SM120 选 flashinfer_cutlass。"
+      },
+      {
+        "concept": "FP8 键值缓存缩放加载与校验器",
+        "symbol": "BaseKVCacheMethod",
+        "file": "python/sglang/srt/layers/quantization/kv_cache.py",
+        "note": "以 -1.0 哨兵初始化 k_scale/v_scale，后处理支持独立双缩放、单 kv_scale 复制、缺省 1.0 回退、AMD FNUZ 乘 2 及逐张量标量校验。"
+      },
+      {
+        "concept": "SM100 原生 NVFP4 KV 写入核与 Marlin 能力表",
+        "symbol": "_store_nvfp4_kv_kernel / query_marlin_supported_quant_types",
+        "file": "python/sglang/srt/layers/quantization/nvfp4_kv_cache.py",
+        "note": "Triton 核函数同时支持线性缩放与原生页布局写入，并对 V 缩放执行 4 词元交错重排（Marlin 能力定义见 marlin_utils.py）。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：FP8/MXFP8 配置与对齐保护",
+        "title": "Fp8Config（MXFP8 强制 [1,32]、在线 16 对齐检查与块转 MX 缩放）",
+        "file": "python/sglang/srt/layers/quantization/fp8.py",
+        "lines": "L440-L545",
+        "explain_html": "<p><strong>中文设计逻辑：</strong><code>Fp8Config</code> 统一统管离线块级 FP8、在线动态 FP8 以及 OCP MXFP8。首先在配置解析中硬性锁定 OCP MXFP8 的分组大小为 <code>[1, 32]</code>；其次在 <code>_online_fp8_shape_supported</code> 中精细计算每张张量并行卡上的局部 <code>(local_k, local_n)</code> 维度，验证其满足 CUTLASS 16 对齐或 Marlin 分块对齐，若某层维度不对齐则由 <code>get_quant_method</code> 自动降级返回 <code>UnquantizedLinearMethod()</code> 保持原高精度，避免运行时落入慢核或触发对齐崩溃。</p><p><strong>扩展协同：</strong><code>get_quant_method</code> 还会按 <code>ignored_layers</code> 豁免路由门控等敏感层，并依据芯片平台（NVIDIA Blackwell/Hopper、AMD、Intel XPU、昇腾 NPU）将普通线性层与 MoE 专家层精准分派给各自最优的硬件执行方法。</p>",
+        "code": "# 1. 配置解析阶段：OCP MXFP8 规范强制固定分组宽度为 [1, 32]\nif use_mxfp8:\n    if weight_block_size is not None and weight_block_size != [1, 32]:\n        logger.warning(\"MXFP8 overriding weight_block_size=%s -> [1, 32].\", weight_block_size)\n    weight_block_size = [1, 32]\n\ndef _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:\n    # 计算本 TP 卡上的局部 (K, N) 维度：行并行切输入 K，列并行切输出 N\n    tp_rank, tp_size = get_group_rank_size(layer.tp_group)\n    if isinstance(layer, RowParallelLinear):\n        local_k, local_n = layer.input_size // tp_size, layer.output_size\n    elif isinstance(layer, ColumnParallelLinear):\n        local_k, local_n = layer.input_size, layer.output_size // tp_size\n    else:\n        local_k, local_n = layer.input_size, layer.output_size\n    # CUTLASS 在线 FP8 强要求局部 K、N 均 16 对齐；Marlin FP8 要求匹配 (128,64)/(64,128) 分块\n    if _use_marlin_fp8():\n        return any(local_k % tk == 0 and local_n % tn == 0 for tk, tn in _MARLIN_FP8_TILE_SHAPES)\n    return local_k % 16 == 0 and local_n % 16 == 0\n\ndef get_quant_method(self, layer: torch.nn.Module, prefix: str):\n    if isinstance(layer, LinearBase):\n        # 敏感层豁免表匹配（如门控/输出头）：保持原 BF16/FP16 不量化\n        if is_layer_skipped(prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping):\n            return UnquantizedLinearMethod()\n        # 在线动态 FP8 若局部维度不对齐，自动回退未量化方法防止退化或报错\n        if (self.require_online_shape_alignment and not self.is_checkpoint_fp8_serialized\n                and not self.use_mxfp8 and self.weight_block_size is None\n                and not self._online_fp8_shape_supported(layer, prefix)):\n            return UnquantizedLinearMethod()\n        return Fp8LinearMethod(self)                    # 正常进入 FP8 / Block-FP8 / MXFP8 线性执行方法"
+      },
+      {
+        "tab_label": "卡片 2：OCP MXFP4 编解码全流程",
+        "title": "quantize_to_mxfp4 与 _dequant_mxfp4_to_bf16_torch（E2M1 + UE8M0）",
+        "file": "python/sglang/srt/layers/quantization/mxfp4.py",
+        "lines": "L258-L303",
+        "explain_html": "<p><strong>中文设计逻辑：</strong>这短短 45 行代码是学习 OCP MXFP4 标准的教科书级实现。<code>quantize_to_mxfp4</code> 将权重末维按每 32 个元素分块，对块内最大绝对值除以 E2M1 最大表示幅值 <code>6.0</code> 后调用 <code>torch.frexp</code> 提取纯 2 次幂指数（修正 <code>m == 0.5</code> 的精确幂边界），用 <code>ldexp</code> 移位缩放后按 7 个中点阈值 <code>{0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}</code> 映射为 3 位无符号幅值码并拼接符号位，再将相邻两个 4-bit 编码打包进 1 个 <code>uint8</code> 字节，同时给指数加上偏置 <code>_UE8M0_ONE = 127</code> 产出单字节 UE8M0 缩放。</p><p><strong>反量化对称还原：</strong><code>_dequant_mxfp4_to_bf16_torch</code> 按高低半字节拆包查 16 项 E2M1 浮点表，并将 UE8M0 字节左移 23 位直接零乘法拼成 IEEE-754 FP32 幂次缩放因子（同时显式处理 <code>0xFF → NaN</code> 语义），分块还原回 BF16 以控制峰值中间显存。</p>",
+        "code": "_UE8M0_ONE = 127                                        # UE8M0 指数偏置：127 代表缩放因子 2^0 = 1.0\n\ndef quantize_to_mxfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:\n    *lead, k = weight.shape\n    blocks = weight.float().reshape(-1, k // 32, 32)    # 1. 按 OCP 固定组宽 32 重排权重块\n    # 2. 求每块最大幅值除以 E2M1 极值 6.0，用 frexp 分解尾数 m ∈ [0.5, 1) 与 2 次幂指数 exp\n    m, exp = torch.frexp(blocks.abs().amax(dim=-1).clamp(min=1e-30) / 6.0)\n    exp = torch.where(m == 0.5, exp - 1, exp)           # 若恰好是 2 的精确幂，避免多升 1 档浪费刻度\n    mag = torch.ldexp(blocks.abs(), -exp.unsqueeze(-1)) # 3. 按 2^(-exp) 快速移位缩放到 [0, 6.0] 区间\n    # 4. 对照 E2M1 幅值表 {0, 0.5, 1, 1.5, 2, 3, 4, 6} 的 7 个中点阈值就近舍入至 3-bit 码\n    code = (mag > 0.25).to(torch.uint8) + (mag >= 0.75) + (mag > 1.25) + (mag >= 1.75)\n    code = code + (mag > 2.5) + (mag >= 3.5) + (mag > 5.0)\n    code |= ((blocks < 0) & (code != 0)).to(torch.uint8) << 3  # 最高位写符号位（-0 归零）\n    nib = code.reshape(-1, k // 2, 2)\n    packed = (nib[..., 0] | (nib[..., 1] << 4)).reshape(*lead, k // 2)  # 5. 两 4-bit 打包入 1 字节\n    return packed, (exp + _UE8M0_ONE).to(torch.uint8).reshape(*lead, k // 32)\n\ndef _dequant_mxfp4_to_bf16_torch(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:\n    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,\n                         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], device=packed.device)\n    # 低 4 位与高 4 位拆包查表还原 E2M1 浮点值\n    values = torch.stack((e2m1[p & 0xF], e2m1[p >> 4]), dim=-1).view(-1, k // 32, 32)\n    # 绝妙位技巧：UE8M0 字节左移 23 位直接构成 FP32 指数域，免幂运算直得 2^(s - 127)！\n    block_scale = (s.to(torch.int32) << 23).view(torch.float32).unsqueeze(-1)\n    dq = (values * block_scale).clamp(-bf16_max, bf16_max)\n    dq = torch.where((s == 0xFF).unsqueeze(-1), float(\"nan\"), dq)       # 遵守 OCP 0xFF=NaN 规范"
+      },
+      {
+        "tab_label": "卡片 3：FP8 KV 缓存缩放处理",
+        "title": "BaseKVCacheMethod（哨兵检测、单缩放复制与 FNUZ 乘 2 修正）",
+        "file": "python/sglang/srt/layers/quantization/kv_cache.py",
+        "lines": "L18-L84",
+        "explain_html": "<p><strong>中文设计逻辑：</strong><code>BaseKVCacheMethod</code> 是注意力层加载与校准 FP8 键值缓存缩放因子的统一基类。在 <code>create_weights</code> 中，它故意把 <code>k_scale</code> 与 <code>v_scale</code> 初始化为非法哨兵值 <code>-1.0</code>（且关闭缺失权重报错检查），从而在 <code>process_weights_after_loading</code> 中精确辨别三种真实检查点状况：双独立正缩放、单一共享 <code>kv_scale</code>（复制同步给 K/V）、以及完全缺失校准缩放（退化默认 <code>1.0</code>）。</p><p><strong>硬件细节守护：</strong>当检测到运行在 AMD FNUZ 硬件（如 MI300，数值范围 ±240 而非 ±448）时，所有从检查点载入的合法正缩放会自动乘以 2 以对齐范围；最后严格校验两个缩放必须为标量 <code>float</code>（逐张量模式），并缓存 Python 浮点副本供热路径前向读取。</p>",
+        "code": "class BaseKVCacheMethod(QuantizeMethodBase):\n    def create_weights(self, layer: torch.nn.Module):\n        # 用非法值 -1.0 作为哨兵初始化：若检查点含 k_scale/v_scale 则加载时自动覆写\n        layer.k_scale = torch.nn.Parameter(torch.tensor(-1.0, dtype=torch.float32), requires_grad=False)\n        layer.v_scale = torch.nn.Parameter(torch.tensor(-1.0, dtype=torch.float32), requires_grad=False)\n        layer.k_scale._skip_weight_check = True\n        layer.v_scale._skip_weight_check = True\n\n    def process_weights_after_loading(self, layer) -> None:\n        if layer.k_scale > 0.0 and layer.v_scale > 0.0:\n            # 情况 1：检查点同时给出了独立的键、值校准缩放（精度最优）\n            k_scale = layer.k_scale.to(\"cpu\").tolist()\n            v_scale = layer.v_scale.to(\"cpu\").tolist()\n            if is_fp8_fnuz():                           # AMD MI300 FNUZ(±240 vs ±448) 需乘 2 修正\n                k_scale *= 2\n                v_scale *= 2\n        elif layer.k_scale <= 0.0 and layer.v_scale <= 0.0:\n            # 情况 2：检查点与 JSON 均未提供有效缩放 → 退化默认 1.0（需警惕精度损失）\n            k_scale = 1.0\n            v_scale = 1.0\n        else:\n            # 情况 3：检查点仅提供单一 kv_scale（映射至 k_scale）→ 同步复制给 v_scale\n            assert layer.k_scale > 0.0\n            scale_to_duplicate = max(layer.k_scale, layer.v_scale).to(\"cpu\").tolist()\n            k_scale = v_scale = scale_to_duplicate * (2 if is_fp8_fnuz() else 1)\n\n        if not isinstance(k_scale, float) or not isinstance(v_scale, float):\n            raise ValueError(\"Only support per-tensor scaling factor for fp8 KV cache\")\n        layer.k_scale.copy_(k_scale)                    # 写回设备参数并缓存在线浮点副本\n        layer.v_scale.copy_(v_scale)\n        layer.k_scale_float, layer.v_scale_float = k_scale, v_scale"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "当下载并部署 DeepSeek-V3/R1 等已经完成离线 FP8 预量化的 Hugging Face 模型检查点时，必须在启动命令中同时显式添加 `--quantization fp8` 开启在线量化，否则推理引擎会将其当作 BF16 未量化模型加载。",
+        "ans": "F",
+        "ok": "判断正确！SGLang 官方文档再三强调：对于离线预量化模型，引擎会自动从配置文件解析量化方法与缩放因子，切勿同时叠传在线量化标志。",
+        "bad": "判断错误。离线预量化模型（如 DeepSeek-V3/R1 FP8、AWQ/GPTQ）会自动解析配置，切勿叠传多余的在线 `--quantization` 参数。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "AWQ 与 GPTQ 同属 W4A16 仅权重量化方法，但 AWQ 通过观察激活幅值识别约 1% 显著权重通道并做等价缩放保护（使用带零点无符号 4 位），而 GPTQ 依赖二阶海森矩阵逐列补偿误差；在 NVIDIA 卡上两者均已可交由 Marlin 融合反量化算子高速执行。",
+        "ans": "T",
+        "ok": "判断正确！总结非常精准：AWQ 激活感知保护+带零点，GPTQ 二阶海森误差补偿+无运行时零点，Marlin 则是在 SM80+ CUDA 上将两者发挥到极致的片上融合反量化张量核算子。",
+        "bad": "判断错误。该陈述完全正确，精准概括了 AWQ、GPTQ 的数学区别以及 Marlin 在 NVIDIA GPU 上的核心地位。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在块级 FP8 量化（如 DeepSeek-V3/R1）中，权重按 [128 × 128] 二维子块独立持有缩放因子、输入激活按 [1 × 128] 逐词元分组动态量化，其主要目的是将极端离群值隔离在局部小块内，避免整张矩阵的正常参数精度被压扁。",
+        "ans": "T",
+        "ok": "判断正确！二维块级 FP8 正是凭借 128 尺寸的细粒度离群值隔离，在不损失 W8A8 FP8 Tensor Core 高算力的前提下实现了近乎无损精度。",
+        "bad": "判断错误。该说法完全正确：细粒度块级缩放的核心价值就是把通道离群值锁死在 128 局部块内，克服逐张量 FP8 的掉点短板。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "OCP MXFP4 与 NVIDIA NVFP4 的底层数值编码均采用 4 位 E2M1，但两者的缩放规格完全相同，都是每 32 个元素共享一个纯 2 次幂 UE8M0 缩放字节。",
+        "ans": "F",
+        "ok": "判断正确！两者的核心分野恰在缩放规格：OCP MXFP4 是组宽 32 + 单级纯幂 UE8M0，而 NVIDIA NVFP4 是组宽 16 + 带尾数 FP8 E4M3 块缩放 + 逐张量 FP32 全局双级缩放！",
+        "bad": "判断错误。组宽 32 + UE8M0 是 OCP MXFP4；NVIDIA NVFP4 采用更细的组宽 16 + E4M3 块缩放 + 逐张量 FP32 全局双级缩放。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "启用 FP8 量化键值缓存后，即使当前选用的注意力后端尚未原生融合反量化操作，先在外部将 FP8 KV 缓存反量化为 BF16 再送入常规注意力核依然能带来显著的端到端吞吐量提升。",
+        "ans": "F",
+        "ok": "判断正确！未融合的独立反量化会在显存中额外写读巨量 BF16 临时缓冲，严重拖慢速度甚至完全抵消量化 KV 带来的显存带宽收益，必须选用原生融合反量化的注意力后端。",
+        "bad": "判断错误。SGLang 官方文档发出红色性能警告：如果注意力后端不支持融合反量化，独立反量化会导致极其严重的吞吐退化。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "对于不同参数规模的模型与任意推理任务，将键值缓存从 BF16 压缩至 NVFP4（KV4）都能稳定保持与 FP8（KV8）几乎一致的高准确率。",
+        "ans": "F",
+        "ok": "判断正确！真实基准数据明确显示：200B+ 大模型在 GSM8K 等常规任务上 KV4 表现优异，但在较小模型或 AIME25 等复杂长链竞赛推理中，KV4 会出现显著掉点（如 GPT-OSS-120B 从 0.753 暴跌至 0.353），必须按业务评测选型。",
+        "bad": "判断错误。官方实证评测表明：小模型或高难度复杂推理（如 AIME25）对 KV4 极为敏感，掉点远大于 FP8 E4M3，绝不可盲目一刀切。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "当把一个 70B 参数大模型从 BF16 量化为 W4A16（仅权重量化至 4 位）部署在单卡/双卡上执行小批量自回归解码时，推理速度大幅跃升的最根本物理原因是什么？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 的 4 位整数计算核心比半精度张量核心的理论峰值算力高出 16 倍"
+          },
+          {
+            "v": "B",
+            "t": "B. 解码阶段处于内存带宽受限区间，权重体积压缩 4 倍后从 HBM 搬运权重的字节数骤降近 4 倍，而片上融合反量化计算被访存时间完全掩盖"
+          },
+          {
+            "v": "C",
+            "t": "C. W4A16 同时也自动把历史键值缓存从 BF16 压缩到了 4 位整数"
+          },
+          {
+            "v": "D",
+            "t": "D. 量化后模型不再需要执行注意力机制中的 Softmax 归一化运算"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！W4A16 在计算阶段依然反量化回 FP16/BF16 Tensor Core 执行（故 A 错），且仅量化权重不改变 KV 缓存精度（故 C 错），真正的加速源泉正是破解解码内存带宽墙！",
+        "bad": "选择有误。正确答案是 B：W4A16 仍用 16 位 Tensor Core 计算，提速的物理本质是把解码瓶颈——从 HBM 搬运巨型权重的字节量——削减近 4 倍。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "（多选）关于 SGLang 中的 Marlin 算子、GPTQ、AWQ 与 W8A8 整数量化，下列说法正确的有哪几项？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 NVIDIA GPU 上，旧版纯 `gptq` 核已被移除，部署 GPTQ 模型应统一使用高性能的 `gptq_marlin` 路径"
+          },
+          {
+            "v": "B",
+            "t": "B. Marlin 核函数是 CUDA SM80+ 专属的融合反量化算子，不仅支持 INT4 分组 [-1, 32, 64, 128]，还支持 FP4 分组 [16, 32]"
+          },
+          {
+            "v": "C",
+            "t": "C. Marlin 同样可以在 AMD ROCm MI300X 与华为昇腾 NPU 上原生编译运行"
+          },
+          {
+            "v": "D",
+            "t": "D. 对于逐通道权重量化 × 逐词元动态激活量化的 INT8/FP8 检查点，可按需指定 `--quantization w8a8_int8` 或 `w8a8_fp8` 切入 sgl-kernel CUTLASS 核"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "全选正确！A、B、D 均精准对应 `quantization.mdx` 与 `marlin_utils.py`；C 错误，Marlin 核函数是 NVIDIA CUDA 专属（SM80+），AMD 与昇腾均不支持 Marlin。",
+        "bad": "答案应为 A、B、D。注意 C 项陷阱：Marlin 是 CUDA 专属内核，AMD ROCm 与昇腾 NPU 不支持 Marlin。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "在一台 NVIDIA Hopper（SM90）服务器上部署在线动态 FP8 量化模型，同时运行某块级 FP8 模型。下列关于 FP8 格式特性、对齐保护与后端路由的陈述，哪一项是完全正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. FP8 E5M2 的尾数位数比 E4M3 更多，因此 E5M2 的量化精度更高、动态范围更窄"
+          },
+          {
+            "v": "B",
+            "t": "B. 开启在线 FP8 量化时，若某个并行线性层在本卡上的局部 K 或 N 维度未按 16 对齐，SGLang 会自动将该层保留在原未量化高精度以避免慢核或错误"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 SM90 上运行块级 FP8 时，--fp8-gemm-backend auto 会优先选择 Triton 回退核而不是 DeepGEMM"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 AMD MI300（gfx942）上加载 MXFP8 模型时，引擎会因硬件缺乏原生 MX 矩阵乘指令而直接启动失败报错"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！逐项验证：A 说反了（E4M3 精度高范围窄，E5M2 范围宽精度低）；B 精准对应 `fp8.py` 的 `_online_fp8_shape_supported`；C 错（SM90 上 auto 首选 DeepGEMM）；D 错（MI300 加载 MXFP8 会自动转为 [128,128] 块级 FP8 运行）。",
+        "bad": "选择有误。正确答案是 B：E4M3 精度高于 E5M2（A错）；SM90 上 auto 首选 DeepGEMM（C错）；MI300 加载 MXFP8 会自动转换为块级 FP8（D错）。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "（看图辨识）观察下方三种现代低比特浮点量化方案（甲、乙、丙）的规格参数卡，请问它们依次对应的标准名称，以及方案乙在 NVIDIA Hopper（SM90）卡上 `--fp4-gemm-backend auto` 会自动落入哪个执行后端？",
+        "svg": "<svg viewBox=\"0 0 640 164\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"156\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"26\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">三种低比特浮点量化方案（甲 / 乙 / 丙）的数据单元与缩放层级参数卡</text>\n\n  <rect x=\"18\" y=\"42\" width=\"192\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"114\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">方案甲</text>\n  <text x=\"28\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">数据位宽：4-bit E2M1</text>\n  <text x=\"28\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">分组大小：32 个元素</text>\n  <text x=\"28\" y=\"128\" font-size=\"12\" fill=\"var(--primary)\">缩放格式：单级 UE8M0</text>\n\n  <rect x=\"224\" y=\"42\" width=\"192\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">方案乙</text>\n  <text x=\"234\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">数据位宽：4-bit E2M1</text>\n  <text x=\"234\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">分组大小：16 个元素</text>\n  <text x=\"234\" y=\"128\" font-size=\"12\" fill=\"var(--success)\">缩放：E4M3 块 + FP32 全局</text>\n\n  <rect x=\"430\" y=\"42\" width=\"192\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"526\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">方案丙</text>\n  <text x=\"440\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">数据位宽：8-bit E4M3</text>\n  <text x=\"440\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">权重块：[128 × 128]</text>\n  <text x=\"440\" y=\"128\" font-size=\"12\" fill=\"var(--warning)\">激活组：[1 × 128] 动态</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 甲=NVFP4、乙=MXFP4、丙=MXFP8；SM90 走 flashinfer_cutedsl"
+          },
+          {
+            "v": "B",
+            "t": "B. 甲=MXFP4、乙=NVFP4、丙=块级 FP8；SM90 走 marlin（W4A16 回退）"
+          },
+          {
+            "v": "C",
+            "t": "C. 甲=MXFP4、乙=NVFP4、丙=块级 FP8；SM90 走 flashinfer_trtllm 原生 FP4"
+          },
+          {
+            "v": "D",
+            "t": "D. 甲=MXFP8、乙=NVFP4、丙=AWQ；SM90 走 deep_gemm"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！甲（E2M1+组32+单级 UE8M0）= OCP MXFP4；乙（E2M1+组16+E4M3块+FP32全局）= NVIDIA NVFP4；丙（E4M3+[128,128]权×[1,128]活）= 块级 FP8；在 SM80–SM90 无原生 FP4 算力的卡上，NVFP4 auto 自动无缝回退至 Marlin W4A16（SM100 才走 flashinfer_cutedsl）！",
+        "bad": "选择有误。正确答案是 B：甲=MXFP4，乙=NVFP4，丙=块级 FP8；Hopper SM90 不具备原生 FP4 Tensor Core，NVFP4 auto 会自动选择 marlin W4A16 回退。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "（多选）关于 SGLang 的 FP8 量化键值缓存（`BaseKVCacheMethod`）缩放因子处理机制，下列哪些描述与真实源码完全吻合？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 初始化阶段故意将 k_scale 与 v_scale 设为非法哨兵 -1.0，以便在加载完成后区分检查点是否真实提供了校准缩放"
+          },
+          {
+            "v": "B",
+            "t": "B. 若检查点中仅包含单一共享的 kv_scale（加载映射至 k_scale），后处理会自动将其同步复制给 v_scale"
+          },
+          {
+            "v": "C",
+            "t": "C. 在采用 FP8 FNUZ 编码的 AMD MI300 平台上，从检查点加载的有效正缩放因子会在后处理时自动乘以 2 以对齐数值范围"
+          },
+          {
+            "v": "D",
+            "t": "D. FP8 量化 KV 缓存目前已全面支持逐头逐词元二维块缩放矩阵，无需检查点标量限制"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 逐行吻合 `kv_cache.py`；D 错误，源码与文档均明确校验 FP8 KV 缓存当前仅支持逐张量标量浮点缩放（per-tensor scalar）。",
+        "bad": "答案应为 A、B、C。D 项错误，`kv_cache.py` 明确校验 k_scale/v_scale 必须为标量 float（当前仅支持逐张量缩放）。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在 NVIDIA Blackwell（SM100）上启用原生 NVFP4 键值缓存（`--kv-cache-dtype nvfp4 --prefill-kv-cache-dequant-dtype nvfp4`）时，关于单标量显存开销、理论可缓存词元容量倍率以及物理页/头维硬件约束，哪一项表述完全准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每标量仅占 0.5 字节、容量相对 BF16 精确提升 4.00×，且对页大小和头维没有任何整除约束"
+          },
+          {
+            "v": "B",
+            "t": "B. 每标量占 0.5 字节打包数据 + 1/16 字节块缩放 = 0.5625 字节，理论容量相对 BF16 约 3.56×；要求页大小被 4 整除且头维被 64 整除"
+          },
+          {
+            "v": "C",
+            "t": "C. 必须通过 `--quantization-param-path` 提前提供离线 JSON 校准文件，否则自动降级为默认 1.0 缩放"
+          },
+          {
+            "v": "D",
+            "t": "D. 键缩放与值缩放均严格按完全相同的线性连续格式存储，无需对值缩放做任何交错重排"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！0.5 + 1/16 = 0.5625 B → 2 / 0.5625 = 3.56×；SM100 原生 NVFP4 预填充强制要求 page_size % 4 == 0 且 head_dim % 64 == 0（与 V 缩放的 4 词元交错排布及硬件 MMA 对齐直接相关），且在线动态计算块缩放免外部校准 JSON！",
+        "bad": "选择有误。正确答案是 B：A 忽略了 1/16 字节块缩放与对齐约束；C 混淆了 FP8（NVFP4 在线动态算缩放）；D 错在 V 缩放必须执行 4 词元交错重排。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "低比特量化同时缓解单机推理的显存容量瓶颈与解码【空1】瓶颈；当加载已经完成离线预量化的模型权重包（如 DeepSeek FP8 或 AWQ）时，引擎会自动解析配置，切勿同时叠传【空2】标志。",
+        "blanks": [
+          {
+            "ph": "空1：解码阶段另一核心硬件瓶颈",
+            "std": "内存带宽",
+            "accept": [
+              "内存带宽",
+              "显存带宽",
+              "带宽",
+              "访存带宽",
+              "内存带宽墙",
+              "显存带宽墙"
+            ]
+          },
+          {
+            "ph": "空2：禁止对预量化模型重复添加的在线量化参数",
+            "std": "--quantization",
+            "accept": [
+              "--quantization",
+              "quantization",
+              "在线量化",
+              "在线量化参数",
+              "在线量化标志"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "W4A16 经典算法中，GPTQ 通过二阶【空1】矩阵逐列补偿量化误差，而 AWQ 则通过观察激活幅值对约 1% 显著权重通道做缩放保护；在 NVIDIA SM80+ GPU 上，两者均可通过【空2】算子将 4 位权重在片上寄存器内融合反量化并直喂张量核心。",
+        "blanks": [
+          {
+            "ph": "空1：GPTQ 误差补偿所依赖的二阶导数矩阵名",
+            "std": "海森",
+            "accept": [
+              "海森",
+              "黑塞",
+              "hessian",
+              "hessian矩阵"
+            ]
+          },
+          {
+            "ph": "空2：CUDA 专属高速融合反量化核名",
+            "std": "Marlin",
+            "accept": [
+              "marlin",
+              "gptq_marlin",
+              "awq_marlin",
+              "marlin算子"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "OCP 两种 8 位浮点格式中，【空1】精度更高适合推理权重与常规 KV 缓存，【空2】动态范围更广；而 DeepSeek 风格块级 FP8 将权重切分为 [128, 128] 二维子块并配合 [1, 128] 动态激活组以隔离离群值。",
+        "blanks": [
+          {
+            "ph": "空1：高尾数精度 FP8 格式名",
+            "std": "E4M3",
+            "accept": [
+              "e4m3",
+              "fp8e4m3",
+              "fp8_e4m3",
+              "e4m3fn"
+            ]
+          },
+          {
+            "ph": "空2：宽指数范围 FP8 格式名",
+            "std": "E5M2",
+            "accept": [
+              "e5m2",
+              "fp8e5m2",
+              "fp8_e5m2"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "OCP MXFP4 采用固定分组大小 32 与单字节纯 2 次幂【空1】缩放（其中字节值 127 代表中性缩放 1.0）；NVIDIA NVFP4 则将分组细化至【空2】，并用带尾数的 E4M3 块缩放叠加 FP32 全局缩放显著提升 4 位精度。",
+        "blanks": [
+          {
+            "ph": "空1：OCP 8 位纯指数缩放格式名",
+            "std": "UE8M0",
+            "accept": [
+              "ue8m0",
+              "e8m0"
+            ]
+          },
+          {
+            "ph": "空2：NVFP4 每块包含的元素个数",
+            "std": "16",
+            "accept": [
+              "16",
+              "16个",
+              "16值",
+              "16元素"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在 FP8 量化键值缓存基类中，键缩放与值缩放初始被设为非法哨兵【空1】；若检查点与外部 JSON 均未提供有效校准缩放，它们将回退至默认值【空2】（存在精度截断风险）。",
+        "blanks": [
+          {
+            "ph": "空1：判断缩放是否已加载的初始非法值",
+            "std": "-1.0",
+            "accept": [
+              "-1.0",
+              "-1",
+              "负1",
+              "负1.0"
+            ]
+          },
+          {
+            "ph": "空2：未提供缩放时的默认回退值",
+            "std": "1.0",
+            "accept": [
+              "1.0",
+              "1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "将 BF16 键值缓存量化为块大小 16 的 NVFP4 后，计入每 16 值共享 1 字节 E4M3 块缩放开销，理论可缓存词元数约为 BF16 的【空1】倍；写入 SM100 原生缩放布局时，值（V）缩放必须按【空2】词元分组交错重排以适配硬件注意力核。",
+        "blanks": [
+          {
+            "ph": "空1：精确到小数点后两位的容量倍率",
+            "std": "3.56",
+            "accept": [
+              "3.56",
+              "3.56x",
+              "3.56×",
+              "3.56倍",
+              "32/9"
+            ]
+          },
+          {
+            "ph": "空2：V 缩放交错重排的词元分组数",
+            "std": "4",
+            "accept": [
+              "4",
+              "四",
+              "4词元",
+              "4个"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "W4A16 融合反量化算子机理与 GPTQ/AWQ/W8A8 工程选型辨析",
+        "prompt": "（1）分别阐述 GPTQ 与 AWQ 在解决 4-bit 权重量化精度损失上的核心数学思想与零点格式差异。（2）解释为何普通“先单独反量化整个权重矩阵至 HBM、再调用标准 cuBLAS 矩阵乘”的做法在解码阶段几乎无法带来提速，而 Marlin 融合算子为何能逼近理论带宽加速上限？（3）对比 W4A16（AWQ/GPTQ+Marlin）与 W8A8 INT8/FP8，说明两者在不同并发批大小区间（单请求低延迟 vs 高并发大吞吐）的优势分野。",
+        "demo": "（1）GPTQ vs AWQ 机理与格式差异：\n• GPTQ：依赖校准数据计算输入激活的二阶海森矩阵信息，逐列量化权重并将当前列引入的量化误差最优分摊补偿到尚未量化的后续列权重中；在 Marlin 中常用带固定对称偏置的无运行时零点格式（如 uint4b8）。\n• AWQ（激活感知权重量化）：发现模型精度高度依赖约 1% 与大幅值输入激活相乘的显著权重通道，通过离线等价逐通道缩放先放大显著权重再量化（无需反向传播、防过拟合校准集能力更强），采用带运行时零点的无符号 4 位格式（uint4）。\n（2）独立反量化失败根因 vs Marlin 融合加速机理：\n• 独立反量化失败原因：解码阶段瓶颈是 HBM 显存带宽。若先把 4 位权重反量化成 16 位写回 HBM，再由标准矩阵乘从 HBM 读回 16 位，实际 HBM 流量反增为“读 4-bit + 写 16-bit + 读 16-bit”，比不量化还慢！\n• Marlin 融合加速机理：加载阶段先把权重重排为契合 Tensor Core MMA 指令的物理分块布局；前向时在单个 CUDA 核内仅从 HBM 搬运 4 位压缩权重至片上共享内存/寄存器，边搬运边在寄存器内利用位运算瞬时反量化为 FP16/BF16 并直接送入 Tensor Core 累加（默认全局 FP32 归约保精度），零 16 位中间权重写回 HBM，把反量化算力完全隐藏在 HBM 访存延迟之下。\n（3）W4A16 与 W8A8 批大小区间分野：\n• 小批量低延迟解码区（内存带宽受限）：W4A16 搬运权重字节比 W8A8 再少一半（仅为 BF16 的 1/4），因此单请求/小并发吐字速度优势最大；\n• 高并发大批量或长预填充区（算力受限）：W4A16 最终仍消耗 FP16/BF16 Tensor Core 算力（理论算力未翻倍，且多出解包指令），而 W8A8 INT8/FP8 直接调用低比特原生 Tensor Core 获得 2× 峰值算力，因此在高并发吞吐与预填充速度上反超 W4A16。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确区分 GPTQ（二阶海森误差补偿、无运行时零点）与 AWQ（激活幅值识别显著通道保护、带零点）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】一针见血指出独立反量化写回 HBM 导致带宽反增的弊病，以及 Marlin 权重重排 + 寄存器片上融合反量化零写回机理"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】结合带宽受限（小批 W4A16 占优）与算力受限（大批/预填充 W8A8 双倍 Tensor Core 算力占优）讲清选型分野"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "现代低比特浮点全栈深度对比：Blockwise FP8、OCP MXFP4/MXFP8 与 NVIDIA NVFP4",
+        "prompt": "（1）解释为何 DeepSeek-V3/R1 选择 [128×128] 权重块 × [1×128] 动态激活组的二维块级 FP8，而不是逐张量 FP8？（2）深入对比 OCP MXFP4 与 NVIDIA NVFP4 在分组宽度、缩放因子编码格式、缩放层级上的三大差异，并结合 UE8M0 纯 2 次幂的“刻度浪费”现象解释为何 NVFP4 能在 4 比特下显著提升精度。（3）说明在 SGLang 中对同一份 NVFP4 模型检查点，分别部署在 NVIDIA Blackwell SM100、Hopper SM90 和 AMD MI300X 三种卡上时，引擎自动选择的算子路径有何不同，以及使用 FlashInfer CuTe DSL 运行 MXFP4 MoE 时为何禁止在线权重热更新。",
+        "demo": "（1）二维块级 FP8 胜出根因：\n大模型权重与激活普遍存在跨通道极大离群值。逐张量 FP8 让整张矩阵共享 1 个缩放因子，单个离群值拉高全局缩放会把其余 99% 正常小参数压塌至零或极少数刻度；二维块级 FP8 将权重按 [128×128] 划分独立缩放子块，激活按 [1×128] 逐词元分组动态量化，把离群值严密封锁在局部 128 块内，在几乎零精度损失下依然保持 W8A8 FP8 Tensor Core 高效执行。\n（2）OCP MXFP4 vs NVIDIA NVFP4 三大核心差异与精度机理：\n① 分组宽度：MXFP4 固定每 32 个连续元素为一组，NVFP4 进一步缩半至仅 16 个元素，离群值隔离粒度加倍；\n② 块缩放格式：MXFP4 采用无符号纯 2 次幂指数 UE8M0（偏置 127=1.0，无尾数），一旦块极值刚超过 2^k（如 2.01），纯幂缩放被迫跳升至 2^(k+1)（4.0），直接浪费近一半 4-bit E2M1 刻度；NVFP4 升级为带 3 位尾数的 FP8 E4M3 块缩放，可精细逼近每 16 元素的真实极值，极大压榨 16 个 E2M1 离散刻度利用率；\n③ 缩放层级：MXFP4 为单级块缩放；NVFP4 引入“逐张量 FP32 全局缩放 × 细块 E4M3 缩放”双级体系，既防止 E4M3 块缩放自身溢出，又兼顾细粒度精度。\n（3）跨三代/跨厂商硬件自动派发与热更禁忌：\n• NVIDIA SM100（Blackwell）：`--fp4-gemm-backend auto` 自动选中 `flashinfer_cutedsl`，跑满 Blackwell 原生 FP4 算力；\n• NVIDIA SM90（Hopper，无原生 FP4 Tensor Core）：`auto` 自动无缝回退至 `marlin`（W4A16 融合反量化，仍享 4× 权重带宽缩减）；\n• AMD MI300X（ROCm）：自动切换至 `petit_nvfp4`（Petit 算子内核）；\n• MXFP4 CuTe DSL 热更禁忌：该 MoE 后端在权重加载后会把专家缩放因子原地不可逆重排为硬件 MMA 交错布局，无法还原执行局部覆盖更新，因此引擎显式禁止在线权重热更。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】阐明二维块级 FP8（[128,128]×[1,128]）如何隔离离群值克服逐张量精度坍塌同时保持 W8A8 高效执行"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】准确列出 MXFP4 与 NVFP4 在组宽（32 vs 16）、块缩放格式（UE8M0 纯幂 vs E4M3 尾数）与层级（单级 vs 双级）三大差异，并点破纯 2 次幂刻度浪费机理"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确答出 SM100(flashinfer_cutedsl) / SM90(marlin) / AMD MI300X(petit_nvfp4) 三路自动派发，以及 CuTe DSL 原地 MMA 布局不可逆导致禁止在线热更"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "量化键值缓存容量精确核算、物理缩放布局与 FP8/NVFP4 工程排障",
+        "prompt": "某大模型（每层 8 个 KV 头，注意力头维 128，共 64 层）拟部署在一张可用 KV 缓存预算为 36 GB 的 NVIDIA SM100（Blackwell）GPU 上。（1）分别计算在 BF16、FP8 E4M3（逐张量缩放）以及原生 NVFP4（块大小 16）三种 KV 缓存格式下，单个词元在全部 64 层所需的 KV 字节数，并核算 36 GB 预算各自可容纳的理论最大词元数及精确倍率。（2）说明在 SM100 原生 NVFP4 路径中，为何必须满足 `page_size % 4 == 0` 且 `head_dim % 64 == 0`，以及原生配方（`nvfp4`）与混合配方（`fp8_e4m3`）在辅助显存与预填充路径上的核心差异。（3）如果在另一台 AMD MI300X 上开启 FP8 KV 缓存时发现推理输出胡言乱语，结合 `BaseKVCacheMethod` 排查两个最可能的缩放因子隐患。",
+        "demo": "（1）单词元全层字节与 36 GB 容量精确核算：\n单词元在全部 64 层中含 K、V 两份张量，逻辑标量总数 = 64 层 × 2 (K和V) × 8 头 × 128 维 = 131,072 个标量/词元。\n① BF16（2 B/标量）：每词元占 131,072 × 2 = 262,144 B = 256 KB；36 GB（按 36×1024×1024 KB = 37,748,736 KB）可容 37,748,736 ÷ 256 = 147,456 个词元（基准 1.00×）；\n② FP8 E4M3（1 B/标量，逐张量标量缩放可忽略）：每词元占 131,072 B = 128 KB；36 GB 可容 294,912 个词元（精确 2.00×）；\n③ 原生 NVFP4（块大小 16）：每标量占 0.5 B 打包数据 + 1/16 B E4M3 块缩放 = 0.5625 B；每词元占 131,072 × 0.5625 = 73,728 B = 72 KB；36 GB 可容 37,748,736 ÷ 72 = 524,288 个词元！相对 BF16 精确倍率 = 256 ÷ 72 = 32/9 ≈ 3.56×，相对 FP8 倍率 = 128 ÷ 72 = 16/9 ≈ 1.78×。\n（2）SM100 原生 NVFP4 约束与双配方差异：\n• 硬件对齐约束：打包 K/V 驻留槽主序 NHD 池，K 缩放页内词元连续，但 V 缩放为了适配 TRT-LLM GenMHA 硬件指令必须执行 4 词元分组交错重排（swizzle），因此硬性要求 `page_size % 4 == 0` 且 `head_dim % 64 == 0`；\n• 双配方差异：原生配方（`nvfp4`）预填充与解码均直接消费打包 NVFP4 与原生缩放，省去临时工作区与额外缩放副本；混合配方（`fp8_e4m3`，SM120 默认）则需在预填充额外维护一份一层共享的 FP8 反量化工作区，并同时双写线性缩放副本（供预填充）与物理交错缩放（供解码），实际可用 KV 槽位需扣减这部分辅助预算。\n（3）AMD MI300X FP8 KV 输出异常两大缩放隐患：\n① 检查点缺失 k_scale/v_scale 且未通过 `--quantization-param-path` 传入校准 JSON，导致 `BaseKVCacheMethod` 检测到初始哨兵 `-1.0` 后退化为默认 `1.0` 缩放，引发 E4M3 严重截断溢出；\n② 若自行手工覆写或绕过了 `is_fp8_fnuz()` 路径导致漏乘 2 修正（AMD FNUZ 上限 ±240 而非 ±448），会造成整体 2 倍数值缩放失真。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】精确算出单词元 131,072 标量及 BF16(256KB)/FP8(128KB)/NVFP4(72KB) 大小，导出 147,456 / 294,912 / 524,288 词元及 3.56×/1.78× 倍率"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】结合 V 缩放 4 词元交错重排阐明 page_size%4=0 与 head_dim%64=0 约束，并清晰对比原生 NVFP4 与混合 FP8 预填充配方的辅助显存差异"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位 AMD MI300X FP8 KV 掉点两大隐患：缺校准缩放退化 1.0 溢出 + FNUZ(±240) 缩放乘 2 修正问题"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6",
+          "K3"
+        ],
+        "title": "全栈量化方案端到端架构评审：从精度实证到硬件约束的综合决策",
+        "prompt": "某 AI 实验室有两套截然不同的线上业务等待全栈量化上线评审：\n• 业务 A：使用 70B 级深度思考推理模型面向奥赛数学（类似 AIME25）与长链代码证明，部署于 4×NVIDIA H100（Hopper SM90），对多步逻辑严密性要求极高，且需开启分离式 PD 集群与 HiCache 分层缓存；\n• 业务 B：使用 235B 超大 MoE 模型面向海量常规客服与轻量文档检索（类似 GSM8K 复杂度），单机部署于 Blackwell（SM100）服务器，并发长文本请求极多，KV 缓存显存告急。\n请分别为业务 A 与业务 B 制定包含“权重格式、KV 缓存格式、后端与运维注意红线”在内的完整量化方案，并充分论证每项决策的依据。",
+        "demo": "（1）业务 A（70B 深度数学推理 + 4×H100 SM90 + PD 分离与 HiCache）：\n• 权重方案：优先选用离线校准的块级 FP8（[128,128] 权块 × [1,128] 动态激活组）或 ModelOpt FP8，Hopper SM90 上自动命中 DeepGEMM 跑满 W8A8 FP8 双倍算力与近无损精度；绝不对其叠传在线 `--quantization` 标志。\n• KV 缓存方案：选用带离线校准缩放因子（k_scale/v_scale）的 **FP8 E4M3**，并配合支持融合反量化的高速注意力后端（如 FA3 / FlashInfer）；**坚决拒绝 NVFP4 KV 缓存**——依据有三：① 实证数据表明中等规模模型在 AIME25 等高难复杂推理链上 KV4 掉点惨重，而 FP8 E4M3 几乎无损；② Hopper SM90 无 SM100 原生 NVFP4 预填充能力；③ 原生 NVFP4 路径目前不支持 PD 分离式部署与 HiCache 分层缓存。\n（2）业务 B（235B 超大 MoE + 常规客服检索 + Blackwell SM100 + KV 显存告急）：\n• 权重方案：采用离线预量化的 **NVFP4（ModelOpt）** 或 **OCP MXFP4** 权重，在 SM100 上通过 FlashInfer CuTe DSL / TRTLLM 释放原生 4-bit 算力与 4× 权重显存压缩，为 KV 缓存腾出巨量物理空间（若未来需在线热更新权重，注意避开原地 MMA 布局不可逆的 CuTe DSL MXFP4 专家后端）。\n• KV 缓存方案：优先在业务真实长文样本集上验证回归后，启用 **SM100 原生 NVFP4 键值缓存**（`--kv-cache-dtype nvfp4 --prefill-kv-cache-dequant-dtype nvfp4`），直接获取相对 BF16 高达 **3.56×** 的词元容量（且在线动态算块缩放免外部校准表）。依据在于 200B+ 超大模型在常规复杂度任务上对 KV4 容错极高（GSM8K 近乎零损）。\n• 运维硬约束核查：确保 `page_size` 为 4 的倍数（如 16）、注意力头维为 64 的倍数；若未来叠加投机解码，须限定在兼容的 topk=1 EAGLE/MTP 或宽 1 N-gram 范围内，且不引入 PD 分离与 HiCache。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】业务 A 精准制定块级 FP8 权重（SM90+DeepGEMM）+ 校准缩放 FP8 E4M3 KV（融合注意力后端），并给出不叠传在线标志等红线"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】业务 A 准确否决 KV4 并给出全部关键依据（中等模型高难 AIME 掉点实证 + 非 SM100 + PD 分离与 HiCache 兼容性限制）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】业务 B 制定 NVFP4/MXFP4 权重 + 经业务评测的 SM100 原生 NVFP4 KV（3.56× 容量），并列出 page_size%4=0、head_dim%64=0 及热更/投机限制"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：离/在线量化铁律与 W4A16/GPTQ/AWQ/Marlin（覆盖 TF1-2 / MC1-2 / F1-2 / E1）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：离线/在线量化铁律与 GPTQ / AWQ / Marlin W4A16 速查对比</text>\n\n  <rect x=\"20\" y=\"48\" width=\"380\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"210\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">离线预量化模型排坑第一铁律</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 离线模型（AWQ/GPTQ/DeepSeek FP8）配置文件内已含</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">  完整的量化方法与校准缩放参数，引擎启动自动解析。</text>\n  <text x=\"34\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 切勿对预量化权重额外叠传在线 --quantization！</text>\n  <text x=\"34\" y=\"162\" font-size=\"12\" fill=\"var(--muted-foreground)\">（唯一例外：如主动想用 sgl-kernel 替代默认压缩张量</text>\n  <text x=\"34\" y=\"180\" font-size=\"12\" fill=\"var(--muted-foreground)\"> 核，可显式指定 w8a8_fp8 或 w8a8_int8 覆写）</text>\n\n  <rect x=\"418\" y=\"48\" width=\"382\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"609\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">W4A16 三强机制辨析</text>\n  <text x=\"432\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• GPTQ：二阶海森矩阵逐列误差补偿，对称偏置无零点</text>\n  <text x=\"432\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• AWQ：据激活幅值寻找约 1% 显著通道缩放，带零点</text>\n  <text x=\"432\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• Marlin：CUDA SM80+ 专属融合反量化张量核算子</text>\n  <text x=\"432\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">  支持 INT4 组 [-1,32,64,128] 与 FP4 组 [16,32]</text>\n  <text x=\"432\" y=\"182\" font-size=\"12\" fill=\"var(--warning)\">  NVIDIA 卡已移除旧 gptq 核，统一走 gptq_marlin</text>\n</svg>",
+      "svg_caption": "解析图 1：离线预量化切勿叠传在线标志铁律，以及 GPTQ、AWQ 与 Marlin 片上融合反量化对照。",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>TF1（✗）&amp; F1</strong>：DeepSeek-V3/R1 等预量化权重包自带配置文件，千万不要重复添加在线 <code>--quantization</code> 标志。</li>\n  <li><strong>TF2（✓）&amp; MC1（B）&amp; MC2（A、B、D）&amp; F2</strong>：理解 W4A16 提速的物理根源——不是 4-bit 算力高，而是从 HBM 少读 4 倍权重且 Marlin 在寄存器内融合反量化零写回！MC2 陷阱 C：Marlin 是 CUDA SM80+ 专属，AMD 和昇腾不支持。</li>\n</ul>\n<p><strong>【E1 阅卷采分讲评】</strong>第二问必须写出独立反量化“读 4 + 写 16 + 读 16”导致 HBM 带宽反增的本质弊端；第三问需结合带宽受限区（小批解码 W4A16 占优）与算力受限区（大批量/预填充 W8A8 双倍 Tensor Core 算力占优）完整作答。</p>\n"
+    },
+    {
+      "title": "专题解析二：块级 FP8 与微缩放 MXFP4/MXFP8/NVFP4（覆盖 TF3-4 / MC3-4 / F3-4 / E2）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：FP8 / MXFP8 / MXFP4 / NVFP4 四大浮点标准与硬件派发矩阵</text>\n\n  <rect x=\"20\" y=\"48\" width=\"388\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">MC4 辨识核对（甲=MXFP4, 乙=NVFP4, 丙=BlockFP8）</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• MXFP4 / MXFP8 遵循 OCP 开放规范：组宽恒为 32，</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">  缩放恒为纯指数 UE8M0（127 代表 1.0，0xFF 代表 NaN）。</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">• NVFP4 缩小块宽至 16 + 升级 E4M3 带尾数块缩放</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--success)\">  + 叠加逐张量 FP32 全局缩放，4-bit 保真度业界领先。</text>\n  <text x=\"34\" y=\"180\" font-size=\"12\" fill=\"var(--warning)\">• 块级 FP8 以 [128,128] 权块配 [1,128] 动态激活组。</text>\n\n  <rect x=\"424\" y=\"48\" width=\"376\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"612\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">跨代 GPU 自动算子路由与陷阱</text>\n  <text x=\"438\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• NVFP4 auto：SM100 → flashinfer_cutedsl；</text>\n  <text x=\"438\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">  SM80-90 → marlin W4A16；SM120 → flashinfer_cutlass</text>\n  <text x=\"438\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• AMD MI300(gfx942) 无 MX 硬件：MXFP8 加载时自动</text>\n  <text x=\"438\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">  转为 [128,128] 块级 FP8；NVFP4 自动切 petit_nvfp4</text>\n  <text x=\"438\" y=\"180\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• CuteDSL MXFP4 专家原地 MMA 重排 → 禁在线热更！</text>\n</svg>",
+      "svg_caption": "解析图 2：MXFP4（组32+UE8M0）、NVFP4（组16+E4M3+FP32）与块级 FP8 规格速查及跨平台后端派发。",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>TF3（✓）&amp; TF4（✗）&amp; F3 / F4</strong>：熟记三组黄金数字：块级 FP8 = <code>[128,128] × [1,128]</code>；OCP MXFP4/MXFP8 = <code>组32 + UE8M0(偏置127)</code>；NVIDIA NVFP4 = <code>组16 + E4M3块 + FP32全局</code>。</li>\n  <li><strong>MC3（B）&amp; MC4（B）</strong>：MC3 紧扣真实源码（在线 FP8 局部 K/N 未按 16 对齐自动回退未量化，MI300 加载 MXFP8 自动转块级 FP8）；MC4 看图辨识后，紧记 SM80–90 无原生 FP4 算力会自动回退 <code>marlin</code> W4A16！</li>\n</ul>\n<p><strong>【E2 阅卷采分讲评】</strong>回答 NVFP4 精度优势时，务必点出 UE8M0 纯 2 次幂遇到略超 2^k 的极值时被迫跳档浪费近半 4-bit 刻度的数学痛点，以及 E4M3 尾数与 16 细块的双重精准修复。</p>\n"
+    },
+    {
+      "title": "专题解析三：FP8 键值缓存缩放校验与融合注意力核（覆盖 TF5 / MC5 / F5 / E3-E4）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：BaseKVCacheMethod FP8 缩放分支决策树与 AMD FNUZ 乘 2 修正</text>\n\n  <rect x=\"20\" y=\"52\" width=\"170\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"105\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">初始哨兵状态</text>\n  <text x=\"105\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">k_scale=v_scale=-1.0</text>\n\n  <line x1=\"192\" y1=\"81\" x2=\"226\" y2=\"81\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- 3 branches -->\n  <rect x=\"232\" y=\"42\" width=\"268\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"242\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分支 A：k_scale &gt; 0 且 v_scale &gt; 0</text>\n  <text x=\"242\" y=\"78\" font-size=\"12\" fill=\"var(--foreground)\">直接各自保留独立缩放因子（最精准）</text>\n\n  <rect x=\"232\" y=\"94\" width=\"268\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"242\" y=\"112\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分支 B：仅单边 &gt; 0（单 kv_scale）</text>\n  <text x=\"242\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">取 max(k, v) 同步复制给 K 和 V</text>\n\n  <rect x=\"232\" y=\"146\" width=\"268\" height=\"44\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"242\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">分支 C：两者均 ≤ 0（检查点缺失）</text>\n  <text x=\"242\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">退化为默认 1.0（需警惕精度掉点！）</text>\n\n  <line x1=\"504\" y1=\"88\" x2=\"536\" y2=\"88\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"542\" y=\"50\" width=\"258\" height=\"136\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"671\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">平台修正与标量校验</text>\n  <text x=\"554\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">1. 若为 AMD MI300 FNUZ</text>\n  <text x=\"554\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">   (±240 vs ±448)：缩放 × 2</text>\n  <text x=\"554\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">2. 校验须为标量浮点数</text>\n  <text x=\"554\" y=\"166\" font-size=\"12\" fill=\"var(--primary)\">   （当前仅支持逐张量缩放）</text>\n</svg>",
+      "svg_caption": "解析图 3：BaseKVCacheMethod 的 -1.0 哨兵三分支处理、AMD FNUZ 乘 2 修正与逐张量校验。",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>TF5（✗）</strong>：未融合反量化的独立解包反而大幅增加显存流量，吞吐不升反降！</li>\n  <li><strong>MC5（A、B、C）&amp; F5</strong>：准确核对 <code>kv_cache.py</code> 的三道细节：哨兵 <code>-1.0</code>、缺省回退 <code>1.0</code> 风险、单 <code>kv_scale</code> 复制同步、AMD FNUZ 乘 2 修正以及当前仅支持逐张量标量缩放（故 D 错）。</li>\n</ul>\n<p><strong>【E3 第三问采分讲评】</strong>MI300X 上 FP8 KV 输出乱码优先排查两点：缺校准缩放退化为 1.0 溢出 + FNUZ（±240 vs ±448）2 倍缩放范围差异。</p>\n"
+    },
+    {
+      "title": "专题解析四：NVFP4 键值缓存 3.56× 核算与实证选型（覆盖 TF6 / MC6 / F6 / E3-E4）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 4：NVFP4 键值缓存容量演算公式与模型规模/任务精度选型象限</text>\n\n  <rect x=\"20\" y=\"48\" width=\"380\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"210\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">为什么不是 4× 而是 3.56×？（必考计算）</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 原始 BF16：每个标量占 16 bit = 2.0000 字节</text>\n  <text x=\"34\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 裸 4-bit E2M1 数据：每标量占 0.5000 字节</text>\n  <text x=\"34\" y=\"140\" font-size=\"12\" fill=\"var(--warning)\">• 不可忽略的块缩放元数据：每 16 标量共享 1 字节</text>\n  <text x=\"34\" y=\"160\" font-size=\"12\" fill=\"var(--warning)\">  E4M3 缩放 → 均摊每标量 1/16 = 0.0625 字节</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 实际倍率 = 2 ÷ 0.5625 = 32/9 ≈ 3.56×（较FP8为1.78×）</text>\n\n  <rect x=\"418\" y=\"48\" width=\"382\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"609\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">真实基准实证：何时选 FP8，何时选 NVFP4？</text>\n  <text x=\"432\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• Qwen3-235B / DeepSeek-R1（200B+ 超大模型）：</text>\n  <text x=\"432\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">  GSM8K 上 KV4≈0.918/0.912 几乎无损；AIME25 降幅温和</text>\n  <text x=\"432\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• GPT-OSS-120B（中小规模 + 复杂竞赛推理）：</text>\n  <text x=\"432\" y=\"160\" font-size=\"12\" fill=\"var(--error)\">  AIME25 上 KV16=0.753, KV8=0.767, KV4 骤降至 0.353！</text>\n  <text x=\"432\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 复杂推理/小模型稳选 FP8 E4M3；大模型长文再评 KV4</text>\n</svg>",
+      "svg_caption": "解析图 4：NVFP4 KV 缓存 0.5625 B/标量（3.56×）精确拆解及 GSM8K vs AIME25 真实精度选型象限。",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>TF6（✗）&amp; MC6（B）&amp; F6</strong>：牢记核心公式 <code>2 / (0.5 + 1/16) = 3.56×</code> 与 V 缩放 4 词元交错重排引发的 <code>page_size % 4 == 0, head_dim % 64 == 0</code> 硬件对齐约束！同时记住 NVFP4 KV 动态在线算块缩放，不依赖外部 JSON 校准表。</li>\n</ul>\n<p><strong>【E3 &amp; E4 阅卷采分讲评】</strong>E3 第一问必须一步步写出 <code>64×2×8×128 = 131,072</code> 标量 → BF16(256KB) / FP8(128KB) / NVFP4(72KB) → 36GB 下分别容纳 147,456 / 294,912 / 524,288 词元；E4 架构评审则重在把“硬件代际（SM90 vs SM100）”、“系统特性兼容性（PD 分离 / HiCache / 投机解码）”与“实证精度规律（模型规模 × 任务复杂度）”三维联动做出无可挑剔的工程决策。</p>\n"
+    }
+  ]
+}

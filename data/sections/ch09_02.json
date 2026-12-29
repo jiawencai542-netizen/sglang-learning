@@ -1,0 +1,889 @@
+{
+  "id": "ch09_02",
+  "chapter": 9,
+  "section": "9.2",
+  "title": "局部滑动窗口（SWA）与混合线性注意力（Mamba）检查点缓存",
+  "subtitle": "深入混合架构大模型（滑动窗口 + Mamba/GDN/KDA 线性注意力 + 全注意力）的专属显存池、窗口退役墓碑化、状态检查点回溯、INT8 压缩池与计算层防御机制。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "3.1 两级键值显存池架构与分页显存分配器",
+    "3.3 基数树缓存核心算法：查找、分裂与插入",
+    "9.1 分层缓存 HiCache、外部存储连接器与统一虚拟显存（VMM）"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "局部滑动窗口（SWA）双池结构与索引预翻译",
+      "summary": "理解全注意力子池与滑动窗口子池的独立解耦组合、全局层号路由、满池到窗口池的映射表及单次前向预翻译与哨兵/哑槽保护。"
+    },
+    {
+      "id": "K2",
+      "name": "窗口行退役调度与基数树节点墓碑化校验",
+      "summary": "掌握超窗词元的按进度/步频成组退役机制、解码首步保护，以及基数树节点 SWA 墓碑化后的连续视窗覆盖校验与有界 LRU 刷新。"
+    },
+    {
+      "id": "K3",
+      "name": "混合线性注意力双池配比与容量瓶颈诊断",
+      "summary": "掌握状态池与全注意力 KV 池的显存切分比例、单请求多槽位核算（4~5 槽），以及“并发受限”与“驻留受限”两类容量悬崖的诊断与调优。"
+    },
+    {
+      "id": "K4",
+      "name": "检查点级别、对齐网格回溯与路径软上限剪枝",
+      "summary": "理解状态不可逆推导致的前缀回溯规则、最小公倍数检查点网格、Level 2 与 Level 3 的策略权衡、晚分叉补建以及路径软上限的五类保护节点。"
+    },
+    {
+      "id": "K5",
+      "name": "INT8 压缩检查点池与写时复制（COW）机制",
+      "summary": "掌握活跃全精度工作池与空闲 INT8 检查点池的解耦，理解逐(头,k通道)对称 INT8 优于 FP8 的数学原理、单次舍入无误差累积与写时复制。"
+    },
+    {
+      "id": "K6",
+      "name": "线性注意力计算层（RadixLinearAttention）与混合多池控制",
+      "summary": "掌握线性注意力层在预填充计算图与 DP 物理填充下的裁剪与尾部清零防御，以及混合缓存控制器在共享主机域中的二分降级与失败回滚。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 局部滑动窗口双池架构与退役墓碑化",
+      "title": "只看最近 W 个词元，却要与全注意力共享一棵基数树：SWA 显存池与墓碑机制",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>标准 Transformer 的全注意力层必须为序列中每一个历史词元保留键值缓存，显存随上下文长度线性暴涨。为突破百万级长上下文的显存墙，新一代主流大模型普遍采用<strong>混合注意力架构</strong>：在少数全注意力层之间穿插大量<strong>局部滑动窗口注意力（Sliding Window Attention, SWA）</strong>层——这些窗口层在计算每个新词元时，只需要关注紧邻其前的最近 <strong>W</strong> 个词元，更早的历史词元对当前及未来计算均不再产生任何贡献。</p><p>如果把窗口层与全注意力层混在同一个固定等长显存池里，跌出视窗的历史词元无法单独释放，就彻底白费了滑动窗口的显存优势。因此 SGLang 设计了<strong>双子池解耦的滑动窗口显存池（SWAKVPool）</strong>：内部组合一个<strong>全注意力子池</strong>与一个<strong>滑动窗口子池</strong>，两者不仅在容量上限上独立规划，甚至允许采用完全不同的底层池家族（例如全注意力层用多头潜在注意力或稀疏注意力池、窗口层用标准多头注意力池）以及不同的量化数据类型（通过跳过特定层量化配置覆盖窗口子池精度）。对外，它用一张全局层号映射表把模型各层透明路由至对应子池的本地层索引。</p><p>全注意力层与窗口层最精妙的协作枢纽是一张<strong>满池索引到窗口池索引的映射表</strong>。请求在逻辑上只持有全注意力词元槽位号，每轮前向计算前由注意力后端一次性把当前批次的满池槽位号预翻译为窗口池槽位号打包传给写入接口——<strong>写入缓冲方法内部严禁二次翻译</strong>，既省去每层重复查表开销，又杜绝位置错乱。映射表内嵌两条铁律级安全护栏：第一，<strong>0 号槽保留为哑槽</strong>，所有跌出窗口不再保留的旧词元在窗口侧均映射至 0（或未映射），在触发 CPU 离线拷贝备份时系统自动生成大于零的掩码，仅搬运仍在视窗内的有效槽位；第二，<strong>负一哨兵透传</strong>，在映射表末尾追加哨兵位，使表示无效位置的索引 <code>-1</code> 经查表后仍精准映射为 <code>-1</code> 而不致越界崩溃。</p><p>随着自回归解码步步推进，旧词元不断滑出视窗，SGLang 通过专门的<strong>窗口退役调度器</strong>将超窗槽位成组归还给窗口子池。触发方式支持两种：默认按各请求自身词元推进进度跨过“视窗长度 + 退役间隔”时触发，避免慢请求漏掉回收；在高并发数据并行且易因压力同步引发反复回退的特定模型上，也可切换为按全局前向迭代步频统一触发。值得特别警惕的是两处时序红线：一是<strong>解码第 0 步绝不触发窗口退役</strong>，因为首步解码可能与上一步预填充的缓存发布发生重叠；二是在开启共享前缀的普通分块预填充阶段，非流式请求的窗口行需保留至预填充结束安全发布后才交由解码阶段退役。</p><p>当滑动窗口接入前缀基数树复用时，还会出现一个极具特色的状态——<strong>节点墓碑化（Tombstone）</strong>。当窗口子池显存紧张触发淘汰时，系统可以直接释放某条长前缀中部（内部节点）的滑动窗口槽位，将该节点的窗口值置空标记为“墓碑”，同时<strong>完好保留该节点上的全注意力键值缓存</strong>！那么后续新请求顺着基数树向下匹配时，如何判定某节点能否作为合法前缀复用终点？答案是<strong>连续视窗覆盖校验器</strong>：遍历指针从根节点向下走，每经过一个有有效窗口数据的节点（含本地设备槽或可回载的主机备份槽）就累加其词元长度；一旦碰到窗口墓碑节点，<strong>累计有效覆盖长度瞬间归零重计</strong>！只有当累计连续有效窗口长度大于等于窗口大小 <strong>W</strong> 时，该节点才被判为自洽合法的匹配落点——因为只要末尾紧邻的 W 个词元窗口齐全，更早被墓碑化的窗口词元本来就在注意力视野之外！与之配套，窗口组件的最近最少使用（LRU）热度刷新同样保持高度克制：匹配或插入过程中不刷新沿途全部祖先，而是在终点处仅把末尾“<strong>窗口大小 + 1 页</strong>”范围内的祖先刷新至最热，让更早的窗外祖先维持冷态随时可被优雅淘汰。</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"304\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">局部滑动窗口（SWA）双池索引映射、视窗退役与基数树墓碑化校验</text>\n\n  <!-- Left: Dual Pool & Mapping -->\n  <rect x=\"24\" y=\"50\" width=\"388\" height=\"246\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"218\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 满池-窗口池双子池解耦与单次预翻译</text>\n\n  <rect x=\"40\" y=\"86\" width=\"166\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"123\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全注意力子池</text>\n  <text x=\"123\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">保留全序列词元 0..L</text>\n  <text x=\"123\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">MHA / MLA / DSA 可配</text>\n\n  <rect x=\"230\" y=\"86\" width=\"166\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"313\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">滑动窗口子池</text>\n  <text x=\"313\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅存最近 W 个词元</text>\n  <text x=\"313\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">独立数据类型可覆盖</text>\n\n  <line x1=\"206\" y1=\"117\" x2=\"226\" y2=\"117\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Mapping table -->\n  <rect x=\"40\" y=\"164\" width=\"356\" height=\"60\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">满池索引 → 窗口池索引映射表（单次前向预翻译）</text>\n  <text x=\"218\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">视窗外旧词元 → 0 号哑槽(未映射) ｜ 视窗内新词元 → 有效槽(&gt;0)</text>\n  <text x=\"218\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">哨兵保护：输入 -1 借表尾哨兵原样映射为 -1；写缓冲内绝不二次转译</text>\n\n  <rect x=\"40\" y=\"236\" width=\"356\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"218\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">退役机制：超窗词元按进度/步频成组释放窗口槽位</text>\n  <text x=\"218\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">首步解码跳过退役（防与上一步预填充发布竞态）</text>\n\n  <!-- Right: Tombstone Tree Walk -->\n  <rect x=\"432\" y=\"50\" width=\"404\" height=\"246\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"634\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② 基数树节点墓碑化与窗口匹配校验（设窗口 W = 4 页）</text>\n\n  <!-- Tree chain -->\n  <rect x=\"454\" y=\"88\" width=\"98\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"503\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">节点 A (2页)</text>\n  <text x=\"503\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">SWA 已墓碑</text>\n\n  <line x1=\"552\" y1=\"110\" x2=\"578\" y2=\"110\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"582\" y=\"88\" width=\"108\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"636\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">节点 B (2页)</text>\n  <text x=\"636\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">连续覆盖=2 &lt; 4</text>\n\n  <line x1=\"690\" y1=\"110\" x2=\"714\" y2=\"110\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"718\" y=\"88\" width=\"104\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"770\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">节点 C (2页)</text>\n  <text x=\"770\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">覆盖=4 ≥ W ✓</text>\n\n  <!-- Explanation lines -->\n  <rect x=\"452\" y=\"148\" width=\"368\" height=\"134\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"466\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">墓碑化匹配规则（仅当末尾连续视窗齐备才算合法命中）：</text>\n  <text x=\"466\" y=\"193\" font-size=\"12\" fill=\"var(--foreground)\">• 节点 A 虽已释放 SWA 槽（墓碑化），但全注意力 KV 依然完好；</text>\n  <text x=\"466\" y=\"214\" font-size=\"12\" fill=\"var(--error)\">• 匹配到 A 处连续计数归零；到 B 处累计 2 页 &lt; W，不可在此停止；</text>\n  <text x=\"466\" y=\"235\" font-size=\"12\" fill=\"var(--success)\">• 到 C 处连续覆盖达 4 页 ≥ W，窗口自洽！允许安全复用全前缀；</text>\n  <text x=\"466\" y=\"256\" font-size=\"12\" fill=\"var(--muted-foreground)\">• LRU 刷新克制：匹配结束时只把末尾 (W + 1页) 祖先提至最热，</text>\n  <text x=\"466\" y=\"274\" font-size=\"12\" fill=\"var(--muted-foreground)\">  确保更早的窗外祖先保持可淘汰状态，避免浪费宝贵窗口显存。</text>\n</svg>",
+      "svg_caption": "图 9.2-1 滑动窗口双子池索引预翻译、超窗退役保护与基数树节点墓碑化连续覆盖校验"
+    },
+    {
+      "badge": "板块二 · 混合线性注意力双池配比与检查点回溯",
+      "title": "定长循环状态如何复用前缀？双池瓶颈诊断、检查点网格与路径软剪枝",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>另一类前沿混合架构模型（如 Mamba、Gated DeltaNet 门控增量网、KDA 核化线性注意力与全注意力混搭）走了更彻底的路线：在线性注意力层中，历史信息不再逐词元堆砌键值缓存，而是被不断折叠压缩进一份<strong>固定大小的循环状态</strong>——包含一个极小的<strong>一维短卷积窗口状态</strong>（仅存最近若干词元）和一个庞大的<strong>时序状态空间矩阵</strong>（尺寸固定，不随序列长度增长）。</p><p>因此，混合线性模型在启动时必须把除权重外的剩余显存切分为<strong>循环状态池</strong>与<strong>全注意力键值池</strong>两大阵地（默认通过比例参数按 <code>状态池 : KV池 = 0.9 : 1</code> 切分，或用显式状态槽上限固定状态池并将余量全给 KV 池）。值得注意的是，每条运行中的请求并不仅仅消耗 1 个活跃状态槽：在默认的额外追踪缓冲策略配合重叠调度器下，单条运行请求需占用 <strong>5 个状态槽</strong>（而在延迟分配策略下可降至 <strong>4 个状态槽</strong>，若叠加投机解码草稿还需额外槽位）。若状态池与 KV 池配比失衡，系统会落入两种截然不同的容量悬崖：</p><table class=\"tb-table\"><thead><tr><th>瓶颈类型</th><th>典型业务负载</th><th>核心症状</th><th>正确调优处方</th></tr></thead><tbody><tr><td><strong>并发受限型</strong></td><td>海量短请求、高瞬时并发</td><td>状态槽先告罄，启动日志直接截断最大并发请求数，而 KV 池大量闲置</td><td>调高状态池占比，或直接固定更大的状态槽上限</td></tr><tr><td><strong>驻留受限型</strong></td><td>多轮对话、智能体长工具链</td><td>会话跨轮归来需要“KV 前缀 + 对应状态检查点”双双健在；若一方被过早淘汰，命中率断崖暴跌（实测某 48 会话多轮回放中，0.9 比例下命中率仅 6%，将比例调优至 0.25 配合延迟策略后，命中率跃升至 89%、吞吐暴涨 4.8 倍！）</td><td>先核算出“并发底线 + 留存会话检查点”槽位需求；若 KV 不足则适度降比例让空间给 KV，若检查点不足则增槽或启用主机备份，绝不可盲目照搬跨模型经验值</td></tr></tbody></table><p>线性注意力接入前缀复用面临一道根本性的数学鸿沟：全注意力只要存下所有词元的键值向量，就能在前缀中<strong>任意位置</strong>截断复用；但线性注意力的循环状态是单向不可逆递推的——给定第 1000 个词元的最终状态，你绝对无法逆向推导出第 500 个词元时的状态！因此，基数树只能复用那些<strong>恰好留存了循环状态快照的位置</strong>，这个快照锚点就称为<strong>检查点（Checkpoint）</strong>。</p><p>检查点的落点坐标并非随意选取，而是严格对齐在一个统一网格上：<strong>检查点网格步长 = 最小公倍数（检查点追踪间隔，树页大小）</strong>（在启用解码上下文并行时树页大小已按并行度加宽）。如果一条新请求的全注意力键值命中了前 13 个词元，而路径上仅在位置 8 和位置 16 留有检查点，那么即使位置 9~13 的全注意力 KV 明明都在显存里，线性层也只能<strong>回溯退回到最近的前置合法检查点（位置 8）</strong>恢复状态，再把 9~13 这段重新算一遍。与此同时，为了不让后续同样在位置 13 附近分叉的兄弟请求一遍遍重复回退，系统会在匹配收尾阶段计算一个<strong>分支检查点深度</strong>——即落在全注意力命中区间内、且严格超过当前状态边界的最后一个检查点网格对齐点，当本次请求前向重算路过该分支点时主动补发一个分支检查点。</p><p>要在“减少检查点显存/主机写入开销”与“避免晚分叉重算”之间取得最佳平衡，SGLang 引入了分级检查点控制机制：<strong>Level 2（生产默认）</strong>只保留关键战略点——分支点、提示词末尾最后一个已追踪状态以及请求完成时的最后有效状态（单路径默认软上限 2 个状态），并细分 <code>both</code>（提示末与解码末双留，适合对话模板有时剔除思考链有时保留完整回复的场景）、<code>prefill</code>（只留提示末，软上限 1，防止解码快照覆盖待用提示检查点）与 <code>decode</code>（优先留解码末，无有效解码态则退回提示末，软上限 1）三种细粒度策略；<strong>Level 3</strong>则额外在每个预填充块与每间隔一定解码词元处密集打点，适合频繁从长提示词中间半路分叉的业务（注：若模型同时包含滑动窗口层与线性注意力层，为协同窗口退役底线，Level 2 仍会在每个预填充块保持打点）。</p><p>当一条长会话路径不断延伸积累了超过软上限的检查点时，系统启动<strong>路径多余状态剪枝</strong>：从根到尾收集沿途所有持态节点，按从浅到深的顺序尝试回收超出配额的旧状态（仅删线性状态，全注意力 KV 依然保留；在 HiCache 缓存模式下默认联动计入并同步剪除对应的主机副本，把主机状态池让给真正活跃的会话）。但该上限是<strong>尽力而为的软上限</strong>而非刚性死限，剪枝器严格豁免五类关键节点：<strong>① 路径尾节点</strong>；<strong>② 分叉节点本身或紧邻无状态分叉之上的最近有状态祖先</strong>（保护分叉公共根基）；<strong>③ 持有引用锁（含写回/回载在途锁）的节点</strong>；<strong>④ 在途备份或回载尚未落盘的主机副本</strong>；<strong>⑤ 当前可淘汰设备叶节点</strong>。这一套软保护机制既防止单会话无止境吞噬状态槽，又绝不误伤共享分支与并发在途请求。</p>",
+      "svg": "<svg viewBox=\"0 0 860 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"309\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">混合线性注意力检查点网格回溯、INT8 压缩池写时复制与路径软剪枝</text>\n\n  <!-- Top: Prefix Rollback & Branching Grid -->\n  <rect x=\"24\" y=\"48\" width=\"812\" height=\"116\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"38\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">上半区 · 检查点对齐网格回溯（网格 = lcm(检查点间隔, 页大小)，全 KV 命中超前于状态边界）</text>\n\n  <!-- Timeline axis -->\n  <line x1=\"48\" y1=\"108\" x2=\"808\" y2=\"108\" stroke=\"var(--muted-foreground)\" stroke-width=\"2\"/>\n  <!-- Ticks -->\n  <circle cx=\"80\" cy=\"108\" r=\"6\" fill=\"var(--primary)\"/>\n  <text x=\"80\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">起点 0</text>\n\n  <circle cx=\"240\" cy=\"108\" r=\"8\" fill=\"var(--success)\"/>\n  <text x=\"240\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">检查点 P1 (8)</text>\n  <text x=\"240\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">最近可用回溯点</text>\n\n  <circle cx=\"430\" cy=\"108\" r=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"430\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">新请求分叉(13)</text>\n  <text x=\"430\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">无状态→回退至 P1</text>\n\n  <circle cx=\"560\" cy=\"108\" r=\"7\" fill=\"var(--primary)\"/>\n  <text x=\"560\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分支点(16)</text>\n  <text x=\"560\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">重算路过时补建</text>\n\n  <circle cx=\"750\" cy=\"108\" r=\"8\" fill=\"var(--success)\"/>\n  <text x=\"750\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">请求末 P2 (24)</text>\n  <text x=\"750\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Level 2 保留尾态</text>\n\n  <!-- Rollback curved arrow -->\n  <path d=\"M 424 114 Q 335 154 248 114\" fill=\"none\" stroke=\"var(--warning)\" stroke-width=\"1.8\" stroke-dasharray=\"4,2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"430\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">线性状态无法靠全 KV 逆推，必须回退到最近状态检查点重算中间段，并在新分叉网格处补发分支快照惠及后续兄弟请求</text>\n\n  <!-- Bottom: Active Pool <-> INT8 Checkpoint Pool -->\n  <rect x=\"24\" y=\"176\" width=\"812\" height=\"126\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"38\" y=\"196\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">下半区 · 活跃全精度工作池 ↔ INT8 压缩检查点池（单次量化存 / 命中写时复制反量化）</text>\n\n  <rect x=\"40\" y=\"208\" width=\"236\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"158\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活跃 Mamba 工作池</text>\n  <text x=\"158\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">BF16/FP32 全精度循环演化</text>\n  <text x=\"158\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">面向在线请求（4~5 槽/请求）</text>\n\n  <!-- Arrows between active and int8 -->\n  <line x1=\"276\" y1=\"232\" x2=\"364\" y2=\"232\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"320\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单次 INT8 量化</text>\n  <line x1=\"364\" y1=\"264\" x2=\"276\" y2=\"264\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"320\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">命中反量化 COW</text>\n\n  <rect x=\"368\" y=\"208\" width=\"246\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"491\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">INT8 检查点压缩池（~2× 容量）</text>\n  <text x=\"491\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">时序态: 逐(头,k通道)对称 INT8</text>\n  <text x=\"491\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">卷积态: 极小，保持原生精度不量化</text>\n\n  <rect x=\"634\" y=\"208\" width=\"186\" height=\"80\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"727\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径软上限剪枝保护</text>\n  <text x=\"727\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅剪浅层单子非锁节点</text>\n  <text x=\"727\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保尾/分叉/锁/在途/叶</text>\n</svg>",
+      "svg_caption": "图 9.2-2 混合线性注意力检查点网格回溯、活跃池与 INT8 检查点压缩池写时复制及路径软剪枝"
+    },
+    {
+      "badge": "板块三 · INT8 检查点压缩池与无损写时复制",
+      "title": "为什么检查点用逐通道对称 INT8 胜过 FP8？解耦活跃工作池与静止检查点池",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在混合线性模型中，单条序列的一个循环状态槽往往占据数十兆字节（例如几十层 × 多头 × 状态矩阵维度），远大于常规全注意力单页开销。如果让基数树缓存的成百上千个静止检查点与正在高频迭代的活跃请求共享同一个全精度（BF16 或 FP32）工作池，大量宝贵显存会被“沉睡的静止检查点”迅速占满。</p><p>SGLang 提出了一项极为巧妙的架构解耦——<strong>INT8 压缩检查点池（MambaCheckpointPool）</strong>：将“面向计算核函数、每步都在迭代更新的<strong>活跃全精度工作池</strong>”与“归属基数树、只读沉睡等待前缀命中的<strong>静止压缩检查点池</strong>”彻底分离。当活跃请求到达检查点需要存入基数树时，系统将其循环状态压缩写入检查点池；当未来某条新请求命中该基数树节点时，系统再将其反量化解压并拷贝到一个全新的活跃工作槽中，即经典的<strong>写时复制（Copy-on-Write, COW）</strong>——原检查点槽位保持只读不受后续解码污染，可被多个并发请求安全共享。</p><p>这项设计最值得细品的算法洞见在于：<strong>为什么对静止检查点选择“逐（头、键通道）对称 INT8 量化”，而不是如今大热的 FP8，且为何不对卷积状态也做量化？</strong>背后有三条严密的数值与系统依据：</p><ol><li><strong>单次舍入、永不陷入递归放大环</strong>：活跃推理中的每一步循环递推都坚持在全精度工作池内完成。一份检查点只在“存入基数树”时经历唯一一次量化，在“缓存命中恢复”时经历唯一一次反量化，此后的所有解码步全部在全精度下演进，<strong>绝不反复量化-反量化叠加误差</strong>，从而确保生成质量与无损全精度高度一致。</li><li><strong>相同 1 字节位宽下，INT8 精度击败 FP8</strong>：线性注意力的时序状态矩阵元素近似呈均匀分布，并非存在极端长尾动态范围。在同样占用 1 字节存储的前提下，FP8（如 E4M3）不得不拿出 4 个比特去表示指数，仅剩 3 个尾数比特；而对称 INT8（范围 -127 到 +127）把全部有效位宽都献给了均匀量化刻度，分辨率远高于 FP8。</li><li><strong>缩放轴精准契合逐键通道衰减因子，卷积态则原样保留</strong>：量化时沿着值维度求绝对值最大值，为每个“注意力头 × 键通道”独立计算缩放因子（且计算全在 FP32 中间精度完成，并先将缩放因子舍入到其实际存储精度再执行除法，确保量化与未来反量化使用<strong>完全一模一样的缩放因子</strong>）。这一规约轴恰好与门控线性注意力的逐键通道衰减项天然对齐，使主导输出读数的核心大值元素保留接近 BF16 的高精度，微小舍入误差仅集中在对输出几乎无影响的小元素上。至于一维短卷积窗口状态，本身只存最近寥寥几个词元，总显存占比微不足道，因此保持原生精度直接拷贝即可。</li></ol><p>这一工程创新以极简的复杂度带来了立竿见影的双重红利：在固定显存预算下，基数树能够驻留的检查点数量直接翻倍（约 2 倍容量）；并且当配合 HiCache 将检查点卸载到主机内存或 L3 存储时，传输与存储开销同步减半。在启动初始化前，池构造器还会先静态估算压缩数据、缩放因子与卷积窗口（含 0 号保留槽）的总字节数并对照当前空闲显存提前预警，避免配置过大时在分配中途抛出晦涩的显存溢出异常；当开启捕获后 VMM 状态支撑时，检查点池还能与活跃池按 2:1 槽位比例同步挂接虚拟预留，在计算图捕获后再统一定容。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · 线性注意力计算层防御与混合缓存控制",
+      "title": "打通计算层与多级存储：RadixLinearAttention 填充防御与混合多池协同调度",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>显存池与基数树规划好之后，最终必须与前向神经网络算子和多级缓存控制器无缝衔接。在 SGLang 中，线性注意力前向模块由 <strong>RadixLinearAttention</strong> 统一封装，承担着连接模型主干与底层混合线性注意力后端的枢纽职责。在真实分布式推理运行时，它必须稳健处理三类棘手的执行边界：</p><ul><li><strong>预填充计算图（Full / Breakable Prefill Graph）路由</strong>：在扩展（预填充）模式下，若当前处于全预填充计算图作用域或支持图内静态表线性扩展的可中断计算图作用域，模块会预先分配标准四维输出张量；当底层后端支持在可中断图内直接运行线性扩展时留在图内执行，否则通过图内急切逃逸装饰器安全跳出至急切模式完成计算，避免变长递归核函数触发图录制崩溃。</li><li><strong>数据并行（DP）物理填充前缀裁剪与零批次短路</strong>：在数据并行同步中，为了让各并行卡批大小对齐，调度器往往会在逻辑真实词元末尾补齐若干物理填充行（但目标投机验证模式本身直接按物理填充重建查询偏移，无需裁剪）。如果直接把包含物理填充的大张量喂给线性注意力变长核函数，会白白污染循环状态或引发越界。因此，模块检测到存在多余物理填充行时，首先判断<strong>真实非填充词元数是否为零</strong>（典型场景为空闲数据并行卡收到全屏蔽批次）：若为零，<strong>直接将输出张量全量清零并立即短路返回</strong>，既不做无用状态更新，也避免底层 GDN 变长预填充核函数因空批次报错。</li><li><strong>输出写位置临时收窄与尾部物理填充区显式归零</strong>：当真实词元数大于零但小于物理行数时，模块在不新建前向批次对象的前提下，临时将缓存写位置切片收窄至真实前缀长度调用后端计算，并在 <code>finally</code> 块中严密恢复原始写位置引用；更关键的是，计算完成后必须把<strong>输出张量中超出真实词元数的物理填充尾部显式清零</strong>——因为这些物理填充行接下来还会流经残差连接、混合专家（MoE）路由器与跨卡集合通信，若放任未初始化的随机显存垃圾留在尾部，极易引发无穷大扩散、路由乱跳或跨卡数值不确定性！</li></ul><p>视线转回多级存储侧，当混合架构模型（同时拥有主全注意力 KV 池与 SWA/Mamba 辅助池）接入 HiCache 分层卸载时，单一缓冲池的控制器远远不够用，SGLang 专门打造了<strong>混合缓存控制器（HybridCacheController）</strong>来统管异构主机池组与外部存储传输：</p><ol><li><strong>尾窗哈希链精准对齐</strong>：L3 存储接口要求前缀链与待操作键链严格首尾连续。对于全注意力池，待读写键覆盖整个命中跨度；而对于仅存末尾若干页的 SWA 或 Mamba 尾窗池，控制器通过尾链分组器把各辅助池按“前方被跳过的跨度长度”分组，自动将跳过的跨度哈希拼接回前缀链尾部，确保无论尾部窗口多长，后端收到的始终是连续合法的完整哈希链。</li><li><strong>共享主机域二分降级与未提交预取原子回滚</strong>：当多个异构池共享同一块页信封主机内存域时，如果一次性申请整段 L3 命中长度的主机缓冲失败（且允许部分预取），控制器不会粗暴放弃整个预取，而是以页面为粒度执行<strong>二分查找</strong>，精准求解当前共享主机域内能够同时容纳主池与全部辅助池的最大前缀页数；反之，若预取在提交存储前因并发淘汰或策略中止，控制器会调用统一回滚接口，一次性同时释放主锚池与所有独立辅助池（自动跳过索引复用自锚池的伴随侧车池，防止双重释放），彻底杜绝异构池主机槽位泄漏。</li></ol>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "混合架构（SWA + Mamba 线性注意力）显存池、状态回溯与压缩检查点推演沙盘",
+    "subtitle": "追踪一个同时含全注意力、局部滑动窗口与 Mamba 线性层的混合模型，经历双池配比调优、检查点发布、窗口退役墓碑化、INT8 压缩写时复制以及路径剪枝的 5 步完整演化。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 双池切分与驻留调优",
+        "title": "合理切分循环状态池与全注意力 KV 池，跨过多轮对话驻留悬崖",
+        "desc": "面向 48 路多轮智能体会话，将状态池与 KV 池比例从盲目的 0.9 调优为 0.25 并启用延迟槽策略（每运行请求仅占 4 槽），在保证并发底线的同时为全注意力 KV 腾出 8.81M 词元空间，命中率从 6% 飙升至 89%。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · 混合模型双池显存切分与每请求槽位预算</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">循环状态池 (比例 0.25)</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">192 槽 (卷积 + SSM 态)</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">lazy 策略每请求占 4 槽</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全注意力 KV 池</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8.81M 词元容量</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">支撑 48 会话多轮驻留</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">滑动窗口子池</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">独立映射表 + 0 号哑槽</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅保留末尾 W 词元</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.6\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">相比盲目设 0.9 比例（命中率仅 6%），按多轮驻留调优至 0.25 后命中率跃升至 89%</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键认知：短请求高并发看状态槽并发上限，长上下文多轮对话严防 KV 驻留悬崖</text></svg>",
+        "metrics": [
+          {
+            "label": "状态 : KV 比例",
+            "value": "0.25 (调优后)",
+            "tone": "success"
+          },
+          {
+            "label": "单请求状态槽",
+            "value": "4 槽 (lazy策略)",
+            "tone": "primary"
+          },
+          {
+            "label": "多轮前缀命中率",
+            "value": "6% → 89%",
+            "tone": "success"
+          },
+          {
+            "label": "吞吐提升倍数",
+            "value": "4.8×",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：双池容量达成并发与多轮驻留平衡，未触发状态槽并发上限截断。",
+        "points": [
+          "切忌在不同模型与不同业务间盲目照搬默认 0.9 比例：并发受限应增状态槽，驻留受限须兼顾 KV 与检查点双驻留。",
+          "滑动窗口子池同时完成独立初始化，并与全注意力子池建立带 0 号哑槽与 -1 哨兵的映射表。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · 预填充落点与窗口底线",
+        "title": "Level 2 策略在提示词末对齐网格发布检查点，窗口退役严守底线",
+        "desc": "一条 11 词元的请求完成预填充（检查点网格步长为 8），在位置 8 处发布提示词检查点；同时基数树设置 SWA 留存底线，确保最新检查点之前完整的滑动窗口视窗不被退役器过早回收。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · 预填充结束发布提示词检查点与 SWA 窗口保护</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">输入提示词 (11 词元)</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">检查点网格步长 = 8</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">位置 8 处记录提示状态</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Level 2 (both 策略)</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跳过中间分块写开销</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">预填充末发布位置 8 快照</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SWA 留存底线保护</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">保留最新检查点后完整视窗</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">退役器严禁越线释放</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若模型同时含滑动窗口与线性注意力，为配合窗口退役，Level 2 仍保留每个预填充块检查点</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">协同约束：SWA 退役水位必须止步于最新检查点回溯所需的视窗底线之外</text></svg>",
+        "metrics": [
+          {
+            "label": "检查点级别/策略",
+            "value": "Level 2 / both",
+            "tone": "primary"
+          },
+          {
+            "label": "提示词检查点位置",
+            "value": "Token 8 (对齐网格)",
+            "tone": "success"
+          },
+          {
+            "label": "路径状态软上限",
+            "value": "2 个/路径",
+            "tone": "warning"
+          },
+          {
+            "label": "SWA 留存保护",
+            "value": "覆盖最新检查点视窗",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：提示词检查点已发布供并发新请求复用，窗口视窗受底线保护完好无损。",
+        "points": [
+          "检查点网格由检查点追踪步长与树页大小的最小公倍数决定，确保物理页边界与状态快照精准对齐。",
+          "Level 2 默认跳过普通请求的中间预填充块以削减写流量，但混合含 SWA 层时仍保留块检查点以配合窗口退役。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · 窗口退役墓碑与 INT8 封存",
+        "title": "解码推进成组退役超窗词元，请求完成时将状态单次量化存入 INT8 检查点池",
+        "desc": "请求持续解码至 20 词元：首步解码跳过退役防竞态，后续超窗历史行被成组释放使旧内部节点 SWA 墓碑化；请求完成时，位置 16 的时序状态经逐(头,k通道)对称 INT8 单次量化封存，卷积窗保持原生精度。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · 自回归解码推进、超窗词元成组退役与请求完成封存</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">生成推进至 20 词元</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">首步解码跳过窗口退役</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">后续按步频成组释放窗外行</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">节点墓碑化释放</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">旧内部节点 SWA 置空</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全注意力 KV 依然完好</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">INT8 压缩检查点封存</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位置 16 状态量化存 INT8</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">卷积窗极小保原生精度</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐(头,k通道)对称 INT8 量化沿 d_v 维度求缩放因子，精准对齐逐 k 通道衰减因子 diag(α)</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">收益：固定显存下检查点缓存容量翻倍，HiCache 主机卸载带宽同步减半</text></svg>",
+        "metrics": [
+          {
+            "label": "SWA 首步解码退役",
+            "value": "跳过 (防发布竞态)",
+            "tone": "warning"
+          },
+          {
+            "label": "旧内部节点状态",
+            "value": "SWA 墓碑 / Full 完好",
+            "tone": "primary"
+          },
+          {
+            "label": "INT8 检查点扩容",
+            "value": "~2× 驻留容量",
+            "tone": "success"
+          },
+          {
+            "label": "卷积状态存储精度",
+            "value": "原生精度不量化",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：超窗历史槽位及时腾出，静止检查点以半数显存占用稳态驻留树中。",
+        "points": [
+          "墓碑化只释放内部节点的 SWA 槽位，不破坏全注意力长前缀，新请求只需末尾连续覆盖 ≥ W 即可安全命中。",
+          "逐(头,k通道)对称 INT8 沿 d_v 维度求缩放因子，精准对齐逐键通道衰减项，同等 1 字节精度胜过 FP8。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · 晚分叉回溯、COW 与计算层防御",
+        "title": "共享 13 词元请求回溯至检查点 8 反量化写时复制，计算层裁剪 DP 填充并归零尾部",
+        "desc": "新请求与前序共享 13 词元（位置 13 无检查点），于是回溯至最近可用检查点 8，将 INT8 快照一次性反量化写时复制进全新活跃槽；执行 RadixLinearAttention 时自动裁剪 DP 物理填充前缀并将输出尾部显式归零。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · 晚分叉请求抵达：状态回溯、写时复制与补建分支点</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">新请求共享 13 词元</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全 KV 命中 13 词元</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">但 13 处无状态快照</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">回溯至位置 8 + COW</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">INT8 反量化到新活跃槽</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原缓存只读不污染</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">RadixLinearAttention</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">裁剪 DP 物理填充前缀</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">末尾填充区显式归零</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">反量化仅发生一次，后续所有解码步在全精度活跃池推进，绝不产生多轮量化误差累积</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">质量无损铁律：一存一取单次舍入 + COW 隔离 + 物理填充区归零保路由确定性</text></svg>",
+        "metrics": [
+          {
+            "label": "全 KV 命中 vs 回溯点",
+            "value": "13 词元 → 回溯至 8",
+            "tone": "warning"
+          },
+          {
+            "label": "状态恢复方式",
+            "value": "单次反量化 COW",
+            "tone": "success"
+          },
+          {
+            "label": "零词元 DP 批次",
+            "value": "清零短路保护 GDN",
+            "tone": "primary"
+          },
+          {
+            "label": "输出填充区处理",
+            "value": "显式归零防脏值",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：回溯重算 5 个词元后继续全精度演化，原检查点只读无损且跨卡数值完全确定。",
+        "points": [
+          "循环状态不可逆推，只能回退至前置检查点；命中时单次反量化入全精度活跃槽，彻底避免多步误差滚雪球。",
+          "物理填充尾部若不清零，进入后续残差与 MoE 路由器会引入未初始化显存垃圾导致精度异常。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · 路径软剪枝与混合主机协同回滚",
+        "title": "超软上限时豁免五类保护节点精准剪枝，共享主机域二分降级保障零槽位泄漏",
+        "desc": "随着多轮对话继续拉长，路径检查点数超出软上限 2，剪枝器自浅向深仅裁剪单子非锁且不保护分叉的旧节点（并联动回收主机副本）；L3 预取遇共享主机池紧张时经二分求适配页数，取消时完整回滚所有独立子池。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · 路径软上限剪枝与混合多池主机协同回滚</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径检查点超软上限</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">默认单路径软上限 = 2</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">自浅向深筛选可剪节点</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">五类受保护节点豁免</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">尾/分叉祖先/锁/在途/叶</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">联动剪除对应主机副本</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HybridCache 协同控制</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">共享主机域二分求适配页</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未提交预取完整回滚锚/独立池</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">既避免单条超长会话独占全部状态槽，又在主机内存吃紧时用二分降级与完整回滚杜绝槽位泄漏</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">闭环达成：混合线性与滑动窗口模型在多轮长会话下实现近 90% 复用率与稳态零泄漏</text></svg>",
+        "metrics": [
+          {
+            "label": "软上限豁免保护",
+            "value": "尾/分叉祖先/锁/在途/叶",
+            "tone": "primary"
+          },
+          {
+            "label": "缓存模式主机联动",
+            "value": "同步剪除闲置主机态",
+            "tone": "warning"
+          },
+          {
+            "label": "共享主机域分配",
+            "value": "页粒度二分降级",
+            "tone": "success"
+          },
+          {
+            "label": "未提交预取回滚",
+            "value": "主锚+独立池全释放",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：设备槽、主机槽与多池引用计数完全守恒，长周期运行稳态零泄漏。",
+        "points": [
+          "无状态分叉节点之上的最近有状态祖先受到显式保护，避免裁剪掉多个分支共同依赖的唯一上游恢复点。",
+          "混合控制器回滚时严格跳过索引复用自锚池的伴随侧车池，杜绝双重释放故障。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握 SWA 双池与墓碑化、Mamba 检查点回溯、INT8 压缩池以及 RadixLinearAttention 填充防御原理后，下面逐一对照 SGLang 仓库中的真实实现源码。",
+    "dictionary": [
+      {
+        "concept": "滑动窗口双子池与索引预翻译写入",
+        "symbol": "SWAKVPool / translate_loc_from_full_to_swa",
+        "file": "python/sglang/srt/mem_cache/swa_memory_pool.py",
+        "note": "组合全注意力与窗口两大子池，路由层号并消费预翻译窗口槽位，含 0 号哑槽与 -1 哨兵保护。"
+      },
+      {
+        "concept": "窗口行退役调度器",
+        "symbol": "retire_batch_windows / _retire_decode_windows",
+        "file": "python/sglang/srt/mem_cache/window_retirement.py",
+        "note": "在解码与预填充阶段按词元进度或步频成组释放滑出窗口的历史行，首步解码自动跳过防竞态。"
+      },
+      {
+        "concept": "INT8 压缩检查点存储与池封装",
+        "symbol": "Int8CheckpointStore / MambaCheckpointPool",
+        "file": "python/sglang/srt/mem_cache/mamba_checkpoint_pool.py",
+        "note": "实现逐(头,k通道)对称 INT8 时序态量化/反量化 COW 及原生精度卷积态管理，支持预分配显存估算。"
+      },
+      {
+        "concept": "线性注意力计算层与物理填充裁剪",
+        "symbol": "RadixLinearAttention / _linear_attention_with_output_impl",
+        "file": "python/sglang/srt/layers/radix_linear_attention.py",
+        "note": "派发预填充图与急切回退，对空 DP 批次清零短路，裁剪真实前缀计算并将物理填充尾部显式归零。"
+      },
+      {
+        "concept": "Mamba 基数树组件、分支深度与路径剪枝",
+        "symbol": "MambaComponent / branching_checkpoint_depth / _evict_excess_path_states",
+        "file": "python/sglang/srt/mem_cache/unified_cache/components/mamba.py",
+        "note": "维护最小公倍数检查点网格、计算分支补建深度，并执行带五类保护豁免的路径软上限剪枝。"
+      },
+      {
+        "concept": "混合多池缓存控制器（二分降级与回滚）",
+        "symbol": "HybridCacheController.allocate_storage_hit / free_prefetch_host_buffers",
+        "file": "python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py",
+        "note": "协调异构主机池组的共享域二分降级分配、尾窗哈希链同步以及未提交预取的原子回滚。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片一：INT8 检查点池对称量化与 COW",
+        "title": "Int8CheckpointStore.quantize / dequantize 与 MambaCheckpointPool 存取",
+        "file": "python/sglang/srt/mem_cache/mamba_checkpoint_pool.py",
+        "lines": "L116-L138, L262-L277",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>为了将静止循环状态检查点的显存占用减半且不损推理精度，<code>Int8CheckpointStore.quantize</code> 在 FP32 中间精度下沿 <code>dim=-2</code>（即 <code>d_v</code> 维度）提取绝对值最大值，为每个 <code>(注意力头, 键通道 d_k)</code> 生成独立对称缩放因子 <code>scale</code>。</p><p>尤为精妙的是：代码在执行除法前就先把 <code>scale</code> 舍入到目标存储精度（<code>state.dtype</code>），再转回 FP32 参与除法，从而确保“量化存入”与未来命中时的“反量化恢复”使用<strong>比特级完全一致的缩放因子</strong>；外层 <code>MambaCheckpointPool</code> 则把时序状态量化存盘，同时把极小的短卷积窗口以原生精度直接拷贝。</p>",
+        "code": "@classmethod\ndef quantize(cls, state: torch.Tensor):\n    # 升至 FP32 计算绝对最大值与缩放因子，避免低精度中间溢出或下溢\n    state_fp32 = state.to(torch.float32)\n    # 沿 d_v（dim=-2）规约，使每个 (head, k-channel) 拥有独立 scale，对齐逐 k 衰减\n    amax = state_fp32.abs().amax(dim=-2, keepdim=True).clamp(min=1e-8)\n    # 关键：除法前先把 scale 舍入到实际存储精度，确保量化与反量化使用同一 scale\n    scale = (amax / cls.QMAX).to(state.dtype)\n    q = (\n        torch.round(state_fp32 / scale.to(torch.float32))\n        .clamp(-cls.QMAX, cls.QMAX)\n        .to(torch.int8)\n    )\n    return q, scale\n\n@staticmethod\ndef dequantize(q: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype):\n    # 缓存命中时单次反量化回目标活跃池精度，之后全程在活跃池全精度演化\n    return (q.to(torch.float32) * scale.to(torch.float32)).to(out_dtype)\n\ndef store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:\n    cache = active_mamba_pool.mamba_cache\n    # 1. 时序状态矩阵量化存入 INT8 检查点槽\n    self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)\n    # 2. 卷积窗口体积极小，保持原生精度直接拷贝不量化\n    for i, c in enumerate(self.conv):\n        c[:, ckpt_slots] = cache.conv[i][:, active_slots]"
+      },
+      {
+        "tab_label": "卡片二：SWAKVPool 双池写入与掩码 CPU 卸载",
+        "title": "SWAKVPool.set_kv_buffer 预翻译写入与 get_cpu_copy 哑槽过滤",
+        "file": "python/sglang/srt/mem_cache/swa_memory_pool.py",
+        "lines": "L304-L353, L401-L424",
+        "explain_html": "<p><strong>核心设计逻辑：</strong><code>SWAKVPool</code> 对上暴露统一的 KV 缓冲接口，内部按 <code>layers_mapping</code> 把每个全局层号路由到 <code>full_kv_pool</code> 或 <code>swa_kv_pool</code> 及其本地层编号。执行写入时，滑动窗口层的物理写位置由注意力后端在每步前向预先翻译一次并封装进 <code>loc_info</code>，<code>set_kv_buffer</code> 直接拆包消费而绝不重复翻译。</p><p>当需要把请求缓存卸载到主机内存（<code>get_cpu_copy</code>）时，由于超窗词元在窗口池侧处于未映射状态（映射到 0 号哑槽），系统构造 <code>swa_indices &gt; 0</code> 掩码，只把真正有效的窗口词元拷贝至主机并连同掩码一并保存，待未来 <code>load_cpu_copy</code> 回载时精确对齐还原。</p>",
+        "code": "def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:\n    assert self.full_to_swa_index_mapping is not None\n    # 映射表尾附带 -1 哨兵，确保无效槽位 -1 查表后仍安全保持 -1\n    return self.full_to_swa_index_mapping[kv_indices]\n\ndef set_kv_buffer(self, layer, loc_info, cache_k, cache_v, k_scale=1.0, v_scale=1.0):\n    # 拆包满池写位置与后端单次预翻译好的窗口池写位置\n    loc, window_locs, _ = unwrap_write_loc(loc_info)\n    layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]\n    pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool\n    if is_swa_layer:\n        # 直接消费预翻译窗口槽位，严禁在每层写入内部重复查表翻译\n        loc = self._window_loc(window_locs)\n    pool.set_kv_buffer(None, loc, cache_k, cache_v, k_scale, v_scale, layer_id_override=layer_id_pool)\n\ndef get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):\n    # 1. 全注意力池按完整满池索引拷贝至 CPU\n    full_kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)\n    swa_mask = None\n    if self.full_to_swa_index_mapping is not None:\n        swa_indices = self.full_to_swa_index_mapping[indices]\n        # 2. 0 号槽为保留哑槽；仅对仍在视窗内(>0)的有效窗口槽执行主机拷贝并保留掩码\n        swa_mask = swa_indices > 0\n        swa_kv_cpu = self.swa_kv_pool.get_cpu_copy(swa_indices[swa_mask]) if torch.any(swa_mask) else None\n    return {\"full\": full_kv_cpu, \"swa\": swa_kv_cpu, \"swa_mask\": swa_mask.cpu() if swa_mask is not None else None}"
+      },
+      {
+        "tab_label": "卡片三：RadixLinearAttention 物理填充防御",
+        "title": "_linear_attention_with_output_impl 空批次短路、前缀收窄与尾部清零",
+        "file": "python/sglang/srt/layers/radix_linear_attention.py",
+        "lines": "L165-L207",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>在数据并行（DP）同步或预填充计算图作用域中，输入张量 <code>mixed_qkv</code> 的物理行数可能大于本卡实际有效的逻辑词元数 <code>global_num_token_non_padded_cpu</code>（甚至空闲卡真实词元数为 0）。</p><p>该函数通过三道严谨防线保障算子正确性与确定性：① <code>real_num_tokens == 0</code> 时直接清零短路，保护 GDN 变长核函数不崩溃；② 临时把 <code>forward_batch.out_cache_loc</code> 切片收窄至真实前缀（不在原处构造新批次对象，以保证后端状态仍写回原批次），并在 <code>finally</code> 恢复原值；③ 计算结束后将输出张量尾部 <code>[real_num_tokens:]</code> 物理填充区显式清零，避免未初始化脏数据流入后续残差、MoE 路由器与集合通信。</p>",
+        "code": "def _linear_attention_with_output_impl(\n    mixed_qkv, a, b, output, attention_layer, forward_batch\n) -> None:\n    # 计算本卡实际非填充的逻辑有效词元数\n    real_num_tokens = min(forward_batch.global_num_token_non_padded_cpu, mixed_qkv.shape[0])\n    if real_num_tokens == 0:\n        # 空闲 DP 卡全屏蔽批次：清零输出并短路，避免 GDN 变长核函数对空批次报错\n        output.zero_()\n        return\n\n    original_out_cache_loc = forward_batch.out_cache_loc\n    # 保持原 ForwardBatch 实例不变，仅临时收窄写位置切片并在 finally 中无条件恢复\n    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]\n    logical_output = output[:, :real_num_tokens]\n    try:\n        ret = get_attn_backend().forward(\n            layer=attention_layer, forward_batch=forward_batch,\n            mixed_qkv=mixed_qkv[:real_num_tokens],\n            a=a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),\n            b=b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),\n            linear_attn_output=logical_output,\n        )\n    finally:\n        forward_batch.out_cache_loc = original_out_cache_loc\n\n    if ret.data_ptr() != logical_output.data_ptr():\n        logical_output.copy_(ret)     # 兼容非原地写入的后端，执行回填拷贝\n    # 物理填充区将参与后续残差、MoE 路由与集合通信，必须显式清零确保有限且确定\n    output[:, real_num_tokens:].zero_()"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在局部滑动窗口双子池（SWAKVPool）中，每一层在调用写入键值缓冲接口时都会实时查表把满池槽位号翻译为窗口槽位号，以减少注意力后端准备阶段的复杂度。",
+        "ans": "F",
+        "ok": "判断正确！窗口层的写槽位由注意力后端在每轮前向集中预翻译一次后传入，写入缓冲接口内部严禁重复翻译。",
+        "bad": "判断错误。SWAKVPool 的 set_kv_buffer 绝不在内部翻译，而是直接消费注意力后端每轮前向单次预翻译好的窗口槽位集合。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在基数树中，如果某条长前缀中部的一个内部节点因显存紧张释放了局部滑动窗口（SWA）槽位而被“墓碑化”，那么该节点对应的全注意力键值缓存也必须同步销毁，否则后续请求无法再利用其下游后缀。",
+        "ans": "F",
+        "ok": "判断正确！墓碑化仅将节点的 SWA 值置空而完好保留全注意力槽位；只要下游连续有效窗口长度再次累积达到或超过 W，整条前缀依然合法可复用。",
+        "bad": "判断错误。墓碑化只置空内部节点的 SWA 数据、保留全注意力 KV；新请求只要在终点前拥有连续 ≥ W 的有效窗口词元即可合法复用全前缀。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在混合线性注意力模型的多轮对话场景下，只要看到启动日志显示循环状态池有大量空闲槽位、未触发并发上限截断，就可以放心地把全部问题归因于计算算力，无需检查键值缓存是否发生驻留淘汰。",
+        "ans": "F",
+        "ok": "判断正确！多轮会话复用需要“KV 前缀 + 对应状态检查点”双双驻留；状态池占比过高反会挤压全注意力 KV 池，导致 KV 悬崖式淘汰、命中率暴跌。",
+        "bad": "判断错误。文档实测表明，若状态池占比过高挤压 KV 池（如 0.9 比例下命中率仅 6%），即使状态槽远未满也会引发 KV 驻留悬崖；同时低活跃态占用也不代表状态池放得下大量冷会话检查点。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "如果一条新请求在混合线性注意力模型的基数树中全注意力键值命中了 13 个词元，但该路径仅在位置 8 与位置 16 留有循环状态检查点，则系统必须回溯退回到位置 8 恢复状态并重算第 9~13 个词元。",
+        "ans": "T",
+        "ok": "判断正确！循环状态具有单向不可逆性，无法从位置 16 逆推位置 13，也无法仅凭全注意力 KV 拼出线性状态，只能回退至最近前置检查点 8。",
+        "bad": "判断错误。该表述完全正确：线性注意力只能复用恰好留有检查点的位置，位置 13 处于 8 与 16 之间且无快照，必须回溯到检查点 8 重算中间段。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "INT8 压缩检查点池在缓存命中恢复时，会直接把 INT8 量化后的时序状态矩阵送入后续解码步的线性递推核函数中原地低精度更新，从而全程节省一半显存带宽。",
+        "ans": "F",
+        "ok": "判断正确！检查点池只存静止只读快照，命中时经写时复制一次性反量化进全精度活跃工作池，后续所有解码递推都在全精度下运行，绝不陷入量化误差累积环。",
+        "bad": "判断错误。活跃工作池始终保持全精度运行，INT8 检查点在命中时一次性反量化写时复制（COW）回活跃槽，只承受单次舍入误差。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在数据并行（DP）模式下，当某张空闲卡收到真实非填充词元数为 0 的全屏蔽批次时，RadixLinearAttention 会直接将输出张量清零并短路返回，避免触发底层 GDN 变长预填充核函数报错。",
+        "ans": "T",
+        "ok": "判断正确！空变长批次会导致 GDN 预填充核函数异常且无需任何状态更新，直接输出清零短路返回是最安全高效的处理。",
+        "bad": "判断错误。这正是 _linear_attention_with_output_impl 中 real_num_tokens == 0 时的真实短路保护逻辑。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "关于局部滑动窗口显存池（SWAKVPool）将缓存卸载到 CPU 主机内存（get_cpu_copy）及满-窗映射表的安全护栏设计，以下哪项表述是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 卸载时不管词元是否已跌出窗口，一律把映射为 0 号哑槽的数据全部拷贝到主机以保证张量等长"
+          },
+          {
+            "v": "B",
+            "t": "B. 映射表将 0 号槽保留为哑槽，卸载时仅依据“窗口索引 > 0”掩码拷贝仍在视窗内的有效槽位并保存掩码；同时在映射表尾追加哨兵使 -1 原样映射为 -1"
+          },
+          {
+            "v": "C",
+            "t": "C. 全注意力子池与滑动窗口子池必须强制使用相同的注意力池家族（如全 MHA）与完全一致的数据类型"
+          },
+          {
+            "v": "D",
+            "t": "D. 当滑动窗口层遇到 -1 索引时，会自动将其重定向到最后一个物理页覆盖写入"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答非常准确！掩码过滤 >0 槽位避免无效搬运，表尾哨兵保护 -1 不越界，且双子池支持异构池类与独立数据类型。",
+        "bad": "回答有误。正确答案是 B：0 号槽为哑槽，CPU 拷贝仅拷贝 swa_indices > 0 的有效行并记录 swa_mask；-1 借助表尾哨兵原样保持 -1。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "（多选）关于局部滑动窗口（SWA）的退役调度机制与基数树前缀复用，以下哪些说法符合 SGLang 真实源码设计？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在解码阶段，首步解码（decode_batch_idx == 0）刻意跳过窗口退役，防止与上一步预填充的缓存发布发生重叠竞态"
+          },
+          {
+            "v": "B",
+            "t": "B. 窗口组件的 LRU 刷新在遍历下降阶段不刷新沿途全部祖先，而是在匹配/插入终点仅刷新末尾（窗口大小 + 1 页）范围内的祖先节点"
+          },
+          {
+            "v": "C",
+            "t": "C. 基数树匹配验证器在遇到一个无 SWA 数据（本地与主机皆空）的墓碑节点时，会将连续有效窗口长度累加器重置为 0"
+          },
+          {
+            "v": "D",
+            "t": "D. 在同时包含滑动窗口与 Mamba 检查点的混合模型中，窗口退役器可以自由释放最新检查点之前的任意旧窗口行，无需考虑检查点回溯"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 均为真实核心逻辑；D 错误，开启前缀共享时窗口退役必须受限于最新检查点之后的保留底线（swa_retain_floor），否则回溯到该检查点时将缺失所需窗口历史。",
+        "bad": "选择有误。正确答案为 A、B、C。D 错误：当前缀匹配落回前一个状态检查点时，仍需要该检查点之前的完整滑动窗口，故退役绝不可越过检查点留存底线。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "某混合线性注意力模型在默认 extra_buffer 策略下配合重叠调度器运行，单条活跃请求需占用 5 个状态槽；若启动后循环状态池总共分配了 429 个槽位（且全注意力 KV 池仍有大量富余），则该实例最大并发运行请求数将被状态池截断在多少左右？若改用 extra_buffer_lazy 策略（4 槽/请求），同理约可提升至多少？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 85 并发；改用延迟策略后约 107 并发"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 429 并发；改用延迟策略后仍为 429 并发"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 42 并发；改用延迟策略后约 53 并发"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 214 并发；改用延迟策略后约 300 并发"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "手算精准！429 // 5 = 85（与官方启动日志示例完全吻合！），切换为每请求 4 槽后 429 // 4 = 107。",
+        "bad": "计算有误。正确答案是 A：429 ÷ 5 = 85（向下取整），改用 extra_buffer_lazy（4 槽/请求）后 429 ÷ 4 = 107。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "观察下图所示的混合线性注意力前缀路径（路径检查点软上限 cap = 2，当前共有 N1、N2、N3、N4 共 4 个持态节点，中间夹有一个无状态分叉点 F）。当路径剪枝器执行时，哪些节点的线性状态会被实际剪除？",
+        "svg": "<svg viewBox=\"0 0 760 170\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"158\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"380\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图判剪枝：某混合线性注意力前缀路径当前持有 4 个检查点（路径软上限 cap = 2）</text>\n\n  <!-- Nodes -->\n  <rect x=\"26\" y=\"54\" width=\"122\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"87\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">节点 N1（浅层）</text>\n  <text x=\"87\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单子 · 未锁 · 有状态</text>\n\n  <line x1=\"148\" y1=\"79\" x2=\"178\" y2=\"79\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"182\" y=\"54\" width=\"136\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"250\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">节点 N2（有状态）</text>\n  <text x=\"250\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">下方紧邻无状态分叉</text>\n\n  <line x1=\"318\" y1=\"79\" x2=\"348\" y2=\"79\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"352\" y=\"54\" width=\"110\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\" stroke-dasharray=\"4,2\"/>\n  <text x=\"407\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">分叉 F（无态）</text>\n  <text x=\"407\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2 个子节点</text>\n\n  <line x1=\"462\" y1=\"79\" x2=\"492\" y2=\"79\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"496\" y=\"54\" width=\"108\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"550\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">节点 N3（有态）</text>\n  <text x=\"550\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">lock_ref = 1</text>\n\n  <line x1=\"604\" y1=\"79\" x2=\"630\" y2=\"79\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"634\" y=\"54\" width=\"104\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"686\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">尾节点 N4</text>\n  <text x=\"686\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">新插入路径尾</text>\n\n  <text x=\"380\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">提示：本次剪枝需尽量剔除 excess = 4 - 2 = 2 个浅层多余状态，但必须严格遵守保护豁免规则</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 剪除 N1 与 N2，强制将路径状态数压到硬上限 2"
+          },
+          {
+            "v": "B",
+            "t": "B. 仅剪除 N1；因为 N2 保护紧邻其下的无状态分叉 F、N3 处于锁定状态、N4 为路径尾节点，三者均受豁免保护，最终留存 3 个状态"
+          },
+          {
+            "v": "C",
+            "t": "C. 剪除 N1 与 N3，保留 N2 与 N4"
+          },
+          {
+            "v": "D",
+            "t": "D. 四个节点全部剪除，重新从根节点开始计算"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "识图判规则极其精准！N2 虽本身只有一个子节点，但下方紧邻无状态分叉点 F，因此 N2 被标记为“保护分叉祖先”予以豁免；N3 被锁、N4 为尾节点亦受保护，故仅剪除 N1。",
+        "bad": "判断有误。正确答案是 B：路径软上限是非强制剪枝目标，尾节点（N4）、锁定节点（N3）以及无状态分叉之上最近的有状态祖先（N2）均被豁免，因此仅剪除 N1。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "在 INT8 压缩检查点池（Int8CheckpointStore）量化循环时序状态矩阵 [L, num_slots, H, d_v, d_k] 时，为什么缩放因子选择沿 d_v 维度规约（即逐 head、d_k 通道独立缩放），并且在除法前先把 scale 转为目标存储精度？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 d_v 维度永远等于 1，这样不需要做任何规约运算"
+          },
+          {
+            "v": "B",
+            "t": "B. 沿 d_v 规约出的逐 (head, k-channel) 缩放因子恰好对齐门控线性注意力的逐 k 通道衰减项 diag(α)，保护高幅值通道精度；先转存储精度再做除法保证量化与反量化使用比特完全一致的 scale"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅为了兼容图像卷积核的 RGB 三通道排列格式"
+          },
+          {
+            "v": "D",
+            "t": "D. 先转存储精度是为了故意注入随机高斯噪声作为正则化"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "理解极其深刻！数值对齐物理衰减动力学 + 量化反量化 scale 比特一致，正是单次 INT8 量化近乎无损的核心秘密。",
+        "bad": "选择有误。正确答案是 B：沿 d_v 规约出的每 (head, d_k) 缩放因子契合逐 k 通道衰减特征，且除法前先舍入 scale 到存储精度保证了存取两端 scale 零偏差。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "（多选）关于 RadixLinearAttention 物理填充处理与 HybridCacheController 异构多池协同控制，以下哪些表述是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. RadixLinearAttention 在处理含 DP 物理填充的扩展批次时，计算完真实逻辑前缀后必须将输出张量末尾的物理填充行显式清零，避免脏值影响后续残差与 MoE 路由"
+          },
+          {
+            "v": "B",
+            "t": "B. RadixLinearAttention 临时收窄写位置切片时会深拷贝一份新的 ForwardBatch 对象以防止影响原批次"
+          },
+          {
+            "v": "C",
+            "t": "C. HybridCacheController 在共享页信封主机内存域容纳不下全量 L3 命中且允许部分预取时，会按页面粒度执行二分查找确定可同时容纳主池与辅助池的最大前缀页数"
+          },
+          {
+            "v": "D",
+            "t": "D. HybridCacheController 回滚未提交预取的主机缓冲时，会释放主锚池与各独立辅助池，同时自动跳过索引复用自锚池的伴随侧车池防止双重释放"
+          }
+        ],
+        "ans": [
+          "A",
+          "C",
+          "D"
+        ],
+        "ok": "精准避坑！A、C、D 完全吻合源码；B 是经典陷阱：源码刻意保持同一个 ForwardBatch 实例不变（仅在 try/finally 中临时替换并恢复 out_cache_loc），确保模型与后端写入的状态仍落到同一个批次对象上。",
+        "bad": "选择有误。正确答案为 A、C、D。B 错误：源码明确注释不能新建批次对象，必须保持原 ForwardBatch 实例并用 try/finally 临时收窄和还原写位置。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "局部滑动窗口显存池（SWAKVPool）将【空1】号槽位保留为哑槽用于标记窗外未映射词元；同时在满池到窗口池的索引映射表末尾追加【空2】哨兵，确保输入无效槽位时原样透传不越界。",
+        "blanks": [
+          {
+            "ph": "填入槽位编号",
+            "std": "0",
+            "accept": [
+              "0",
+              "零",
+              "0号",
+              "零号"
+            ]
+          },
+          {
+            "ph": "填入哨兵数值",
+            "std": "-1",
+            "accept": [
+              "-1",
+              "负一",
+              "负1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "在支持前缀共享的局部滑动窗口基数树中，仅释放内部节点 SWA 槽位而保留其全注意力 KV 槽位的状态称为【空1】；匹配结束后，窗口组件仅将末尾宽度为【空2】范围内的祖先节点刷新至 LRU 最热端。",
+        "blanks": [
+          {
+            "ph": "填入中文术语或英文原词",
+            "std": "墓碑化（Tombstone）",
+            "accept": [
+              "墓碑化",
+              "墓碑",
+              "tombstone",
+              "墓碑节点",
+              "墓碑化（Tombstone）"
+            ]
+          },
+          {
+            "ph": "填入窗口与页大小表达式",
+            "std": "窗口大小 + 1 页（sliding_window_size + page_size）",
+            "accept": [
+              "窗口大小+1页",
+              "W+page_size",
+              "sliding_window_size+page_size",
+              "窗口+1页",
+              "视窗大小+1页",
+              "窗口大小+页大小",
+              "窗口大小 + 1 页（sliding_window_size + page_size）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "混合线性模型在默认额外追踪缓冲策略配合重叠调度器下，单条运行请求需占用【空1】个状态槽；切换为延迟追踪策略（extra_buffer_lazy）后，单条运行请求占用槽数可降至【空2】个。",
+        "blanks": [
+          {
+            "ph": "填入数字",
+            "std": "5",
+            "accept": [
+              "5",
+              "五",
+              "5个"
+            ]
+          },
+          {
+            "ph": "填入数字",
+            "std": "4",
+            "accept": [
+              "4",
+              "四",
+              "4个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "混合线性注意力基数树中，合法检查点落点的统一对齐网格步长等于检查点追踪间隔与树页大小的【空1】；在 Level 2 检查点级别下，若希望仅保留提示词末状态以防止后续解码快照覆盖待用提示检查点，应选用【空2】检查点策略。",
+        "blanks": [
+          {
+            "ph": "填入数学运算名称",
+            "std": "最小公倍数（lcm）",
+            "accept": [
+              "最小公倍数",
+              "lcm",
+              "LCM",
+              "最小公倍数（lcm）"
+            ]
+          },
+          {
+            "ph": "填入策略名",
+            "std": "prefill",
+            "accept": [
+              "prefill",
+              "预填充",
+              "仅预填充",
+              "prefill策略"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "MambaCheckpointPool 仅对庞大的时序状态矩阵采用【空1】量化压缩，使其前缀缓存容量在固定显存下扩展至约【空2】倍，而体积微小的一维卷积窗口保持原生精度直接拷贝。",
+        "blanks": [
+          {
+            "ph": "填入量化类型",
+            "std": "逐(头,k通道)对称 INT8",
+            "accept": [
+              "INT8",
+              "int8",
+              "对称INT8",
+              "逐通道INT8",
+              "逐(头,k通道)对称INT8",
+              "逐(head,k)对称INT8"
+            ]
+          },
+          {
+            "ph": "填入倍数",
+            "std": "2",
+            "accept": [
+              "2",
+              "两",
+              "二",
+              "2倍",
+              "约2倍",
+              "2x"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "在混合缓存控制器向 L3 存储提交尾窗型辅助池传输前，会通过尾链分组器把被跳过的跨度哈希拼入【空1】以确保链式哈希首尾连续；而在多卡 DP 扩展模式下，RadixLinearAttention 计算完真实逻辑前缀后必须对输出张量的【空2】执行显式清零。",
+        "blanks": [
+          {
+            "ph": "填入前缀键链字段概念",
+            "std": "前缀键列表（prefix_keys）",
+            "accept": [
+              "prefix_keys",
+              "前缀键",
+              "前缀键列表",
+              "前缀链",
+              "前缀哈希链",
+              "前缀键列表（prefix_keys）"
+            ]
+          },
+          {
+            "ph": "填入需要清零的区域",
+            "std": "物理填充尾部（尾部填充行）",
+            "accept": [
+              "物理填充区",
+              "物理填充尾部",
+              "尾部填充行",
+              "填充尾部",
+              "填充区域",
+              "物理填充尾部（尾部填充行）",
+              "padding区域"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "原理与排障：局部滑动窗口（SWA）在基数树中的墓碑化复用与退役竞态防线",
+        "prompt": "设某混合模型的局部滑动窗口宽度为 W = 4 页。一条长为 8 页的前缀（由节点 A[2页] → B[2页] → C[2页] → D[2页] 依次构成）保存在基数树中，随后因窗口池显存吃紧，系统仅淘汰了节点 A 与节点 B 的 SWA 槽位（节点 C、D 的 SWA 与 A~D 全部全注意力槽均完好）。请回答：（1）新请求分别匹配到节点 B、节点 C、节点 D 末尾时，SWA 匹配校验器的累计覆盖长度各是多少，哪些位置是合法的复用落点？为什么？（2）SWA 双池写入为何严禁在写入方法内翻译索引？解码第 0 步为何刻意跳过窗口退役？",
+        "demo": "（1）墓碑化连续覆盖逐点推演：\n- 匹配至节点 A、B：二者 SWA 均已被墓碑化置空（无本地槽也无主机备份），验证器遇空即把连续有效长度重置为 0，均不满足 ≥ 4 页，故不可在 A 或 B 处作为合法前缀终止。\n- 匹配至节点 C：从 B 处清零后仅累加了节点 C 的 2 页，当前连续有效长度 = 2 页 < W（4 页），仍不足以覆盖一个完整滑动窗口，故节点 C 不是合法复用落点。\n- 匹配至节点 D：紧接 C 累加 D 的 2 页，连续有效覆盖长度 = 2 + 2 = 4 页 ≥ W（4 页）！由于计算 D 之后的新词元时，滑动窗口层最多回看紧邻的最近 4 页（即 C 与 D），而 A、B 处于窗口视野之外本就不参与窗口注意力计算，且 A~D 的全注意力 KV 完好无损，因此节点 D 末尾是完全自洽的合法复用落点。\n（2）两项工程防线原因：\n- 禁止在写入缓冲内翻译索引：同一个批次内有数十个滑动窗口层共享完全相同的满池到窗口池槽位映射，由注意力后端在每轮前向开始前集中翻译一次并打包传入，既避免每层重复查表浪费 GPU 核启动开销，又保证所有窗口层看到的写位置绝对一致。\n- 首步解码跳过窗口退役：在连续批处理与重叠调度下，请求的首次解码步（decode_batch_idx == 0）可能与刚刚结束的预填充步的基数树前缀发布流程存在时序重叠；若此时仓促退役窗口槽位，极易误释放正在被发布入树的窗口行，因此推迟至首步解码之后再按进频触发成组退役。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K2",
+            "pts": 6,
+            "label": "【K2 · 6分】准确算出 B=0、C=2（不合法）、D=4（合法），并从“滑动窗口仅关注末尾 W 页、窗外墓碑不影响后续计算且全 KV 完好”讲透原理。"
+          },
+          {
+            "id": "r1_2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【K1 · 3分】清晰解释注意力后端单次预翻译避免逐层重复查表、保证各窗口层写槽位一致的原因。"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【K2 · 3分】指出解码第 0 步可能与上一步预填充的缓存发布重叠，跳过退役以防误删待发布窗口行。"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "线上调优：混合线性注意力多轮智能体缓存命中率断崖诊断与检查点选型",
+        "prompt": "某团队部署了一款混合线性注意力模型服务 48 个并发多轮智能体会话（峰值并发 48、中位并发 27），沿用了通用默认参数（状态池与 KV 池比例 0.9、默认 extra_buffer 策略每请求占 5 槽、Level 3 密集检查点），结果观测到前缀命中率仅 6%，且 HiCache 主机写入带宽居高不下。请从双池容量配比、单请求占槽策略与检查点级别三个维度给出完整根因分析与量化调优方案。",
+        "demo": "1. 根因诊断（典型“驻留受限型”KV 悬崖 + 过度打点）：\n- 比例 0.9 给循环状态池划走了近一半可用显存（例如分配 429 个状态槽，远超峰值 48 并发及会话检查点实际需求），严重挤压全注意力 KV 池容量，导致 48 个活跃多轮会话的长上下文 KV 根本放不下，每轮都被刚性淘汰，即使状态槽空着大半，前缀复用率依然跌至 6%。\n- Level 3 策略会在每个预填充块与每间隔若干解码词元处密集保存中间检查点，既加剧状态槽消耗，又向主机内存和 L3 存储制造数倍冗余写入流量。\n2. 量化调优方案：\n- 切换状态追踪策略：改用 extra_buffer_lazy，将每条运行请求的状态槽开销从 5 槽降至 4 槽，48 峰值并发的运行态底线从 240 槽直降至 192 槽，立刻释放 48 槽级显存。\n- 重调双池配比：根据“峰值并发底线 + 留存会话检查点（每闲置会话按 1~2 槽预算）+ 安全余量”核定状态池上限（例如降至 192~240 槽或将比例下调至 0.25 左右），把省出的数十吉字节显存全部让渡给全注意力 KV 池，让 48 个会话上下文稳稳驻留，消除驻留悬崖。\n- 检查点降级至 Level 2：多轮智能体主要复用上轮完整上下文或提示词前缀而非提示词任意中部，启用 Level 2（软上限 2，结合对话模板是否剥离思考链在 both / prefill / decode 间择优）可大幅砍掉中间块无效打点，在维持同等甚至更高延续命中率的同时将主机状态写入量削减一半以上。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 5,
+            "label": "【K3 · 5分】准确诊断出“状态池过度分配挤压全注意力 KV 池导致多轮驻留悬崖”，并给出按并发底线+会话留存核算、下调比例让位给 KV 的方案。"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【K3 · 3分】提出切换 extra_buffer_lazy（5 槽降至 4 槽）并给出清晰的槽位节省核算（如 48×5=240 降至 48×4=192）。"
+          },
+          {
+            "id": "r2_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【K4 · 4分】分析 Level 3 过度打点引发状态与主机写放大问题，给出切换 Level 2 及 both/prefill/decode 细粒度选型建议。"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 10,
+        "ks": [
+          "K5"
+        ],
+        "title": "算法与存储设计：INT8 压缩检查点池的容量估算与近无损精度证明",
+        "prompt": "（1）请从误差传播路径、数据分布特征与衰减动力学三个角度，论证为何 MambaCheckpointPool 选择逐(头, k通道)对称 INT8 量化静止时序状态，而非采用 FP8，且为何不量化短卷积状态？（2）设某混合线性模型有 L = 32 层线性层，头数 H = 16，d_v = 128，d_k = 128，缓存 num_slots = 511 个检查点槽（含 0 号保留槽共 512 槽），scale 以 BF16（2 字节）存储，请手算 INT8 时序数据与缩放因子总显存占用（约多少 GiB），并对比原 BF16 未压缩存储节省了多少比例的显存？",
+        "demo": "（1）近无损精度三支柱论证：\n- 误差传播路径（单次舍入不循环）：活跃递推始终在全精度工作池运行；静止检查点仅在入树时量化一次、命中时写时复制反量化一次，永不落入多步量化-反量化误差滚雪球循环。\n- 数据分布特征（均匀分布下 INT8 尾数完胜 FP8）：SSM 时序状态数值分布相对均匀，同为 1 字节下 FP8 把 4 位耗在指数位只剩 3 位尾数，而对称 INT8 拥有完整 7 位有效刻度（±127），量化信噪比显著更优。\n- 衰减动力学对齐与卷积豁免：沿 d_v 维度为每个 (head, d_k) 通道独立求缩放因子（且先舍入到存储精度再除保证存取 scale 比特一致），精准对齐门控线性注意力的逐 k 通道衰减 diag(α)，大值通道保留近 BF16 精度；而一维短卷积窗口仅存几个相邻词元、显存占比微乎其微，故保持原生精度直拷最划算。\n（2）显存手算（注意包含 0 号保留槽，共 512 槽）：\n- INT8 时序数据 qdata = 32 × 512 × 16 × 128 × 128 × 1 字节 = 32 × 512 × 16 × 16,384 = 4,294,967,296 字节 = 4.00 GiB。\n- BF16 缩放因子 scale = 32 × 512 × 16 × 1 × 128 × 2 字节 = 67,108,864 字节 = 0.0625 GiB（64 MiB）。\n- 压缩池总计 = 4.0625 GiB。\n- 原 BF16 未压缩时序态 = 4.00 × 2 = 8.00 GiB。\n- 显存节省比例 = (8.00 - 4.0625) / 8.00 = 3.9375 / 8.00 ≈ 49.2%（接近 50%，容量近翻倍）。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 5,
+            "label": "【K5 · 5分】完整答出单次舍入无递归放大、均匀分布下 INT8 尾数胜过 FP8、沿 d_v 规约对齐逐 k 通道衰减及卷积窗小不量化四点理由。"
+          },
+          {
+            "id": "r3_2",
+            "k": "K5",
+            "pts": 5,
+            "label": "【K5 · 5分】正确计入 0 号保留槽（512 槽），准确算出 qdata=4.00 GiB、scale=0.0625 GiB、总计 4.0625 GiB 及相比 8.00 GiB 节省约 49.2% 显存。"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "title": "全链路综合：线性注意力计算层防御与混合多池 L3 预取异常处理",
+        "prompt": "某集群在数据并行（DP=4）与 HiCache 混合多池（全注意力 KV + Mamba 状态）模式下运行一个长上下文混合线性模型，连续出现两类偶发故障：① 当某张 DP 卡恰好无有效请求进入全屏蔽批次时，线性注意力层直接抛出底层核函数错误，或非空批次在进入下一层 MoE 路由时偶尔产出 NaN；② 当共享页信封主机内存紧张且某条预取请求中途被取消时，随着时间推移观察到 Mamba 独立主机池持续泄漏槽位。请结合 RadixLinearAttention 与 HybridCacheController 的核心机制，完整解释两类故障的机理与工程根治设计。",
+        "demo": "1. 故障一（RadixLinearAttention 物理填充与空批次防御）：\n- 机理：数据并行同步会给各卡逻辑词元末尾追加物理填充行以对齐张量形状；空闲卡真实非填充词元数为 0，直接送入 GDN 变长预填充核函数会触发空 varlen 批次崩溃；非空卡若只算真实前缀却未初始化未写到的物理填充输出尾部，则残留显存垃圾进入后续残差相加、MoE 路由器与集合通信后立刻诱发 NaN 或路由抖动。\n- 根治设计：① 入口先检查 real_num_tokens == 0，为空则直接把输出张量清零并短路返回；② 非空且存在物理填充时，保持原 ForwardBatch 对象不变，在 try/finally 中临时收窄 out_cache_loc 与输入至真实逻辑前缀完成计算并还原，随后强制对 output[:, real_num_tokens:] 物理填充尾部执行显式清零，保证下游输入有限且确定。\n2. 故障二（HybridCacheController 共享主机域适配与多池原子回滚）：\n- 机理：混合模型包含主 KV 锚池、独立辅助池（如 Mamba/SWA 主机池）以及索引复用自锚池的伴随侧车池。在共享主机域下整段分配失败若缺乏降级策略或取消预取时只释放了主锚池，就会令独立辅助池槽位永久悬空泄漏（反之若误把侧车池也独立释放又会造成双重释放）；同时对于尾窗型辅助池，若 L3 传输未将前方跳过跨度哈希拼入 prefix_keys，也会导致后端校验失败反复丢弃。\n- 根治设计：① 共享主机域整段分配失败且允许部分预取时，按页粒度执行二分查找求取主池与所有辅助池同时装得下的最大前缀页数；② 通过尾链分组器将跳过跨度哈希补入 prefix_keys 保持尾窗键链连续；③ 在未提交预取回滚路径中，先释放主锚池，再遍历所有 pool_transfers，严格跳过 indices_from_pool 非空的伴随侧车池，将全部已分配独立辅助池主机槽位一次性释放并置空指针，实现异构多池原子零泄漏。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 6,
+            "label": "【K6 · 6分】透彻阐明 DP 空批次崩溃与物理填充尾脏值入 MoE 产 NaN 的根因，答出零词元清零短路、保持原批次临时收窄切片与尾部显式清零三步防线。"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【K6 · 4分】准确给出共享主机域页粒度二分降级分配、尾窗哈希链拼接补齐以及原子回滚（释主锚+独立池、跳过侧车防双释）的根治设计。"
+          },
+          {
+            "id": "r4_3",
+            "k": "K4",
+            "pts": 2,
+            "label": "【K4 · 2分】串联说明尾窗状态检查点在跨层备份/剪枝时的状态一致性与主机槽协同回收要点。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · 局部滑动窗口双池映射、退役保护与墓碑化校验（对应 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"203\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.2-A 局部滑动窗口双池映射语义、退役禁区与墓碑化匹配校验</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"211\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">满池 → 窗口池索引转译三大约束</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">1. 单次预翻译：每轮前向由后端预先计算窗口写位置，</text>\n  <text x=\"48\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">写入缓冲接口直接消费，绝不在每层重复查表翻译。</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">2. 特殊索引护栏：0 号槽保留为哑槽（窗外未映射），</text>\n  <text x=\"48\" y=\"154\" font-size=\"12\" fill=\"var(--muted-foreground)\">索引 -1 借表尾哨兵原样映射为 -1，CPU 卸载仅拷 &gt;0。</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--success)\">3. 退役安全：解码第 0 步跳过退役防与预填充发布竞态。</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">墓碑化节点与 LRU 视窗边界控制</text>\n  <text x=\"432\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 什么是墓碑化：内部节点只释放 SWA 槽（置 None），</text>\n  <text x=\"446\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">全注意力槽完好无损，不破坏长上下文共享主干。</text>\n  <text x=\"432\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 匹配判定：遇墓碑立即将连续窗口覆盖长度清零；</text>\n  <text x=\"446\" y=\"154\" font-size=\"12\" fill=\"var(--muted-foreground)\">唯有末尾连续有效长度 ≥ W 时，节点才是合法落点。</text>\n  <text x=\"432\" y=\"178\" font-size=\"12\" fill=\"var(--success)\">• LRU 刷新：只在匹配/插入终点刷新末尾 (W + 1页) 祖先。</text>\n</svg>",
+      "svg_caption": "解析图 9.2-A 滑动窗口双子池单次预翻译护栏、首步退役禁区与墓碑化连续覆盖校验法则",
+      "body_html": "<p><strong>核心规律：</strong>滑动窗口显存池的一切技巧，都是为了让<strong>“只需要末尾 W 词元的窗口层”</strong>与<strong>“需要全序列的全注意力层”</strong>和平共处、各自最优。</p><ul><li><strong>Q1（错）&amp; Q7（B）&amp; Q13（0 / -1）</strong>：牢记三条铁律——写入缓冲内绝不重复翻译索引（由后端每轮前向单次预翻译传入）；0 号槽保留为哑槽、CPU 卸载仅按 <code>swa_indices &gt; 0</code> 掩码拷贝；表尾哨兵保证 <code>-1 → -1</code> 不越界。</li><li><strong>Q2（错）&amp; Q8（ABC）&amp; Q14（墓碑化 / 窗口大小 + 1 页）</strong>：墓碑化只置空内部节点的 SWA 数据，全注意力 KV 仍健在；校验器遇墓碑即清零连续计数，直到下游再次凑满 <code>≥ W</code> 才算合法落点；同时切记首步解码跳过退役、含检查点时退役止步于检查点留存底线。</li><li><strong>Q19 阅卷点拨（12 分）</strong>：第（1）问务必逐节点写出计数变化（A/B=0 → C=2 不合法 → D=4 ≥ W 合法，6 分）；第（2）问分别讲清单次预翻译一致性与首步解码防发布重叠竞态（各 3 分）。</li></ul>"
+    },
+    {
+      "title": "专题二 · 混合线性双池配比诊断、检查点回溯与路径软剪枝（对应 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.2-B 混合模型双池瓶颈诊断矩阵与路径软上限剪枝豁免判定</text>\n\n  <!-- Left: Concurrency vs Residency -->\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"211\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">两类耗尽形态对照（严禁盲目抄袭比例！）</text>\n  <rect x=\"34\" y=\"80\" width=\"354\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"211\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 并发受限（短请求多并发）</text>\n  <text x=\"211\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">状态槽先满卡死并发、KV 空闲 → 调高比例或固定状态槽</text>\n  <rect x=\"34\" y=\"140\" width=\"354\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"211\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 驻留受限（多轮对话 / 智能体）</text>\n  <text x=\"211\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">KV 或检查点悬崖淘汰 → 保并发底线后降比例给 KV 或启主机备份</text>\n\n  <!-- Right: Pruning diagram for Q10 -->\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Q10 看图剪枝逐节点裁决（仅剪 N1，余三者皆豁免）</text>\n  <text x=\"434\" y=\"94\" font-size=\"12\" fill=\"var(--success)\">✓ N1（浅层、单子、未锁、不护分叉）→ 允许剪除！</text>\n  <text x=\"434\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">✗ N2 → 下方紧邻无状态分叉 F，N2 充当“保护分叉祖先”豁免</text>\n  <text x=\"434\" y=\"142\" font-size=\"12\" fill=\"var(--error)\">✗ N3 → lock_ref = 1 正在被使用或锁定，严禁剪除</text>\n  <text x=\"434\" y=\"166\" font-size=\"12\" fill=\"var(--error)\">✗ N4 → 本次路径尾节点（tail），始终保留</text>\n  <text x=\"434\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">结论：软上限是尽力剪枝目标，非刚性槽位硬顶，最终留存 3 态</text>\n</svg>",
+      "svg_caption": "解析图 9.2-B 并发受限与驻留受限双瓶颈诊断矩阵及 Q10 路径软上限剪枝逐节点裁决图",
+      "body_html": "<p><strong>核心规律：</strong>循环状态<strong>单向不可逆推</strong>决定了前缀只能回溯到检查点，而双池显存此消彼长决定了必须针对负载精准辨识“并发受限”还是“驻留受限”。</p><ul><li><strong>Q3（错）&amp; Q9（A：85 / 107）&amp; Q15（5 / 4）</strong>：默认 <code>extra_buffer</code> + 重叠调度每条运行请求占 5 槽（429 // 5 = 85），切换 <code>extra_buffer_lazy</code> 降至 4 槽（429 // 4 = 107）。切勿因为状态槽空着大半就忽视 KV 池被挤压触发的驻留悬崖！</li><li><strong>Q4（对）&amp; Q10（B：仅剪 N1）&amp; Q16（最小公倍数 / prefill）</strong>：检查点网格步长 = <code>lcm(checkpoint_interval, page_size)</code>；看图题 Q10 极其经典，N2 虽非分叉本身，但下方紧邻无状态分叉点 F，因此 N2 触发 <code>protects_fork</code> 豁免，加上 N3 被锁与 N4 为尾节点，最终仅能剪除 N1。</li><li><strong>Q20 阅卷点拨（12 分）</strong>：结合真实 AgentX 48 会话案例，必须从“KV 驻留悬崖调降状态比例（5 分）+ lazy 降槽位核算（3 分）+ Level 3 降级 Level 2 削减主机写流量（4 分）”三板斧作答。</li></ul>"
+    },
+    {
+      "title": "专题三 · INT8 压缩检查点池与 RadixLinearAttention / HybridCache 防御（对应 Q5、Q6、Q11、Q12、Q17、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.2-C INT8 检查点精度优势机制 与 RadixLinearAttention 物理填充防御链</text>\n\n  <!-- Left: INT8 vs FP8 -->\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"211\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">为什么检查点池选逐 (head, d_k) 对称 INT8 而非 FP8？</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">1. 数值分布：SSM 时序态近似均匀分布，同为 1 字节下</text>\n  <text x=\"48\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">INT8 保留完整 7 位尾数精度，FP8 浪费位宽在指数位。</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">2. 衰减对齐：沿 d_v 规约出逐 (head, k) 缩放因子，</text>\n  <text x=\"48\" y=\"154\" font-size=\"12\" fill=\"var(--muted-foreground)\">与逐 k 通道衰减 diag(α) 天然对齐，大元素保近 BF16 精度。</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--primary)\">3. 单次舍入：仅存一次量化、命中一次反量化 COW，绝不循环衰减。</text>\n\n  <!-- Right: RadixLinearAttention padding trim -->\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">RadixLinearAttention 面对 DP 物理填充的三步安全防御</text>\n  <rect x=\"434\" y=\"82\" width=\"350\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"609\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 若真实词元 = 0（空闲 DP 卡）→ 直接输出清零并短路返回</text>\n  <rect x=\"434\" y=\"122\" width=\"350\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"609\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 临时收窄写位置与输入至真实前缀计算，finally 严格恢复</text>\n  <rect x=\"434\" y=\"162\" width=\"350\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"609\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ 输出尾部物理填充区显式归零，防下游残差/MoE 路由出现脏值</text>\n</svg>",
+      "svg_caption": "解析图 9.2-C 逐(head, d_k)对称 INT8 近无损机理与 RadixLinearAttention 物理填充三步防御链",
+      "body_html": "<p><strong>核心规律：</strong>静态压缩与动态全精度分离是突破状态显存墙的捷径；而算子层与多池控制器的边界防御（空批次、填充尾、共享域降级与侧车防双释）是生产零崩溃的基石。</p><ul><li><strong>Q5（错）&amp; Q11（B）&amp; Q17（逐(头,k通道)对称 INT8 / 2）</strong>：静止检查点仅存时量化一次、命中时写时复制反量化一次回活跃全精度池；沿 <code>d_v</code> 规约对齐逐 k 通道衰减，且除法前先把 <code>scale</code> 舍入到存储精度保存取一致。</li><li><strong>Q6（对）&amp; Q12（ACD）&amp; Q18（prefix_keys / 物理填充尾部）</strong>：特别留心 Q12 的 B 选项陷阱——<code>_linear_attention_with_output_impl</code> 绝不深拷贝 <code>ForwardBatch</code>，而是原地借 <code>try/finally</code> 临时收窄并恢复 <code>out_cache_loc</code>；并牢记输出尾部填充行必须显式清零。</li><li><strong>Q21（10 分）&amp; Q22（12 分）阅卷点拨</strong>：Q21 手算题最易漏掉“0 号保留槽（511 + 1 = 512 槽）”与“BF16 缩放因子 0.0625 GiB”，漏任一项扣 2 分；Q22 综合排障题需双线并进，把计算层三步防御与混合控制器的二分降级、尾链拼接、原子回滚（跳过侧车池防双释）全部点透方可拿满 12 分。</li></ul>"
+    }
+  ]
+}

@@ -1,0 +1,913 @@
+{
+  "id": "ch01_04",
+  "chapter": 1,
+  "section": "1.4",
+  "title": "进程间消息协议、分词子系统与多接口协议适配",
+  "subtitle": "全面剖析 SGLang 如何在进程间实现微秒级紧凑消息传递、动态批并发分词、中文多字节零乱码增量反分词，以及用一套引擎优雅承载五大主流大模型 API 协议。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "1.3 三进程协同架构与子进程生命周期监管"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "高性能进程间线协议与列式扁平化批量编码",
+      "summary": "掌握基于带标签数组布局结构体的 MessagePack 线协议（安全、紧凑、多模态强制锁定）、批输出词元的列式扁平化数组+行偏移编码及专家张量离线编码。"
+    },
+    {
+      "id": "K2",
+      "name": "分词管理器异步状态表、并发门禁与取消防竞态",
+      "summary": "理解单事件循环如何以请求状态表、暂停/缩容门禁、权重更新读写锁、前置中止表（化解抢跑取消）及异常分级回收支撑高并发长连接。"
+    },
+    {
+      "id": "K3",
+      "name": "异步动态批分词器与线程池离循环编码优化",
+      "summary": "掌握动态批分词器“空队列零等待、非空队列 2ms 短窗聚批、同参合批异参退化”机制，以及模板渲染与长提示分词下放线程池避免阻塞事件循环的设计。"
+    },
+    {
+      "id": "K4",
+      "name": "三指针双窗口增量反分词与 UTF-8 乱码（�）防撕裂",
+      "summary": "精通首步反分词头与 5 词元前导上下文、越界占位符钳位、三指针差值解码，以及遇不完整 UTF-8（�）时“冻结指针 + 吐安全前缀 + 挂起偏移扣重”算法。"
+    },
+    {
+      "id": "K5",
+      "name": "分组批量反分词优化与右侧锚定停止词精准裁剪",
+      "summary": "理解过滤空行、按特殊词元/空格选项分组调用快速批量解码，以及停止词元工具闭合符保留、停止串尾缀偏移优先与右侧回退防误伤思考链的裁剪规则。"
+    },
+    {
+      "id": "K6",
+      "name": "多接口协议适配分层（原生/OpenAI/Anthropic/Ollama）",
+      "summary": "掌握五大生态协议的统一内部归一化架构、OpenAI 基类模板注入安全门禁与防 URI 误切的 LoRA 冒号解析、Anthropic 双向薄译层与差异化错误信封。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 紧凑进程间消息协议与扁平化编码",
+      "title": "一、从安全与带宽出发：MessagePack 数组帧协议与列式扁平化编码",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在三进程单向环形架构中，主进程分词器、调度器与反分词器每秒钟要在进程间传递成千上万条请求与批量词元输出消息。消息的序列化格式直接决定了 CPU 占用、跨进程内存带宽乃至系统安全性。早期 Python 分布式系统常图省事采用内置的 <code>pickle</code> 序列化，但在高性能生产推理引擎中它存在三大硬伤：序列化体积大、解码慢，且反序列化不可信字节流潜藏任意代码执行安全隐患。</p>\n<p>为此，SGLang 默认采用基于 <strong>MessagePack 二进制编码 + 带类型标签的数组布局定型结构体</strong> 作为跨进程消息协议（所有单条请求继承统一单请求基类、所有批量消息继承统一批请求基类，均自动携带请求编号与多工人私有回传路由地址）：</p>\n<ol>\n  <li><strong>数组布局省去键名与标签精准还原</strong>：开启“数组布局”后，二进制流不再重复写入每个字段的英文属性名，而是按声明槽位紧凑顺序编码，头部仅附加一个短类型标签，使编解码器能以极低 CPU 代价直接反序列化出精确的强类型消息对象；同时提供扩展类型注册入口，允许插件安全挂载自定义消息结构。</li>\n  <li><strong>多模态与实例连接器强制锁定协议</strong>：虽然框架为纯文本旧环境保留了回退开关，但只要检测到当前服务属于多模态模型、纯编码器/纯语言分离模式，或采用远端实例连接器路径，全集群每个进程都会自动无条件锁定 MessagePack 协议，杜绝不同进程间因配置加载时机差异引发的协议错配。</li>\n  <li><strong>批输出词元的“列式扁平化（CSR 风格）”编码</strong>：在解码阶段，调度器每步会向反分词器推送一个包含数十乃至数百条活跃请求的批量词元输出包。如果用传统的“列表嵌套列表”存放每条请求新生成的词元编号，不仅会瞬间产生海量零散的 Python 列表对象头，跨进程序列化也要逐层遍历指针。SGLang 将整批输出的所有新词元编号顺次拼装进<strong>一根连续的 64 位整数一维数组</strong>，再配上一根长度为“批大小加一”的<strong>行偏移索引数组</strong>——任意第 i 条请求的新词元只需通过相邻两个偏移量做一次 O(1) 切片即可取出，大幅压缩对象数量与内存拷贝开销。</li>\n  <li><strong>耗时辅助负载离线卸载</strong>：当请求要求返回混合专家路由轨迹或稀疏索引头部张量时，原始张量由调度器传给反分词器，由反分词进程在远离主进程热路径的后台完成高速 Base64 文本编码后再并入字符串输出包，进一步保护主进程事件循环的极低尾延迟。</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "板块二 · 分词子系统并发编排与动态批加速",
+      "title": "二、高并发分词管理器：异步状态编排、前置中止防竞态与动态批分词",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "\n<p>主进程的分词管理器（TokenizerManager）是所有外部请求进入引擎的第一道调度枢纽。它在单线程异步事件循环上同时管理数千条长短不一的流式请求，靠的是一套精密的并发控制与 CPU 卸载机制：</p>\n<p><strong>1. 请求生命周期状态表与四道并发护栏</strong></p>\n<ul>\n  <li><strong>统一状态表与异步唤醒</strong>：每条请求（或批请求中的每条子请求）一进入生成管线，就在全局请求状态字典中建立以唯一请求编号为键的状态对象（内含协程事件、累计文本与耗时统计）。请求发给调度器后，请求处理协程便挂起等待该状态事件；而常驻后台的接收循环协程每次从反分词器收到一批增量文本，便遍历批内编号查表追加文本并唤醒对应事件，从而把“整批回传”无阻塞地扇出给各自独立的流式 HTTP 连接。</li>\n  <li><strong>多维度并发门禁与读写锁</strong>：请求在分词派发前会依次穿过三道协作闸门——<strong>暂停生成条件门禁</strong>（服务因运维维护被暂停时优雅挂起排队而非粗暴拒单）、<strong>弹性缩容门禁</strong>（缩容期间阻塞等待宽带重算完成并二次校验路由目标）以及<strong>模型权重更新读写锁</strong>（普通推理请求全部获取共享读锁完全并行，而在线权重热更新获取独占写锁，确保新旧权重平滑切换零撕裂）。</li>\n  <li><strong>前置中止表（PendingAbortTable）化解抢跑取消竞态</strong>：在高并发环境下经常出现“客户端刚发完请求就在 1 毫秒内断连取消，取消指令甚至比请求本身在状态表完成注册还先一步抵达”。如果此时因为查无此编号就把取消指令直接扔掉，等几毫秒后请求完成注册发往 GPU 就会白白烧完大量算力！SGLang 专门维护一张<strong>前置中止表</strong>：查不到活跃状态时把取消编号记入该表；随后请求注册状态表时立刻消费查询——若命中则直接标记已中止、根本不再派发给调度器。</li>\n  <li><strong>异常分级回收防内存泄漏</strong>：因为状态表条目是提前登记的，而正常销毁入口位于收到调度器最终回包之后；如果某条请求在派发前就因为“超长输入校验失败”抛出异常，异常处理块会精确区分“未派发状态直接原地摘除”与“已派发状态补发中止指令交调度器清理”，彻底杜绝长期运行后的请求状态表内存泄漏。</li>\n</ul>\n<p><strong>2. 线程池离循环渲染与异步动态批分词器</strong></p>\n<p>当面对上万词元的超长上下文提示或每秒数百个并发短请求时，直接在主事件循环里同步调用模板渲染与分词会瞬间卡死整个 Web 网关的健康探针与流式推送。SGLang 从两层协同化解这一瓶颈：在协议适配层，将 Jinja 对话模板渲染与整段提示词分词放进<strong>线程池离循环执行</strong>（现代底层 Rust 分词器在核心编码段会释放 GIL，与主事件循环真正并发）；在分词管理器内部，针对高频单字符串提示还提供<strong>异步动态批分词器</strong>——它采用延迟初始化异步队列配合单线程执行器，巧妙实现了<strong>“低并发零附加延迟、高并发自动聚批提速”</strong>的自适应策略：每当队列取出首条请求时，若检查发现队列已空，<strong>不做任何等待直接编码返回</strong>；若队列中已有其他请求排队，则开启最短 2 毫秒（或攒满 32 条）的微窗口聚合。只要聚合批次内所有请求的分词关键字参数一致，便合并为一次底层批量编码调用大幅摊薄跨语言调用开销；若参数存在差异，则自动退化为逐条编码并给出性能优化警告。</p>\n",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 增量反分词核心算法与精准裁剪",
+      "title": "三、三指针双窗口增量反分词：根治中文半字节乱码（�）与精准停止词裁剪",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "\n<p>把模型吐出的整数词元编号还原回自然语言，听上去只需调用一次词表解码函数，但在真实的流式大模型服务中，<strong>“逐个词元直接解码拼接”是完全错误的</strong>！原因有二：其一，现代字节级 BPE 分词器（如 GPT、Llama、Qwen、DeepSeek 词表）为了紧凑编码，常把一个占 3 字节的中文汉字或 4 字节的 Emoji 表情拆散到相邻的 2~3 个词元里——如果单独解码前一半字节，解码器会吐出刺眼的 Unicode 乱码替换符（<code>�</code>），且前后两半拼起来永远无法复原原字；其二，许多分词器在句子开头与单词衔接处的空格行为依赖于前面几个词元的上下文，孤立解码单个词元会吞掉原本该有的单词前导空格。</p>\n<p>SGLang 在增量反分词模块中设计了一套优雅且极致严谨的<strong>“首步轻量头 + 三指针双窗口差值 + 挂起偏移扣重”</strong>算法：</p>\n<ol>\n  <li><strong>首步反分词头（DetokenizeHeader）与有界状态表</strong>：为了不在每一步解码都重复传输冗长的提示词上下文和配置选项，调度器仅在一条请求的<strong>首次输出</strong>时随行附带一份不可变的反分词头——内含最多 <strong>5 个提示词尾部词元</strong>作为前导解码上下文、特殊词元与空格标志、不裁剪停止词标志以及来源工作进程回传地址。反分词进程收到后，在容量受限的有序字典状态表中建档（超出容量自动淘汰最老条目防内存爆涨；正常结束立即释放，若请求在输出流之外提前被取消，则由调度器沿同一输出信道顺序补发一条“反分词释放消息”精准回收）。对于多模态模型混入的负数或越界占位编号（如视觉占位符），初始化与追加时会统一<strong>钳位映射为 0</strong>——由于前导上下文段和扩展段同步施加完全相同的钳位，做差值时占位符绝不污染真实输出文本，同时避免了底层分词器抛出整数溢出异常。</li>\n  <li><strong>三指针双窗口差值解码</strong>：每条请求在状态表中维护一条递增的词元序列以及三个核心位置——<strong>参考起点指针</strong>、<strong>已读提交指针</strong>与<strong>当前末端位置</strong>。每次新词元到来，反分词器同步解码两段：较短的“参考上下文段（参考起点 → 已读提交）”和较长的“扩展段（参考起点 → 当前末端）”，用扩展段解码串截去上下文解码串的长度，即得到既保留前导空格上下文、又无须从第 0 个词元重头解码 O(N²) 代价的纯净新增文本！</li>\n  <li><strong>不完整 UTF-8（�）拦截与挂起偏移扣重</strong>：得到本轮新增文本后，流式阶段存在两条严格分支（见图 1.4-1）：\n    <ul>\n      <li>若新增文本非空且末尾<strong>不含</strong>乱码符 <code>�</code>：说明字符完整！将其正式提交累加到已提交文本，将参考起点推进到原已读位置、将已读位置推进到当前末端，扣除此前可能已经提前发送出去的“挂起预发长度（已发送偏移 − 已提交长度）”，只把尚未发送过的增量片段推给客户端，并将已发送偏移对齐至最新已提交总长。</li>\n      <li>若新增文本末尾<strong>出现</strong>了乱码符 <code>�</code>：说明多字节字符被腰斩！此时<strong>绝不提交、也绝不推进两个词元指针</strong>（让下一轮新词元拼接上来后连同残缺字节整段重解）；但为了不让用户看到长段卡顿，算法调用“最长可打印完整词前缀”工具函数（以换行符、中日韩统一表意汉字边界或最后一个空格为安全切点），把乱码符之前已经绝对完整的汉字或完整英文单词提前吐给用户，同时仅推进“已发送偏移”而不推进“已提交长度”——两者之差便是留待下一轮精准扣除的挂起量，从而达成<strong>零乱码、零重复、零漏字、低延迟</strong>四重兼得！</li>\n    </ul>\n  </li>\n  <li><strong>分组批量加速与右侧锚定停止词裁剪</strong>：在一个大并发输出批次里，不同请求可能各自设置了不同的“跳过特殊词元”和“特殊词元间加空格”选项。反分词器先过滤掉空序列省去无用调用，再判断全批标志是否一致——一致则一次调用快速分词器批量解码；不一致则按标志二元组<strong>分组批量解码再按索引散射回填</strong>，把批解码吞吐压榨到极致。当请求命中停止条件结束时，对于“停止词元编号”，默认切掉末尾匹配词元（但刻意保留特定模型的工具调用闭合专用词元，以免下游工具解析器找不到结束边界）；对于“停止字符串/正则表达式”，优先依据调度器附带的尾缀偏移精确计算末端位置执行裁剪，若因词表上下文产生微小偏移则回退为<strong>从右向左查找</strong>，彻底避免误砍深度思考链或正文中恰好被引用的同名停止短语。</li>\n</ol>\n",
+      "svg": "<svg viewBox=\"0 0 840 285\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"273\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"24\" y=\"32\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">三指针双窗口增量反分词算法与不完整 UTF-8（�）防重复吐字机制</text>\n\n  <!-- Token buffer strip -->\n  <text x=\"24\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">请求词元缓冲区（已按词表范围钳位越界占位符）：</text>\n  <rect x=\"24\" y=\"70\" width=\"126\" height=\"36\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"87\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已提交旧词元</text>\n\n  <rect x=\"154\" y=\"70\" width=\"224\" height=\"36\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"266\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">参考上下文段（含首步 5 尾词元）</text>\n\n  <rect x=\"382\" y=\"70\" width=\"218\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"491\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">本轮新增待解码词元</text>\n\n  <rect x=\"614\" y=\"70\" width=\"202\" height=\"36\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-dasharray=\"5,3\"/>\n  <text x=\"715\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">下一轮将续接的后续字节</text>\n\n  <!-- 3 pointer markers -->\n  <line x1=\"154\" y1=\"106\" x2=\"154\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"154\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 参考起点指针</text>\n\n  <line x1=\"380\" y1=\"106\" x2=\"380\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"380\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 已读提交指针</text>\n\n  <line x1=\"600\" y1=\"106\" x2=\"600\" y2=\"128\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"600\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 当前末端位置</text>\n\n  <!-- Formula box -->\n  <rect x=\"24\" y=\"158\" width=\"792\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">增量差值公式：扩展段文本 = 解码[① → ③]；上下文文本 = 解码[① → ②]；本轮新增串 = 扩展段文本[len(上下文文本) : ]</text>\n\n  <!-- Two branches -->\n  <rect x=\"24\" y=\"204\" width=\"388\" height=\"62\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"38\" y=\"225\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分支 A：新增串完整（末尾无 � 乱码占位符）</text>\n  <text x=\"38\" y=\"245\" font-size=\"12\" fill=\"var(--foreground)\">提交文本并前移指针（①←②，②←③），扣除已预发</text>\n  <text x=\"38\" y=\"260\" font-size=\"12\" fill=\"var(--muted-foreground)\">挂起前缀后精确输出，绝不重复吐字。</text>\n\n  <rect x=\"428\" y=\"204\" width=\"388\" height=\"62\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"442\" y=\"225\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分支 B：新增串末尾出现半字节 � 替换符</text>\n  <text x=\"442\" y=\"245\" font-size=\"12\" fill=\"var(--foreground)\">冻结①②词元指针不提交！仅吐出最长安全可打印前缀，</text>\n  <text x=\"442\" y=\"260\" font-size=\"12\" fill=\"var(--muted-foreground)\">推进已发送偏移记下挂起差值，待下轮字节凑齐合并重解。</text>\n</svg>",
+      "svg_caption": "图 1.4-1 三指针双窗口增量反分词原理与不完整 UTF-8 字符（�）无损防重算法"
+    },
+    {
+      "badge": "板块四 · 五大生态接口协议适配体系",
+      "title": "四、一套内核，五大生态：多接口协议适配分层与安全边界",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n<p>为了让开源社区与企业应用无需修改既有客户端 SDK 即可无缝迁移至 SGLang，HTTP 服务层将底层统一的内部请求模型与上层百花齐放的行业协议解耦，构建了一套清晰的多协议适配层：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr><th>协议家族</th><th>核心路由端点</th><th>适配实现路径与特有职责</th></tr>\n    </thead>\n    <tbody>\n      <tr><td><strong>SGLang 原生协议</strong></td><td>生成、向量编码、分类、缓存与运维控制端点</td><td>直连分词管理器，提供最全的低层能力控制（会话管理、权重热更新、性能剖析与底层状态透传）</td></tr>\n      <tr><td><strong>OpenAI 标准协议</strong></td><td>对话补全、文本补全、向量、重排、语音转写与实时 WebSocket</td><td>以抽象 OpenAI 服务基类封装标准化骨架：参数校验 → 线程池离循环转换 → 流式/非流式分发 → 统一 OpenAI 嵌套错误响应</td></tr>\n      <tr><td><strong>OpenAI Responses 协议</strong></td><td>新一代响应接口、查询与取消端点</td><td>集成多步工具服务器（演示/MCP/内置网页搜索）与提示词元详情统计，采用容错初始化（可选词表缺失仅降级告警不阻断主服务）</td></tr>\n      <tr><td><strong>Anthropic Messages 协议</strong></td><td>消息生成接口与词元计数接口</td><td>采用精巧的<strong>双向薄译层</strong>架构：将 Anthropic 消息与工具定义翻译为 OpenAI 对话请求，直接委托给 OpenAI 对话服务执行核心推理，再将流式事件、停止原因（正常结束→回合结束、超长→达最大词元、工具调用→工具使用；安全过滤或中止则回落并记告警防丢信号）以及专属错误信封译回 Anthropic 格式</td></tr>\n      <tr><td><strong>Ollama 兼容协议</strong></td><td>本地对话、文本生成、模型列表与模型详情</td><td>直连分词管理器，自动将 Ollama 选项字典映射为 SGLang 采样参数（例如把预测上限映射为最大新词元数，并在缺省时给予更符合本地工具习惯的 2048 词元上限）</td></tr>\n    </tbody>\n  </table>\n</div>\n<p>在协议适配层中，还有三项值得深入体会的生产级细节：第一，<strong>统一高速 JSON 编解码</strong>——HTTP 路由默认采用基于 Rust 实现的 ORJSON 替代标准库 JSON 解析与序列化，显著降低高并发大包场景下的 CPU 消耗；第二，<strong>防 URI 误切的 LoRA 适配器冒号解析</strong>——OpenAI 基类支持用“基础模型名:适配器名”语法指定动态低秩适配器（且其优先级高于显式适配器字段），但若服务模型名本身带有云存储协议前缀（如对象存储路径中的冒号），解析器会优先比对完整已服务模型名或以其为前缀切分，绝不会傻瓜式按第一个冒号截断；第三，<strong>请求级对话模板安全门禁</strong>——由于允许客户端随意传入自定义 Jinja 模板在服务端编译执行存在模板注入安全风险，基类在渲染前强制核验：除非服务端显式开启了信任请求模板开关，或者传入值与服务端预设默认模板完全一致，否则一律拒绝客户端夹带的自定义模板字段。</p>\n",
+      "svg": "<svg viewBox=\"0 0 840 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"263\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"24\" y=\"32\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">多协议接口适配分层架构（五大生态入口归一至统一内部请求管线）</text>\n\n  <!-- Top row: 5 protocols -->\n  <rect x=\"20\" y=\"50\" width=\"144\" height=\"58\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"92\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SGLang 原生接口</text>\n  <text x=\"92\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">/generate · /encode</text>\n\n  <rect x=\"178\" y=\"50\" width=\"154\" height=\"58\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"255\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">OpenAI 标准协议</text>\n  <text x=\"255\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Chat / Completions / Embed</text>\n\n  <rect x=\"346\" y=\"50\" width=\"150\" height=\"58\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"421\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Anthropic 协议</text>\n  <text x=\"421\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">/v1/messages · 计词</text>\n\n  <rect x=\"510\" y=\"50\" width=\"148\" height=\"58\" rx=\"7\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"584\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Ollama 本地协议</text>\n  <text x=\"584\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">/api/chat · /api/generate</text>\n\n  <rect x=\"672\" y=\"50\" width=\"148\" height=\"58\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"746\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">OpenAI Responses</text>\n  <text x=\"746\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">/v1/responses + 工具</text>\n\n  <!-- Adapter arrows -->\n  <line x1=\"92\" y1=\"108\" x2=\"92\" y2=\"188\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"255\" y1=\"108\" x2=\"255\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <path d=\"M 421 108 L 421 148 L 368 148\" fill=\"none\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"584\" y1=\"108\" x2=\"584\" y2=\"188\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"746\" y1=\"108\" x2=\"746\" y2=\"188\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle adapter box: OpenAIServingBase / Chat -->\n  <rect x=\"166\" y=\"132\" width=\"198\" height=\"40\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"265\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">OpenAI 抽象基类与对话适配层</text>\n  <text x=\"265\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">线程池离循环渲染 · LoRA 提取</text>\n  <line x1=\"265\" y1=\"172\" x2=\"265\" y2=\"188\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Annotation on Anthropic delegation -->\n  <rect x=\"430\" y=\"132\" width=\"142\" height=\"40\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"501\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">双向协议薄翻译</text>\n  <text x=\"501\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">复用对话核 · 专有错误包</text>\n\n  <!-- Unified Core Layer -->\n  <rect x=\"20\" y=\"192\" width=\"800\" height=\"64\" rx=\"9\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"420\" y=\"216\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">统一内部请求协议（GenerateReqInput / EmbeddingReqInput） → 分词管理器异步生成器</text>\n  <text x=\"420\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">底层共享 ORJSON 高速编解码 · 按路由定制错误信封（OpenAI 嵌套 / Anthropic 专属）· 模板注入安全门禁</text>\n</svg>",
+      "svg_caption": "图 1.4-2 五大主流大模型接口协议向统一内部请求管线归一的分层适配架构"
+    }
+  ],
+  "sandbox": {
+    "title": "交互推演沙盘：一条流式对话请求穿越协议适配、线协议与增量反分词全过程",
+    "subtitle": "逐步推演请求如何从 Anthropic 接口进入、经动态批分词和 MessagePack 传入调度器，并在吐出中文半字节乱码时做到零乱码无损流式输出。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 协议与分词",
+        "title": "Anthropic 协议译入、安全门禁校验与线程池动态批分词",
+        "desc": "客户端向 Anthropic 兼容端点发送流式对话请求并附带冒号语法指定的 LoRA 适配器。薄译层转为标准对话请求后，下放线程池完成模板渲染与动态批分词。",
+        "metrics": [
+          {
+            "label": "接入协议",
+            "value": "Anthropic 兼容",
+            "tone": "primary"
+          },
+          {
+            "label": "LoRA 解析",
+            "value": "model:adapter 优先",
+            "tone": "success"
+          },
+          {
+            "label": "模板注入门禁",
+            "value": "安检通过 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "动态批策略",
+            "value": "空队列零等待 / 2ms 聚批",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：已完成离循环模板渲染与词元编码，主事件循环全程零阻塞",
+        "points": [
+          "Anthropic 适配层把请求转译后复用 OpenAI 对话服务骨架，无需重复维护两套复杂的思考链与工具解析逻辑。",
+          "解析模型名中的冒号时会先匹配完整已服务模型名，防止对象存储 URI 前缀被误切。",
+          "动态批分词器在低并发空队列时立即返回不加延迟，高并发时在 2 毫秒窗内合并同参批量编码显著降载。"
+        ],
+        "svg": "<svg viewBox=\"0 0 580 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"568\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"30\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：多协议适配翻译、安全校验与线程池离循环分词</text>\n\n  <rect x=\"20\" y=\"50\" width=\"166\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.11\" stroke=\"var(--warning)\"/>\n  <text x=\"103\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">外部客户端请求</text>\n  <text x=\"103\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Anthropic /v1/messages</text>\n  <text x=\"103\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">模型名：base:loraA</text>\n  <text x=\"103\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">开启流式输出（SSE）</text>\n\n  <line x1=\"186\" y1=\"103\" x2=\"212\" y2=\"103\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"216\" y=\"50\" width=\"166\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"299\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">协议适配与安检</text>\n  <text x=\"299\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">转译为对话请求格式</text>\n  <text x=\"299\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">冒号拆出适配器 loraA</text>\n  <text x=\"299\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">校验模板注入门禁 ✓</text>\n\n  <line x1=\"382\" y1=\"103\" x2=\"408\" y2=\"103\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"412\" y=\"50\" width=\"148\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"486\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">线程池离循环编码</text>\n  <text x=\"486\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">模板渲染不卡事件循环</text>\n  <text x=\"486\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">动态批分词聚合并发</text>\n  <text x=\"486\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2ms 窗口 / 空队列直行</text>\n\n  <rect x=\"20\" y=\"178\" width=\"540\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"202\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">异步动态批分词器（AsyncDynamicbatchTokenizer）的智能节拍：</text>\n  <text x=\"34\" y=\"225\" font-size=\"12\" fill=\"var(--primary)\">• 队列为空（低并发单条到来）：零等待立即执行，不人为增加 2 毫秒额外尾延迟！</text>\n  <text x=\"34\" y=\"248\" font-size=\"12\" fill=\"var(--success)\">• 队列非空（高并发突发到达）：最长等待 2 毫秒或攒满 32 条，参数一致则合并单次批量编码！</text>\n  <text x=\"34\" y=\"271\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 全程在单线程执行器运行且 Rust 分词器释放 GIL，主事件循环始终保持毫秒级网络响应。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 线协议投递",
+        "title": "状态登记、前置中止防竞态与 MessagePack 数组帧发送",
+        "desc": "分词管理器登记请求状态表、核查前置中止表与并发门禁并持有权重更新读锁，随后以紧凑数组布局的 MessagePack 二进制帧推入调度器信道。",
+        "metrics": [
+          {
+            "label": "线协议编码",
+            "value": "MessagePack 数组帧",
+            "tone": "success"
+          },
+          {
+            "label": "前置中止表",
+            "value": "无抢跑取消 ✓",
+            "tone": "primary"
+          },
+          {
+            "label": "权重更新锁",
+            "value": "并发共享读锁",
+            "tone": "primary"
+          },
+          {
+            "label": "多模态协议锁",
+            "value": "强制禁用 Pickle",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：紧凑二进制帧已异步推入调度器队列，请求协程进入高效挂起等待态",
+        "points": [
+          "数组布局省去所有字段键名，仅靠头部类型标签还原强类型结构体，兼具高安全与极低序列化 CPU 开销。",
+          "若客户端取消指令先于状态注册到达，前置中止表会当场拦截，避免把死请求发进 GPU 白费算力。",
+          "若参数校验在派发前抛错，异常处理块立即摘除刚登记的状态条目，彻底防止内存泄漏。"
+        ],
+        "svg": "<svg viewBox=\"0 0 580 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"568\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"30\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 2：请求状态登记、竞态防线与 MessagePack 数组帧投递</text>\n\n  <!-- State & Locks -->\n  <rect x=\"20\" y=\"48\" width=\"260\" height=\"148\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"150\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分词管理器并发护栏</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">1. 写入请求状态表（按 rid 索引）</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--warning)\">2. 核查前置中止表（拦截抢跑取消）</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">3. 通过暂停门禁 + 弹性缩容门禁</text>\n  <text x=\"34\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">4. 获取权重热更新“并发读锁”</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">5. 校验异常则立即摘除未派发状态防泄漏</text>\n\n  <line x1=\"280\" y1=\"122\" x2=\"306\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Wire encoding -->\n  <rect x=\"310\" y=\"48\" width=\"250\" height=\"148\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"435\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">紧凑进程间线协议（MessagePack）</text>\n  <text x=\"324\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 结构体开启类型标签 + 数组布局</text>\n  <text x=\"324\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 省去重复字段名，比 Pickle 更快更安全</text>\n  <text x=\"324\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 多模态/实例连接器强制禁用 Pickle</text>\n  <text x=\"324\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• 多工人模式加盖私有回传 IPC 印章</text>\n  <text x=\"324\" y=\"176\" font-size=\"12\" fill=\"var(--primary)\">• ZMQ 异步推入调度器输入队列</text>\n\n  <!-- Wire packet diagram -->\n  <rect x=\"20\" y=\"216\" width=\"540\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"238\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">数组布局（array_like=True）线帧对比传统字典编码：</text>\n  <rect x=\"34\" y=\"250\" width=\"512\" height=\"34\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--primary)\"/>\n  <text x=\"290\" y=\"272\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">[ 类型标签: \"TokenizedGenerateReqInput\",  rid,  worker_ipc,  input_ids,  sampling_params, ... ]</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 列式回传建档",
+        "title": "调度器列式扁平化回传与反分词首次状态建表",
+        "desc": "调度器完成前向采样后，将整批新词元压平为一维整数数组配行偏移数组，并在请求首步附带包含 5 个提示尾部词元的反分词头推给反分词进程。",
+        "metrics": [
+          {
+            "label": "批词元布局",
+            "value": "一维扁平 + 偏移索引",
+            "tone": "success"
+          },
+          {
+            "label": "首步上下文头",
+            "value": "5 个提示尾词元",
+            "tone": "primary"
+          },
+          {
+            "label": "越界占位处理",
+            "value": "双段同步钳位为 0",
+            "tone": "warning"
+          },
+          {
+            "label": "状态表防爆涨",
+            "value": "有界容量逐最老",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：反分词器已在状态表建档并校验词元连续性，后续步不再重复传输头信息",
+        "points": [
+          "列式扁平化消除 N+1 个嵌套列表对象头，O(1) 切片还原每行新词元且大幅提升 MessagePack 编码吞吐。",
+          "反分词头仅在请求首次输出时携带一次，后续步骤直接复用本地缓存头中的标志与回传路由。",
+          "越界或负数的多模态占位编号被同步钳位为 0，差值解码自动消去其影响且彻底避免分词器溢出崩溃。"
+        ],
+        "svg": "<svg viewBox=\"0 0 580 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"568\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"30\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 3：调度器列式扁平化回传与反分词首次状态建表</text>\n\n  <!-- Flat CSR layout -->\n  <rect x=\"20\" y=\"48\" width=\"540\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">批量词元输出消息：列式扁平数组编码（消灭嵌套二维列表开销）</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">扁平词元数组（一维 64 位整数）：[ 1042,  228, 184,   991 ]</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">行偏移数组（Offsets）：          [ 0,    1,        3,   4 ]</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--primary)\">切片规则：第 i 行新词元 = 扁平数组[ offsets[i] : offsets[i+1] ] → 第 1 行拿到 [228, 184]</text>\n\n  <line x1=\"290\" y1=\"154\" x2=\"290\" y2=\"178\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- DetokenizeHeader & State Table -->\n  <rect x=\"20\" y=\"182\" width=\"260\" height=\"116\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"150\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">仅首步携带：反分词头</text>\n  <text x=\"34\" y=\"227\" font-size=\"12\" fill=\"var(--foreground)\">• 最多 5 个提示尾部词元作前导上下文</text>\n  <text x=\"34\" y=\"247\" font-size=\"12\" fill=\"var(--foreground)\">• 跳过特殊词元 / 空格 / 不裁剪开关</text>\n  <text x=\"34\" y=\"267\" font-size=\"12\" fill=\"var(--foreground)\">• 来源 HTTP 工人私有回传 IPC 地址</text>\n  <text x=\"34\" y=\"287\" font-size=\"12\" fill=\"var(--muted-foreground)\">（后续步不再重复传输，极大省带宽）</text>\n\n  <rect x=\"300\" y=\"182\" width=\"260\" height=\"116\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">反分词状态表建档与护栏</text>\n  <text x=\"314\" y=\"227\" font-size=\"12\" fill=\"var(--foreground)\">• 有界容量有序字典（超容逐最老防泄漏）</text>\n  <text x=\"314\" y=\"247\" font-size=\"12\" fill=\"var(--foreground)\">• 负数/越界多模态占位编号钳位为 0</text>\n  <text x=\"314\" y=\"267\" font-size=\"12\" fill=\"var(--foreground)\">• 连续性核验：已收 + 新增 == 总生成数</text>\n  <text x=\"314\" y=\"287\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 顺手在反分词进程离线编码专家张量</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 乱码拦截扣重",
+        "title": "中文半字节 � 冻结指针暂存与次轮扣重无损吐字",
+        "desc": "第 T 步模型输出半个中文汉字导致差值末尾出现 �，反分词器冻结词元指针仅先吐出安全汉字前缀并记下挂起偏移；第 T+1 步补齐字节后精准扣除已发前缀无损吐出新字。",
+        "metrics": [
+          {
+            "label": "第 T 步词元指针",
+            "value": "原地冻结不提交",
+            "tone": "warning"
+          },
+          {
+            "label": "第 T 步安全预发",
+            "value": "“你好”（pending=2）",
+            "tone": "primary"
+          },
+          {
+            "label": "第 T+1 步重解串",
+            "value": "“你好世”（无 �）",
+            "tone": "success"
+          },
+          {
+            "label": "第 T+1 步扣重输出",
+            "value": "仅吐出“世” ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：客户端流畅收到完整汉字“你好世”，全程零乱码、零重复、零卡顿",
+        "points": [
+          "遇到 � 时冻结词元偏移指针，保证下一轮完整字节拼接后能连同残缺前半字节一次性正确重解。",
+          "利用“最长可打印完整词前缀”函数提前把前面已完整的汉字或空格前单词发给用户，兼顾首字低延迟。",
+          "通过维护“已发送偏移 − 已提交长度”的挂起差值，下一轮提交时精准切片跳过已发前缀，杜绝重复吐字。"
+        ],
+        "svg": "<svg viewBox=\"0 0 580 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"568\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"30\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 4：中文半字节 � 拦截暂存与次轮扣重无损吐字演练</text>\n\n  <!-- Step T: Incomplete UTF-8 -->\n  <rect x=\"20\" y=\"48\" width=\"540\" height=\"114\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 T 步：模型吐出“你好”+ 汉字“世”的前 2 个 UTF-8 字节 → 差值串 = “你好�”</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 检测到末尾含乱码符 �：拒绝提交！词元指针 surr_offset / read_offset 原地冻结。</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 调用“最长可打印完整词前缀”函数：末尾前一位是汉字“好” → 安全截取“你好”先行吐出！</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 状态账本：已提交长 = 0，已发送偏移 = 2（挂起预发量 pending = 2 - 0 = 2 字符）。</text>\n\n  <line x1=\"290\" y1=\"162\" x2=\"290\" y2=\"184\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step T+1: Completed UTF-8 -->\n  <rect x=\"20\" y=\"188\" width=\"540\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"210\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 T+1 步：模型补齐“世”的末字节 → 从冻结指针整段重解得到差值串 = “你好世”</text>\n  <text x=\"34\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">• 末尾已无 �：正式提交“你好世”至累计串，前移词元双指针，更新已发送偏移 = 3。</text>\n  <text x=\"34\" y=\"256\" font-size=\"12\" fill=\"var(--foreground)\">• 扣重切片输出：跳过此前已预发的挂起量 pending=2 → 本步仅精准吐出“世”！</text>\n  <text x=\"34\" y=\"278\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 客户端累计收到：“你好” + “世” = “你好世”（零乱码、零重复、零漏字 ✓）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 裁剪与译回",
+        "title": "分组批量解码、右侧锚定停止词裁剪与协议流式收尾",
+        "desc": "批次内按特殊词元选项分组加速批量解码；命中停止串时按尾缀偏移锚定裁剪保护前文；推回主进程唤醒协程并将结束原因译回 Anthropic SSE 收尾帧。",
+        "metrics": [
+          {
+            "label": "混批解码优化",
+            "value": "去空 + 按标志分组",
+            "tone": "success"
+          },
+          {
+            "label": "停止串裁剪锚点",
+            "value": "尾缀偏移 / 右侧回退",
+            "tone": "primary"
+          },
+          {
+            "label": "工具闭合词元",
+            "value": "刻意保留不误切",
+            "tone": "warning"
+          },
+          {
+            "label": "协议结束映射",
+            "value": "stop → end_turn",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：流式响应圆满结束，反分词状态表与主进程请求状态表同步清空释放",
+        "points": [
+          "分组批量解码在不破坏单请求个性选项的前提下，把同选项请求聚合成最少次数的快速批量解码调用。",
+          "停止串裁剪采用尾缀偏移定位与右侧回退查找，杜绝思考链内被引用的同名字符串把整段回答拦腰截断。",
+          "若异常中途中断，调度器经同一输出信道补发反分词释放消息，且路由报错自动封装为对应协议专属错误信封。"
+        ],
+        "svg": "<svg viewBox=\"0 0 580 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"568\" height=\"308\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"30\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 5：分组批量解码、右侧锚定停止词裁剪与多协议收尾</text>\n\n  <rect x=\"20\" y=\"48\" width=\"260\" height=\"122\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"150\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分组批量解码与停止词精准裁剪</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 过滤空序列，按 (跳过特殊, 空格) 分组</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 命中停止串：优先用尾缀偏移锚定裁剪</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 退化时从右向左查找，绝不误砍前文思考链</text>\n  <text x=\"34\" y=\"156\" font-size=\"12\" fill=\"var(--success)\">• 命中结束即从状态表释放本请求条目</text>\n\n  <line x1=\"280\" y1=\"109\" x2=\"306\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"310\" y=\"48\" width=\"250\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.11\" stroke=\"var(--success)\"/>\n  <text x=\"435\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">主进程唤醒与协议双向译回</text>\n  <text x=\"324\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 接收协程查状态表并唤醒请求等待事件</text>\n  <text x=\"324\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 翻译结束原因：stop → end_turn</text>\n  <text x=\"324\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 按 Anthropic SSE 事件流推送结束块</text>\n  <text x=\"324\" y=\"156\" font-size=\"12\" fill=\"var(--primary)\">• 请求级异常返回对应协议专属错误信封</text>\n\n  <rect x=\"20\" y=\"190\" width=\"540\" height=\"108\" rx=\"8\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"213\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">特殊边界防护总结：</text>\n  <text x=\"34\" y=\"236\" font-size=\"12\" fill=\"var(--foreground)\">• 停止词元为工具调用闭合专用词元时（如特定工具结束符），即使开启裁剪也会刻意保留供下游解析。</text>\n  <text x=\"34\" y=\"258\" font-size=\"12\" fill=\"var(--foreground)\">• 若请求在输出流之外提前中止，调度器沿同一输出信道下发“反分词状态释放消息”，按序回收内存。</text>\n  <text x=\"34\" y=\"280\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 多工人路由冲突时，消息行自身携带的路由地址优先级高于缓存头中的路由地址，确保精准送达。</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "完全掌握进程间紧凑协议、异步分词治理、双窗口防乱码反分词与多协议适配的原理后，下面对照真实仓库源码词典，逐行精读三段核心实现。",
+    "dictionary": [
+      {
+        "concept": "进程间消息基类与 MessagePack 收发封装",
+        "symbol": "BaseReq / BaseBatchReq / sock_send() / row_output_ids()",
+        "file": "python/sglang/srt/managers/io_struct.py",
+        "note": "定义 array_like+tag 的 msgspec.Struct 线协议、列式扁平化词元切片以及多模态强制 MessagePack 编解码。"
+      },
+      {
+        "concept": "主进程异步分词编排与前置中止治理",
+        "symbol": "TokenizerManager.generate_request() / handle_loop()",
+        "file": "python/sglang/srt/managers/tokenizer_manager.py",
+        "note": "维护 rid_to_state、PendingAbortTable、暂停/缩容门禁、权重更新读写锁及异常分级状态释放。"
+      },
+      {
+        "concept": "异步动态批分词器",
+        "symbol": "AsyncDynamicbatchTokenizer._dynamic_batch_loop()",
+        "file": "python/sglang/srt/managers/async_dynamic_batch_tokenizer.py",
+        "note": "延迟初始化队列与单线程执行器，实现空队列零等待、非空 2ms 短窗聚批与参数一致合批加速。"
+      },
+      {
+        "concept": "三指针双窗口增量反分词状态机",
+        "symbol": "DetokenizeHeader / DetokenizeState.step() / find_printable_text()",
+        "file": "python/sglang/srt/managers/incremental_detokenize.py",
+        "note": "封装 5 词元首步头、越界编号钳位、三指针差值解码及遇 � 冻结指针 + pending 偏移扣重核心算法。"
+      },
+      {
+        "concept": "分组批量反分词与右侧锚定停止裁剪",
+        "symbol": "DetokenizerManager._grouped_batch_decode() / trim_matched_stop()",
+        "file": "python/sglang/srt/managers/detokenizer_manager.py",
+        "note": "实现空行过滤、按 (skip, space) 分组批解码、工具闭合词元保留与停止串尾缀偏移/右侧回退裁剪。"
+      },
+      {
+        "concept": "多协议抽象基类与 Anthropic/Ollama 适配",
+        "symbol": "OpenAIServingBase / AnthropicServing / OllamaServing",
+        "file": "python/sglang/srt/entrypoints/openai/serving_base.py",
+        "note": "统一校验、线程池离循环转换、防 URI 误切 LoRA 冒号解析、模板安全门禁及跨协议双向翻译。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1：线协议与列式扁平化",
+        "title": "MessagePack 数组帧编解码与列式扁平化词元切片",
+        "file": "python/sglang/srt/managers/io_struct.py",
+        "lines": "L108-L131, L2170-L2184, L3338-L3368",
+        "explain_html": "<p><strong>中文设计逻辑说明：</strong>这三段短小精悍的源码奠定了 SGLang 跨进程通信的极速与安全基石。第一段定义单条与批量消息基类，开启 <code>tag=True</code> 与 <code>array_like=True</code>，使 MessagePack 省去所有字段键名仅按槽位顺序紧排并靠头部标签还原强类型；第二段 <code>flatten_output_ids</code> 与 <code>row_output_ids</code> 把整批输出压平进一根 64 位整数 <code>array('q')</code> 配合行偏移索引，彻底消灭嵌套二维列表的对象头膨胀；第三段 <code>sock_send</code>/<code>sock_recv</code> 默认走强类型校验的 MessagePack 编码，且在 <code>uses_multimodal_ipc()</code> 为真时（多模态或实例连接器）强制封禁 Pickle 回退，保证全集群协议严格一致。</p>",
+        "code": "class BaseReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):\n    \"\"\"单条请求 IPC 基类：启用类型标签与紧凑数组布局，省去字段键名开销。\"\"\"\n    rid: Optional[str] = None\n    http_worker_ipc: Optional[str] = None  # 多分词模式下记录回传私有域套接字\n\n\nclass BaseBatchReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):\n    \"\"\"批量消息 IPC 基类：携带并行请求编号列与逐行回传路由列。\"\"\"\n    rids: Optional[List[str]] = None\n    http_worker_ipcs: Optional[List[Optional[str]]] = None\n\n\ndef flatten_output_ids(rows: Iterable[Sequence[int]]) -> Tuple[array, List[int]]:\n    \"\"\"将二维变长输出词元列式压平为一维 C 整数数组 + 行偏移索引表。\"\"\"\n    flat = array(\"q\")  # 连续 64 位有符号整型内存块，零嵌套对象开销\n    offsets = [0]\n    for ids in rows:\n        flat.extend(ids)\n        offsets.append(len(flat))\n    return flat, offsets\n\n\ndef row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:\n    \"\"\"O(1) 切片提取批次中第 i 条请求本步新增的词元编号。\"\"\"\n    offsets = output.output_ids_offsets\n    return output.output_ids_flat[offsets[i] : offsets[i + 1]]\n\n\ndef sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):\n    \"\"\"统一进程间发送入口：默认 MessagePack，多模态部署强制封禁 Pickle。\"\"\"\n    if _USE_PICKLE_IPC and not uses_multimodal_ipc():\n        return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)\n    return socket.send(msgpack_encode(obj), flags=flags)"
+      },
+      {
+        "tab_label": "卡 2：双窗口防乱码核心算法",
+        "title": "DetokenizeState.step：� 拦截冻结指针与 pending 挂起扣重",
+        "file": "python/sglang/srt/managers/incremental_detokenize.py",
+        "lines": "L195-L247",
+        "explain_html": "<p><strong>中文设计逻辑说明：</strong>这段不到 50 行的函数是 SGLang 流式中文零乱码体验的真正灵魂。<strong>输入</strong>为外部批量解码得到的上下文串 <code>surr_text</code>、扩展串 <code>read_text</code> 以及结束原因。<strong>核心逻辑</strong>先通过切片 <code>read_text[len(surr_text):]</code> 取得保留前导上下文的增量串 <code>new_text</code>；流式阶段先算 <code>pending = sent_offset - decoded_text_len</code>（即此前遇到 <code>�</code> 时已提前发出的安全前缀长度）：若本轮 <code>new_text</code> 干净无 <code>�</code>，则提交并前移双词元指针，返回 <code>new_text[pending:]</code> 精准扣重；若末尾出现 <code>�</code>，则冻结双词元指针不提交，仅调用 <code>find_printable_text</code> 截取安全前缀提前吐出并推进 <code>sent_offset</code>。结束阶段一次性拼接已提交串与尾段、执行停止词裁剪并输出剩余尾部。</p>",
+        "code": "    def decode_inputs(\n        self, *, finished_reason: Optional[Dict], trim_matched_stop: Callable\n    ) -> Tuple[List[int], List[int]]:\n        \"\"\"构造双窗口输入：扩展段 [surr_offset:] 与参考上下文段 [surr_offset:read_offset]。\"\"\"\n        read_ids = trim_matched_stop(\n            self.decode_ids[self.surr_offset :],\n            finished_reason,\n            self.header.no_stop_trim,\n        )\n        surr_ids = self.decode_ids[self.surr_offset : self.read_offset]\n        return read_ids, surr_ids\n\n    def step(\n        self, *, read_text: str, surr_text: str,\n        finished_reason: Optional[Dict], trim_matched_stop: Callable,\n    ) -> str:\n        \"\"\"执行单步增量状态演进，返回本步应推送给上游的无重复增量文本。\"\"\"\n        new_text = read_text[len(surr_text) :]  # 差值提取本轮新增串，保留前导空格上下文\n        if finished_reason is None:\n            # 不变量：sent_offset >= decoded_text_len；差值 pending 为上轮预发但未提交字数\n            pending = self.sent_offset - self.decoded_text_len\n            if new_text and not new_text.endswith(\"�\"):\n                # 字符完整：正式提交、前移双词元指针，并切片扣除已预发前缀防重复吐字\n                self.append_decoded_text(new_text)\n                self.surr_offset = self.read_offset\n                self.read_offset = len(self.decode_ids)\n                self.sent_offset = self.decoded_text_len\n                return new_text[pending:] if pending else new_text\n            else:\n                # 半字节 UTF-8 乱码：冻结词元指针待下轮补齐重解，仅先吐出最长可打印完整词前缀\n                printable = find_printable_text(new_text)\n                self.sent_offset = self.decoded_text_len + len(printable)\n                return printable[pending:] if pending else printable\n\n        # 生成结束：整串合拢、按右侧锚定裁剪匹配停止串，最后吐出尚未发送的残余尾巴\n        output_str = trim_matched_stop(\n            self.get_decoded_text() + new_text,\n            finished_reason,\n            self.header.no_stop_trim,\n        )\n        incremental_output = output_str[self.sent_offset :]\n        self.sent_offset = len(output_str)\n        return incremental_output"
+      },
+      {
+        "tab_label": "卡 3：离循环适配与安全门禁",
+        "title": "OpenAIServingBase：离循环转换、防 URI 误切 LoRA 与模板安全检查",
+        "file": "python/sglang/srt/entrypoints/openai/serving_base.py",
+        "lines": "L28-L165",
+        "explain_html": "<p><strong>中文设计逻辑说明：</strong>这段代码展示了多协议接入层如何兼顾高性能与安全性。<code>request_chat_template_error</code> 严守模板注入防线：拒绝客户端私自传入自定义 <code>chat_template</code>，除非服务显式开启了 <code>--trust-request-chat-template</code> 或与服务端预设默认模板完全一致；<code>_parse_model_parameter</code> 解析 <code>model:adapter</code> 语法提取 LoRA 适配器时，会先匹配完整 <code>served_model_name</code> 及其前缀，防止把 <code>s3://...</code> 这类自带冒号的云存储模型路径误切；在主入口 <code>handle_request</code> 中，所有耗时的 Jinja 模板渲染和长提示分词通过 <code>loop.run_in_executor</code> 下放线程池离循环执行，再依据 <code>request.stream</code> 清晰分流至流式或非流式处理路径。</p>",
+        "code": "def request_chat_template_error(\n    chat_template_kwargs: Optional[dict],\n    default_chat_template_kwargs: Optional[dict],\n) -> Optional[str]:\n    \"\"\"安全门禁：禁止未授权请求注入任意 Jinja 对话模板在服务端编译执行。\"\"\"\n    if not chat_template_kwargs or \"chat_template\" not in chat_template_kwargs:\n        return None\n    defaults = default_chat_template_kwargs or {}\n    if \"chat_template\" in defaults and chat_template_kwargs[\"chat_template\"] == defaults[\"chat_template\"]:\n        return None  # 与服务端默认模板完全一致，未引入新模板，放行\n    if get_serving().trust_request_chat_template:\n        return None  # 运维显式开启信任开关，放行\n    return \"Request-supplied chat_template is not allowed.\"\n\n\n    def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:\n        \"\"\"解析 'base-model:adapter-name' 提取 LoRA，兼容带冒号的云存储 URI。\"\"\"\n        if \":\" not in model:\n            return model, None\n        served_model_name = self.tokenizer_manager.served_model_name\n        if model == served_model_name:\n            return model, None  # 精确匹配服务名本身（如 s3://bucket/model），不拆冒号\n        if model.startswith(f\"{served_model_name}:\"):\n            return served_model_name, model[len(served_model_name) + 1 :].strip() or None\n        base_model, adapter_name = model.split(\":\", 1)\n        return base_model.strip(), adapter_name.strip() or None\n\n    async def handle_request(self, request: OpenAIServingRequest, raw_request: Request):\n        received_time = monotonic_time()\n        if error_msg := self._validate_request(request):\n            return self.create_error_response(error_msg)\n        # 关键性能设计：Jinja 渲染与长提示词分词放进线程池执行，避免阻塞主事件循环\n        loop = asyncio.get_running_loop()\n        adapted_request, processed_request = await loop.run_in_executor(\n            None, self._convert_to_internal_request, request, raw_request\n        )\n        if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):\n            adapted_request.received_time = received_time\n        if hasattr(request, \"stream\") and request.stream:\n            return await self._handle_streaming_request(adapted_request, processed_request, raw_request)\n        return await self._handle_non_streaming_request(adapted_request, processed_request, raw_request)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "即使在多模态模型或纯编码器分离部署模式下，只要设置了旧式环境变量开关，SGLang 仍允许进程间通信自由回退到 Python 原生 Pickle 序列化协议。",
+        "ans": "F",
+        "ok": "判断正确！在多模态、编码器分离以及实例连接器部署下，系统强制锁定使用 MessagePack 协议并忽略 Pickle 回退开关，防止跨进程协议漂移与安全隐患。",
+        "bad": "错误！多模态、分离编码器及实例连接器部署会强制锁定 MessagePack 线协议，绝不回退到 Pickle。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "当一条请求在分词管理器中刚登记完状态表、尚未派发给调度器之前就因输入长度超限而抛出校验异常时，异常处理逻辑会立刻原地摘除该状态条目，防止状态表长期内存泄漏。",
+        "ans": "T",
+        "ok": "判断正确！因为正常清理入口位于收到调度器响应之后，未派发即失败的请求必须由异常分支原地回收状态，而已派发请求则补发中止指令由调度器清理。",
+        "bad": "错误！该陈述完全正确：分词管理器异常处理会对未派发状态原地摘除、对已派发请求发送中止，避免状态字典永久泄漏。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "异步动态批分词器为了追求最高批量效率，哪怕当前队列里只有唯一一条待编码请求，也一定会强制空等满 2 毫秒后再执行分词。",
+        "ans": "F",
+        "ok": "判断正确！队列取出首条请求后若发现队列为空，会零等待立即执行分词，绝不给低并发请求凭空增加 2 毫秒尾延迟；只有队列非空时才启动短窗聚批。",
+        "bad": "错误！当队列中无其他等待请求时，动态批分词器会立刻跳过等待窗口直接编码，确保低并发场景零额外延迟。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "为了避免每一步解码都重复传输冗长的提示词上下文和采样标志，调度器只在一条请求的首次输出中附带反分词头（含最多 5 个提示尾部词元），反分词器将其缓存于有界状态表中供后续步骤复用。",
+        "ans": "T",
+        "ok": "判断正确！首步一次性传反分词头、后续步骤仅传扁平新增词元，极大节省了高并发长上下文下的进程间通信带宽。",
+        "bad": "错误！该陈述正确：反分词头仅在请求首次输出时随行传递一次，并缓存在反分词器的有界容量状态表中。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在批量反分词中，当请求因命中某个停止字符串结束时，系统总是从整个生成文本的最左端开始搜索第一次出现该停止串的位置并截断后面的全部内容。",
+        "ans": "F",
+        "ok": "判断正确！从左端盲目查找极易把深度思考链或正文中提前引用到的同名停止串误当终点腰斩输出；系统优先用尾缀偏移锚定，偏漂时则从右向左查找。",
+        "bad": "错误！裁剪停止串优先依据尾缀偏移从右侧精准锚定，回退时也采用从右向左查找（rfind），严防误伤思考链内被引用的同名停止文本。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在默认安全配置下，OpenAI 对话接口允许任意外部客户端在请求体中传入自定义 Jinja 对话模板并由服务端直接编译渲染。",
+        "ans": "F",
+        "ok": "判断正确！未授权模板编译存在严重安全风险，默认门禁会拒绝请求夹带的自定义模板，唯有运维显式开启信任请求模板开关或内容与服务端默认模板一致时才放行。",
+        "bad": "错误！出于模板注入安全防护，服务端默认拒绝客户端自带自定义对话模板，除非显式启用信任请求模板开关或与服务端默认模板一致。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "关于 SGLang 进程间消息协议与批量输出优化设计，以下描述正确的有哪些？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 消息结构体启用类型标签与数组布局后，MessagePack 二进制流省去字段键名，兼具紧凑体积与快速强类型还原"
+          },
+          {
+            "v": "B",
+            "t": "B. 批量输出消息将整批新词元压平进一根一维整数数组并配以行偏移索引表，消除嵌套二维列表的对象头膨胀"
+          },
+          {
+            "v": "C",
+            "t": "C. 路由专家张量的 Base64 文本编码被卸载到反分词进程执行，避免拖慢主进程事件循环热路径"
+          },
+          {
+            "v": "D",
+            "t": "D. 所有进程间消息基类均不可扩展，外部插件无法向 MessagePack 解码器注册任何自定义消息类型"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 准确命中三大线协议优化；D 错在消息模块专门暴露了扩展类型注册接口以支持插件挂载自定义结构。",
+        "bad": "本题为多选题，正确答案是 A、B、C。D 错在协议层支持通过扩展注册函数向 MessagePack 解码器动态追加自定义消息类型。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "在高并发场景下，客户端发送请求后瞬间断开连接，导致取消指令比该请求本身完成状态表登记还早一步抵达分词管理器。SGLang 依赖哪项机制避免该请求白白消耗 GPU 算力？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 强制让所有取消指令休眠 5 秒后再查状态表"
+          },
+          {
+            "v": "B",
+            "t": "B. 把查无状态的抢跑取消编号暂存进“前置中止表”，待请求刚完成状态注册即刻消费命中并就地中止、不再派发调度器"
+          },
+          {
+            "v": "C",
+            "t": "C. 直接忽略找不到的取消指令，等 GPU 算完后在 HTTP 层丢弃结果"
+          },
+          {
+            "v": "D",
+            "t": "D. 暂停整个服务的推理调度直至所有在途请求清空"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "非常准确！前置中止表以极低内存代价彻底消除了“取消抢跑于注册”的时间窗口竞态，零 GPU 算力浪费。",
+        "bad": "选错了，正确答案是 B。前置中止表专门记录尚未登记就被取消的请求编号，待其刚完成状态表初始化立刻拦截中止、免于派发调度器。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "如果异步动态批分词器在 2 毫秒聚合窗口内一共收到了 8 条单字符串请求，但其中第 3 条请求附带的分词关键字参数与其他 7 条不同，分词器将如何处理这一批请求？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 强制忽略第 3 条请求的特殊参数，按首条参数强行合并批量编码"
+          },
+          {
+            "v": "B",
+            "t": "B. 直接向这 8 条请求全部抛出参数不一致异常"
+          },
+          {
+            "v": "C",
+            "t": "C. 打印降低性能告警日志，并安全退化为在单线程执行器中按各自参数逐条编码后再分别回填对应 Future"
+          },
+          {
+            "v": "D",
+            "t": "D. 把第 3 条请求退回队列头部永久等待"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准无误！动态批分词器以正确性为第一红线：全批参数完全相同时走批量编码快路径，参数存在分歧时打印告警并安全退化为逐条编码，绝不串改任何一条请求的分词语义。",
+        "bad": "选错了，正确答案是 C。只有批内全部请求分词参数完全一致才合并批量调用；一旦存在参数差异，打印告警并优雅退化为在执行器内逐条按各自参数编码。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "请仔细推演下方增量反分词双步情景图：初始已提交长度与已发送偏移均为 10；第 1 步差值串为“架构�”（安全可打印前缀为“架构”）；第 2 步词元补齐后差值串变为“架构图”。请问第 1 步吐出的文本、第 2 步吐出的文本，以及第 2 步完成后的已发送偏移依次是多少？",
+        "svg": "<svg viewBox=\"0 0 760 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"167\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">情景图：流式生成中文时连续两步（第 1 步与第 2 步）的反分词状态演进</text>\n\n  <rect x=\"20\" y=\"46\" width=\"346\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 1 步状态（收到不完整字节）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 初始累计已提交长 decoded_text_len = 10</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 初始已发送偏移 sent_offset = 10</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 本步差值串 = “架构�”（可打印前缀“架构”，长 2）</text>\n\n  <line x1=\"366\" y1=\"99\" x2=\"394\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"398\" y=\"46\" width=\"342\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"412\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 2 步状态（后续词元补齐了完整汉字）</text>\n  <text x=\"412\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 因第 1 步指针冻结，本步差值串 = “架构图”</text>\n  <text x=\"412\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 此时末尾已无乱码符 �，可执行提交并输出</text>\n  <text x=\"412\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">问：第 1 步和第 2 步分别吐出什么文本？第 2 步后已发送偏移为几？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 第 1 步吐出“架构�”，第 2 步吐出“图”，最终已发送偏移 = 13"
+          },
+          {
+            "v": "B",
+            "t": "B. 第 1 步吐出“”（空串），第 2 步吐出“架构图”，最终已发送偏移 = 13"
+          },
+          {
+            "v": "C",
+            "t": "C. 第 1 步吐出“架构”，第 2 步吐出“架构图”，最终已发送偏移 = 15"
+          },
+          {
+            "v": "D",
+            "t": "D. 第 1 步吐出“架构”，第 2 步吐出“图”，最终已发送偏移 = 13"
+          }
+        ],
+        "ans": [
+          "D"
+        ],
+        "ok": "完美推演！第 1 步遇 � 冻结词元指针不提交（已提交仍 10），但吐出可打印前缀“架构”并推高已发送偏移到 12（pending=2）；第 2 步补齐得“架构图”，提交后总长 13，切片扣除 pending=2 仅吐出“图”，最终已发送偏移对齐为 13！",
+        "bad": "算错了，正确答案是 D。第 1 步先安全吐出“架构”并记下挂起偏移 12-10=2；第 2 步完整重解出“架构图”后跳过前 2 字仅吐出“图”，总偏移更新为 10+3=13。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "关于反分词器的分组批量解码、状态回收与停止词元裁剪细节，以下说法正确的有哪些？（多选）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 批量解码前会先过滤掉空词元序列减少无效开销，再按 (跳过特殊词元, 特殊词元间空格) 二元组分组调用快速批量解码并按原位散射回填"
+          },
+          {
+            "v": "B",
+            "t": "B. 若某条请求因提前中止而在正常输出流之外结束，调度器会沿同一输出信道顺序下发反分词释放消息以清除其缓存状态"
+          },
+          {
+            "v": "C",
+            "t": "C. 当命中停止词元编号且开启了停止词裁剪时，若末尾词元属于特定工具调用解析器的专用闭合词元，系统仍会刻意保留该词元而非粗暴切掉"
+          },
+          {
+            "v": "D",
+            "t": "D. 为简化编码，遇到多模态负数占位词元时直接把整个请求的所有输出词元全部清零"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 均是真实源码中的高精尖细节；D 错在仅把越界或负数占位编号个体钳位为 0，且仅存在于前导上下文中被差值自动抵消，绝不会清零正常输出词元。",
+        "bad": "本题为多选题，正确答案是 A、B、C。D 错误：钳位只针对超出合法词表范围的单个占位编号，不会清空正常生成的输出词元。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "假设服务端当前托管的基础模型名包含对象存储协议冒号（例如 s3://models/qwen），外部 OpenAI 请求同时在 model 字段传入“s3://models/qwen:finance-lora”且在显式 lora_path 字段传入“general-lora”。OpenAI 服务基类最终会解析出哪一个基础模型与 LoRA 适配器？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 基础模型 = s3，适配器 = //models/qwen:finance-lora"
+          },
+          {
+            "v": "B",
+            "t": "B. 基础模型 = s3://models/qwen，适配器 = finance-lora（model 参数中的冒号语法优先级高于显式 lora_path）"
+          },
+          {
+            "v": "C",
+            "t": "C. 基础模型 = s3://models/qwen，适配器 = general-lora（显式参数优先级更高）"
+          },
+          {
+            "v": "D",
+            "t": "D. 检测到多个冒号直接抛出 400 非法模型名错误"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全正确！解析器会优先用完整已服务模型名做前缀匹配，避免误切 s3:// 协议冒号，并且“model:adapter”语法的优先级高于显式 lora_path 字段。",
+        "bad": "选错了，正确答案是 B。解析器先做完整已服务模型名精确/前缀匹配保护 URI 冒号，且在解析优先级上 model 参数内嵌适配器高于显式 lora_path。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "为了省去字段键名开销并支持强类型反序列化，SGLang 跨进程消息基类在定型结构体上同时启用了（①__________）与紧凑的（②__________）布局，默认通过 MessagePack 二进制协议收发。",
+        "blanks": [
+          {
+            "ph": "空1：用于区分具体消息子类的标记",
+            "std": "类型标签（tag=True）",
+            "accept": [
+              "类型标签",
+              "tag=True",
+              "tag",
+              "类型标签（tag=True）",
+              "消息标签"
+            ]
+          },
+          {
+            "ph": "空2：省去键名按位顺序编码的布局",
+            "std": "数组布局（array_like=True）",
+            "accept": [
+              "数组布局",
+              "array_like=True",
+              "array_like",
+              "数组布局（array_like=True）",
+              "类数组"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "分词管理器采用（①__________）协调普通推理并发与在线权重热更新互斥；在面对“取消指令比请求状态注册先到达”的乱序竞态时，依靠（②__________）暂存并拦截抢跑取消。",
+        "blanks": [
+          {
+            "ph": "空1：支持多读单写的并发同步原语",
+            "std": "读写锁（模型更新读写锁）",
+            "accept": [
+              "读写锁",
+              "模型更新读写锁",
+              "读写锁（模型更新读写锁）",
+              "reader_lock",
+              "RWLock"
+            ]
+          },
+          {
+            "ph": "空2：暂存抢跑取消编号的数据结构",
+            "std": "前置中止表（PendingAbortTable）",
+            "accept": [
+              "前置中止表",
+              "PendingAbortTable",
+              "待中止表",
+              "前置中止表（PendingAbortTable）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "OpenAI 服务基类通过将对话模板渲染与整段提示词分词提交至（①__________）离循环执行，防止阻塞主异步事件循环；异步动态批分词器在队列非空时默认启用最长（②__________）毫秒的微窗口聚合并发单字符串请求。",
+        "blanks": [
+          {
+            "ph": "空1：避免阻塞事件循环的执行载体",
+            "std": "线程池（run_in_executor）",
+            "accept": [
+              "线程池",
+              "run_in_executor",
+              "线程池（run_in_executor）",
+              "执行器",
+              "后台线程池"
+            ]
+          },
+          {
+            "ph": "空2：默认动态批等待窗口毫秒数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2ms",
+              "2毫秒",
+              "0.002",
+              "0.002s"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "调度器在一条请求的首次输出时下发反分词头，其中最多携带（①__________）个提示词尾部词元作为前导解码上下文；对于越界或负数的多模态占位编号，反分词器将其统一钳位映射为（②__________）以防底层分词器溢出报错。",
+        "blanks": [
+          {
+            "ph": "空1：提示尾部上下文词元最大数量",
+            "std": "5",
+            "accept": [
+              "5",
+              "5个",
+              "PROMPT_TAIL_LEN"
+            ]
+          },
+          {
+            "ph": "空2：钳位映射的目标合法词元编号",
+            "std": "0",
+            "accept": [
+              "0",
+              "零"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "为防止超长驻留服务撑爆内存，反分词器的状态表基于有界容量有序字典实现，当条目达到上限时自动淘汰（①__________）的条目；批解码混杂不同特殊词元选项时，先过滤空序列再按（②__________）二元组分组调用快速批解码。",
+        "blanks": [
+          {
+            "ph": "空1：满容量时的淘汰策略",
+            "std": "最老（最早插入）",
+            "accept": [
+              "最老",
+              "最早",
+              "最早插入",
+              "最旧",
+              "最老（最早插入）",
+              "FIFO"
+            ]
+          },
+          {
+            "ph": "空2：分组依据的两个布尔选项",
+            "std": "跳过特殊词元与特殊词元间空格",
+            "accept": [
+              "跳过特殊词元与特殊词元间空格",
+              "(skip_special_tokens, spaces_between_special_tokens)",
+              "skip与space",
+              "(skip, space)",
+              "跳过特殊词元和空格"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "Anthropic 协议薄译层将 OpenAI 的停止原因“stop”映射为（①__________），将“tool_calls”映射为（②__________）；Ollama 适配层则将选项“num_predict”映射为最大新词元数并在缺省时默认设为 2048。",
+        "blanks": [
+          {
+            "ph": "空1：stop 对应的 Anthropic 停止原因",
+            "std": "end_turn",
+            "accept": [
+              "end_turn",
+              "回合结束",
+              "end_turn（回合结束）"
+            ]
+          },
+          {
+            "ph": "空2：tool_calls 对应的 Anthropic 停止原因",
+            "std": "tool_use",
+            "accept": [
+              "tool_use",
+              "工具使用",
+              "tool_use（工具使用）"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "协议与并发剖析：为何需要列式扁平化消息与异常分级状态回收？",
+        "prompt": "在单机 8 卡、每秒解码数百并发请求的场景中，请回答：（1）SGLang 跨进程批输出消息为何抛弃“二维嵌套列表 + Pickle”，改用“MessagePack 数组布局 + 一维扁平数组与偏移索引”？（2）分词管理器在提前建好请求状态表后，面对“取消指令抢跑”以及“派发前输入校验抛错”两种并发异常，分别如何保障零算力浪费与零内存泄漏？",
+        "svg": null,
+        "demo": "1. 线协议与列式扁平化收益：（a）用带类型标签和数组布局的 MessagePack 取代 Pickle，既避免了 Pickle 反序列化任意代码执行的安全风险，又省去了 JSON/字典编码重复传输字段键名的开销，同时对多模态/分离部署强制锁定协议防跨进程漂移。（b）将整批变长二维词元列表压平为一根连续 64 位整数一维数组加一根行偏移索引表，消除每步创建数百个零散 Python 列表对象的头开销和指针追踪，切片提取单行复杂度为 O(1)，显著降低跨进程序列化 CPU 耗时与带宽占用。\n2. 并发竞态与泄漏防护：（a）面对客户端秒断导致取消指令先于请求状态注册到达的抢跑竞态，分词管理器借助“前置中止表”记下该请求编号；待请求完成状态表初始化立刻查表消费，若命中便当场标记已中止、跳过派发，避免浪费 GPU 算力。（b）面对请求在抵达调度器之前（如超长上下文校验）就抛错退出的情形，异常处理分支会区分该请求是否已派发——未派发则直接从状态表原地摘除回收内存，已派发则向调度器补发中止指令触发正常清理流，杜绝长期运行后的状态表内存泄漏。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】阐明 MessagePack 数组布局相比 Pickle 的安全与紧凑优势，及多模态强制锁定协议设计"
+          },
+          {
+            "id": "r1_2",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】讲清列式扁平数组 + 行偏移表消除二维嵌套列表对象头膨胀与 O(1) 切片提速的原理"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确说明前置中止表如何化解“取消抢跑于状态注册”的竞态、避免白耗 GPU 算力"
+          },
+          {
+            "id": "r1_4",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】阐明异常块按“未派发原地摘除 / 已派发补发中止”分级清理状态表防内存泄漏"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "title": "接入层性能优化与安全边界：从离循环分词到多协议归一化",
+        "prompt": "（1）如果直接在 FastAPI 异步路由函数里同步执行 Jinja 对话模板渲染和 32K 长上下文分词，会对同进程内正在推送流式响应的其他千条连接造成什么后果？SGLang 通过哪两项机制化解这一瓶颈？（2）Anthropic `/v1/messages` 接口如何在复用绝大多数核心能力的前提下，同时保证停止原因、流式事件与错误信封完全贴合 Anthropic SDK 规范？",
+        "svg": null,
+        "demo": "1. 事件循环阻塞后果与双层卸载机制：由于 FastAPI 与分词管理器共享同一个单线程异步事件循环，在协程里同步执行耗时的 Jinja 渲染或 32K 文本分词会卡死事件循环，导致同进程内全部在途流式连接的 SSE 推送、健康探针乃至心跳看门狗全部出现尖峰卡顿。SGLang 通过两层化解：（a）协议基类利用线程池将模板渲染与长提示词编码离循环执行（结合 Rust 底层分词器释放 GIL 的特性，实现与主循环并发）；（b）针对高频单字符串提示提供异步动态批分词器——低并发空队列时零等待直行不增尾延迟，高并发非空队列时用 2 毫秒微窗聚合至多 32 条同参请求，合并单次底层批量编码大幅摊薄开销。\n2. Anthropic 双向薄译层设计：Anthropic 适配处理器内部直接持有 OpenAI 对话服务实例，不重复编写一套底层调度与思考链/工具调用解析代码。请求进入时，薄译层把 Anthropic 消息块、系统提示与工具定义翻译为 OpenAI 对话请求交由后者执行；响应返回时，再把 OpenAI 输出块与流式增量译回 Anthropic 的分块事件流，按映射表转换停止原因（stop→end_turn、length→max_tokens、tool_calls→tool_use，未覆盖项回落并记告警），且在 FastAPI 异常处理器中按路径前缀专门包装为 Anthropic 专属错误信封格式，兼顾代码极简与 SDK 100% 兼容。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】讲清同步渲染/长文本分词阻塞单线程事件循环导致全服 SSE 与探针卡顿的根因"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确答出“线程池离循环执行”与“动态批分词器（空队列零等待 + 2ms 同参聚批）”两项化解机制"
+          },
+          {
+            "id": "r2_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】阐明 Anthropic 双向薄译层复用 OpenAI 对话核心，以及停止原因映射、分块事件流与专属错误信封设计"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "pts": 14,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "核心算法深度剖析：增量反分词如何做到“零乱码、零重字、保空格、不误砍”？",
+        "prompt": "请系统拆解 SGLang 增量反分词子系统的四项关键算法设计：（1）为什么不能每步单独解码新吐出的词元，三指针双窗口差值法如何兼顾前导上下文与 O(1) 增量开销？（2）为什么首次反分词头要附带最多 5 个提示尾部词元，且为何要把越界或负数多模态占位词元统一钳位为 0？（3）当字节级 BPE 把一个中文汉字拆散在两个词元中引发 � 时，算法如何兼顾低延迟提前吐字与次轮无重复拼合？（4）命中停止串结束时为何优先采用尾缀偏移定位与右侧回退查找？",
+        "svg": null,
+        "demo": "1. 三指针双窗口差值法：单独解码单步词元会丢失依赖前文的前导空格并撕裂多字节字符；每步从头重解整句则导致复杂度退化为 O(N²)。双窗口法仅保留参考起点指针到当前末端的极短滑动窗口，同步解码“参考段”与“扩展段”并取差值 `read_text[len(surr_text):]`，既完整保留前导词元上下文，又将每步解码长度锁死在常数级。\n2. 首步 5 尾词元与越界钳位：首步输出前尚无已生成词元充当上下文，因此调度器仅在首步通过反分词头附带最多 5 个提示尾部词元作为初始参考段（后续步不再重复传输省带宽）。多模态模型常在提示中混入负数或超大哈希占位编号，直接送进 tiktoken 等底层解码器会触发整数溢出异常；将其统一钳位为 0，且对参考段与扩展段同步执行，差值运算会自动抵消前导占位文本，既防崩溃又不污染输出。\n3. � 乱码防撕裂与挂起偏移扣重：遇 � 时坚决冻结双词元指针不提交，留待下轮新词元补齐残缺字节后整段重解；同时调用最长可打印完整词前缀函数（识别换行、中日韩汉字边界或最后一个空格）把乱码符前已完整的部分提前发给客户端，仅推进已发送偏移并形成 `pending = sent_offset - decoded_text_len`。次轮字节凑齐消除 � 后正式提交并前移指针，按 `new_text[pending:]` 精准扣除已预发前缀，确保零乱码、零重复、零漏字。\n4. 停止串右侧锚定裁剪：现代深度推理模型常在思考链或回答正文中直接引用或讨论某个停止词本身。若从头向尾查找（find），会把整条回答在首次引用处腰斩。优先利用调度器附带的尾缀偏移精确框定末尾匹配段，在 BPE 上下文引起微小长度漂移时回退为从右向左查找（rfind），从而确保只切掉真正触发终止的尾部停止串，绝不误伤前文。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】清晰对比孤立单解码与全量重解弊端，讲透三指针双窗口差值法保留上下文且维持常数级解码开销"
+          },
+          {
+            "id": "r3_2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确说明首步 5 尾词元充当初始前导上下文，以及越界占位编号同步钳位为 0 防溢出且差值抵消的原理"
+          },
+          {
+            "id": "r3_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准阐述遇 � 冻结词元指针 + 预发最长可打印前缀 + pending 挂起偏移次轮扣重的完整闭环"
+          },
+          {
+            "id": "r3_4",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】讲清停止串尾缀偏移优先定位与右侧回退查找（rfind）避免误砍思考链内引用文本的工程理由"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "全链路故障与安全审计实战：多租户服务中三大隐患的精准排查",
+        "prompt": "某线上多协议推理集群同时承接 OpenAI、Anthropic 与 Ollama 客户端，近期运维发现三个异常现象：（问题一）一个使用对象存储路径名（如 s3://bucket/qwen）部署并挂载多 LoRA 的服务，客户端按冒号语法请求某适配器时报错找不到名为“s3”的基础模型；（问题二）某深度思考代理在混批高并发请求下，设置了不同特殊词元开关的请求彼此串扰，且某工具调用模型输出的工具结束标签被停止词裁剪逻辑意外切掉导致工具解析失败；（问题三）安全审计团队发现外部不受信任客户端试图通过请求体夹带恶意 Jinja 对话模板发起注入攻击。请对照 SGLang 源码设计，逐一给出根因剖析与标准架构防护方案。",
+        "svg": null,
+        "demo": "1. 问题一（带冒号 URI 模型名被误切）：根因是自定义路由或旧代码对 model 字符串做了简单的首个冒号切分，把 s3:// 的协议冒号当成了基础模型与 LoRA 适配器的分界符。SGLang 标准解法是优先与服务端已注册的完整模型名做精确匹配或前缀匹配（先判是否等于已服务名、再判是否以“已服务名:”开头），仅在二者均不命中时才按冒号拆分，同时明确 model 内嵌适配器优先级高于显式 lora_path 字段。\n2. 问题二（混批选项串扰与工具闭合词元被误切）：（a）混批中不同请求的“跳过特殊词元”与“特殊词元间空格”配置不同时，绝不能一把统一批量解码。SGLang 反分词器先过滤空序列，再按这两个标志构成的二元组分组调用快速批量解码并按原索引散射回填，兼顾高吞吐与单请求选项严格隔离。（b）在裁剪命中的停止词元编号时，若末尾词元属于对应工具调用解析器登记的专用工具闭合词元，SGLang 会显式豁免跳过裁剪，完整保留给下游工具调用状态机识别。\n3. 问题三（客户端恶意 Jinja 模板注入）：服务端编译执行不可信的客户端模板会引发严重代码/数据注入风险。SGLang 在协议基类与所有渲染入口前部署统一模板安全门禁：默认直接拦截请求体自带的自定义对话模板，只有当模板与服务端预设默认参数完全相同，或运维在明确评估隔离边界后显式开启信任请求模板启动开关时，才允许渲染。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准剖析简单 split(':') 误切 URI 冒号根因，给出“完整服务名精确/前缀优先匹配”防护方案"
+          },
+          {
+            "id": "r4_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】同时给出“去空 + 按 (skip, space) 二元组分组批解码回填”和“工具闭合专用词元裁剪豁免”两项标准机制"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确阐述请求级自定义 Jinja 模板安全门禁（默认拒绝，仅与服务端默认一致或显式开启信任开关放行）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：MessagePack 数组帧协议、列式扁平化与异步并发护栏（覆盖 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg_caption": "图解 1.4-A：列式扁平化词元编码（CSR）与前置中止表化解抢跑取消竞态",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"207\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：列式扁平化词元编码（CSR）与前置中止表化解乱序取消竞态</text>\n\n  <!-- Left: Flat CSR -->\n  <rect x=\"20\" y=\"48\" width=\"382\" height=\"148\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">列式扁平化数组（大幅压缩跨进程内存与序列化开销）</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">传统二维列表：[[12], [55, 66], [90]] → N+1 个 Python 列表对象</text>\n  <text x=\"34\" y=\"118\" font-size=\"12\" fill=\"var(--success)\">SGLang 扁平编码：一维 array('q') [12, 55, 66, 90]</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">配合偏移表 offsets = [0, 1, 3, 4]（长度 = 批大小 + 1）</text>\n  <text x=\"34\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">取第 i 条请求输出：flat[offsets[i] : offsets[i+1]]</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">零嵌套对象头开销，连续字节块可被 MessagePack 极速直拷</text>\n\n  <!-- Right: PendingAbortTable -->\n  <rect x=\"418\" y=\"48\" width=\"382\" height=\"148\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"432\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前置中止表（PendingAbortTable）时序防竞态</text>\n  <text x=\"432\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">T1：客户端秒级断连，取消指令率先到达（状态表尚无 rid）</text>\n  <text x=\"432\" y=\"114\" font-size=\"12\" fill=\"var(--error)\">    ✗ 若直接丢弃取消 → T2 正常注册后会白跑完 GPU 推理！</text>\n  <text x=\"432\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">    ✓ SGLang 正解：把 rid 暂存进“前置中止表”</text>\n  <text x=\"432\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">T2：请求正式注册时消费该表 → 立刻标为已中止，</text>\n  <text x=\"432\" y=\"180\" font-size=\"12\" fill=\"var(--success)\">    无需派发给调度器即当场结束，零 GPU 算力浪费！</text>\n</svg>",
+      "body_html": "\n<p><strong>客观题逐题核对：</strong></p>\n<ul>\n  <li><strong>Q1（判断 · ✗ 错误）</strong>：多模态、编码器分离与实例连接器部署均强制锁定 MessagePack 线协议，忽略 Pickle 回退开关。</li>\n  <li><strong>Q2（判断 · ✓ 正确）</strong>：未抵达调度器即因校验抛错的请求状态由异常分支原地摘除，已派发请求则补发中止指令由调度器清理。</li>\n  <li><strong>Q7（多选 · A、B、C）</strong>：D 错在协议模块支持外部插件调用注册函数动态扩展 MessagePack 解码类型集合。</li>\n  <li><strong>Q8（单选 · B）</strong>：对照上方右图，前置中止表专门暂存尚未注册的抢跑取消编号，待请求刚建完状态即刻消费中止，零算力浪费。</li>\n  <li><strong>Q13（填空）</strong>：空 1 = <code>类型标签（tag=True）</code>；空 2 = <code>数组布局（array_like=True）</code>。</li>\n  <li><strong>Q14（填空）</strong>：空 1 = <code>读写锁（模型更新读写锁）</code>；空 2 = <code>前置中止表（PendingAbortTable）</code>。</li>\n</ul>\n<p><strong>Q19 解答题阅卷讲评：</strong>本题满分 10 分，考查线协议与并发编排两大核心支柱。写好列式扁平化时建议举出具体切片式 <code>flat[offsets[i]:offsets[i+1]]</code>，并清晰区分“未派发原地回收”与“已派发补发中止”两类异常处理分支。</p>\n"
+    },
+    {
+      "title": "专题二：动态批分词与三指针双窗口增量反分词算法全解（覆盖 Q3, Q4, Q9, Q10, Q15, Q16, Q21）",
+      "svg_caption": "图解 1.4-B：Q10 图示题逐格状态账本演进（� 冻结指针与 pending 扣重核心算式）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：Q10 图示题逐格状态账本演进（挂起偏移 pending 扣重核心公式）</text>\n\n  <!-- Step 0 -->\n  <rect x=\"20\" y=\"50\" width=\"224\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"132\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">初态（第 1 步前）</text>\n  <text x=\"34\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">decoded_text_len = 10</text>\n  <text x=\"34\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">sent_offset = 10</text>\n  <text x=\"34\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">pending = 10 - 10 = 0</text>\n  <text x=\"34\" y=\"170\" font-size=\"12\" fill=\"var(--muted-foreground)\">两指针齐平，无未提交预发字</text>\n\n  <line x1=\"244\" y1=\"123\" x2=\"278\" y2=\"123\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 1 -->\n  <rect x=\"282\" y=\"50\" width=\"250\" height=\"146\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.11\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"407\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 1 步：差值 = “架构�”</text>\n  <text x=\"296\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 末尾有 � → 不提交（len 仍为 10）</text>\n  <text x=\"296\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 取可打印前缀 = “架构”（长 2）</text>\n  <text x=\"296\" y=\"140\" font-size=\"12\" fill=\"var(--primary)\">• sent_offset = 10 + 2 = 12</text>\n  <text x=\"296\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 吐出：“架构”[0:] = “架构”</text>\n  <text x=\"296\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">（此时 pending 变为 12 - 10 = 2）</text>\n\n  <line x1=\"532\" y1=\"123\" x2=\"566\" y2=\"123\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 2 -->\n  <rect x=\"570\" y=\"50\" width=\"230\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"685\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 2 步：差值 = “架构图”</text>\n  <text x=\"584\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 先算 pending = 12 - 10 = 2</text>\n  <text x=\"584\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 无 � → 提交，len = 10 + 3 = 13</text>\n  <text x=\"584\" y=\"140\" font-size=\"12\" fill=\"var(--primary)\">• 词元指针前移，sent_offset = 13</text>\n  <text x=\"584\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 吐出：“架构图”[2:] = “图”</text>\n  <text x=\"584\" y=\"182\" font-size=\"12\" fill=\"var(--success)\">总拼合：“架构”+“图”=“架构图” ✓</text>\n</svg>",
+      "body_html": "\n<p><strong>客观题逐题核对：</strong></p>\n<ul>\n  <li><strong>Q3（判断 · ✗ 错误）</strong>：队列为空时动态批分词器零等待立即编码，绝不平白增加 2 毫秒尾延迟；仅在队列非空时才聚批。</li>\n  <li><strong>Q4（判断 · ✓ 正确）</strong>：反分词头仅在请求首次输出时下发一次（携带最多 5 个提示尾部词元），后续复用状态表缓存。</li>\n  <li><strong>Q9（单选 · C）</strong>：同批参数一致走合批快路径；一旦有请求参数不同，打印性能警告并安全退化为在执行器内逐条按各自参数编码。</li>\n  <li><strong>Q10（单选 · D）</strong>：对照上方三格账本推演：第 1 步遇 <code>�</code> 不提交（<code>decoded_text_len</code> 留 10），但吐出安全前缀“架构”并推高 <code>sent_offset</code> 至 12（<code>pending=2</code>）；第 2 步重解出“架构图”正式提交（总长 13），跳过前 2 字精准吐出“图”，最终 <code>sent_offset=13</code>。</li>\n  <li><strong>Q15（填空）</strong>：空 1 = <code>线程池（run_in_executor）</code>；空 2 = <code>2</code>。</li>\n  <li><strong>Q16（填空）</strong>：空 1 = <code>5</code>；空 2 = <code>0</code>。</li>\n</ul>\n<p><strong>Q21 解答题阅卷讲评：</strong>本题满分 14 分，是全节最硬核的算法题。四个采分点严丝合缝，特别是“同步钳位多模态占位符为 0 后靠双窗口差值自动抵消”与“遇 � 冻结词元指针 + 推进 sent_offset + 下轮扣除 pending”两条细节，属于极高区分度的源码级考点。</p>\n"
+    },
+    {
+      "title": "专题三：分组批量反分词、停止词右锚定与多协议安全适配（覆盖 Q5, Q6, Q11, Q12, Q17, Q18, Q20, Q22）",
+      "svg_caption": "图解 1.4-C：Anthropic 停止原因映射、防 URI 误切 LoRA 冒号解析与停止串右锚定防护",
+      "svg": "<svg viewBox=\"0 0 820 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"207\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：多协议停止原因映射、LoRA 冒号解析防误切与停止串右锚定防护</text>\n\n  <!-- Left: Protocol translations -->\n  <rect x=\"20\" y=\"48\" width=\"250\" height=\"148\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"145\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Anthropic 停止原因映射表</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">OpenAI stop       →  end_turn</text>\n  <text x=\"34\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">OpenAI length     →  max_tokens</text>\n  <text x=\"34\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">OpenAI tool_calls →  tool_use</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">其余（如 abort）→ 回落 end_turn</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">并打印告警保留信号不静默丢失</text>\n\n  <!-- Middle: LoRA colon parsing -->\n  <rect x=\"285\" y=\"48\" width=\"250\" height=\"148\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\"/>\n  <text x=\"410\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">LoRA 模型名冒号安全解析</text>\n  <text x=\"299\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">例：服务模型名为 s3://bucket/m</text>\n  <text x=\"299\" y=\"116\" font-size=\"12\" fill=\"var(--error)\">✗ 简单 split(':') 会误把 s3 拆断</text>\n  <text x=\"299\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">✓ 先全等匹配或前缀匹配已服务名</text>\n  <text x=\"299\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">优先级：model:adapter &gt; 显式参数</text>\n  <text x=\"299\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">兼顾云存储 URI 与 LoRA 路由</text>\n\n  <!-- Right: Stop trim right anchor -->\n  <rect x=\"550\" y=\"48\" width=\"250\" height=\"148\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"675\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">停止串裁剪为何锚定右侧？</text>\n  <text x=\"564\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">输出：“思考提到 END，正文完 END”</text>\n  <text x=\"564\" y=\"116\" font-size=\"12\" fill=\"var(--error)\">✗ 从左查 find('END') 会腰斩思考链</text>\n  <text x=\"564\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">✓ 优先用调度器给出的尾缀偏移</text>\n  <text x=\"564\" y=\"160\" font-size=\"12\" fill=\"var(--success)\">   精准切尾；偏漂则从右查 rfind</text>\n  <text x=\"564\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">绝不误伤前文被引用的停止文本</text>\n</svg>",
+      "body_html": "\n<p><strong>客观题逐题核对：</strong></p>\n<ul>\n  <li><strong>Q5（判断 · ✗ 错误）</strong>：停止串裁剪优先依据尾缀偏移从右侧锚定，偏漂时回退为右侧查找（<code>rfind</code>），防止腰斩思考链内被引用的停止词。</li>\n  <li><strong>Q6（判断 · ✗ 错误）</strong>：默认开启请求级对话模板安全门禁，拒绝未授权客户端夹带自定义 Jinja 模板。</li>\n  <li><strong>Q11（多选 · A、B、C）</strong>：D 错在钳位仅作用于单个越界或负数占位编号，绝不清空正常输出词元。</li>\n  <li><strong>Q12（单选 · B）</strong>：冒号解析先精确/前缀匹配完整已服务模型名保护 <code>s3://</code>，且 <code>model:adapter</code> 优先级高于显式 <code>lora_path</code>。</li>\n  <li><strong>Q17（填空）</strong>：空 1 = <code>最老（最早插入）</code>；空 2 = <code>跳过特殊词元与特殊词元间空格</code>。</li>\n  <li><strong>Q18（填空）</strong>：空 1 = <code>end_turn</code>；空 2 = <code>tool_use</code>。</li>\n</ul>\n<p><strong>Q20 &amp; Q22 解答题阅卷讲评：</strong>Q20 将接入层离循环性能优化与 Anthropic 薄译层架构结合；Q22（12 分实战题）集齐了线上多租户部署最易踩的三颗大雷——云存储 URI 冒号误切、混批特殊词元串扰/工具闭合符误删、恶意 Jinja 模板注入，结合上方三宫格图解核对即可全盘拿下。</p>\n"
+    }
+  ]
+}

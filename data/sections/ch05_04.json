@@ -1,0 +1,928 @@
+{
+  "id": "ch05_04",
+  "chapter": 5,
+  "section": "5.4",
+  "title": "基于 torch.compile 的分段图编译与算子融合优化",
+  "subtitle": "系统剖析 FX 保序切图、动态维度与多维位置编码轴标记、分段后端显存弱引用与防重复 GC、Inductor 纵深与横向组合核融合、自定义后梯度遍源码哈希失效以及跨 Dynamo 离线缓存架构。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "5.2 ForwardBatch 结构与张量字段",
+    "5.3 CUDA 计算图捕获与共享内存池",
+    "0.2 Transformer 单层前向传播"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "分段图编译动机、切分算子注册与 FX 保序切图铁律",
+      "summary": "理解计算图与图编译的互补关系，掌握自定义切分算子注册、保持原始节点序防原地修改乱序及按整型编号排序子图的原理。"
+    },
+    {
+      "id": "K2",
+      "name": "动态维度标记、mRoPE 末维特判与跳板延迟编译机制",
+      "summary": "掌握函数注解自动推维、多维位置编码采用末维 -1、显式遍历标记前向批次成员张量及跳板函数防跨实例缓存污染机制。"
+    },
+    {
+      "id": "K3",
+      "name": "伪张量分段解释器与 CUDAPiecewiseBackend 运行期状态机",
+      "summary": "掌握通用动态图与具体档位特化/捕图解耦、非首段屏蔽 GC、非末段与末段输出弱引用时机差异及缺捕获流优雅降级机制。"
+    },
+    {
+      "id": "K4",
+      "name": "Inductor 双向算子融合（纵深+横向组合核）与融合算子退让",
+      "summary": "掌握纵深消 HBM 往返、横向组合核合并异形兄弟算子（如 q/k_norm）、按具体批大小开坐标下降调优及解码路径手工融合算子退让机制。"
+    },
+    {
+      "id": "K5",
+      "name": "自定义后梯度图优化遍管理与源码级 SHA-256 缓存失效",
+      "summary": "掌握后梯度优化遍按插入序与运行形状过滤执行机制，以及通过源码反射 SHA-256 级联生成唯一标识保障缓存精准失效的原理。"
+    },
+    {
+      "id": "K6",
+      "name": "InductorAdaptor 跨 Dynamo 磁盘缓存机制与深拷贝防护",
+      "summary": "掌握脱离 Dynamo 上下文时用永命中伪形状环境命中缓存、编译前深拷贝防原地改坏 FX 图、缓存目录重定向及调用约定解包适配。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 图编译动机与 FX 保序切分原理（K1）",
+      "title": "既然有了 CUDA 计算图，为什么还要引入 torch.compile 与分段图编译？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在 5.3 节我们看到，CUDA 计算图能够把数百个 GPU 核函数合并成单次主机提交，近乎彻底消灭了 CPU 发射延迟。然而，CUDA 计算图本质上只是一位忠实的“发射序列录音师”——<strong>它完全无法改写核函数本身</strong>。如果模型前向中依次执行了残差相加、均方根归一化、线性投影后的门控激活以及缩放量化四个独立小算子，即使装进了 CUDA 计算图，GPU 依然要发起四次核函数、把中间结果在高带宽显存（HBM）中反反复复写入再读出三次。对于访存受限的推理环节，这种冗余的显存带宽消耗正是性能进一步突破的最大天堑。</p><p>PyTorch 2 提供的编译器栈（前端 <strong>TorchDynamo</strong> 负责捕获 Python 字节码生成 FX 中间计算图，后端 <strong>TorchInductor</strong> 负责将算子图优化并编译成高度融合的 Triton/C++ 核函数）恰好与 CUDA 计算图形成绝佳互补：<strong>图编译负责“合并算子、消灭中间显存读写”，计算图负责“打包核函数、消灭主机发射开销”</strong>。但直接把整张大模型塞给整图编译器往往步履维艰——因为分页注意力核函数与跨卡集合通信算子包含高度定制的底层实现、动态分页表索引或隐蔽副作用，强行整图追踪不是触发频繁不可控的图断裂，就是导致无法跨批大小灵活组合。</p><p>为此，SGLang 构建了一套层次分明的<strong>分段图编译引擎（Piecewise Compilation）</strong>，与解码全图编译路径并行服务不同场景：</p><ol><li><strong>注册切分算子边界</strong>：系统提供统一的切分算子注册机制，将不适合由通用编译器重写的自定义算子（例如跨卡集合通信算子或特定注意力入口，以统一的命名空间前缀登记）加入全局切分名单。</li><li><strong>单次完整字节码追踪</strong>：前端以开启整图模式调用 TorchDynamo，一次性将模型前向完整追踪为单一 FX 计算图（全程只需一次前端追踪，避免按档位重复跑慢速字节码分析）。</li><li><strong>严格保序切分子图</strong>：切分引擎线性扫描 FX 计算图中的每一个计算节点。每当遇到处于切分名单中的函数调用节点，就递增子图编号、将该切分节点<strong>单独隔离为一个切分子图</strong>，并再次递增编号将其后的普通可编译算子归入下一个计算子图。这里隐藏着两条生死攸关的底层铁律：第一，调用切分器时<strong>必须开启保持原始节点序</strong>——因为推理计算图中包含原地修改（例如写入键值缓存或原地残差更新），一旦允许框架为了局部紧凑而重排节点，就会直接篡改先后读写顺序导致隐蔽算错！第二，收集切分后的子模块列表时，必须提取名称中的<strong>整型子图编号</strong>进行排序，绝不能按字符串字典序排序（否则编号 10 的子图会排到编号 2 的子图前面，令执行次序彻底错乱）。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 278\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"torch.compile 分段图编译端到端管线架构图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"270\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">基于 torch.compile 的分段图编译（Piecewise Compilation）端到端五步管线</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">一次性 Dynamo 整图追踪 → 按切分算子保序切图 → 伪张量动态编译 → 按离散档位独立特化与图捕获</text>\n\n  <!-- Step 1 -->\n  <rect x=\"20\" y=\"66\" width=\"146\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"93\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 动态维标记</text>\n  <text x=\"93\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">普通张量标第 0 维</text>\n  <text x=\"93\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">mRoPE 标第 -1 维</text>\n  <text x=\"93\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">遍历标前向批次成员</text>\n  <line x1=\"166\" y1=\"114\" x2=\"186\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2 -->\n  <rect x=\"190\" y=\"66\" width=\"146\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"263\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② Dynamo 整图</text>\n  <text x=\"263\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单次完整字节码追踪</text>\n  <text x=\"263\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">产出单一 FX 计算图</text>\n  <text x=\"263\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">含自定义切分算子</text>\n  <line x1=\"336\" y1=\"114\" x2=\"356\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3 -->\n  <rect x=\"360\" y=\"66\" width=\"150\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"435\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 保序切分子图</text>\n  <text x=\"435\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切分算子单独成段</text>\n  <text x=\"435\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">严守原始节点序！</text>\n  <text x=\"435\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按整型编号严格排序</text>\n  <line x1=\"510\" y1=\"114\" x2=\"530\" y2=\"114\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 4 -->\n  <rect x=\"534\" y=\"66\" width=\"146\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"607\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 伪张量动态编译</text>\n  <text x=\"607\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">伪张量模式跑通切图</text>\n  <text x=\"607\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">非切分子图先编动态</text>\n  <text x=\"607\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">记符号形状参数索引</text>\n  <line x1=\"680\" y1=\"114\" x2=\"700\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 5 -->\n  <rect x=\"704\" y=\"66\" width=\"136\" height=\"96\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"772\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">⑤ 分段后端执行</text>\n  <text x=\"772\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">命中档：特化+捕图</text>\n  <text x=\"772\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">未命中：走动态图</text>\n  <text x=\"772\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">切分子图原位直跑</text>\n\n  <!-- Split visual strip -->\n  <rect x=\"20\" y=\"182\" width=\"820\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"203\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">切分后子图拓扑示例（切分算子与可编译计算子图交替拼接）：</text>\n  <rect x=\"34\" y=\"214\" width=\"184\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"126\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子图 0（可编译+捕图）</text>\n  <line x1=\"218\" y1=\"230\" x2=\"242\" y2=\"230\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"246\" y=\"214\" width=\"160\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"326\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">子图 1（切分算子）</text>\n  <line x1=\"406\" y1=\"230\" x2=\"430\" y2=\"230\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"434\" y=\"214\" width=\"184\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"526\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子图 2（可编译+捕图）</text>\n  <line x1=\"618\" y1=\"230\" x2=\"642\" y2=\"230\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"646\" y=\"214\" width=\"180\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"736\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">末段子图（图内弱引用）</text>\n</svg>",
+      "svg_caption": "图 5.4-1 基于 torch.compile 的分段图编译端到端五步管线与保序切分子图拓扑"
+    },
+    {
+      "badge": "板块二 · 动态维度精准标记与跳板延迟编译（K2）",
+      "title": "为什么多维位置编码必须标 -1 维？又为何必须显式遍历前向批次成员？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>许多工程师在将大模型接入 PyTorch 图编译时，最容易遭遇的线上噩梦就是<strong>灾难性运行期重编译</strong>：明明在启动期预热编译了好几分钟，结果线上第一条真实请求一进来，推理突然卡顿十几秒，日志里不断刷出守卫失配重新编译的警告。问题的根源几乎都出在<strong>静态维度泄漏</strong>——只要有一个与词元数或批大小挂钩的输入张量在首次追踪前忘记声明为动态维度，TorchDynamo 就会把启动期虚拟预热批次的那个死板长度写进守卫条件，一旦线上请求长度不同，守卫立刻击穿。</p><p>SGLang 的编译安装器针对大模型与多模态推理的复杂输入结构，设计了三道精密的防泄漏护栏：</p><ul><li><strong>签名注解自动推维与多维位置编码末维特判</strong>：安装器会自动反射分析模型前向函数的参数类型注解（同时兼容延迟字符串类型注解以及流水线阶段间传递的中间张量字典封装），对所有常规张量参数自动将其第 0 维（即批/词元主序维）标记为动态维度。然而，视觉语言模型广泛使用的<strong>多维旋转位置编码（mRoPE）</strong>却是一个危险的特例——它的张量形状并非词元在前，而是<strong>[位置轴数, 词元数]</strong>（例如 3 行 × T 列），其随运行期变化的词元长度落在<strong>最后一维</strong>！因此安装器对位置编码类参数专门特判并标记第 <strong>-1</strong> 维为动态维度（使用 -1 还能天然兼容 1 维常规位置向量与 2 维多维位置矩阵两种不同秩）。</li><li><strong>显式穿透标记前向批次内部全部非标量张量</strong>：前向执行批次本身是一个自定义数据类，并非张量类型，靠函数参数注解扫描根本“看不见”它肚子里装着的序列长度、输出写槽、前缀长度、多维位置编码等一堆设备侧张量！如果不主动穿透处理，分段编译在注意力层读取这些元数据时就会对捕获期假形状生成静态守卫，线上只要来一条真实多模态请求就会触发静默重编译。因此编译前必须遍历前向执行批次的全部属性，将其中所有非零维张量逐一标记动态维（同样对位置编码成员应用 -1 维）。</li><li><strong>跳板函数、字节码钩子与防跨实例缓存污染</strong>：安装器用一层轻量的<strong>跳板函数（Trampoline）</strong>替换模型前向入口——仅当处于编译执行作用域内才触发延迟编译并路由至编译产物，否则零开销直通原始未编译前向；在真正触发编译前，会主动清除原函数底层代码对象在 Dynamo 中的历史缓存，避免同一个进程中多个不同模型实例（例如不同阶段或草稿实例）错误复用彼此的编译帧，同时通过绑定到当前实例的字节码钩子精准追踪编译生成的字节码。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 伪张量分段解释器与分段后端运行期状态机（K3）",
+      "title": "分段后端如何把“动态编译、按档特化、CUDA 捕图与精细显存回收”四合一编排？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>拿到保序切分后的计算图后，SGLang 并不会急着在真实 GPU 显存上立刻跑一遍沉重的前向来逐段编译，而是先派出<strong>伪张量分段解释器（PiecewiseCompileInterpreter）</strong>：它在不消耗任何真实计算与物理显存的<strong>伪张量模式（FakeTensorMode）</strong>下，配合 Python 派发器走完一遍切分图。每当途经一个非切分的可编译计算子图时，解释器干三件大事：① 扫描入参找出哪些位置是运行时可变的<strong>符号整型形状索引</strong>；② 以<strong>通用动态形状</strong>为该子图编译出一份能适配任意长度的保底融合图；③ 按当前硬件平台抽象（CUDA、昇腾 NPU、Intel XPU 或树外平台）将该子模块替换为一个独立的<strong>分段执行后端实例（如 CUDAPiecewiseBackend）</strong>。</p><p>运行期，每个可编译子图对应的 <strong>CUDAPiecewiseBackend</strong> 内部维护着一张按运行期形状索引的<strong>具体形状条目表（ConcreteSizeEntry）</strong>，将“是否需要特化编译”与“是否需要捕获计算图”彻底解耦，并编排出一条环环相扣的状态机：</p><table class='tb-table'><thead><tr><th>触发条件 / 阶段</th><th>分段后端执行动作</th><th>背后的系统工程考量</th></tr></thead><tbody><tr><td><strong>首次运行或无符号形状/未命中档位</strong></td><td>直接调用通用动态形状编译图；若是最后一个子图且无待编译档位，则触发缓存索引落盘。</td><td>确保不在预设档位列表中的任意长尾形状也能直接享受融合加速且零重编译。</td></tr><tr><td><strong>命中需特化档位且尚未编译</strong></td><td>以真实入参按当前具体整型形状触发一次特化编译，完成后更新缓存索引落盘检查。</td><td>若某形状既要特化编译又要捕获计算图，严格执行“先特化编译、后捕获计算图”。</td></tr><tr><td><strong>处于编译预热期标志位为真</strong></td><td>直接运行编译产物并返回，<strong>短路跳过 CUDA 计算图捕获</strong>。</td><td>把耗时的 Inductor 编译与 CUDA 图捕获彻底隔离在两个清晰阶段，防止边编译边捕图出错。</td></tr><tr><td><strong>首次进入捕图分支（预热次数 &lt; 1）</strong></td><td>强制先即时跑满 1 次预热并递增计数，暂不开启流捕获。</td><td>确保融合核函数的首次加载与工作区初始化全部消化在捕获窗口之外。</td></tr><tr><td><strong>检测到捕获流为空（线上静默重编）</strong></td><td>打印单次告警后直接运行融合子图，<strong>优雅降级不捕图</strong>。</td><td>若多模态异常守卫在服务期意外触发 Dynamo 重编出新后端（此时无捕图流），绝不拖垮整个调度器。</td></tr><tr><td><strong>正式捕获子图（含两项极致优化）</strong></td><td>① <strong>仅首段（索引 0）放行 GC 与清缓存</strong>，其余数十段临时屏蔽；② 非末段退出捕图上下文后再存弱引用并返回强引用，<strong>唯独末段在图上下文内立刻转为弱引用</strong>。</td><td>屏蔽跨层重复 GC 可让捕图速度成倍飙升；中间段返强引用保证下游捕获期读取安全，末段输出无人再消费故图内立释显存大幅降峰值！</td></tr><tr><td><strong>线上稳定重放期</strong></td><td>进入图池重放作用域一键发射该子图并返回静态弱引用输出（调试模式额外逐一校验输入设备指针零漂移）。</td><td>每个子图同时兑现“融合算子低访存”与“单次图发射低延迟”双重红利。</td></tr></tbody></table>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · Inductor 双向算子融合与后梯度优化遍（K4, K5）",
+      "title": "纵深融合、横向组合核、手工算子退让，以及源码哈希驱动的精准缓存失效",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>分段编排搭好了舞台，真正把 GPU 算力与显存带宽压榨到极致的主角是 <strong>TorchInductor 算子融合引擎</strong> 与 SGLang 的 <strong>自定义后梯度图优化遍体系</strong>。</p><p>在算子融合维度，SGLang 同时打通了<strong>纵深融合</strong>与<strong>横向融合</strong>两条通道：纵深融合把串行的逐元素与规约算子（如残差加、均方根归一化、SiLU 激活与门控乘）熔铸为单一 Triton 核函数，中间张量全程停留在高速寄存器与共享内存中，彻底砍掉多次 HBM 读写往返；而更惊艳的是在编译配置中主动开启的<strong>横向组合核融合（Combo Kernels）与基准测试</strong>——即便两个并行的兄弟算子张量形状完全不同（最经典的例子就是分组查询注意力投影后对查询做归一化的 查询归一化 与对键做归一化的 键归一化，由于查询头数往往是键值头数的数倍，两者形状不同，传统逐元素融合无能为力），组合核技术依然能把它们横向合并进同一个 Triton 核函数里并行执行，一举削减核函数发射数并填满 GPU 流多处理器空隙！</p><p>在调优策略上，SGLang 遵循“<strong>通用形状保快、特定档位求极</strong>”的分级哲学：编译通用动态图时跳过耗时搜索，一旦进入具体整型批大小的特化编译，就自动拉满<strong>最大自动调优（Max Autotune）</strong>与<strong>坐标下降调优（Coordinate Descent Tuning）</strong>，针对当前确切维度精细搜索最优的分块矩阵与线程束排布。而在解码全图路径（开启全局图编译标志时），模型装饰辅助上下文还会额外执行两项关键动作：第一，将 Dynamo 的累计缓存与单函数缓存上限统一抬高至 <strong>1024</strong> 并开启唯一 Triton 核名与本地 FX 图缓存；第二，递归遍历模型中所有手工编写的黑盒融合算子（如自定义归一化/激活融合算子），调用其“进入编译模式”接口将其<strong>临时退让展开为透明的 PyTorch 基础原语</strong>，让 Inductor 得以看穿黑盒边界并与前后算子完成跨边界的更大规模全局融合；退出编译上下文时，再无损调用“离开编译模式”恢复原状并复原通信器引用。</p><p>对于通用编译器尚未覆盖的领域特定模式改写（例如特定的量化加归一化融合或冗余视图消除），SGLang 经由 Inductor 提供的自定义后梯度钩子挂载了<strong>后梯度优化遍管理器（PostGradPassManager）</strong>。它在上下文中接收当前编译的运行期形状，按插入顺序依次对 FX 图运行所有声明适用于当前形状的自定义优化遍。这里潜藏着一个极具杀伤力的缓存一致性难题：Inductor 磁盘缓存会记住编译好的二进制核函数，如果开发者修改了某个自定义优化遍的代码，或者调换了两个优化遍的注册顺序，Inductor 如何知道旧缓存已经过时？</p><p>SGLang 给出的答案堪称教科书级的优雅：每一个自定义优化遍都继承自统一基类，其唯一标识（UUID）默认通过反射提取该优化遍类或函数的<strong>完整源代码文本并求取 SHA-256 摘要</strong>；而外层后梯度优化遍管理器的 UUID 则是把所有已注册优化遍的 UUID 按注册顺序打包成列表再做一次 JSON 序列化与 SHA-256 汇总哈希！这意味着——<strong>只要任一优化遍改动哪怕一个字符的源码、或者优化遍的执行顺序发生变动，管理器的总 UUID 就会瞬间改变，自动促使 Inductor 缓存精准失效并触发重编译</strong>，彻底杜绝“改了代码却跑出旧缓存错误结果”的幽灵故障。</p>",
+      "svg": "<svg viewBox=\"0 0 860 280\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Inductor 纵深与横向组合核融合及源码哈希缓存失效图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"272\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Inductor 双向算子融合（纵深链融合 + 横向组合核）与自定义优化遍源码哈希缓存失效</text>\n\n  <!-- Left: Vertical + Horizontal Fusion -->\n  <rect x=\"20\" y=\"48\" width=\"414\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">左侧：Inductor 双向算子融合威力</text>\n\n  <rect x=\"34\" y=\"84\" width=\"182\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"125\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">纵深融合（Vertical）</text>\n  <text x=\"125\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">残差 → 归一 → 激活 → 门控</text>\n  <text x=\"125\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 单 Triton 核（零 HBM 往返）</text>\n\n  <rect x=\"230\" y=\"84\" width=\"190\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"325\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">横向组合核（Combo）</text>\n  <text x=\"325\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不同形状的查询归一 + 键归一</text>\n  <text x=\"325\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">→ 并行并入单核（省发射）</text>\n\n  <rect x=\"34\" y=\"178\" width=\"386\" height=\"66\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"48\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">解码全图协同：手工融合算子暂时退让为 PyTorch 原语</text>\n  <text x=\"48\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">让 Inductor 看穿黑盒边界并联合特定批大小坐标下降调优，</text>\n  <text x=\"48\" y=\"235\" font-size=\"12\" fill=\"var(--muted-foreground)\">离开编译上下文后自动恢复原手工融合实现与通信器引用。</text>\n\n  <!-- Right: PostGradPassManager + UUID Cache -->\n  <rect x=\"450\" y=\"48\" width=\"390\" height=\"210\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"464\" y=\"70\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">右侧：自定义后梯度遍管理与源码级哈希缓存失效</text>\n\n  <rect x=\"464\" y=\"84\" width=\"362\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"478\" y=\"104\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">后梯度遍管理器（按注册序 + 当前形状过滤）</text>\n  <text x=\"478\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">优化遍 A（源码 SHA-256）→ 优化遍 B（源码 SHA-256）</text>\n  <line x1=\"645\" y1=\"142\" x2=\"645\" y2=\"160\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"464\" y=\"164\" width=\"362\" height=\"80\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"478\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">汇总 UUID = SHA-256(有序各遍 UUID 列表)</text>\n  <text x=\"478\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">✓ 任一遍改 1 行源码或换序 → UUID 必变 → 自动重编</text>\n  <text x=\"478\" y=\"222\" font-size=\"12\" fill=\"var(--foreground)\">✓ 配合永命中伪形状环境 + 缓存重定向 → 跨机离线复用</text>\n  <text x=\"478\" y=\"238\" font-size=\"12\" fill=\"var(--muted-foreground)\">✓ 编译前强制深拷贝 FX 图，防多档特化互相破坏原图</text>\n</svg>",
+      "svg_caption": "图 5.4-2 Inductor 纵深+横向组合核融合与 PostGradPassManager 源码级 SHA-256 缓存失效架构"
+    },
+    {
+      "badge": "板块五 · 跨 Dynamo 离线磁盘缓存与深拷贝防坑（K6）",
+      "title": "脱离 Dynamo 上下文后，InductorAdaptor 如何破解缓存失灵并实现跨机拷贝复用？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>如果不做持久化磁盘缓存，启用 Inductor 最大自动调优和坐标下降搜索后，每次重启大模型推理服务都可能重新煎熬数分钟的编译时间。然而，在分段图编译架构中启用 Inductor 的本地 FX 图缓存，会正面撞上一堵 PyTorch 框架的隐性高墙：<strong>原生 PyTorch 假定每一次 Inductor 编译都嵌套在一次 TorchDynamo 字节码追踪上下文内部</strong>，依赖当前追踪帧维护的“形状环境（ShapeEnv）”计算缓存键和校验守卫；而 SGLang 为了加速，全局只运行一次 Dynamo 追踪，随后在 Dynamo 上下文<strong>早已退出之后</strong>，针对各个不同批大小档位多次独立调用 Inductor 编译！此时原生 Inductor 会因为找不到形状环境或检测到图内存在高阶算子，直接拒绝读写 FX 图缓存。</p><p>为了驯服这一底层限制，SGLang 的 <strong>Inductor 编译器适配器（InductorAdaptor）</strong>实施了五项严密协同的底层工程破解术：</p><ol><li><strong>注入永命中伪形状环境（AlwaysHitShapeEnv）</strong>：在调用底层编译与缓存加载的上下文内，通过临时补丁将 FX 图缓存（以及 PyTorch 2.8 及以上版本的 AOT 自动求导缓存）获取形状环境的接口替换为自定义伪形状环境——它的守卫求值永远返回真、裁剪守卫恒返回空、且兼容新版 Inductor 读取的空提示覆写映射表，从而让脱离 Dynamo 上下文的各档位特化编译顺利通过缓存查表与落盘检验。</li><li><strong>绕过缓存上下文拒检并关闭冲突缓存层</strong>：同步补丁绕过原生的可缓存性前置检查（解禁高阶算子与非 Dynamo 上下文限制），同时显式关闭远端图缓存与自动求导缓存——因为一旦命中远端缓存或自动求导缓存，本地用于截获编译产物哈希键与文件路径的钩子将根本不会被调用，导致上层编译器管理器无法记录归档句柄。</li><li><strong>编译前强制深拷贝 FX 计算图</strong>：这是一条血泪换来的防坑铁律——TorchInductor 在编译优化过程中会<strong>原地修改（In-place Mutate）</strong>传入的 FX 计算图对象！由于同一个子图模块在 SGLang 中既要编通用动态形状，又要针对多个具体批大小反复编译，如果不先对原图做一次完整的深拷贝再送入编译器，第一次编译就会把原图改得面目全非，第二次编译直接崩溃。</li><li><strong>缓存目录双重定向与一键跨机迁移</strong>：初始化缓存时，适配器基于系统环境与 PyTorch 版本关键因素算出 10 位哈希子目录，并将环境变量中的 Inductor 缓存目录与 Triton 内核缓存目录统一重定向到该专属子目录下，同时在主缓存索引文件中记录每个“（形状、子图编号、编译器名）→（图哈希、产物路径）”的映射句柄。运维只需把这一个完整缓存目录打包拷贝到同构集群的另一台机器上，即可跳过全部编译实现开箱即用。</li><li><strong>调用约定无缝适配与安全标志位</strong>：缓存加载回来的底层 Inductor 图遵循“接收单个列表参数、返回值恒为元组”的内部约定，而上层 Dynamo 期望接收展开的可变位置参数且根据计算图本身是否返回元组决定是否解包首元素；适配器在加载出口自动包一层轻量转发器按图签名精确解包。此外，全局默认关闭自动函数化第二版选项，避免破坏自定义原地算子的图内语义。</li></ol>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：分段图编译与 Inductor 融合从 Dynamo 追踪到多档捕图重放五步演进",
+    "subtitle": "追踪含切分算子与异形兄弟算子（q_norm/k_norm）的 Transformer 模块如何历经动态维标记、保序切图、双向融合与离线缓存、精细节存捕图及线上三路分派。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 标维与追踪",
+        "title": "跳板延迟触发编译：标齐普通 0 维、mRoPE -1 维与前向批次成员",
+        "desc": "模型首次进入编译执行作用域，跳板自动推断并标记全部动态维度，清除跨实例旧缓存后由 TorchDynamo 一次性完成整图字节码追踪。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：跳板触发延迟编译——自动标记动态维（含 mRoPE 末维与前向批次成员）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"290\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">动态维度精准标记（防 Dynamo 写死守卫）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 词元输入 / 隐藏状态 → 标记第 0 维动态</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--warning)\">• 位置编码 [轴, 词元] → 标记第 -1 维动态</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 显式遍历前向批次内部全部非标量张量</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 清除原函数 Dynamo 缓存防跨实例串扰</text>\n\n  <line x1=\"310\" y1=\"105\" x2=\"336\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"340\" y=\"48\" width=\"280\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"354\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">TorchDynamo 单次完整整图追踪</text>\n  <text x=\"354\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 开启整图模式（fullgraph=True）</text>\n  <text x=\"354\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获含切分算子的完整 FX 计算图</text>\n  <text x=\"354\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 字节码钩子仅绑定当前模型实例</text>\n  <text x=\"354\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">• 离开编译作用域可无损回退原前向</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">避坑提示：若漏标前向批次内部元数据动态维，多模态真实请求会因尺寸守卫失配触发静默重编译！</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">Dynamo 追踪整个生命周期只需跑 1 次，大幅降低前端追踪开销。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "普通张量动态维",
+            "value": "第 0 维（词元主序）",
+            "tone": "primary"
+          },
+          {
+            "label": "mRoPE 动态维特判",
+            "value": "第 -1 维（末维）",
+            "tone": "warning"
+          },
+          {
+            "label": "前向批次成员穿透",
+            "value": "全量非标量张量",
+            "tone": "success"
+          },
+          {
+            "label": "Dynamo 追踪次数",
+            "value": "全局仅 1 次",
+            "tone": "success"
+          }
+        ],
+        "status_line": "前端捕获完毕：零静态维度泄漏，已产出包含切分算子的单一完整 FX 计算图",
+        "points": [
+          "多维位置编码形状为 [轴, 词元]，标为第 -1 维既命中词元长度又兼容 1 维常规位置向量。",
+          "主动遍历前向执行批次属性字典标记所有非标量成员，彻底堵死多模态变长请求触发重编译的漏洞。",
+          "编译前清除原代码对象缓存，保证同进程内多模型实例互不误用对方编译帧。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 保序切图",
+        "title": "按注册切分算子保序切图，并在伪张量模式下完成通用动态编译",
+        "desc": "切分引擎严格保持原始节点序将自定义通信/注意力算子独立切出，随后伪张量解释器在不耗真实显存的情况下为各计算子图编出通用动态图。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 2：保序切分 FX 图 + 伪张量分段解释器执行通用动态形状编译</text>\n\n  <rect x=\"20\" y=\"48\" width=\"288\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① split_graph 按注册切分算子切图</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 遇 sglang.* 切分算子独立成切分子图</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--error)\">• 强制 keep_original_order=True</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--muted-foreground)\">  防止含原地写算子的节点被重排改语义</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 按整型图编号排序（非字符串字典序）</text>\n\n  <line x1=\"308\" y1=\"105\" x2=\"334\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"338\" y=\"48\" width=\"282\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"352\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 伪张量解释器装配分段后端</text>\n  <text x=\"352\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• FakeTensorMode 零显存推导子图形状</text>\n  <text x=\"352\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 提取每个子图的符号整型形状索引</text>\n  <text x=\"352\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 对所有非切分子图先编 1 份通用动态图</text>\n  <text x=\"352\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">• 替换为 CUDA/NPU/XPU 平台分段后端</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">解耦收益：切分算子（如跨卡通信）保留原始语义直通执行，前后全部密集算子则进入融合与捕图通道。</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">同时 0 号卡还会将切分后的可读计算图落盘至本地缓存目录，便于开发者离线排障与审查。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "切分保序开关",
+            "value": "keep_original_order=True",
+            "tone": "warning"
+          },
+          {
+            "label": "子图排序依据",
+            "value": "整型编号（防字典序）",
+            "tone": "primary"
+          },
+          {
+            "label": "解释器推导模式",
+            "value": "伪张量（零物理显存）",
+            "tone": "success"
+          },
+          {
+            "label": "基础保底产物",
+            "value": "通用动态形状融合图",
+            "tone": "success"
+          }
+        ],
+        "status_line": "子图装配完成：每个可编译子图均已挂接平台分段后端并记下符号形状索引",
+        "points": [
+          "保持原始节点序确保图内含原地写入算子（如 KV 写、原地残差）时绝不会因重排改坏语义。",
+          "子模块按整型图号排序，避免第 10 段子图按字典序错排至第 2 段之前。",
+          "伪张量模式零开销跑通整图，记录每个子图对应的符号整型形状索引并先编好保底动态图。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 融合与缓存",
+        "title": "Inductor 纵深+横向组合核融合、源码哈希校验与跨 Dynamo 离线缓存",
+        "desc": "进入编译预热阶段：先深拷贝原图，按顺序运行适用当前形状的后梯度自定义遍，启用横向组合核合并 q_norm/k_norm，借助永命中伪形状环境落盘缓存。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 3：Inductor 双向算子融合、后梯度自定义遍与跨 Dynamo 磁盘缓存</text>\n\n  <rect x=\"20\" y=\"46\" width=\"188\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"114\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 双向融合 + 调优</text>\n  <text x=\"114\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">纵深：归一+激活合一</text>\n  <text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">横向：q/k_norm 组合核</text>\n  <text x=\"114\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">特定整型档开最大调优</text>\n  <text x=\"114\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">与坐标下降搜优</text>\n  <line x1=\"208\" y1=\"105\" x2=\"228\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"232\" y=\"46\" width=\"188\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"326\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 后梯度遍 + UUID</text>\n  <text x=\"326\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按序执行适用当前形状的</text>\n  <text x=\"326\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自定义 FX 图改写遍</text>\n  <text x=\"326\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">源码 SHA-256 生成 UUID</text>\n  <text x=\"326\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">改源码即自动失效重编</text>\n  <line x1=\"420\" y1=\"105\" x2=\"440\" y2=\"105\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"46\" width=\"176\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"532\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 离线磁盘缓存</text>\n  <text x=\"532\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先深拷贝 FX 图防破坏</text>\n  <text x=\"532\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">永命中伪形状环境补丁</text>\n  <text x=\"532\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">重定向 Inductor/Triton</text>\n  <text x=\"532\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">同目录下拷贝即复用</text>\n\n  <rect x=\"20\" y=\"178\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"199\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">编译预热阶段保护：标记处于编译预热态时只跑融合产物完成编译，显式短路跳过 CUDA 图捕获。</text>\n  <text x=\"34\" y=\"219\" font-size=\"12\" fill=\"var(--muted-foreground)\">同时关闭远端缓存与自动求导缓存，确保本地哈希钩子稳定捕获产物句柄并落盘索引。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "横向组合核融合",
+            "value": "q_norm + k_norm 单核",
+            "tone": "success"
+          },
+          {
+            "label": "具体档位深度搜优",
+            "value": "最大调优 + 坐标下降",
+            "tone": "warning"
+          },
+          {
+            "label": "自定义遍失效机制",
+            "value": "有序源码 SHA-256",
+            "tone": "primary"
+          },
+          {
+            "label": "编译预热期捕图",
+            "value": "显式短路跳过",
+            "tone": "success"
+          }
+        ],
+        "status_line": "编译产物已落盘至统一重定向的 Inductor/Triton 缓存子目录，整包拷贝即可跨机复用",
+        "points": [
+          "编译前强制深拷贝 FX 图，防止 Inductor 原地修改破坏后续档位复用的原始子图。",
+          "注入 AlwaysHitShapeEnv 与绕过上下文拒检，攻克脱离 Dynamo 后本地磁盘缓存失灵难题。",
+          "后梯度管理器以全部优化遍源码 SHA-256 有序汇总生成 UUID，改源码或调序即自动失效重编。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 精细节存捕图",
+        "title": "退出预热进入分段捕图：非首段禁 GC 提速 + 末段图内立刻弱引用降峰",
+        "desc": "完成各档 1 次常规预热后，在共享图内存池与指定捕获流上逐子图录制 CUDA 图：仅第 0 段放行 GC，非末段返强引用保下游安全，末段图内即转弱引用。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 4：退出预热进入分段捕图——非首段屏蔽 GC + 非末段/末段精细弱引用</text>\n\n  <rect x=\"20\" y=\"48\" width=\"286\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子图 0（首段）与中间子图（非末段）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 仅第 0 段放行 GC 与清缓存</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--success)\">• 其余数十段屏蔽 GC/清缓存大幅提速</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--warning)\">• 退出捕图上下文后再存输出弱引用</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 返回原始强引用输出供下游子图安全读</text>\n\n  <line x1=\"306\" y1=\"105\" x2=\"334\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"338\" y=\"48\" width=\"282\" height=\"114\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"352\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">末段子图（is_last_graph = True）</text>\n  <text x=\"352\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 输出不再被任何后续子图消费</text>\n  <text x=\"352\" y=\"112\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 在捕图上下文内部即转为弱引用！</text>\n  <text x=\"352\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 原输出立即释放，压低图池显存峰值</text>\n  <text x=\"352\" y=\"152\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 全档编译完毕后保存索引文件至磁盘</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">调试护航：开启调试模式会在捕获期记录全部输入张量设备地址，重放期逐一断言零地址偏移！</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">每个档位首次进入捕图分支前必先跑满 1 次常规预热，确保融合核彻底就绪。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "GC / 清缓存放行",
+            "value": "仅第 0 号首段子图",
+            "tone": "success"
+          },
+          {
+            "label": "非末段输出策略",
+            "value": "图外弱存 / 返回强引用",
+            "tone": "primary"
+          },
+          {
+            "label": "末段输出策略",
+            "value": "图内立刻转弱引用释放",
+            "tone": "success"
+          },
+          {
+            "label": "调试模式址检查",
+            "value": "捕获存址 / 重放断言",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "全档位分段 CUDA 图捕获完毕，缓存索引文件 sglang_compile_cache.py 已写入磁盘",
+        "points": [
+          "一次前向数十段子图若每段都触发垃圾回收会极度缓慢，屏蔽非首段 GC 与清缓存显著压缩启动耗时。",
+          "非末段输出仍被下游子图在捕图期消费，必须返回强引用保护内存块不被提前复用。",
+          "末段子图输出不再有后续子图消费者，在图捕获上下文内即刻转弱引用可第一时间释放峰值显存。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 线上三路分派",
+        "title": "线上高效运行：命中档位一键重放、档位外走动态图、缺捕获流安全降级",
+        "desc": "服务开放后，常规批大小命中捕获档即同时兑现融合核与图重放双红利；档位外形状无缝走动态融合图；若罕见新守卫导致缺捕获流则优雅降级不宕机。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：线上三路分派——命中档位极速重放、未命中走动态图、静默重编优雅降级</text>\n\n  <rect x=\"20\" y=\"48\" width=\"186\" height=\"114\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"113\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">路径 A · 命中捕获档</text>\n  <text x=\"113\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接重放已捕获子图</text>\n  <text x=\"113\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">兼具 Inductor 融合核</text>\n  <text x=\"113\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">与零发射图重放红利</text>\n  <text x=\"113\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">吞吐延迟双最优</text>\n\n  <rect x=\"227\" y=\"48\" width=\"186\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">路径 B · 档位外形状</text>\n  <text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接走步骤 2 编好的</text>\n  <text x=\"320\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">通用动态形状融合图</text>\n  <text x=\"320\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无需触发二次重编译</text>\n  <text x=\"320\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">依然享有融合加速</text>\n\n  <rect x=\"434\" y=\"48\" width=\"186\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"527\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径 C · 缺捕获流降级</text>\n  <text x=\"527\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若多模态新守卫触发</text>\n  <text x=\"527\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Dynamo 线上重编译，</text>\n  <text x=\"527\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">捕获流为空→单次告警</text>\n  <text x=\"527\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">优雅即时跑，零宕机！</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">全链收益：消除 HBM 往返读写 + 压缩 SM 发射气泡 + 离线目录跨机复现 + 零宕机兜底！</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">解码全图路径同样受益于 torch.compile 与 BaseFusedOp 透明化退让带来的全局融合增益。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "档位内执行路径",
+            "value": "融合核 + 子图一键重放",
+            "tone": "success"
+          },
+          {
+            "label": "档位外执行路径",
+            "value": "通用动态融合图（零重编）",
+            "tone": "primary"
+          },
+          {
+            "label": "线上重编缺流保护",
+            "value": "单次告警 + 优雅即时跑",
+            "tone": "warning"
+          },
+          {
+            "label": "解码全图融合协同",
+            "value": "BaseFusedOp 退让透明化",
+            "tone": "success"
+          }
+        ],
+        "status_line": "闭环达成：融合算子压缩显存访存 + 计算图消灭发射气泡 + 离线缓存秒级冷启",
+        "points": [
+          "融合后的 Triton 核函数彻底省去中间张量 HBM 读写，子图重放又消灭了逐核 CPU 发射气泡。",
+          "即使多模态极端输入触发 Dynamo 线上静默重编译，缺捕获流保护仍能让该子图安全即时运行、绝不崩溃。",
+          "在解码全图路径下，手工融合算子临时退让为 PyTorch 原语后即可与周边算子实现跨边界深度融合。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "现在我们将保序切图、分段后端捕获状态机与源码级 SHA-256 缓存失效机制精准对照到 SGLang `srt/compilation/` 真实源码，逐行领略工业级编译系统的细腻考量。",
+    "dictionary": [
+      {
+        "concept": "切分算子注册与编译配置",
+        "symbol": "register_split_op / CompilationConfig",
+        "file": "python/sglang/srt/compilation/compilation_config.py",
+        "note": "维护全局切分算子列表，并在编译器为 inductor 时自动开启 combo_kernels 与 benchmark_combo_kernel 实现异形兄弟算子横向融合。"
+      },
+      {
+        "concept": "保序切图与分段编译主入口",
+        "symbol": "split_graph / PiecewiseCompileInterpreter / SGLangBackend",
+        "file": "python/sglang/srt/compilation/backend.py",
+        "note": "以 keep_original_order=True 按切分算子切分 FX 图并按整型图号排序，经伪张量解释器装配通用动态图与平台分段后端。"
+      },
+      {
+        "concept": "CUDA 分段执行与捕获后端",
+        "symbol": "CUDAPiecewiseBackend / ConcreteSizeEntry",
+        "file": "python/sglang/srt/compilation/cuda_piecewise_backend.py",
+        "note": "解耦按形状编译与捕图、预热短路、缺捕获流优雅降级、非首段禁 GC、非末段/末段精细弱引用控制及调试输入地址断言。"
+      },
+      {
+        "concept": "动态维标记与跳板编译安装器",
+        "symbol": "install_torch_compiled / _mark_dynamic_forward_batch",
+        "file": "python/sglang/srt/compilation/compile.py",
+        "note": "自动推导常规 0 维与 mRoPE -1 维动态轴、穿透标记 ForwardBatch 全部非标量张量并经跳板延迟触发编译。"
+      },
+      {
+        "concept": "自定义后梯度遍与源码哈希失效",
+        "symbol": "InductorPass / SGLangInductorPass / PostGradPassManager",
+        "file": "python/sglang/srt/compilation/inductor_pass.py",
+        "note": "通过反射读取优化遍源码求 SHA-256 作为 UUID，并由 PostGradPassManager 按序汇总哈希驱动 Inductor 缓存精准失效。"
+      },
+      {
+        "concept": "跨 Dynamo 磁盘缓存适配器与解码装饰",
+        "symbol": "InductorAdaptor / AlwaysHitShapeEnv / patch_model",
+        "file": "python/sglang/srt/compilation/compiler_interface.py",
+        "note": "注入永命中伪形状环境与深拷贝 FX 图支持脱离 Dynamo 多档编译缓存；torch_compile_decoration.py 提供解码全图 BaseFusedOp 退让装饰。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：FX 保序切图与子图整型排序",
+        "title": "split_graph（按注册切分算子隔离切分子图、保序防原地写乱序）",
+        "file": "python/sglang/srt/compilation/backend.py",
+        "lines": "L230-L273",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与输出</strong>：接收 Dynamo 追踪产出的整张 <code>fx.GraphModule</code> 以及切分算子目标名列表 <code>ops</code>，返回拼接好的主模块 <code>split_gm</code> 与按整型顺序排列的 <code>SplitItem</code> 清单。</li><li><strong>切分算法</strong>：线性遍历计算节点（跳过输入占位与输出节点），遇到切分算子时递增子图号将其单独划为一个切分子图（标记 <code>is_splitting_graph=True</code>）再递增进入下一段普通计算子图。</li><li><strong>两大生死铁律</strong>：调用 <code>split_module</code> 时必须传入 <code>keep_original_order=True</code>，防止框架重排节点破坏含原地修改算子的计算语义；收集子模块后必须用整型 <code>graph_id</code> 而非字符串名排序，杜绝 <code>submod_10</code> 错排到 <code>submod_2</code> 之前。</li></ul>",
+        "code": "def split_graph(graph: fx.GraphModule, ops: list[str]) -> tuple[fx.GraphModule, list[SplitItem]]:\n    subgraph_id = 0\n    node_to_subgraph_id = {}\n    split_op_graphs = []\n    # 1. 线性扫描计算图节点，将切分算子单独隔离成切分子图\n    for node in graph.graph.nodes:\n        if node.op in (\"output\", \"placeholder\"):\n            continue\n        if node.op == \"call_function\" and str(node.target) in ops:\n            subgraph_id += 1                      # 结束前段普通子图，切入切分子图\n            node_to_subgraph_id[node] = subgraph_id\n            split_op_graphs.append(subgraph_id)\n            subgraph_id += 1                      # 开启切分算子后的下一段普通子图\n        else:\n            node_to_subgraph_id[node] = subgraph_id\n    # 2. 必须开启 keep_original_order=True！否则含原地修改算子时节点重排会篡改语义\n    split_gm = torch.fx.passes.split_module.split_module(\n        graph, None, lambda node: node_to_subgraph_id[node], keep_original_order=True\n    )\n    outputs = []\n    for name in [n for (n, _) in split_gm.named_modules()]:\n        if \".\" in name or name == \"\":\n            continue                              # 跳过根模块与嵌套子模块\n        graph_id = int(name.replace(\"submod_\", \"\"))\n        outputs.append(SplitItem(name, graph_id, (graph_id in split_op_graphs), getattr(split_gm, name)))\n    # 3. 必须按整型 graph_id 排序（绝不可按字符串字典序）\n    outputs.sort(key=lambda x: x.graph_id)\n    return split_gm, outputs"
+      },
+      {
+        "tab_label": "卡片 2：分段后端捕图、禁 GC 与弱引用",
+        "title": "CUDAPiecewiseBackend.__call__（预热短路、缺流降级、首段 GC 与末段图内弱引用）",
+        "file": "python/sglang/srt/compilation/cuda_piecewise_backend.py",
+        "lines": "L151-L231",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>执行序守卫</strong>：先检查 <code>is_in_torch_compile_warmup()</code> 在编译预热阶段短路跳过捕图；正式进入捕图前至少先跑满 1 次常规预热；再检查 <code>get_pcg_capture_stream()</code>，若为空（如线上多模态守卫触发 Dynamo 静默重编）则优雅退回直接执行融合子图，避免拖垮调度器。</li><li><strong>两项高阶优化</strong>：通过 <code>ExitStack</code> 仅在第 0 号首段子图放行 <code>gc.collect</code> 与 <code>torch.cuda.empty_cache</code>，对其余数十段全部屏蔽以大幅加速捕图；对于 <code>is_last_graph</code> 末段子图，因其输出不再被任何下游子图消费，直接在 <code>torch.cuda.graph</code> 内部就转为 <code>weak_ref_tensors</code> 立即释放显存，而中间子图必须返回强引用 <code>output</code> 供下游安全读取。</li></ul>",
+        "code": "# 1. 处于编译预热阶段时只执行融合产物，短路跳过 CUDA 图捕获\nif is_in_torch_compile_warmup():\n    return entry.runnable(*args)\nif entry.cudagraph is None:\n    # 2. 每个档位正式捕图前至少先跑满 1 次常规预热\n    if entry.num_finished_warmup < 1:\n        entry.num_finished_warmup += 1\n        return entry.runnable(*args)\n    # 3. 缺捕获流保护（如线上多模态新守卫触发 Dynamo 静默重编）：优雅降级不宕机\n    stream = get_pcg_capture_stream()\n    if stream is None:\n        print_warning_once(\"PCG capture stream is not set ... falling back to eager\")\n        return entry.runnable(*args)\n    cudagraph = torch.cuda.CUDAGraph()\n    with ExitStack() as stack:\n        if not self.is_first_graph:\n            # 4. 仅首段子图跑 GC 与清缓存，屏蔽其余数十段重复清理以极大加速捕图\n            stack.enter_context(patch(\"gc.collect\", lambda: None))\n            stack.enter_context(patch(\"torch.cuda.empty_cache\", lambda: None))\n        with graph_pool_capture_scope(), torch.cuda.graph(cudagraph, pool=self.graph_pool, stream=stream):\n            output = entry.runnable(*args)\n            if self.is_last_graph:\n                # 5. 唯独末段输出不再被其他图消费，可在图上下文内立刻弱引用释放省显存\n                output = weak_ref_tensors(output)\n    # 槽位始终保存弱引用，但对外返回原始 output（非末段保持强引用保下游捕图安全）\n    entry.output = weak_ref_tensors(output)\n    entry.cudagraph = cudagraph\n    return output\n# 6. 稳定重放期：进入图池重放作用域一键发射并返回弱引用输出\nwith graph_pool_replay_scope():\n    entry.cudagraph.replay()\nreturn entry.output"
+      },
+      {
+        "tab_label": "卡片 3：自定义优化遍源码哈希缓存失效",
+        "title": "InductorPass.hash_source 与 PassContext（源码 SHA-256 驱动缓存自动更新）",
+        "file": "python/sglang/srt/compilation/inductor_pass.py",
+        "lines": "L23-L92",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>形状上下文传递</strong>：通过轻量上下文管理器 <code>pass_context(runtime_shape)</code> 在编译期间向下游所有自定义优化遍广播当前特化的运行期形状，配合 <code>is_applicable_for_shape</code> 实现按形状条件启停。</li><li><strong>源码级精准缓存失效</strong>：<code>InductorPass</code> 继承自 PyTorch <code>CustomGraphPass</code>，其默认 <code>uuid()</code> 调用 <code>hash_source(self)</code>，利用 <code>inspect.getsource()</code> 提取优化遍类或函数的完整源码字符串并计算 SHA-256 摘要；外层 <code>PostGradPassManager.uuid()</code> 再把所有遍的 UUID 按序序列化求 SHA-256。由此保证修改源码或调换优化遍顺序时 Inductor 缓存 100% 精准失效，彻底杜绝命中陈旧编译产物。</li></ul>",
+        "code": "@contextmanager\ndef pass_context(runtime_shape: Optional[int]):\n    # 在编译期间保存当前特化形状，退出时无损恢复上层上下文\n    global _pass_context\n    prev_context = _pass_context\n    _pass_context = PassContext(runtime_shape)\n    try:\n        yield\n    finally:\n        _pass_context = prev_context\n\nclass InductorPass(CustomGraphPass):\n    def uuid(self) -> Any:\n        # 默认以本优化遍源码的 SHA-256 作为 Inductor 缓存唯一标识\n        return InductorPass.hash_source(self)\n\n    @staticmethod\n    def hash_source(*srcs: Union[str, Any]):\n        hasher = hashlib.sha256()\n        for src in srcs:\n            if isinstance(src, str):\n                src_str = src\n            elif isinstance(src, types.FunctionType):\n                src_str = inspect.getsource(src)             # 反射获取函数完整源码\n            else:\n                src_str = inspect.getsource(src.__class__)   # 反射获取优化遍类源码\n            hasher.update(src_str.encode(\"utf-8\"))\n        return hasher.hexdigest()\n\n    @staticmethod\n    def hash_dict(dict_: dict[Any, Any]):\n        # 供 PostGradPassManager 按序汇总全部子遍 UUID 列表生成最终摘要\n        encoded = json.dumps(dict_, sort_keys=True).encode(\"utf-8\")\n        return hashlib.sha256(encoded).hexdigest()"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在 SGLang 的分段图切分函数 split_graph 中，调用 PyTorch FX 的 split_module 切分子图时必须开启 keep_original_order=True，以防止在计算图包含原地修改算子时节点重排篡改执行语义。",
+        "ans": "T",
+        "ok": "判断正确！推理图中存在原地写键值缓存或原地残差等有副作用节点，必须开启保持原始节点序，否则切分器重排节点会破坏读写先后依赖。",
+        "bad": "判断错误。此说法完全正确！keep_original_order=True 是保障含原地修改算子 FX 图切分语义不变的刚性要求。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "因为前向执行批次 ForwardBatch 的成员都已在函数外部初始化完成，所以 install_torch_compiled 只需通过模型 forward 函数签名上的张量类型注解自动标记动态维即可，无需额外遍历 ForwardBatch 内部字段。",
+        "ans": "F",
+        "ok": "判断正确！ForwardBatch 本身并非张量类型，依赖签名注解根本扫描不到它内部的序列长度、输出写槽与位置编码等设备张量；必须显式遍历其属性字典逐一标记动态维，否则真实变长请求会触发静默重编译。",
+        "bad": "判断错误。ForwardBatch 不是张量注解，无法被签名推导扫描到；若不显式遍历标记其内部非标量张量，Dynamo 会锁定捕获期假形状守卫并在运行期触发重编译。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在 CUDAPiecewiseBackend 捕获数十个分段子图的过程中，为了尽可能压低显存占用，SGLang 会在每一个子图捕获开始前都强制调用一次垃圾回收和显存清缓存。",
+        "ans": "F",
+        "ok": "判断正确！跨数十层反复触发垃圾回收和清缓存会让分段捕图慢到难以忍受；SGLang 仅在第 0 号首段子图放行垃圾回收与清缓存，对其余所有子图通过上下文补丁予以屏蔽。",
+        "bad": "判断错误。恰恰相反！为了避免逐层 GC 拖垮启动速度，SGLang 仅对首段子图放行 GC 与清缓存，对非首段子图全部屏蔽。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "TorchInductor 开启横向组合核融合（combo_kernels）后，能够把形状不同的兄弟算子（例如分组查询注意力中的查询归一化 q_norm 与键归一化 k_norm）合并进同一个 Triton 核函数中并行执行。",
+        "ans": "T",
+        "ok": "判断正确！组合核融合突破了传统逐元素融合要求输入形状完全一致的限制，可将不同头数的 q_norm 与 k_norm 合并进单个 Triton 核函数减少发射并提高 SM 利用率。",
+        "bad": "判断错误。此说法完全正确！CompilationConfig.configure_inductor 开启 combo_kernels 与 benchmark_combo_kernel 的典型目标正是横向融合异形兄弟算子如 q_norm 与 k_norm。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 PostGradPassManager 中，只要所有自定义后梯度优化遍的源码都没有改动，即便开发者把两个优化遍的注册先后顺序互换，管理器的缓存 UUID 也保持不变且无需重新编译。",
+        "ans": "F",
+        "ok": "判断正确！PostGradPassManager.uuid() 将各优化遍 UUID 放入有序列表进行 JSON 序列化后求 SHA-256，调换注册顺序会直接改变列表顺序从而产出全新 UUID，自动促使缓存失效重编。",
+        "bad": "判断错误。图优化遍的执行顺序直接影响改写结果！管理器的 UUID 对有序 UUID 列表求哈希，互换顺序必然导致 UUID 改变并触发缓存失效重编。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在 InductorAdaptor 针对多个不同批大小档位反复编译同一份 FX 子图模块时，每次调用底层 compile_fx 之前必须先对 FX 图做深拷贝（copy.deepcopy），否则 Inductor 的原地改写会破坏原图导致后续档位编译失败。",
+        "ans": "T",
+        "ok": "判断正确！TorchInductor 在编译优化过程中会原地修改传入的 FX GraphModule，因此每次编译前深拷贝原图是保护多档复用原图完整性的必要防线。",
+        "bad": "判断错误。此说法完全正确！Inductor 会原地修改 FX 图，不深拷贝会导致后续批大小再次编译同一子图时面对被改坏的残图。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "在 SGLang 的分段图切分流程（split_graph）结束后，收集到的子模块清单（如 submod_0、submod_1、…、submod_10）应按什么规则排序，原因是什么？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 按子模块名称的字符串字典序排序即可，因为 Python 字典保持插入顺序"
+          },
+          {
+            "v": "B",
+            "t": "B. 按去掉前缀后的整型子图编号排序，防止字符串字典序把 submod_10 错排到 submod_2 之前"
+          },
+          {
+            "v": "C",
+            "t": "C. 先排全部切分子图，再把全部普通计算子图集中排在最后统一编译"
+          },
+          {
+            "v": "D",
+            "t": "D. 按子图包含的算子数量从大到小倒序排列，优先编译大子图"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！必须提取整型 graph_id 排序，避免字符串字典序造成 submod_10 排在 submod_2 前面引发子图索引与执行次序错乱。",
+        "bad": "答案应选 B。字符串字典序会把 submod_10 排到 submod_2 之前，源码显式将其转为 int 型 graph_id 进行排序。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "在 SGLang 编译安装器标记动态输入维度时，为什么对多维旋转位置编码相关参数（positions / position_ids / mrope_positions）特意选择标记维度 -1，而不是像普通隐藏状态张量那样标记维度 0？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为维度 -1 在 PyTorch 中代表关闭该张量的全部动态维度追踪"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为 mRoPE 位置编码张量的布局是 [位置轴数, 词元数]，随运行期变化的词元维度位于最后一维；标记 -1 既能精准命中末维词元轴，又同时兼容 1 维常规位置向量与 2 维多维位置矩阵"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 PyTorch 的 maybe_mark_dynamic 只允许对位置张量传入负数"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 mRoPE 位置编码张量的第 0 维代表的是词表大小而非位置轴"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！常规张量是 [词元, 特征]（0 维动态），而 mRoPE 位置编码是 [位置轴, 词元]（末维动态）；传入 -1 可跨不同张量秩自动归一化至最后一维。",
+        "bad": "答案应选 B。mRoPE 位置张量形状为 [位置轴, 词元]，词元轴位于最后一维；标记 -1 对 1D 和 2D 位置张量均精准命中词元轴。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 760 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"157\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">CUDAPiecewiseBackend 捕获多段子图时的输出弱引用时机对比图</text>\n\n  <rect x=\"18\" y=\"42\" width=\"352\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">情形 ①：中间子图（非最后一个子图）</text>\n  <text x=\"32\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">图内：运行编译子图产出强引用 output</text>\n  <text x=\"32\" y=\"106\" font-size=\"12\" fill=\"var(--success)\">图外：存 weak_ref_tensors(output) 到 entry</text>\n  <text x=\"32\" y=\"128\" font-size=\"12\" fill=\"var(--primary)\">返回：把原始强引用 output 返回给下游子图</text>\n\n  <rect x=\"390\" y=\"42\" width=\"352\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"404\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">情形 ②：末段子图（is_last_graph = True）</text>\n  <text x=\"404\" y=\"86\" font-size=\"12\" fill=\"var(--warning)\">图内：运行后立刻在图上下文内转为弱引用！</text>\n  <text x=\"404\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">图外：同步将弱引用存入 entry.output</text>\n  <text x=\"404\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">思考：为何情形 ① 绝不能在图内立刻弱引用释放？</text>\n</svg>",
+        "text": "【看图辨析】结合上方 CUDAPiecewiseBackend 输出弱引用时机对比图：为什么情形 ①（非最后一个子图）不能像情形 ②（末段子图）那样在 torch.cuda.graph 捕获上下文内部就立刻把 output 转为弱引用并释放原始张量？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为非最后一个子图不支持使用共享图内存池"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为中间子图的 output 还要传递给紧随其后的下游子图在捕获阶段读取，必须在捕获期保留原始强引用确保 PyTorch 正确管理内存不被提前复用，而末段子图输出不再被其他子图消费故可图内即释"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 PyTorch 语法禁止在非最后一个子图内调用 weak_ref_tensors"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为末段子图输出一定会拷贝到 CPU，所以图内转弱引用不会丢失数据"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！中间子图的输出还要作为下游子图在捕获阶段的输入张量，若在图内立刻弱引用释放原张量，图内存池会认为该显存块已死而提前分配给下游覆写造成错乱；唯独末段子图输出不再被任何下游计算图消费，才可图内立释降峰值。",
+        "bad": "答案应选 B。非末段输出在捕获期需要交给后续子图继续消费，必须保留强引用由 PyTorch 正确维护生命周期，仅末段无后续图消费者才可在捕获上下文内立刻弱引用释放。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": true,
+        "text": "【多选】关于 SGLang 中 Inductor 算子融合与解码全图 torch.compile（patch_model）的协同优化机制，下列哪些描述是准确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当 InductorAdaptor 为具体整型批大小（runtime_shape 为 int）特化编译时，自动开启 max_autotune 与 coordinate_descent_tuning 深度搜索最优核参数"
+          },
+          {
+            "v": "B",
+            "t": "B. 解码全图路径的 patch_model 会在进入编译作用域前递归遍历所有手工融合算子（BaseFusedOp），将其临时退让展开为 PyTorch 透明原语以参与跨边界全局融合，退出时无损恢复"
+          },
+          {
+            "v": "C",
+            "t": "C. set_torch_compile_config 会将 Dynamo 的 cache_size_limit 与 accumulated_cache_size_limit 均提升至 1024，并开启唯一 Triton 核名与本地 FX 图缓存"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启 Inductor 后，SGLang 会强制把通用动态形状与所有具体整型形状都设为关闭自动调优以节省内存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A 命中 set_inductor_config 对整型批大小的深度调优开关；B 精准描述 BaseFusedOp.enter_torch_compile / leave_torch_compile 退让机制；C 命中 Dynamo 1024 缓存上限与唯一核名配置；D 错误，具体整型形状会显式开启最大自动调优与坐标下降调优。",
+        "bad": "正确答案是 A、B、C。D 颠倒了分级调优规则：具体整型形状会显式开启 max_autotune 与 coordinate_descent_tuning。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "在 SGLang 的自定义后梯度优化遍体系中，InductorPass 基类默认通过什么方式生成自身提供给 Inductor 代码缓存的唯一标识符（UUID）？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 使用每次启动时随机生成的 UUID4，确保每次启动必定重编译"
+          },
+          {
+            "v": "B",
+            "t": "B. 通过 Python inspect 反射读取该优化遍类或函数的完整源代码文本，计算其 SHA-256 哈希摘要"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅以优化遍的类名字符串作为 UUID，修改类体代码不会影响缓存命中"
+          },
+          {
+            "v": "D",
+            "t": "D. 以当前操作系统时间戳秒数作为 UUID"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！InductorPass.uuid() 默认调用 hash_source(self) 反射源码求 SHA-256：源码不变则稳定命中缓存，源码改动任意字符则自动失效重编。",
+        "bad": "答案应选 B。通过 inspect.getsource 提取优化遍源码求 SHA-256，既保证未改动时稳定复用缓存，又保证改动源码时 100% 精准失效。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "【多选】为什么 SGLang 的 InductorAdaptor 在调用底层 compile_fx 与加载磁盘缓存时，必须注入自定义伪形状环境（AlwaysHitShapeEnv）并关闭远端缓存和自动求导缓存？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为分段编译只跑一次 Dynamo 追踪，而各具体档位的 Inductor 特化编译发生在 Dynamo 上下文之外，缺失原生形状环境会导致缓存查表失败"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为原生 Inductor 对含高阶算子或脱离 Dynamo 追踪上下文的计算图会拒绝缓存，需通过补丁绕过检查并借助永命中伪形状环境放行"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为开启远端图缓存或 AOTAutogradCache 时，命中缓存会绕过本地钩子函数，导致适配器无法截获编译产物哈希键并报错"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 AlwaysHitShapeEnv 可以让 GPU 直接跳过 Triton 核函数执行，直接输出上次推理的文本答案"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 完整对应 InductorAdaptor 源码中针对跨 Dynamo 缓存的三大补丁动因；D 纯属无稽之谈，缓存的是编译后的内核代码而非推理文本答案。",
+        "bad": "正确答案是 A、B、C。D 错误：Inductor 缓存的是编译产出的可执行算子图代码，绝非跳过计算的文本结果。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "在分段图编译体系中，通过装饰器注册的自定义切分算子统一以【空1】为前缀写入全局切分列表；在调用 PyTorch FX 切分子图时必须开启【空2】选项，避免框架重排节点破坏含原地修改算子的计算语义。",
+        "blanks": [
+          {
+            "ph": "空1：切分算子命名空间前缀",
+            "std": "sglang.",
+            "accept": [
+              "sglang.",
+              "sglang",
+              "sglang前缀"
+            ]
+          },
+          {
+            "ph": "空2：保序切分布尔参数名",
+            "std": "keep_original_order",
+            "accept": [
+              "keep_original_order",
+              "keep_original_order=true",
+              "保持原始节点序",
+              "保持原始顺序",
+              "保序"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "为了防止分段编译因捕获期假形状守卫而在线上触发重编译，对于常规批/词元主序张量动态维标记为【空1】，而对于形状为 [位置轴, 词元] 的多维旋转位置编码张量则特判标记为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：常规张量动态维度（数字）",
+            "std": "0",
+            "accept": [
+              "0",
+              "第0维",
+              "dim0",
+              "dim 0"
+            ]
+          },
+          {
+            "ph": "空2：mRoPE 张量动态维度（数字）",
+            "std": "-1",
+            "accept": [
+              "-1",
+              "第-1维",
+              "最后一维",
+              "末维",
+              "dim-1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "分段解释器（PiecewiseCompileInterpreter）在【空1】模式下零物理显存跑通切分图并先为各非切分子图编出通用动态形状图；在随后分段捕图时，为了防止逐层重复垃圾回收拖慢启动，系统仅对【空2】放行垃圾回收与显存清缓存。",
+        "blanks": [
+          {
+            "ph": "空1：无显存推导模式名",
+            "std": "伪张量模式",
+            "accept": [
+              "伪张量模式",
+              "伪张量",
+              "fake_mode",
+              "faketensormode",
+              "fake tensor mode"
+            ]
+          },
+          {
+            "ph": "空2：唯一放行 GC 的子图位置",
+            "std": "第 0 号首段子图",
+            "accept": [
+              "第0号首段子图",
+              "首段子图",
+              "第一个子图",
+              "第0个子图",
+              "首个子图",
+              "is_first_graph",
+              "first graph"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "SGLang 在编译配置中开启 Inductor 的【空1】特性，可将形状不同的兄弟算子（如 q_norm 与 k_norm）横向融合进单个 Triton 核函数；在解码全图编译路径下，还会把 Dynamo 缓存上限提升至【空2】并将手工融合算子临时退让为 PyTorch 原语。",
+        "blanks": [
+          {
+            "ph": "空1：横向组合核配置项或中文名",
+            "std": "combo_kernels",
+            "accept": [
+              "combo_kernels",
+              "组合核",
+              "横向组合核",
+              "组合核函数",
+              "combokernels"
+            ]
+          },
+          {
+            "ph": "空2：Dynamo 缓存上限数值",
+            "std": "1024",
+            "accept": [
+              "1024",
+              "1024个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "SGLang 经由 Inductor 的后梯度自定义钩子挂载【空1】，按注册顺序与当前运行期形状依次执行自定义 FX 图优化遍；每个优化遍默认以自身源码的【空2】摘要作为唯一标识以驱动缓存精准失效。",
+        "blanks": [
+          {
+            "ph": "空1：后梯度优化遍管理器类名或中文名",
+            "std": "PostGradPassManager",
+            "accept": [
+              "postgradpassmanager",
+              "后梯度优化遍管理器",
+              "后梯度遍管理器",
+              "后梯度管理器"
+            ]
+          },
+          {
+            "ph": "空2：哈希摘要算法名",
+            "std": "SHA-256",
+            "accept": [
+              "sha-256",
+              "sha256",
+              "sha 256"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "为了在脱离 Dynamo 上下文的多档位特化编译中稳定命中本地磁盘缓存，InductorAdaptor 注入了【空1】伪形状环境，并将 Inductor 与 Triton 缓存统一重定向至专属子目录；此外在加载底层缓存产物时，需依据【空2】判定是否对固定元组输出进行单元素解包。",
+        "blanks": [
+          {
+            "ph": "空1：永命中伪形状环境类名",
+            "std": "AlwaysHitShapeEnv",
+            "accept": [
+              "alwayshitshapeenv",
+              "永命中伪形状环境",
+              "伪形状环境"
+            ]
+          },
+          {
+            "ph": "空2：判定计算图是否返回元组的函数或含义",
+            "std": "graph_returns_tuple",
+            "accept": [
+              "graph_returns_tuple",
+              "计算图是否返回元组",
+              "图是否返回元组",
+              "返回元组判定"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "分段图编译动机、FX 保序切分与防运行期重编译全景解析",
+        "prompt": "请系统回答：\n（1）CUDA 计算图与 torch.compile（Inductor）各自消除的是推理链路上的哪类瓶颈？为什么 SGLang 对大模型往往不采用单一整图直接全量编译，而是采用基于切分算子的分段图编译（Piecewise Compilation）？\n（2）在分段图编译入口与切图环节，为什么必须同时做到：① 显式遍历标记 ForwardBatch 内部非标量张量且对 mRoPE 标第 -1 维；② split_module 强制 keep_original_order=True；③ 子模块按整型 graph_id 排序？缺一会导致什么后果？",
+        "demo": "（1）两类技术的互补瓶颈与分段编译必要性：\n• 瓶颈分工：CUDA 计算图把数百个核函数发射打包成单次 CPU 提交，消除主机发射延迟与核间气泡，但无法合并核函数本身，中间张量仍频繁往返 HBM；torch.compile（Inductor）通过算子融合把相邻算子编进同一个 Triton 核函数，大幅削减 HBM 读写往返，二者联用才能兼得低发射与低访存。\n• 分段必要性：分页注意力核函数与跨卡集合通信算子含复杂定制核、变长索引或副作用，难以由通用编译器整体重写；以切分算子为界将其隔离为切分子图直通执行，把前后占绝大多数的密集算子（归一、投影、激活、残差等）留给 Inductor 融合并分别捕获为子图，兼顾灵活性、正确性与极致性能。\n（2）三项关键防线缺一不可的后果：\n① 若不穿透标记 ForwardBatch 内部张量或未将 [位置轴, 词元] 布局的 mRoPE 标第 -1 维，Dynamo 会针对捕获期虚拟形状生成静态守卫，线上遇真实变长或多模态请求即触发灾难性运行期重编译；\n② 若未设 keep_original_order=True，FX 切分器可能为了紧凑重排节点，一旦图内包含原地写入（如 KV 写、原地残差），读写顺序错乱会直接篡改模型输出语义；\n③ 若按字符串字典序而非整型 graph_id 排序，submod_10 会排在 submod_2 之前，导致子图索引与执行次序彻底颠倒。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】精准区分 CUDA 图消 CPU 发射瓶颈与 Inductor 融合消 HBM 往返读写，阐明二者互补与分段切出注意力/通信的理由"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】讲清穿透标 ForwardBatch 非标量张量及 mRoPE 末维 -1 的必要性，防静态守卫击穿触发线上重编"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】阐明 keep_original_order=True 防止含原地修改算子时节点重排篡改计算语义"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】说明必须按整型 graph_id 排序防止 submod_10 错排至 submod_2 前面"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "CUDAPiecewiseBackend 状态机与 Inductor 双向算子融合机制剖析",
+        "prompt": "请深入解析分段后端运行期编排与 Inductor 算子融合细节：\n（1）在 CUDAPiecewiseBackend 中，编译与 CUDA 图捕获是如何解耦并严格按序协同的？请说明编译预热期短路、档位常规预热、仅第 0 号子图放行 GC 以及非末段/末段子图弱引用时机的四大工程巧思。\n（2）对比说明 Inductor 的纵深融合与横向组合核融合（combo_kernels）各自融合什么算子、带来什么硬件收益？在解码全图编译路径下，patch_model 为什么要递归通知模型内的 BaseFusedOp 进入“编译退让模式”，并在退出时恢复？",
+        "demo": "（1）CUDAPiecewiseBackend 解耦编排与四大巧思：\n• 解耦与有序协同：每个 ConcreteSizeEntry 独立标记 need_to_compile 与 use_cudagraph；命中档位且二者皆需时，严格先按具体形状完成特化编译，再捕获 CUDA 图；不在档位表中的长尾形状直接回落至伪张量阶段编好的通用动态图。\n• 四大巧思：① 编译预热短路：处于编译预热上下文时仅跑编译产物、跳过捕图，彻底隔离编译与捕图阶段；② 档位首跑预热：捕图前至少先跑 1 次常规预热消化懒初始化；③ 仅首段放行 GC：一次前向几十段子图若每段都执行 gc.collect 与 empty_cache 会极度耗时，故仅第 0 段放行、其余全部屏蔽；④ 分段弱引用控峰：中间子图须在图外存弱引用并返回强引用供下游子图安全捕获，唯独末段子图输出不再被其他图消费，故在图上下文内立刻转为弱引用释放显存降峰值。\n（2）双向融合与 BaseFusedOp 退让机制：\n• 纵深融合把串行逐元素/规约算子（残差+归一+激活+门控）熔成单个 Triton 核，中间张量驻留寄存器/共享内存，消除 HBM 往返读写；横向组合核（combo_kernels + benchmark_combo_kernel）突破形状一致限制，把不同形状的并行兄弟算子（如头数不同的 q_norm 与 k_norm）合并进同一个 Triton 核函数并行发射，既减发射数又提升 SM 占用率。\n• BaseFusedOp 退让：手写融合算子对 Inductor 而言是不透明黑盒，阻断跨边界融合；patch_model 在进入编译前调用 enter_torch_compile() 将其临时展开为透明 PyTorch 原语，让 Inductor 看穿并与前后算子完成更大范围的全局融合，退出时调用 leave_torch_compile() 恢复原高效手工实现并复原通信器引用，确保未编译路径零性能损失。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】阐明编译与捕图按形状解耦且先编后捕、档位外走通用动态图，以及编译预热短路与首跑预热守卫"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确说明仅第 0 段放行 GC/清缓存提速，以及非末段返强引用保下游 vs 末段图内立刻弱引用降显存峰"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】清晰对比纵深融合消 HBM 往返与横向 combo_kernels 合并异形兄弟算子（如 q_norm/k_norm）的硬件收益"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】透彻阐明 BaseFusedOp 临时退让为 PyTorch 原语打破黑盒助全局融合、退出无损恢复的机理"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "自定义后梯度优化遍缓存失效机理与跨 Dynamo 离线编译缓存架构",
+        "prompt": "在大规模生产集群中，图编译的冷启动缓存复用与缓存一致性同等重要。请深入回答：\n（1）SGLang 的 PostGradPassManager 是如何把当前特化形状传递给自定义优化遍、并确保“改源码必失效、换顺序必失效”的？\n（2）在 SGLang 分段编译中，为什么原生 PyTorch 的 FxGraphCache 在多档位特化编译时直接失灵？InductorAdaptor 是如何通过 AlwaysHitShapeEnv、缓存层开关与目录重定向实现“一次编译、跨机打包离线复用”的？加载后的缓存函数在调用约定上又做了哪项关键适配？",
+        "demo": "（1）形状上下文与源码/顺序双敏感缓存失效：\n• 形状上下文：编译时经 pass_context(runtime_shape) 设置全局当前形状上下文，PostGradPassManager 按插入顺序依次检查各遍的 is_applicable_for_shape(shape)，仅对适用当前形状的优化遍改写 FX 图。\n• 双敏感 UUID：每个 InductorPass 默认经 hash_source(self) 反射自身类/函数完整源代码计算 SHA-256 作为 UUID；PostGradPassManager.uuid() 再将有序列表 [p.uuid() for p in self.passes] 做 JSON 序列化求 SHA-256。由此无论是修改任意优化遍源码，还是调换优化遍注册顺序，总 UUID 都会立即改变，迫使 Inductor 缓存精准失效并重编译。\n（2）跨 Dynamo 缓存破解术与调用约定适配：\n• 原生失灵根因：SGLang 只跑一次 Dynamo 字节码追踪，各具体批大小的 Inductor 特化编译均在 Dynamo 上下文之外发起；原生 Inductor 在缺乏 ShapeEnv 或遇到高阶算子时会拒绝查表与落盘缓存。\n• 三项破解术：① 注入 AlwaysHitShapeEnv 补丁（兼容 PyTorch 2.8+ AOTAutogradCache），守卫恒真且提供空提示覆写映射，配合绕过 _check_can_cache 放行缓存读写；② 显式关闭远端图缓存与 AOTAutogradCache，确保本地钩子顺利截获编译哈希键与文件路径存入 sglang_compile_cache.py；③ 基于系统与 PyTorch 因素生成 10 位哈希目录，把 TORCHINDUCTOR_CACHE_DIR 与 TRITON_CACHE_DIR 统一重定向至该子目录，整包拷贝至同构机器即可直接复现。\n• 调用约定适配：底层 Inductor 缓存图接收单个 list 参数且固定返回 tuple，而上层 Dynamo 以可变位置参数 *args 调用并按图真实签名期望返回单值或元组；加载时根据 graph_returns_tuple(graph) 包裹一层轻量适配器，列表入参、非元组图自动解包返回 graph_output[0]。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】讲清 pass_context 传递特化形状与 is_applicable_for_shape 条件过滤机制"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准阐明源码反射 SHA-256 与有序 UUID 列表汇总哈希实现“改源码/换序必失效”的原理"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】全面答出脱离 Dynamo 失灵原因及 AlwaysHitShapeEnv、绕过拒检、关远端/自动求导缓存、重定向双目录四大破解术"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】准确说明 Inductor(list->tuple) 与 Dynamo(*args->Any) 的调用约定差异及 graph_returns_tuple 解包适配"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6",
+          "K3",
+          "K2"
+        ],
+        "title": "【看图排障】分段编译三类典型生产故障根因定位与治本修复",
+        "prompt": "请仔细分析上方编译工程故障现场图中的三类真实问题（故障 1、故障 2、故障 3），逐一完成深度诊断与治本修复方案：\n（1）故障 1（优化遍手写固定常量 UUID 导致修改逻辑后始终跑旧版错算）：解释为什么会命中陈旧二进制缓存，并给出正确写法；\n（2）故障 2（去掉编译前 FX 图深拷贝导致第 2 个批大小编译直接崩溃）：揭示底层 Inductor 破坏原图的机理，并给出正确隔离策略；\n（3）故障 3（线上多模态新尺寸涌入触发 \"PCG capture stream is not set ... falling back\" 告警且未崩溃）：完整还原从“动态维守卫击穿 → Dynamo 线上静默重编译 → 替换后端失去捕获流 → CUDAPiecewiseBackend 安全兜底”的因果链条，并说明如何治本消除该线上重编译退化。",
+        "svg": "<svg viewBox=\"0 0 760 180\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"172\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">编译工程故障现场图：某团队在扩展 SGLang 分段编译与自定义融合遍时连遇三类诡异问题</text>\n\n  <rect x=\"18\" y=\"46\" width=\"232\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"30\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">故障 1：改了融合遍源码</text>\n  <text x=\"30\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">手写优化遍覆写 uuid() 为</text>\n  <text x=\"30\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">固定常量字符串 \"my_pass_v1\"</text>\n  <text x=\"30\" y=\"130\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 修改算子逻辑后重启，</text>\n  <text x=\"30\" y=\"148\" font-size=\"12\" fill=\"var(--error)\">竟始终跑出旧版错误结果！</text>\n\n  <rect x=\"264\" y=\"46\" width=\"232\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"276\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">故障 2：多档编译互相破坏</text>\n  <text x=\"276\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">自研编译器适配器为省内存，</text>\n  <text x=\"276\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">去掉了 compile_fx 前的</text>\n  <text x=\"276\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">graph 深拷贝直接传原图</text>\n  <text x=\"276\" y=\"148\" font-size=\"12\" fill=\"var(--warning)\">→ 第 2 个批大小编译直接崩溃</text>\n\n  <rect x=\"510\" y=\"46\" width=\"232\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"522\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">故障 3：线上多模态突现降级</text>\n  <text x=\"522\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">服务运行中涌入新尺寸图像，</text>\n  <text x=\"522\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">触发告警 \"PCG capture stream</text>\n  <text x=\"522\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">is not set ... falling back\"</text>\n  <text x=\"522\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">→ 调度器未崩但该子图退即时</text>\n</svg>",
+        "demo": "（1）故障 1 根因与修复：\n• 根因：Inductor 缓存键依赖 PostGradPassManager 汇总的各优化遍 UUID；手写固定字符串常量 \"my_pass_v1\" 导致修改优化遍源码后总 UUID 纹丝不动，重启后直接命中磁盘上的陈旧编译产物而跳过了新逻辑；\n• 修复：删除常量覆写，直接继承 InductorPass 默认的 uuid() 实现（内部调用 hash_source(self) 对优化遍源码求 SHA-256），或若行为还依赖额外超参数字典，则将源码哈希与参数字典 hash_dict 共同纳入 UUID。\n（2）故障 2 根因与修复：\n• 根因：TorchInductor 的 compile_fx 在优化与降级过程中会对传入的 FX GraphModule 执行原地修改（in-place mutation）；SGLang 对同一个切分子图需先编通用动态形状、再编多个具体整型批大小，去掉深拷贝后第一次编译就已把共享的原始 FX 图改得面目全非，第二次编译直接面对非法残图而崩溃；\n• 修复：在 InductorAdaptor.compile 调用 compile_fx 之前严格恢复 copy.deepcopy(graph)，保证每一次针对不同形状的编译都基于干净独立的 FX 图副本。\n（3）故障 3 因果链还原与治本方案：\n• 因果链：① 启动追踪阶段某个与多模态输入相关的动态张量维度（或 ForwardBatch 内部字段、mRoPE 末维）未被标记为动态维，Dynamo 为其生成了绑定预热尺寸的静态守卫；② 线上涌入新尺寸图像请求击穿该守卫，触发 Dynamo 在服务线程内静默重编译并构造了一个全新的分段后端实例；③ 新后端在进入捕图分支时查询 get_pcg_capture_stream() 得到 None（此刻并不在启动期捕图上下文内），因此无法安全录制 CUDA 图；④ CUDAPiecewiseBackend 触发缺流保护逻辑，打印单次告警并优雅降级为直接运行该融合子图，保住调度器不崩溃且原有已捕获形状不受影响。\n• 治本修复：定位击穿守卫的具体多模态或元数据张量，在编译前补全其动态维度标记（常规张量标第 0 维、mRoPE 类标第 -1 维，确保覆盖 ForwardBatch 全部非标量成员），或将其与可变控制流隔离在切分算子之外，从根源杜绝线上静默重编译。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位故障 1 因常量 UUID 阻断源码变更感知导致命中旧缓存，修复为继承 hash_source 源码 SHA-256"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】准确指出 Inductor 原地修改 FX 图导致多档复用残图崩溃，修复为编译前恢复 copy.deepcopy(graph)"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】清晰还原故障 3 的“线上静默重编译 → 新后端无捕获流 → 缺流保护打印告警优雅降级即时执行保不崩”链条"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】给出治本根治方案：排查并补全动态维度标记（常规 0 维、mRoPE -1 维及 ForwardBatch 成员）消除线上守卫击穿"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：FX 保序切图铁律与动态维度精准标记（精解 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">图文解析 1：FX 保序切分防重排铁律 &amp; 动态维度标记标尺（普通 0 维 vs mRoPE -1 维）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">FX 切图两大铁律（精解 Q1、Q7、Q13）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--success)\">1. keep_original_order = True（不可省！）</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">   图内存在原地修改（如写 KV、原地残差）时，</text>\n  <text x=\"34\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">   若允许框架重排节点将直接篡改先后读写语义</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--primary)\">2. 子图按整型 graph_id 排序（非字符串字典序）</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">   防止 \"submod_10\" 排在 \"submod_2\" 之前导致</text>\n  <text x=\"34\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">   第 10 段子图错序先于第 2 段执行</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">动态维度标记规则（精解 Q2、Q8、Q14）</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 常规词元/批主序张量 [T, H] → 标第 0 维动态</text>\n  <text x=\"432\" y=\"114\" font-size=\"12\" fill=\"var(--warning)\">• mRoPE 位置编码 [3, T] → 词元轴在末维，标 -1！</text>\n  <text x=\"432\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• ForwardBatch 非 Tensor 注解 → 必须单独遍历</text>\n  <text x=\"432\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  其属性字典把所有非标量张量逐一标动态</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若遗漏：Dynamo 绑定捕获期假长度守卫，线上</text>\n  <text x=\"432\" y=\"194\" font-size=\"12\" fill=\"var(--error)\">  遇真实变长请求立即触发灾难性运行期重编译</text>\n</svg>",
+      "svg_caption": "解析图 5.4-A FX 保序切图两大铁律与常规 0 维 / mRoPE -1 维动态标记标尺",
+      "body_html": "<p><strong>核心规律总结：</strong>前端追踪和切图阶段全部防线的唯一目标就是——<strong>追踪期不锁死假形状守卫、切图期不破坏原地写先后序</strong>。</p><ul><li><strong>Q1（✓）、Q7（B）与 Q13（sglang.；keep_original_order）</strong>：切分算子以 <code>sglang.</code> 前缀注册；<code>split_module</code> 必须开 <code>keep_original_order=True</code> 保原地修改语义；子模块清单必须按整型 <code>graph_id</code> 排序避免 <code>submod_10</code> 错排至 <code>submod_2</code> 前面。</li><li><strong>Q2（✗）、Q8（B）与 Q14（0；-1）</strong>：常规词元主序张量标第 0 维，形状为 <code>[位置轴, 词元]</code> 的 mRoPE 位置编码专门标第 <code>-1</code> 维；同时因 <code>ForwardBatch</code> 非张量注解，必须显式遍历其属性字典标记所有非标量张量成员，否则线上必然触发灾难性静默重编译。</li><li><strong>Q19（10 分）采分提示</strong>：第一问要清楚写出“CUDA 图消 CPU 发射延迟 vs Inductor 融合消 HBM 往返读写”的互补分工；第二问三点（穿透标动态维、保序切分、整型排序）缺一不可。</li></ul>"
+    },
+    {
+      "title": "专题二：分段后端状态机、弱引用控峰与 Inductor 双向算子融合（精解 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">图文解析 2：分段捕图输出弱引用生命周期（精解 Q9）与 Inductor 双向融合机制</text>\n\n  <rect x=\"20\" y=\"48\" width=\"386\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">为什么只有末段子图能在图内立刻转弱引用？</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--primary)\">• 中间子图输出会被紧随其后的下游子图在捕获期读取：</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">  必须保留强引用直至返回给下游，防池提前复用该块</text>\n  <text x=\"34\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">  写坏上游数据；仅在 entry.output 存弱引用供重放</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">• 末段子图输出不再被任何下游子图消费：</text>\n  <text x=\"34\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">  在捕图上下文内部即可立刻转弱引用，原输出马上</text>\n  <text x=\"34\" y=\"188\" font-size=\"12\" fill=\"var(--success)\">  释放回图内存池，显著压低整体显存峰值！</text>\n\n  <rect x=\"422\" y=\"48\" width=\"378\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"436\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Inductor 融合与解耦要点（精解 Q3、Q4、Q10）</text>\n  <text x=\"436\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 横向组合核（combo_kernels）：把不同形状兄弟算子</text>\n  <text x=\"436\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">  如 q_norm 与 k_norm 合并进单 Triton 核并行发射</text>\n  <text x=\"436\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 按形状分档调优：动态形状快编；具体整型档开启</text>\n  <text x=\"436\" y=\"150\" font-size=\"12\" fill=\"var(--success)\">  max_autotune + coordinate_descent_tuning</text>\n  <text x=\"436\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 捕图提速：仅第 0 段放行 GC/清缓存，其余全屏蔽</text>\n  <text x=\"436\" y=\"192\" font-size=\"12\" fill=\"var(--warning)\">• 解码全图：BaseFusedOp 暂时退让为 PyTorch 原语</text>\n</svg>",
+      "svg_caption": "解析图 5.4-B 非末段 vs 末段子图弱引用显存生命周期与 Inductor 双向融合要点",
+      "body_html": "<p><strong>核心难点透视：</strong><code>CUDAPiecewiseBackend</code> 中最精妙也最容易混淆的细节就是“非末段与末段输出弱引用的时机差”，以及“横向组合核如何合并异形兄弟算子”。</p><ul><li><strong>Q3（✗）、Q9（B）与 Q15（伪张量模式；第 0 号首段子图）</strong>：分段解释器在 <code>FakeTensorMode</code> 零物理显存跑通切图；分段捕图时仅第 0 段放行 GC/清缓存，其余全屏蔽极大提速；非末段输出须在图外存弱引用并返回强引用供下游捕获安全读取，唯独末段输出无下游图消费者才可在图上下文内立刻转弱引用释放显存。</li><li><strong>Q4（✓）、Q10（ABC）与 Q16（combo_kernels；1024）</strong>：横向 <code>combo_kernels</code> 能把不同形状的 <code>q_norm</code> 与 <code>k_norm</code> 并入单个 Triton 核；具体整型批大小特化编译会拉满最大自动调优与坐标下降搜索；解码全图 <code>patch_model</code> 会将 Dynamo 缓存上限拉至 1024 并通知手工 <code>BaseFusedOp</code> 暂时退让为 PyTorch 透明原语。</li><li><strong>Q20（12 分）阅卷提示</strong>：回答四大巧思（预热短路、首跑预热、仅首段放行 GC、末段图内弱引用）与两种融合（纵深消 HBM、横向合异形兄弟核）及 <code>BaseFusedOp</code> 退让恢复闭环即可拿满 12 分。</li></ul>"
+    },
+    {
+      "title": "专题三：自定义后梯度遍源码哈希失效与跨 Dynamo 缓存排障（精解 Q5、Q6、Q11、Q12、Q17、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">图文解析 3：InductorAdaptor 跨 Dynamo 缓存破解术 &amp; 三类编译故障修复（精解 Q22）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨 Dynamo 多次特化编译如何命中本地磁盘缓存？</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">1. AlwaysHitShapeEnv：替补缺失的 Dynamo 形状环境</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">2. 补丁绕过 _check_can_cache，强制允许缓存落盘</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">3. 关远端缓存与 AOTAutogradCache，保哈希钩子命中</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">4. 重定向 Inductor/Triton 缓存子目录，整包跨机复用</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--warning)\">5. 调用约定适配：list 入参→按 graph_returns_tuple 解包</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--primary)\">6. 编译前 copy.deepcopy(graph) 防 Inductor 原地改坏图</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">故障现场三连击精准处方（精解 Q22）</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">故障 1 · 常量 UUID 致缓存永不失效</text>\n  <text x=\"432\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">→ 删除常量覆盖，沿用 hash_source(self) 源码 SHA-256</text>\n  <text x=\"432\" y=\"134\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">故障 2 · 缺深拷贝致原 FX 图被原地改坏</text>\n  <text x=\"432\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">→ 恢复 compile_fx 前 copy.deepcopy(graph) 隔离各档</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">故障 3 · 未标动态维致线上重编无捕获流</text>\n  <text x=\"432\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">→ 虽已安全降级不宕机，治本须补全动态维标记免重编</text>\n</svg>",
+      "svg_caption": "解析图 5.4-C InductorAdaptor 跨 Dynamo 缓存破解术与现场三类编译故障处方图",
+      "body_html": "<p><strong>工程落地终极闭环：</strong>能否把 Inductor 编译真正用进千卡生产集群，取决于两点——离线缓存能不能跨重启/跨机稳定命中，以及改代码后缓存会不会 100% 精准失效。</p><ul><li><strong>Q5（✗）、Q11（B）与 Q17（PostGradPassManager；SHA-256）</strong>：每个自定义遍以源码反射 SHA-256 做 UUID，管理器再对有序 UUID 列表做 SHA-256，因此<strong>改代码必失效、换顺序必失效</strong>！手写常量 UUID 会彻底击穿缓存一致性防线。</li><li><strong>Q6（✓）、Q12（ABC）与 Q18（AlwaysHitShapeEnv；graph_returns_tuple）</strong>：脱离 Dynamo 上下文多次特化编译时，必须靠 <code>AlwaysHitShapeEnv</code> + 绕过拒检 + 关远端/自动求导缓存 + 编译前 <code>copy.deepcopy(graph)</code> + 重定向 Inductor/Triton 双目录五大组合拳打通离线缓存，并在加载口依据 <code>graph_returns_tuple</code> 适配元组解包。</li><li><strong>Q21（12 分）与 Q22（12 分）采分要点</strong>：Q22 逐一击破三大故障——故障 1 删常量 UUID 改回源码 SHA-256；故障 2 恢复编译前 <code>copy.deepcopy(graph)</code> 防原图被原地改坏；故障 3 完整还原“未标动态维 → 线上守卫击穿 → Dynamo 静默重编 → 新后端无捕获流 → 优雅降级即时运行不崩”并给出补全动态维的治本处方。</li></ul>"
+    }
+  ]
+}

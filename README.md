@@ -1,2 +1,58 @@
-# sglang-learning
-sglang学习 - SGLang learning and cloud development workspace
+# 《SGLang 大模型推理系统原理与源码精讲》交互式 HTML 教材库
+
+> 面向中文母语者的零基础全栈通关交互教材（对标《五年高考三年模拟》×《张宇讲义》×《王道计算机考研》体例），100% 锚定 `sgl-project/sglang` 最新主干源码，零外部 CDN 依赖、中国大陆离线直开。
+
+## 教材全量规模统计
+
+| 项目 | 数量 / 指标 |
+| :--- | :--- |
+| **全书章节与课时** | **16 章 · 59 节**（上卷第 0~7 章 31 节 ＋ 下卷第 8~15 章 28 节） |
+| **配套全真考试卷** | **18 套**（16 套章节测试卷各 100 分 ＋ 1 套期中统考卷 150 分 ＋ 1 套期末统考卷 150 分） |
+| **累计完整 HTML 页面** | **79 页**（`index.html` ＋ `mistake_book.html` ＋ 59 节课时页 ＋ 18 套试卷页） |
+| **纯中文脱码原理精讲** | **286,531 汉字**（单节平均 4,856 字，原理正文 0 代码块泄漏） |
+| **全题型精编习题总量** | **1,692 题**（466 判断 ＋ 470 选择含 161 多选 ＋ 446 双空填空 ＋ 310 综合解答） |
+| **单考点考察覆盖频次** | 最低 **3 遍**，全书平均 **4.36 遍**（涵盖概念扫雷、看图识态、数值计算、综合排障） |
+| **原生语义 SVG 图解** | **769 张**（亮色纸张 / 护眼暗色双主题自适应，零硬编码底色） |
+
+## 如何使用（3 种方式任选）
+
+1. **本地离线直接双击打开（推荐，完全无需联网或配置环境）**：
+   - 将本仓库克隆或下载 ZIP 解压到本机；
+   - 直接用浏览器双击打开根目录下的 **`index.html`** 即可浏览全书 79 个页面，本地浏览器自动保存学习进度、各节成绩与动态高三错题本（`mistake_book.html`）。
+2. **在本地启动静态预览服务器**：
+   ```bash
+   python3 -m http.server 8000
+   ```
+   然后在浏览器访问 `http://localhost:8000/index.html`。
+3. **开启 GitHub Pages 在线随时查阅**：
+   - 进入仓库 `Settings → Pages`，将 Branch 设为 `main` / `/ (root)` 保存即可在线阅读。
+
+## 目录结构
+
+```text
+sglang-learning/
+├── index.html                  # 全书总目录、上下卷进度大盘与章节/考试入口
+├── mistake_book.html           # 动态高三错题本（交卷自动归档，连对 2 次自动销号）
+├── assets/
+│   ├── textbook.css            # 零外部依赖教材样式（亮色纸张/暗色护眼/字号切换/打印试卷模式）
+│   └── engine.js               # 共享交互引擎（四标签、沙盘步进、源码卡片、全题型阅卷与错题本）
+├── chapters/                   # 59 节课时 HTML（ch00_01.html ~ ch15_04.html）
+├── exams/                      # 18 套考试卷 HTML（exam_ch00.html ~ exam_ch15.html + 期中/期末）
+├── data/
+│   ├── syllabus.json           # 16 章 59 节权威考纲与 SGLang 真实源码锚点表
+│   ├── sections/               # 59 份结构化课时 JSON 数据源
+│   └── exams/                  # 18 份结构化考试卷 JSON 数据源
+└── tools/
+    ├── AUTHORING_SPEC.md       # 教材编写规范与质量红线
+    └── schema_and_build.py     # 全站严格模式校验器与 HTML 静态构建器
+```
+
+## 校验与重新构建命令
+
+```bash
+# 校验单个课时或试卷数据文件
+python3 tools/schema_and_build.py --validate data/sections/ch03_03.json
+
+# 严格模式全量校验并重建全部 79 个 HTML 页面
+python3 tools/schema_and_build.py --build --strict-all
+```

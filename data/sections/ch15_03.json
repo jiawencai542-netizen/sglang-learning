@@ -1,0 +1,898 @@
+{
+  "id": "ch15_03",
+  "chapter": 15,
+  "section": "15.3",
+  "title": "线上 KV 坏块巡检、可观测性监控、张量精度诊断与容量仿真",
+  "subtitle": "构筑大模型生产级质量防线：在线 KV 金丝雀巡检、无阻塞监控暴露、逐层张量精度定位与零权重容量仿真",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "3.1 两级键值显存池架构与分页显存分配器",
+    "3.3 基数树缓存核心算法：查找、分裂与插入",
+    "5.3 CUDA 计算图捕获与重放",
+    "11.4 分离式推理集群：PD/EPD 三分离与动态角色切换"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "线上 KV 坏块巡检（kv_canary）核心数据结构与校验机理",
+      "summary": "掌握每槽 4 字段金丝雀伴生元槽位、SplitMix64 链式前缀哈希与三档真实 KV 字节哈希（NONE/PARTIAL/ALL）、0 号填充槽跳过契约，以及 GPU 环形冲突日志与异步 D2H 泵取。"
+    },
+    {
+      "id": "K2",
+      "name": "KV 坏块巡检的生产安全护栏与图捕获兼容",
+      "summary": "理解 none/log/raise 三种运行模式、周期基数树全量扫盘、前向最外层括号重入守卫与 CP 预填充双挂、EAGLE 草稿槽位 +1 偏移，以及为何必须拦截参考核录进解码图防止假报干净。"
+    },
+    {
+      "id": "K3",
+      "name": "可观测性指标模型、三账本守恒与低基数原则",
+      "summary": "掌握显存三账本恒等式（available + evictable + used <= max_total）、跨池瓶颈利用率（token_usage）、注意力 DP 同步长尾开销与防标签基数爆炸设计，以及调度器互斥墙钟阶段拆分。"
+    },
+    {
+      "id": "K4",
+      "name": "无阻塞 Prometheus 监控暴露架构",
+      "summary": "理解同进程就地渲染 /metrics 占住 GIL 引发全机周期性流式停顿的根因，掌握轻量常驻辅助子进程、专用管道 FD 隔离标准输出与超时自愈替换机制。"
+    },
+    {
+      "id": "K5",
+      "name": "逐层张量精度诊断与模型快速层数截断",
+      "summary": "掌握 debug_utils 逐层张量比对流程、Polars 元数据对齐、维度重排与单维压缩、双精度相对误差零分母无主机同步公式、异精度降转复测，以及 model_truncator 完整权重截断方法。"
+    },
+    {
+      "id": "K6",
+      "name": "零权重容量仿真器（sglang-simulator）原理与双模式",
+      "summary": "掌握复用真实调度器与基数树、在元设备构建模型估算显存与原生 KV 布局的原理，辨析 OFFLINE 逻辑时钟与 BLOCKING 墙钟休眠双模式，以及 AISimulate/ML/Replay 预测器与多副本/PP 折算。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 线上 KV 坏块巡检原理（kv_canary）",
+      "title": "抓出“最隐蔽的沉默杀手”：伴生链式哈希与真实字节摘要巡检",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在大模型长上下文、高并发前缀复用、多级缓存卸载、滑动窗口混合以及分离式集群传输的生产环境中，最令工程师寝食难安的故障并非立刻崩溃的段错误，而是<strong>静默键值缓存损坏（Silent KV Corruption）</strong>：由于分页映射表越界、异步传输尚未完成即被读取、淘汰策略误删仍在使用的前缀槽、或者某个新合入的定制注意力内核写偏了几个字节，导致模型不报错、不宕机，却在长对话中毫无征兆地吐出乱码或张冠李戴地拼入其他用户的上下文。这类缺陷离线极难复现，等到用户投诉往往已造成严重线上事故。</p>\n<p>SGLang 创新性地内置了生产级在线巡检子系统——<strong>键值缓存金丝雀（kv_canary）</strong>，其核心设计理念是为每一个物理键值缓存槽位配对一块极轻量的<strong>四字段伴生元槽位</strong>（见下图左半部分）：</p>\n<ol>\n  <li><strong>词元编号（TOKEN）</strong>：记录写入该物理槽时的精确词元身份。</li>\n  <li><strong>位置编码（POSITION）</strong>：记录该词元在所属序列中的逻辑位置索引。</li>\n  <li><strong>链式前缀哈希（PREV_HASH）</strong>：这是金丝雀最精妙的防串号武器。它从固定的 64 位链式锚点出发，利用高速无碰撞混合函数（SplitMix64）逐词元递推计算“下一哈希 = 混合(上一槽哈希, 当前词元, 当前位置)”。如此一来，第 p 个槽位不仅锁死了自身词元与位置，更像区块链一样把从第 0 个词元到第 p 个词元的完整历史前缀全部密码学级串联起来——哪怕前序某个槽位被静默篡改或跨请求误拼，后续所有槽位的链式哈希校验都会立刻炸响警报。</li>\n  <li><strong>真实 KV 字节摘要（真实字节摘要）</strong>：仅有元数据哈希还不够——若底层内核越界写坏了物理缓存张量里的浮点数本身而没碰元数据，纯元数据校验就会漏报。为此，系统提供三档真实数据摘要模式：<strong>关闭（NONE）</strong>、<strong>局部前 16 字节（PARTIAL，作为生产默认配置，开销极低却足以捕获绝大多数错页、清零与越界覆写）</strong>以及<strong>全量扫描（ALL，用于深度精度验收）</strong>。</li>\n</ol>\n<p>在契约细节与无阻塞上报上，金丝雀同样体现了顶尖系统工程水准：第一，它严格遵循 SGLang 的双 0 号填充契约——请求池第 0 行与键值池第 0 槽被保留用于计算图填充与空槽默认初始化，巡检内核自动跳过 0 号槽，绝不把未填充占位误报为坏块；第二，系统定义了六种精细的<strong>失败原因位掩码</strong>（链式哈希失配、位置失配、真实 KV 字节哈希失配、写入输入词元失配、写入位置失配、校验词元失配），一旦任一校验不通过，GPU 核函数不中断主计算，而是将包含核类型、槽号、位置、存值与期望值及失败掩码的 8 字段记录原子写入一块<strong>设备侧环形冲突日志</strong>（即便极端情况下冲突溢出，仅丢弃超出容量的明细行，但单调增长的总冲突计数器绝不丢数）；第三，主机侧在一条<strong>独立的设备到主机异步传输流（D2H Stream）</strong>上周期性泵取冲突日志，完全避免与主模型推理流争抢或阻塞 GPU 执行。</p>\n",
+      "svg": "<svg viewBox=\"0 0 860 310\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"kv_canary 伴生元槽位链式哈希校验与异步冲突泵取架构\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"294\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">线上 KV 坏块巡检（kv_canary）：伴生链式哈希、括号拦截与异步 D2H 冲突上报</text>\n\n  <!-- Left: Slot layout -->\n  <rect x=\"24\" y=\"50\" width=\"290\" height=\"236\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"169\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">每个 KV 物理槽伴生 4 字段金丝雀槽</text>\n  <rect x=\"38\" y=\"84\" width=\"262\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"48\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">① 词元编号（词元标识）</text>\n  <rect x=\"38\" y=\"122\" width=\"262\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"48\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">② 序列位置编码（位置索引）</text>\n  <rect x=\"38\" y=\"160\" width=\"262\" height=\"34\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"48\" y=\"181\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ SplitMix64 链式前缀哈希（前缀链哈希）</text>\n  <rect x=\"38\" y=\"200\" width=\"262\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"48\" y=\"221\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 真实 KV 字节摘要（NONE / 16B / ALL）</text>\n  <text x=\"42\" y=\"256\" font-size=\"12\" fill=\"var(--warning)\">★ 自动跳过 0 号填充槽与 0 号请求行</text>\n  <text x=\"42\" y=\"274\" font-size=\"12\" fill=\"var(--muted-foreground)\">★ EAGLE 草稿池自带位置 +1 偏移对齐</text>\n\n  <!-- Arrow -->\n  <line x1=\"318\" y1=\"168\" x2=\"352\" y2=\"168\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle: Forward bracket + sweep -->\n  <rect x=\"358\" y=\"50\" width=\"242\" height=\"236\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"479\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">前向括号包装与周期扫盘</text>\n  <rect x=\"372\" y=\"86\" width=\"214\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"479\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">前向进入前（Pre-Ops）</text>\n  <text x=\"479\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">校验既有前缀 + 计划写入</text>\n\n  <rect x=\"372\" y=\"138\" width=\"214\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"479\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">模型真实前向（可入计算图）</text>\n\n  <rect x=\"372\" y=\"178\" width=\"214\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"479\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">前向结束后（Post-Ops）</text>\n  <text x=\"479\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">落盘新槽哈希 + 尾部复核</text>\n\n  <rect x=\"372\" y=\"230\" width=\"214\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"479\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">每 N 步全树巡检（Sweep）</text>\n  <text x=\"479\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">遍历全部基数树驻留静默槽</text>\n\n  <!-- Arrow -->\n  <line x1=\"604\" y1=\"168\" x2=\"636\" y2=\"168\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <!-- Right: Violation ring & async D2H -->\n  <rect x=\"642\" y=\"50\" width=\"194\" height=\"236\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"739\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">无阻塞冲突落盘与上报</text>\n  <text x=\"654\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 6 位失败原因位掩码</text>\n  <text x=\"654\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 写入 GPU 8 字段环形</text>\n  <text x=\"654\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">  冲突日志（溢出丢明细</text>\n  <text x=\"654\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">  但单调总计数永增）</text>\n  <text x=\"654\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 独立 D2H 流异步泵取</text>\n  <text x=\"654\" y=\"206\" font-size=\"12\" fill=\"var(--foreground)\">  不卡死主推理计算流</text>\n  <text x=\"654\" y=\"236\" font-size=\"12\" fill=\"var(--warning)\">• log 态：线上静默告警</text>\n  <text x=\"654\" y=\"258\" font-size=\"12\" fill=\"var(--error)\">• raise 态：立即抛错拦截</text>\n</svg>",
+      "svg_caption": "图 15.3-1：kv_canary 四字段伴生链式哈希校验、前向括号包装、周期扫盘与异步 D2H 冲突上报全景"
+    },
+    {
+      "badge": "板块二 · 巡检生产模式与图捕获防失效护栏",
+      "title": "三模式切换、全树静默扫盘与“宁可启动报错，绝不假报干净”",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "\n<p>要让金丝雀巡检既能在线上大规模集群长期开启（零显著吞吐损失），又不会在复杂特性（计算图捕获、上下文并行、投机解码）下悄然失效，SGLang 构筑了五道严密的运行期工程护栏：</p>\n<ul>\n  <li><strong>三种冻结配置模式（none / log / raise）</strong>：所有旋钮在安装期一次性读取并冻结，深层代码绝不私自读环境变量。关闭模式（<code>none</code>）零安装零开销；日志模式（<code>log</code>）持续巡检并将冲突记录到告警日志但不抛出异常中断请求，专用于线上生产观测与内置故障注入器（Perturb）自检验证；抛错模式（<code>raise</code>）则在下次异步泵取后立即向主机抛出运行时异常中断进程，专用于持续集成回归与严格排障。</li>\n  <li><strong>前向内校验 + 每 N 步全树扫盘（Sweep）双保险</strong>：每次前向传播前后仅校验当前批次触及的请求槽位；但如果某个历史前缀被长期静置在基数树缓存中无人访问，却在后台被邻近越界写坏，单靠前向校验会延迟很久才发现。通过开启周期全树扫盘，每隔固定步数便遍历基数树持有的全部缓存槽位并验证哈希，把潜伏的静默坏块扼杀在萌芽阶段。</li>\n  <li><strong>阻断“假报干净”的解码图捕获冲突检查</strong>：这是一个极其深刻的生产教训。当运行在尚未编写专属金丝雀 CUDA 核的设备上时，系统会退回使用纯框架参考实现，而参考实现包含主机侧工作与设备到主机拷贝，<strong>根本无法被录入解码计算图中</strong>。如果不加拦阻就放任解码图捕获，重放计算图时金丝雀核压根没有执行，线上监控就会永远显示“零冲突、一切健康”，给运维制造致命的虚假安全感！因此安装入口在启动期主动检测这一冲突，一旦命中立即抛错中止并要求禁用对应计算图——<strong>“启动报错永远胜过一个永远假报干净的巡检器”</strong>。同理，当前单次前向管理器也显式拒绝与分段编译预填充图混用。</li>\n  <li><strong>最外层前向括号包装与重入深度守卫</strong>：金丝雀通过在模型前向入口外层套上“前向前置操作 → 原模型前向 → 前向后置操作”的括号钩子实现无侵入接入。当开启预填充上下文并行时，预填充会直接调用内部主体前向而绕过最外层模型入口，因此系统必须同时包装外层与内层入口；为了防止解码路径先后穿过外层和内层导致前置钩子连续执行两次而触发阶段状态机报错，管理器维护重入深度计数，保证<strong>只有最外层调用才执行一对前/后置巡检</strong>，内层嵌套调用直接透传原函数。</li>\n  <li><strong>投机解码草稿槽位偏移与预热保护</strong>：在 EAGLE 草稿工作进程中，输入词元存在一步轮转，导致物理槽位 p 实际存储的是位置 p+1 词元的键值，安装时自动传入 +1 位置偏移量对齐校验；此外，在启动热身与计算图捕获阶段，构造的虚拟合成位置会天然违背位置递增 +1 不变量，因此管理器特意先关闭链式位置断言，直至初始化彻底完成后才开启。</li>\n</ul>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块三 · 可观测性指标模型与无阻塞监控暴露",
+      "title": "显存三账本守恒、阶段互斥墙钟与专用管道辅助子进程",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>在大规模推理集群运维中，指标体系必须同时回答两个问题：<strong>“系统此刻的真实瓶颈在哪？”</strong>以及<strong>“采集监控本身会不会反噬推理延迟？”</strong>SGLang 的可观测性子系统（<code>observability/</code>）围绕这两个命题做了极为克制而精巧的工程设计。</p>\n<p>首先，在<strong>指标建模与低基数治理</strong>方面，调度器统计指标（<code>SchedulerStats</code>）清晰拆解了复杂多池模型与分布式部署下的真实状态：</p>\n<table class=\"tb-table\">\n  <thead>\n    <tr><th>观测维度</th><th>核心指标与数学恒等式</th><th>线上排障易错警示</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>显存三账本守恒</strong></td><td>全注意力池满足：<code>空闲槽(available) + 可淘汰槽(evictable) + 活跃锁定槽(used) &lt;= 最大总槽数</code></td><td>三者之和小于最大总槽数<strong>并非显存泄漏</strong>，其差额代表受保护或流式会话持有的未暴露槽位；单池真实利用率定义为 <code>used / total</code>（不含可淘汰前缀）。</td></tr>\n    <tr><td><strong>跨池瓶颈利用率</strong></td><td><code>总瓶颈利用率 = max(全注意力池, 各滑动窗口池, Mamba 状态池)</code></td><td>在混合模型（如滑动窗口 + 线性状态空间模型）中，不能只盯全注意力池，总利用率取所有池的<strong>最大值（木桶短板）</strong>；而绝对已用词元计数则不含 Mamba 状态池。</td></tr>\n    <tr><td><strong>低基数标签原则</strong></td><td>数据并行协作仅上报“正在预填充的卡数”，不上报“正在解码的卡数”；优先级队列开启时须设默认优先级值</td><td>若同时暴露预填充与解码卡数组合会导致时序数据库基数爆炸；若请求未设默认优先级，统计计数会产生 <code>priority=\"None\"</code> 污染标签。</td></tr>\n    <tr><td><strong>注意力 DP 长尾与阶段墙钟</strong></td><td>锁步并行下以最慢卡为步耗时，“全组最忙卡词元数减去本卡词元数” 量化各卡因填充或等待浪费的算力；调度器 9 类互斥阶段墙钟之和精确等于循环流逝总时间</td><td>前向重叠标签（full/partial/none）仅在每段互斥跨度的<strong>首尾两时刻采样</strong> GPU 活跃标志，因此 <code>full</code> 中间可能藏有 GPU 气泡，<code>none</code> 内部也可能包含一整次短前向，不可直接等同于真实重叠秒数。</td></tr>\n  </tbody>\n</table>\n<p>其次，在<strong>无阻塞监控暴露（独立指标暴露机制）</strong>方面，SGLang 解决了一个在 Python 高并发服务中极易踩中的线上幽灵故障：如果直接使用标准的 ASGI 监控中间件在 HTTP 进程内就地渲染多进程 Prometheus 指标，每当监控系统每秒抓取一次 <code>/metrics</code> 接口，纯 Python 汇总数十个工作进程的共享指标文件就需要耗时数十毫秒并死死占住全局解释器锁（GIL），期间分词器与事件循环彻底僵死，直接表现为<strong>全机所有用户的流式响应每隔一秒集体卡顿一次</strong>！</p>\n<p>SGLang 的解法堪称系统编程典范（见下图左半部分）：拉起一个<strong>极轻量的常驻辅助子进程</strong>专门执行多进程指标汇总渲染，该子进程<strong>只导入轻量监控客户端库，绝不导入 SGLang 或 PyTorch</strong>，内存占用极小且拥有独立 GIL。主 HTTP 进程收到抓取请求时，只需通过协程异步将请求发往辅助子进程并等待响应，事件循环全程畅通无阻。更考究的是通信协议健壮性设计：响应报文并不走子进程的标准输出，而是走一条<strong>启动时专门开辟并传入文件描述符的独立二进制管道</strong>（附带长度前缀帧与 256MB 帧上限校验），而子进程的标准输出与标准错误依然透传到主服务端——这样哪怕环境中的 <code>sitecustomize</code> 或底层库意外往标准输出打印了杂乱日志，也绝不会破坏二进制帧边界导致协议失步！配合 5 秒单次交换超时与 10 秒排队锁超时，一旦辅助子进程卡死就会被自动销毁重建，排队等待的抓取请求由新进程无缝接管。</p>\n",
+      "svg": "<svg viewBox=\"0 0 860 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"无阻塞监控暴露子进程与无权重容量仿真器架构对比\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"284\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">生产质量工程双翼：无阻塞监控暴露（左）与零权重容量仿真器（右）</text>\n\n  <!-- Left: Non-blocking Prometheus -->\n  <rect x=\"22\" y=\"50\" width=\"398\" height=\"226\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"221\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">无阻塞 /metrics 暴露（根治 GIL 周期卡顿）</text>\n  <rect x=\"36\" y=\"86\" width=\"166\" height=\"68\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"119\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HTTP / 分词器主进程</text>\n  <text x=\"119\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">异步等待管道回包</text>\n  <text x=\"119\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">流式推送零 GIL 停顿</text>\n\n  <line x1=\"204\" y1=\"110\" x2=\"236\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"236\" y1=\"132\" x2=\"204\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"242\" y=\"86\" width=\"164\" height=\"68\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"324\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">轻量常驻辅助子进程</text>\n  <text x=\"324\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅导入 prometheus</text>\n  <text x=\"324\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">绝不拉入 torch/sglang</text>\n\n  <rect x=\"36\" y=\"168\" width=\"370\" height=\"94\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"48\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">三条生产健壮性细节：</text>\n  <text x=\"48\" y=\"210\" font-size=\"12\" fill=\"var(--foreground)\">1. 专用管道 FD 传长度前缀帧，stdout 杂印不污染协议</text>\n  <text x=\"48\" y=\"232\" font-size=\"12\" fill=\"var(--foreground)\">2. 5s 交换超时 + 10s 锁超时，挂死自动重建新子进程</text>\n  <text x=\"48\" y=\"254\" font-size=\"12\" fill=\"var(--foreground)\">3. 256MB 帧上限防失步误读；低基数标签防时序库爆炸</text>\n\n  <!-- Right: SGLang Simulator -->\n  <rect x=\"438\" y=\"50\" width=\"400\" height=\"226\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"638\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">容量仿真器（sglang-simulator：零真实权重）</text>\n  <rect x=\"452\" y=\"86\" width=\"372\" height=\"52\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"638\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">100% 复用真实调度器 + 基数树 + 分页分配器</text>\n  <text x=\"638\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在 meta 设备构造架构，精确预算目标卡显存与原生 KV 布局</text>\n\n  <rect x=\"452\" y=\"148\" width=\"178\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"541\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">三大延迟预测器</text>\n  <text x=\"462\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">• AISimulate（SOL/实测）</text>\n  <text x=\"462\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">• ML 机器学习回归模型</text>\n  <text x=\"462\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">• Replay 实测查表回放</text>\n  <text x=\"462\" y=\"254\" font-size=\"12\" fill=\"var(--muted-foreground)\">零前向计算替代真实 GPU</text>\n\n  <rect x=\"644\" y=\"148\" width=\"180\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"734\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">双运行模式与拓扑</text>\n  <text x=\"654\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">• OFFLINE：逻辑时钟快进</text>\n  <text x=\"654\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">• BLOCKING：按预测休眠</text>\n  <text x=\"654\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">• 支持 DP/Attn-DP/PP/PD</text>\n  <text x=\"654\" y=\"254\" font-size=\"12\" fill=\"var(--muted-foreground)\">单机 CPU 即可仿真多机集群</text>\n</svg>",
+      "svg_caption": "图 15.3-2：无阻塞专用管道 Prometheus 监控子进程架构（左）与零权重容量仿真器双模式全景（右）"
+    },
+    {
+      "badge": "板块四 · 逐层张量精度诊断与容量仿真器",
+      "title": "从百层模型精准二分定位误差坐标，到纯 CPU 推演千卡集群容量",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>生产级质量工程不仅包括“线上发现故障”，还包括“故障后如何以分钟级效率精准定位根因”以及“上线扩容前如何以零显卡成本科学预估容量与配比”。SGLang 为此分别打造了<strong>精度排障工具箱（<code>debug_utils/</code>）</strong>与<strong>全栈容量仿真器（<code>tools/sglang-simulator/</code>）</strong>。</p>\n<p>在<strong>逐层张量精度诊断</strong>中，面对动辄六七十层、数百 GB 权重的超大模型，直接在 8 卡集群上反复重启排查某一个算子的微小数值漂移极其痛苦。工程师的标准战法是三步闭环：</p>\n<ol>\n  <li><strong>模型层数快速截断（模型截断工具）</strong>：直接读取原始模型目录，在保留全部配置、分词器与脚本文件的前提下，将模型配置中的隐藏层数改写为极小值（如 5 层），同步过滤安全张量索引表（仅保留非层权重及编号小于截断值的层），再逐个清洗权重分片并自动跳过裁空的分片文件。由此产出的“迷你真模型”权重合法完整，不仅可在单卡数秒内拉起复现前几层的算子误差，还规避了仅靠命令行覆写层数参数在强化学习框架中偶发不兼容的问题。</li>\n  <li><strong>双路径逐层导出（张量导出器）</strong>：对基准路径（如已知正确的参考实现或官方框架）与待测路径按步编号、并行卡号与算子名称导出中间张量快照，生成结构化元数据表。</li>\n  <li><strong>逐张量自动对齐比对（张量比对器）</strong>：借助高性能列式表格引擎（Polars）按步号与属性精准配对基准与待测张量；针对不同框架间排布差异，支持按正则表达式匹配维度描述符自动执行维度重排与裁剪，并自动压缩前导长度为 1 的冗余维度。随后将张量提升至单精度统计均值、标准差、极值及（元素数低于一千万时的）关键分位数，并计算三大误差核心指标：最大绝对误差、平均绝对误差与<strong>双精度对称相对误差</strong>（分母为两张量平方和，分子为两倍内积之差）。该公式特意使用张量级条件选择处理“双方全零”边界情况——既杜绝 0 除以 0 产生非数字（NaN），又避免分支判断引发 GPU 到 CPU 主机同步。系统还会精准反查并打印<strong>最大绝对误差发生的多维坐标与原始数值</strong>；如果基准与待测的原始数据类型不同（如单精度对比半精度 BF16），比对器还会自动将两者统一降转到较低精度再复测一次，迅速区分“纯粹的精度表示舍入误差”与“真正的算子算法错误”。</li>\n</ol>\n<p>在<strong>上线前容量规划与配比仿真</strong>方面，传统做法要么靠拍脑袋的粗略公式估算（完全忽略连续批处理排队、分块预填充、基数树前缀缓存命中与淘汰波动），要么租用昂贵的真实百卡 GPU 集群空跑压测。<strong>SGLang 容量仿真器（<code>sglang-simulator</code>）</strong>走出了一条高保真与低成本兼得的新路：它<strong>完全复用同一代码仓库中真实的调度器、分页分配器与基数树前缀缓存代码</strong>，仅仅把沉重的模型权重加载与 GPU 前向计算替换为两项轻量机制——启动时在<strong>元设备（meta device）</strong>上按目标拓扑与量化配置构造模型架构，调用原生显存池配置器精确扣除单卡权重与缓冲区占用的显存，从而一比一算出目标加速卡上真实的键值缓存总槽位数与原生分页布局；运行期则将模型前向替换为三种可插拔的时间预测器（<strong>AISimulate 算子级/实测数据库预测器</strong>、基于真实轨迹训练的<strong>机器学习回归预测器</strong>，以及<strong>实测查表回放预测器</strong>）。值得注意的是，项目已完成从旧版 AIConfigurator 到 AISimulate SDK 的彻底升级且刻意不保留旧名兼容层，凡旧配置直接清晰报错督促迁移，避免静默使用过期性能库。</p>\n<p>仿真器支持两种互补的运行模式（见图 15.3-2 右半部分）：<strong>离线逻辑时钟模式（<code>OFFLINE</code>）</strong>绝不真实休眠，直接快进仿真逻辑时钟，几分钟即可在普通 CPU 上跑完数小时真实时间戳轨迹，并将逻辑时序指标写入共享输出目录供配套基准适配器读取（服务器与压测端须指向同一全新输出目录防止读到陈旧残留指标）；<strong>实时阻塞模式（<code>BLOCKING</code>）</strong>则会按预测出的前向耗时与主机-显存可见搬运耗时真实休眠，能直接对接普通线上压测客户端、多副本数据并行、多节点注意力数据并行以及智能路由网关（<code>sgl-router</code>）。在复杂并行拓扑仿真中，注意力数据并行各副本通过 Gloo 组将本地批次汇聚到 0 号卡统一预测并广播本步耗时（完美模拟锁步木桶效应），而流水线并行（PP）可在单台 CPU 主机上将阶段内 TP/EP 折叠为少量进程，阶段间仅通过代理元数据传递轻量因果时间戳而零激活载荷，甚至无需真实显卡就能精准推演 2P1D、1P2D、2P2D 等分离式集群配比。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "交互沙盘：生产级质量工程四大法宝联合作战排障与扩容推演",
+    "subtitle": "从线上抓获 KV 坏块、拦截假干净图捕获、消灭 /metrics GIL 周期卡顿，到 5 层截断定位精度坐标与 CPU 仿真 2P1D 配比",
+    "steps": [
+      {
+        "badge": "第 1 步 · 金丝雀抓坏块",
+        "title": "线上开启 kv_canary（log + PARTIAL 16B），捕获隐性 KV 篡改并异步上报",
+        "desc": "推理服务在 log 模式下以默认前 16 字节摘要巡检每个物理 KV 槽及其 SplitMix64 链式前缀哈希。某次高并发中底层越界写坏 4096 号槽数据，金丝雀核立刻置位失败掩码、落盘 GPU 环形日志，并由独立 D2H 流异步报警。",
+        "metrics": [
+          {
+            "label": "真实 KV 哈希模式",
+            "value": "PARTIAL (16B)",
+            "tone": "primary"
+          },
+          {
+            "label": "命中失败位掩码",
+            "value": "REAL_KV_HASH",
+            "tone": "warning"
+          },
+          {
+            "label": "主计算流阻塞时间",
+            "value": "0 ms（异步 D2H）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：在不中断线上服务的前提下成功捕获静默坏块现场（槽号、位置、存值与期望值）。",
+        "points": [
+          "0 号请求行与 0 号 KV 槽自动跳过，完全兼容计算图填充占位契约，零误报。",
+          "即便冲突洪峰导致环形日志溢出，仅丢弃超额明细行，单调总冲突计数器仍精确累加。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤1：开启线上 kv_canary 捕获 KV 坏块\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">演练 1：开启线上 kv_canary（log + PARTIAL 16B）捕获隐性坏块</text>\n  <rect x=\"24\" y=\"52\" width=\"276\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"162\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">写入时同步记录伴生摘要</text>\n  <text x=\"36\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 物理槽 #4096 写入词元 t=712, pos=512</text>\n  <text x=\"36\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 链式哈希：SplitMix64(前哈希, 712, 512)</text>\n  <text x=\"36\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 真实 KV 哈希：对张量前 16B 计算摘要</text>\n  <text x=\"36\" y=\"170\" font-size=\"12\" fill=\"var(--success)\">✓ 仅扫前 16B，生产默认开销极低</text>\n  <text x=\"36\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">✓ 0 号填充槽自动跳过防误报</text>\n\n  <line x1=\"304\" y1=\"128\" x2=\"338\" y2=\"128\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"344\" y=\"52\" width=\"272\" height=\"154\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"480\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">30 步后校验/扫盘击中异常！</text>\n  <text x=\"356\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 某非法越界核污染了槽 #4096 真实数据</text>\n  <text x=\"356\" y=\"120\" font-size=\"12\" fill=\"var(--error)\">• 重算 16B 哈希 ≠ 存储 REAL_KV_HASH</text>\n  <text x=\"356\" y=\"142\" font-size=\"12\" fill=\"var(--error)\">• 置位失败掩码：REAL_KV_HASH_MISMATCH</text>\n  <text x=\"356\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• 原子写入设备环形冲突日志（8 字段）</text>\n  <text x=\"356\" y=\"188\" font-size=\"12\" fill=\"var(--warning)\">• 独立 D2H 流异步拉回告警，不炸线上</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步 · 巡检自保护栏",
+        "title": "校验解码图捕获防“永远假报干净”与最外层括号重入深度保护",
+        "desc": "团队准备在另一款缺少专属金丝雀 CUDA 核的加速卡上复现开启巡检：安装入口立即触发防假干净校验拒绝启用解码图；同时在开启预填充 CP 时，共享重入深度守卫确保嵌套前向仅由最外层执行一次前/后置巡检。",
+        "metrics": [
+          {
+            "label": "参考核 + 解码图",
+            "value": "启动即拒（防假干净）",
+            "tone": "warning"
+          },
+          {
+            "label": "嵌套前向钩子触发",
+            "value": "仅最外层 1 次",
+            "tone": "success"
+          },
+          {
+            "label": "热身期位置断言",
+            "value": "初始化后自动点亮",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：确认巡检工具自身真实生效、无盲区且无阶段状态机错乱。",
+        "points": [
+          "若放任含主机操作与 D2H 的纯 torch 参考核进入解码图捕获，重放时压根不执行，会制造永远零错误的致命错觉。",
+          "EAGLE 草稿工作进程自动应用 +1 槽位位置偏移，确保轮转后的输入词元精准对齐。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤2：kv_canary 图捕获防假干净与括号重入保护\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">演练 2：巡检自身防失效护栏 —— 图捕获拦截与括号重入守卫</text>\n  <rect x=\"24\" y=\"52\" width=\"286\" height=\"154\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"167\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">护栏一：阻断“永远假报干净”幻觉</text>\n  <text x=\"36\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 若设备无专属金丝雀 CUDA 核，须退回</text>\n  <text x=\"36\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">  含主机计算与 D2H 同步的纯 torch 参考</text>\n  <text x=\"36\" y=\"140\" font-size=\"12\" fill=\"var(--error)\">• 若允许解码图捕获，参考逻辑根本录不</text>\n  <text x=\"36\" y=\"160\" font-size=\"12\" fill=\"var(--error)\">  进图中 → 每次重放都虚报“零坏块”！</text>\n  <text x=\"36\" y=\"186\" font-size=\"12\" fill=\"var(--success)\">✓ 启动期直接抛 ValueError 要求关解码图</text>\n\n  <rect x=\"330\" y=\"52\" width=\"286\" height=\"154\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"473\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">护栏二：最外层前向括号与状态机校验</text>\n  <text x=\"342\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 开启预填充 CP 时同时包装外层模型与</text>\n  <text x=\"342\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">  内部 Transformer 主体前向</text>\n  <text x=\"342\" y=\"140\" font-size=\"12\" fill=\"var(--primary)\">• 共享重入深度计数：仅最外层执行前/后</text>\n  <text x=\"342\" y=\"160\" font-size=\"12\" fill=\"var(--primary)\">  置巡检，内层嵌套调用直接透传原函数</text>\n  <text x=\"342\" y=\"186\" font-size=\"12\" fill=\"var(--success)\">✓ 阶段校验器严格保障 4 态单调流转</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步 · 消灭 GIL 监控卡顿",
+        "title": "拆分调度器互斥阶段墙钟，借专用管道轻量辅助子进程消除每秒流式冻结",
+        "desc": "可观测性监控显示 GPU 算力充足，但客户端流式输出每秒停顿一次。拆解互斥墙钟并排查后发现旧式同进程渲染 /metrics 占住 GIL 几十毫秒；切换至常驻轻量辅助子进程 + 专用管道 FD 异步回传后，流式毛刺彻底消失。",
+        "metrics": [
+          {
+            "label": "辅助子进程重依赖",
+            "value": "0（不导 torch）",
+            "tone": "success"
+          },
+          {
+            "label": "协议防 stdout 污染",
+            "value": "专用独立管道 FD",
+            "tone": "primary"
+          },
+          {
+            "label": "流式 ITL 周期尖峰",
+            "value": "40ms → 0ms",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：全机流式输出平滑稳定；辅助进程若挂死将在超时后自动重建替换。",
+        "points": [
+          "调度器 9 类互斥阶段墙钟总和严格等于流逝墙钟，便于快速判定瓶颈在组批、执行还是结果后处理。",
+          "混合模型监控显存时以 max(full, swa, mamba) 判定瓶颈，并理解三账本差额来自受保护/会话槽位而非泄漏。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤3：可观测性排查周期卡顿与显存账本核验\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">演练 3：可观测性拆解延迟毛刺 —— 阶段互斥墙钟与无阻塞 /metrics</text>\n  <rect x=\"24\" y=\"50\" width=\"592\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"36\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">调度器互斥墙钟阶段拆分（全部 9 类求和 = 100% 循环流逝墙钟）</text>\n  <rect x=\"36\" y=\"80\" width=\"76\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"74\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">收请求</text>\n  <rect x=\"118\" y=\"80\" width=\"110\" height=\"26\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\"/>\n  <text x=\"173\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">组下一批/排队</text>\n  <rect x=\"234\" y=\"80\" width=\"136\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"302\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">执行批 (full/partial)</text>\n  <rect x=\"376\" y=\"80\" width=\"124\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"438\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">处理批结果</text>\n  <rect x=\"506\" y=\"80\" width=\"96\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"554\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空闲/其他</text>\n\n  <rect x=\"24\" y=\"130\" width=\"286\" height=\"80\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"36\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">改造前：同进程就地渲染 /metrics</text>\n  <text x=\"36\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">采集端每秒抓取 → 占 GIL 35ms</text>\n  <text x=\"36\" y=\"196\" font-size=\"12\" fill=\"var(--error)\">→ 全机流式词元每秒集体卡顿一次！</text>\n\n  <line x1=\"312\" y1=\"170\" x2=\"338\" y2=\"170\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"342\" y=\"130\" width=\"274\" height=\"80\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"354\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">改造后：专用管道轻量辅助子进程</text>\n  <text x=\"354\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">HTTP 协程纯异步 await 专用管道 FD</text>\n  <text x=\"354\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">→ 零 GIL 阻塞，流式 ITL 毛刺归零！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步 · 截断与逐层精度定位",
+        "title": "60 层模型秒级裁为 5 层，逐层张量比对精确锁定误差坐标与类型差异",
+        "desc": "用 model_truncator 将 60 层权重裁为合法的 5 层迷你模型在单卡极速拉起，分别导出基准与待测路径各层张量。dump_comparator 通过 Polars 配对、自动降精度复测与无 NaN 相对误差公式，精准锁定第 2 层坐标 (3, 128) 的算法突变。",
+        "metrics": [
+          {
+            "label": "复现模型层数",
+            "value": "60 层 → 5 层",
+            "tone": "success"
+          },
+          {
+            "label": "双精度全零安全",
+            "value": "torch.where 无同步",
+            "tone": "primary"
+          },
+          {
+            "label": "误差定性分离",
+            "value": "降转低精度复测",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：已将故障精准收敛至第 2 层某融合算子的具体坐标与输入样例，迅速完成修复。",
+        "points": [
+          "model_truncator 同步改写配置层数、过滤权重索引并剔除空分片，比仅传命令行覆写更通用稳定。",
+          "异构精度（FP32 vs BF16）自动降转到较小类型再算误差，一眼剥离正常低精度舍入与真正逻辑缺陷。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤4：模型截断与逐层张量精度定位\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">演练 4：5 层极速截断 + 逐层张量导出与双精度误差坐标精定位</text>\n  <rect x=\"24\" y=\"54\" width=\"168\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 模型层数截断</text>\n  <text x=\"34\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">60 层 → 保留 0~4 层</text>\n  <text x=\"34\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">同步改写 config、</text>\n  <text x=\"34\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">safetensors 索引与</text>\n  <text x=\"34\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">分片（剔除空文件）</text>\n  <text x=\"34\" y=\"186\" font-size=\"12\" fill=\"var(--success)\">单卡数秒拉起复现</text>\n\n  <line x1=\"196\" y1=\"128\" x2=\"220\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"226\" y=\"54\" width=\"176\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"314\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 基准 vs 目标导出</text>\n  <text x=\"236\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">Polars 按 step/rank/</text>\n  <text x=\"236\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">name 自动配对张量</text>\n  <text x=\"236\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">einops 重排异构维度</text>\n  <text x=\"236\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">压缩前导长度为 1 维</text>\n  <text x=\"236\" y=\"188\" font-size=\"12\" fill=\"var(--muted-foreground)\">输出分布均值/分位数</text>\n\n  <line x1=\"406\" y1=\"128\" x2=\"430\" y2=\"128\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"436\" y=\"54\" width=\"180\" height=\"150\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"526\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ 第 2 层精度突变！</text>\n  <text x=\"446\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">rel_diff = 0.048 &gt; 1e-3</text>\n  <text x=\"446\" y=\"122\" font-size=\"12\" fill=\"var(--error)\">max_abs 在坐标 (3, 128)</text>\n  <text x=\"446\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">• 全零张量防 0/0 NaN</text>\n  <text x=\"446\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• FP32→BF16 降转复测</text>\n  <text x=\"446\" y=\"188\" font-size=\"12\" fill=\"var(--success)\">排除纯格式量化误差！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步 · 零权重容量仿真",
+        "title": "在纯 CPU 宿主运行 sglang-simulator，高保真推演 2P1D 集群配比",
+        "desc": "修复上线前需规划 32 卡分离式扩容方案。在纯 CPU 机器上启动仿真器：meta 设备构造模型核算目标卡真实 KV 槽容量，复用真实 RadixCache 与调度器，在 OFFLINE 逻辑时钟模式下数分钟跑完数小时真实时间戳轨迹并锁定最优 2P1D 配比。",
+        "metrics": [
+          {
+            "label": "真实 GPU 消耗",
+            "value": "0 张（纯 CPU 仿真）",
+            "tone": "success"
+          },
+          {
+            "label": "调度与缓存保真度",
+            "value": "100% 复用真实代码",
+            "tone": "primary"
+          },
+          {
+            "label": "仿真时钟加速",
+            "value": "OFFLINE 逻辑快进",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：全套质量工程闭环完成——线上有巡检、监控零反噬、精度可秒定、扩容可先算。",
+        "points": [
+          "OFFLINE 模式适合极速批量对比配比，BLOCKING 模式适合多副本 DP 与真实客户端/路由网关端到端压测。",
+          "多节点/多副本仿真由注意力 DP 0 号卡统一调用预测器并广播耗时，准确刻画锁步并行的长尾木桶效应。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤5：CPU 无权重容量仿真器推演扩容配比\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">演练 5：零 GPU 成本运行 sglang-simulator 推演 2P1D 扩容配比</text>\n  <rect x=\"24\" y=\"52\" width=\"276\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"162\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">纯 CPU 宿主上的高保真仿真引擎</text>\n  <text x=\"36\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• meta 设备建模型结构：0 权重加载</text>\n  <text x=\"36\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 真实池配置器核算目标卡 KV 槽数</text>\n  <text x=\"36\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 真实 RadixCache + 分页队列回放</text>\n  <text x=\"36\" y=\"164\" font-size=\"12\" fill=\"var(--primary)\">• AISimulate / ML 预测单步前向耗时</text>\n  <text x=\"36\" y=\"188\" font-size=\"12\" fill=\"var(--muted-foreground)\">• PP 阶段间仅传轻量因果时序元数据</text>\n\n  <line x1=\"304\" y1=\"128\" x2=\"338\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"344\" y=\"52\" width=\"272\" height=\"154\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"480\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双模式输出决策指标</text>\n  <text x=\"356\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• OFFLINE 模式：推进逻辑时钟不休眠</text>\n  <text x=\"356\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">  数分钟跑完数小时真实时间戳流量！</text>\n  <text x=\"356\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• BLOCKING 模式：真实休眠预测时长</text>\n  <text x=\"356\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">  直连 sgl-router 与多副本压测客户端</text>\n  <text x=\"356\" y=\"188\" font-size=\"12\" fill=\"var(--success)\">✓ 精准锁定最优 2P1D 配比与前缀命中率</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "通过下方速查词典与三张生产级真实源码精读卡，把在线坏块巡检防假干净、无阻塞管道监控子进程以及无 NaN 逐层张量精度比对一一对应到 SGLang 仓库真实代码。",
+    "dictionary": [
+      {
+        "concept": "KV 坏块巡检冻结配置与三模式",
+        "symbol": "CanaryMode / CanaryConfig / RealKvHashMode",
+        "file": "python/sglang/srt/kv_canary/config.py",
+        "note": "统一收敛 none/log/raise 模式、环形容量、全树扫盘间隔、NONE/PARTIAL/ALL 真实 KV 哈希及特性兼容断言。"
+      },
+      {
+        "concept": "金丝雀链式哈希、填充槽常量与失败掩码",
+        "symbol": "splitmix64 / canary_chain_extend_hash / FailReason",
+        "file": "python/sglang/kernels/ops/kv_canary/consts.py",
+        "note": "定义每槽 4 字段布局、0 号填充槽跳过契约、SplitMix64 递推链式哈希与 6 位精细失败原因位掩码。"
+      },
+      {
+        "concept": "金丝雀安装、图捕获冲突拦截与括号钩子",
+        "symbol": "install_canary / torch_reference_conflicts_with_decode_graph / _patch_model_forward",
+        "file": "python/sglang/srt/kv_canary/api.py",
+        "note": "拦截参考核混入解码图导致假干净、处理 EAGLE 草稿 +1 偏移，并用重入深度保护实现最外层模型前向括号包装。"
+      },
+      {
+        "concept": "调度器多池指标账本与互斥阶段墙钟",
+        "symbol": "SchedulerStats / DPBalanceStats / SchedulerStageMetricsRecorder",
+        "file": "python/sglang/srt/observability/metrics_collector.py",
+        "note": "维护全注意力/SWA/Mamba 显存三账本与瓶颈利用率、DP 锁步长尾开销，并联合 scheduler_stage_metrics 拆解 9 类互斥阶段。"
+      },
+      {
+        "concept": "无阻塞专用管道 Prometheus 暴露器",
+        "symbol": "_HELPER_SOURCE / _Helper / _EXCHANGE_TIMEOUT_S",
+        "file": "python/sglang/srt/observability/prometheus_exposition.py",
+        "note": "常驻轻量辅助子进程仅导 prometheus_client，经独立管道 FD 异步返回二进制帧，根治同进程渲染占 GIL 卡顿。"
+      },
+      {
+        "concept": "逐层张量精度比对器与模型截断器",
+        "symbol": "check_tensor_pair / _calc_rel_diff / _argmax_coord / model_truncator",
+        "file": "python/sglang/srt/debug_utils/dump_comparator.py",
+        "note": "Polars 对齐、维度重排、全零安全双精度相对误差、最大误差坐标定位与降精度复测；同目录 model_truncator.py 负责完整裁层。"
+      },
+      {
+        "concept": "零权重容量仿真器（OFFLINE / BLOCKING）",
+        "symbol": "AISimulateTimePredictor / SGLangSimulationEngine",
+        "file": "tools/sglang-simulator/README.md",
+        "note": "meta 设备构模型复用真实调度器与基数树，配合 AISimulate/ML/Replay 预测器实现单机 CPU 仿真多卡与分离式集群。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：kv_canary 防假干净与括号防重入",
+        "title": "torch_reference_conflicts_with_decode_graph 与 _patch_model_forward",
+        "file": "python/sglang/srt/kv_canary/api.py",
+        "lines": "L35-L75, L127-L154",
+        "explain_html": "<p><strong>中文设计说明</strong>：这两段代码守护着线上坏块巡检最关键的两条安全底线。第一段 <code>torch_reference_conflicts_with_decode_graph</code> 解决的是“巡检静默失效”问题：若当前设备没有专属 CUDA 金丝雀核而退回含主机同步的纯 torch 参考实现，同时又允许捕获解码计算图，那么参考逻辑根本不会落入图中，重放时永远假报零错误！因此启动期果断抛 <code>ValueError</code> 拒绝启动。第二段 <code>_patch_model_forward</code> 负责无侵入地在模型前向首尾挂接校验与写入核，并在开启预填充上下文并行（CP）时同时包装外层模型与内层主体；借由共享的 <code>model_forward_bracket_scope()</code> 重入守卫，保证即使解码路径嵌套穿过两层前向，也只有最外层执行一对前/后置巡检，避免阶段状态机报错。</p>",
+        "code": "def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:\n    # 若该设备只能走含主机操作与 D2H 同步的纯 torch 参考实现，且平台开启了解码图捕获，\n    # 则参考实现不会进入图内，重放解码将永远虚报“干净”——启动报错远胜于静默失效！\n    return (\n        use_torch_reference(device)\n        and current_platform.capabilities.graph_capture\n        and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)\n    )\n\n\ndef install_canary(\n    *, model_runner: ModelRunner, token_oracle_manager: Optional[TokenOracleManager] = None,\n) -> Optional[CanaryManager]:\n    config = CanaryConfig.from_env()\n    # 关闭模式或非 KV 池持有者直接返回，零安装开销\n    if config.mode is CanaryMode.NONE or not model_runner.owns_kv_pool:\n        return None\n\n    # 当前单次前向管理器不支持分段编译预填充图，启动期显式拦截\n    assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (\n        \"kv-canary: piecewise cuda graph is not supported...\"\n    )\n\n    device = torch.device(model_runner.device)\n    if torch_reference_conflicts_with_decode_graph(device):\n        raise ValueError(\n            f\"kv-canary: {device.type} has no canary CUDA kernels and its torch \"\n            \"reference cannot be graph-captured...\"\n        )\n    # EAGLE 草稿工作池存在输入轮转：物理槽 p 存的是位置 p+1 词元的 KV，需传入 +1 偏移\n    kv_token_id_vs_position_offset = 1 if model_runner.is_draft_worker else 0\n    ...\n\n\ndef _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -> None:\n    def _with_canary_bracketing(original: Callable, *args: Any, **kwargs: Any) -> Any:\n        # 共享括号重入守卫：嵌套调用仅由最外层执行前/后置巡检，内层直接透传原函数\n        with manager.model_forward_bracket_scope() as should_bracket:\n            if not should_bracket:\n                return original(*args, **kwargs)\n\n            forward_batch = _extract_forward_batch(args, kwargs)\n            assert forward_batch is not None\n            # 前向进入前校验既有前缀并准备写入计划 -> 执行真实前向 -> 结束后复核并落盘新槽摘要\n            canary_pre_ops_output = manager.pre_ops_maybe_inside_graph(forward_batch)\n            output = original(*args, **kwargs)\n            manager.post_ops_maybe_inside_graph(forward_batch, canary_pre_ops_output)\n            return output\n\n    wrap_method(model_runner.model, \"forward\", wrapper=_with_canary_bracketing)\n    if get_parallel().enable_prefill_cp:\n        # CP 预填充直接调内层主体绕过外层 model.forward，故同时包装内层并靠重入守卫防解码双触发\n        wrap_method(\n            model_runner.model.model, \"forward\", wrapper=_with_canary_bracketing\n        )"
+      },
+      {
+        "tab_label": "卡片 2：无阻塞专用管道 /metrics 辅助进程",
+        "title": "prometheus_exposition.py —— 独立 GIL 与防 stdout 污染的专用二进制管道",
+        "file": "python/sglang/srt/observability/prometheus_exposition.py",
+        "lines": "L24-L57",
+        "explain_html": "<p><strong>中文设计说明</strong>：这段精悍的辅助子进程源码彻底根治了“高频监控抓取反噬线上流式延迟”的顽疾。传统同进程渲染 Prometheus 多进程指标会占住 GIL 数十毫秒导致所有流式请求集体停顿。此处专门启动一个极简常驻子进程：第一，它仅导入 <code>prometheus_client</code>，绝不导入 <code>sglang</code> 或 <code>torch</code>，秒级拉起且极省内存；第二，回复报文不走容易被第三方库杂乱打印污染的 <code>stdout</code>，而是通过启动参数 <code>sys.argv[1]</code> 传入的独立管道文件描述符写出定长头部 + 元数据 + 指标体的二进制帧；第三，配合 5 秒交换超时、10 秒锁超时与 256MB 帧上限护栏，在遇到子进程异常挂死时自动替换，保障监控端点与线上流式推送双双高可用。</p>",
+        "code": "# 单次抓取交换超时 5 秒（涵盖冷启动导包+渲染）；排队等待锁超时 10 秒，确保后继请求由重建后的新子进程服务\n_EXCHANGE_TIMEOUT_S = 5.0\n_LOCK_TIMEOUT_S = 2 * _EXCHANGE_TIMEOUT_S\n# 单帧最大 256MB 上限：防止管道失步时将乱码字节解析为天价长度导致 OOM\n_MAX_FRAME_BYTES = 256 << 20\n\n# 轻量常驻子进程源码：只导 prometheus_client，绝不导入 sglang/torch，享有独立 GIL\n# 回复走独立管道 FD（argv[1]），stdout/stderr 仍留给服务端，彻底杜绝杂乱打印破坏协议帧\n_HELPER_SOURCE = \"\"\"\nimport json, os, struct, sys\n# 打开父进程预建的专用二进制响应管道文件描述符\nout = os.fdopen(int(sys.argv[1]), \"wb\")\nfrom prometheus_client import CollectorRegistry, multiprocess\nfrom prometheus_client.exposition import _bake_output\n\n# 指向 PROMETHEUS_MULTIPROC_DIR 聚合全部工作进程指标文件\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry)\ninp = sys.stdin.buffer\nwhile True:\n    # 读取 4 字节小端请求长度头；EOF 时优雅退出\n    size = inp.read(4)\n    if len(size) < 4:\n        break\n    request = json.loads(inp.read(struct.unpack(\"<I\", size)[0]))\n    # 在独立子进程内完成耗时的多进程注册表渲染，不占用主 HTTP 进程 GIL\n    status, headers, body = _bake_output(\n        registry, request[\"accept\"], request[\"accept_encoding\"], request[\"params\"], False\n    )\n    meta = json.dumps({\"status\": status, \"headers\": headers}).encode()\n    # 写入 <8字节双无符号整型长度头> + 元数据 + 指标正文并立即刷新\n    out.write(struct.pack(\"<II\", len(meta), len(body)) + meta + body)\n    out.flush()\n\"\"\""
+      },
+      {
+        "tab_label": "卡片 3：逐层张量精度误差与坐标反查",
+        "title": "_compute_and_print_diff 与 _calc_rel_diff —— 全零安全相对误差与最大误差坐标定位",
+        "file": "python/sglang/srt/debug_utils/dump_comparator.py",
+        "lines": "L189-L250",
+        "explain_html": "<p><strong>中文设计说明</strong>：在进行逐层张量精度排查时，光看标量均值往往会掩盖个别异常通道的严重漂移，而裸算相对误差又极易在全零张量上遭遇 <code>0/0 = NaN</code>。这段真实比对核心先算出逐元素绝对差，随后联动三个精心设计的工具：一是 <code>_calc_rel_diff</code> 在双精度（float64）下计算对称余弦型相对误差 <code>1 - 2&lt;x,y&gt;/(||x||² + ||y||²)</code>，并用 <code>torch.where(denominator == 0, ...)</code> 替代 Python 分支判断，做到既防全零 NaN 又完全不引入主机同步（兼容图捕获）；二是 <code>_argmax_coord</code> 用 <code>torch.unravel_index</code> 将扁平最大值索引还原为精确多维坐标并打印基准值与目标值，直指出错通道；三是配合上层函数对异精度（如 FP32 vs BF16）自动降转复测，快速区分量化舍入与真实算法 Bug。</p>",
+        "code": "def _compute_and_print_diff(\n    x_baseline, x_target, diff_threshold: float, prefix_text=\"\"\n):\n    # 计算逐元素绝对差，并汇总最大绝对误差、平均绝对误差与对称相对误差\n    raw_abs_diff = (x_target - x_baseline).abs()\n    max_abs_diff = raw_abs_diff.max().item()\n    mean_abs_diff = raw_abs_diff.mean().item()\n    rel_diff = _calc_rel_diff(x_target, x_baseline)\n\n    # 超出阈值打 ❌ 标记，方便在数百层输出中一眼扫描首个发散层\n    rel_diff_marker: str = \"❌\" if rel_diff > diff_threshold else \"✅\"\n    print(\n        prefix_text\n        + f\"{rel_diff_marker} rel_diff={rel_diff}\t\"\n        + f\"max_abs_diff={max_abs_diff}\t\"\n        + f\"mean_abs_diff={mean_abs_diff}\"\n    )\n\n    # 精准还原最大绝对误差所在的多维张量坐标及双方原值，直击异常 token/通道\n    max_diff_coord = _argmax_coord(raw_abs_diff)\n    print(\n        f\"max_abs_diff happens at coord={max_diff_coord} with \"\n        f\"baseline={x_baseline[max_diff_coord].item()} \"\n        f\"target={x_target[max_diff_coord].item()}\"\n    )\n    return dict(max_abs_diff=max_abs_diff)\n\n\ndef _argmax_coord(x: torch.Tensor) -> tuple:\n    # 将扁平最大索引反解为与原张量维数一致的多维坐标元组\n    flat_idx = x.argmax()\n    return tuple(idx.item() for idx in torch.unravel_index(flat_idx, x.shape))\n\n\ndef _calc_rel_diff(x: torch.Tensor, y: torch.Tensor):\n    # 提升至双精度计算对称相对误差：1 - 2*sum(x*y) / sum(x^2 + y^2)\n    x, y = x.double(), y.double()\n    denominator = (x * x + y * y).sum()\n    sim = 2 * (x * y).sum() / denominator\n    # 全零张量时 0/0 会变 NaN；用 torch.where 在设备侧无分支归零，不触发主机同步\n    return torch.where(denominator == 0, torch.zeros_like(sim), 1 - sim)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "kv_canary 的每个伴生元槽位在计算链式前缀哈希时，会将请求池第 0 行与 KV 池第 0 槽也纳入重点校验，以确保计算图填充行绝不被修改。",
+        "ans": "F",
+        "ok": "正确！请求池 0 号行与 KV 池 0 号槽是 SGLang 约定的计算图填充与零初始化保留槽，金丝雀巡检核刻意跳过 0 号槽，避免把未填充默认项误判为坏块。",
+        "bad": "错误。请牢记 SGLang 的双 0 号填充契约（REQ_POOL_IDX_PADDING = 0 与 TOKEN_TO_KV_SLOT_PADDING = 0）：kv_canary 必须跳过 0 号槽而非校验它，否则零初始化的未填槽位会海量误报。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "当运行在缺乏专属金丝雀 CUDA 核的设备上时，若同时开启 kv_canary 与解码计算图捕获，SGLang 会在启动阶段直接抛出异常阻止启动，因为纯框架参考核无法被录进图中，重放时会制造“永远零错误”的虚假安全感。",
+        "ans": "T",
+        "ok": "正确！源码明确贯彻“启动报错永远胜过一个永远假报干净的巡检器”，通过 torch_reference_conflicts_with_decode_graph 在启动期直接拦截。",
+        "bad": "错误。该陈述完全正确：纯 torch 参考实现含主机计算与 D2H 同步，录不进解码图，若不拦截会导致线上重放时巡检压根没跑却永远显示干净。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "调度器阶段互斥墙钟记录器（SchedulerStageMetricsRecorder）中的前向重叠标签（full/partial/none）精确度量了每一段跨度内 GPU 实际重叠运行的精确秒数。",
+        "ans": "F",
+        "ok": "正确！源码明确警示：重叠标签仅在每个互斥跨度的起止两个端点采样 GPU 活跃状态，full 中间可能跨越 GPU 空窗气泡，none 内部也可能包住一次完整短前向，绝不能直接当成精确重叠秒数。",
+        "bad": "错误。重叠标签只在跨度首尾两时刻各采一次样（两点均为活=full、仅一端为活=partial、皆非活=none），并不能精确测量跨度内部的真实重叠/暴露秒数。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "SGLang 的无阻塞 /metrics 辅助子进程在启动时会将渲染好的 Prometheus 指标正文直接打印到子进程标准输出（stdout），由父 HTTP 进程逐行解析返回。",
+        "ans": "F",
+        "ok": "正确！指标正文严禁走 stdout，而是走启动时专门开辟并通过参数传入文件描述符的独立二进制管道；stdout/stderr 仍留给服务端，防止 sitecustomize 等杂乱打印破坏二进制协议帧边界。",
+        "bad": "错误。若走 stdout，解释器启动钩子或任意第三方库的 print 输出都会立刻弄乱帧长度边界导致协议失步，因此 SGLang 特意开辟了专用管道 FD（argv[1]）传输带长度前缀的二进制响应。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "当两个待比对的导出张量全为零元素时，dump_comparator 计算对称相对误差时会直接用 if 分支判断分母是否为零，这会引入一次主机同步但能防止 NaN。",
+        "ans": "F",
+        "ok": "正确！为了既防 0/0 产生 NaN 又保持零主机同步（兼容图捕获），源码使用设备侧无分支原语 torch.where(denominator == 0, torch.zeros_like(sim), 1 - sim) 而非 Python if 分支。",
+        "bad": "错误。源码专门注释采用 torch.where 避免 Python 条件判断带来的设备到主机同步（host sync），从而同时实现零 NaN 与计算图捕获安全。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "为了照顾老用户平滑升级，sglang-simulator 在迁移至 AISimulate SDK 后仍保留了将旧预测器名 \"aiconfigurator\" 自动静默回退到 \"aisimulate\" 的兼容层。",
+        "ans": "F",
+        "ok": "正确！文档明确强调不存在兼容层：配置文件中继续使用旧名 \"aiconfigurator\" 会直接抛出明确指明替代名称的错误，且提醒用户不同性能库数值未必一致须重新建立基线。",
+        "bad": "错误。sglang-simulator 明确声明没有兼容层（There is no compatibility layer），使用旧名会直接报错要求更新配置，避免在性能库已切换时静默产生不可比指标。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "关于线上 KV 坏块巡检（kv_canary）的元数据校验与冲突上报机制，以下说法正确的有（多选）：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每个物理 KV 槽伴生 4 个字段：词元编号、位置编码、SplitMix64 链式前缀哈希以及真实 KV 字节摘要"
+          },
+          {
+            "v": "B",
+            "t": "B. 真实 KV 字节摘要支持 NONE / PARTIAL（默认前 16 字节硬上限）/ ALL 三档，PARTIAL 兼顾低生产开销与坏块敏感度"
+          },
+          {
+            "v": "C",
+            "t": "C. 当冲突发生过于密集导致 GPU 环形日志（violation_ring）溢出时，单调冲突总计数器也会停止增长并回绕清零"
+          },
+          {
+            "v": "D",
+            "t": "D. 冲突日志通过独立的 D2H 异步流泵取到主机，避免与主推理计算流互相阻塞"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "全部命中！A、B、D 均精准还原 kv_canary 设计；C 错误，环形日志溢出只会丢弃超出容量的明细行，但单调总冲突计数器仍会持续增长，绝不会漏报异常次数。",
+        "bad": "正确答案是 A、B、D。C 错在混淆了明细缓冲区与计数器：violation_ring 溢出只丢超出容量 N 的明细行，单调总计数器依然持续累加。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "在开启预填充上下文并行（Prefill CP）且启用 kv_canary 时，系统同时包装了外层模型前向（model.forward）与内层主体前向（model.model.forward）。这样设计的原因及防止解码路径双次触发的机制是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 预填充 CP 直接调用内层主体绕过外层入口；解码路径经过两层时，依赖共享括号重入守卫仅让最外层执行前/后置巡检"
+          },
+          {
+            "v": "B",
+            "t": "B. 预填充与解码各需要触发两次巡检才算完成双倍校验，因此两层必须分别独立运行前/后置钩子"
+          },
+          {
+            "v": "C",
+            "t": "C. 外层包装只负责写入哈希，内层包装只负责验证哈希，二者功能完全不同"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启预填充 CP 时会自动关闭解码阶段的 kv_canary，仅保留预填充阶段巡检"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "精准透彻！CP 预填充直接调 Transformer 主体绕过了外层 model.forward，所以必须也包内层；而解码仍从外层进入并调用内层，靠共享的 model_forward_bracket_scope 保证仅最外层生效，防止阶段状态机连续看到两次 pre-op 报错。",
+        "bad": "正确答案是 A。如果两层都在解码时执行 pre-op，阶段校验器会在第一次 post-op 尚未运行前就看到第二次 pre-op 而报错，因此必须通过共享重入守卫仅放行最外层。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "看图诊断：观察下方混合模型实例在 Prometheus 暴露的一组显存池账本快照，关于全池瓶颈指标 token_usage 的数值以及全注意力池中 5,000 槽差额的性质，下列判断正确的是：",
+        "svg": "<svg viewBox=\"0 0 760 184\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"混合全注意力与滑动窗口模型的显存池账本快照\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"172\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"380\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某混合模型服务实例在 Prometheus 暴露的一组显存池账本指标快照</text>\n  <rect x=\"20\" y=\"44\" width=\"234\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"137\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全注意力 KV 池（总额 100,000 槽）</text>\n  <text x=\"32\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• kv_available_tokens = 25,000</text>\n  <text x=\"32\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• kv_evictable_tokens = 15,000</text>\n  <text x=\"32\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• kv_used_tokens = 55,000</text>\n  <text x=\"32\" y=\"152\" font-size=\"12\" fill=\"var(--warning)\">（三者之和 95,000 &lt; 100,000）</text>\n\n  <rect x=\"268\" y=\"44\" width=\"224\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"380\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">其余附属池利用率</text>\n  <text x=\"280\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• full_token_usage = 0.55</text>\n  <text x=\"280\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• swa_token_usage = 0.82</text>\n  <text x=\"280\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• mamba_usage = 0.91</text>\n\n  <rect x=\"506\" y=\"44\" width=\"234\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">待判断的两个核心指标含义</text>\n  <text x=\"518\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">1. 全池瓶颈 token_usage 等于？</text>\n  <text x=\"518\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">2. 总额与三项之和相差 5,000</text>\n  <text x=\"518\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">   槽是否必然代表显存泄漏？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. token_usage = 0.55；5,000 槽差额必然说明发生了 KV 缓存显存泄漏"
+          },
+          {
+            "v": "B",
+            "t": "B. token_usage = 0.91；5,000 槽差额属于受保护/会话持有槽位，符合三账本守恒不等式而非泄漏"
+          },
+          {
+            "v": "C",
+            "t": "C. token_usage = 0.82（忽略 Mamba 池）；5,000 槽差额属于可淘汰基数树前缀"
+          },
+          {
+            "v": "D",
+            "t": "D. token_usage = 0.70（含可淘汰槽）；5,000 槽差额属于计算图临时工作区"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "判断精准！token_usage 取 max(full, 各 window, mamba) = max(0.55, 0.82, 0.91) = 0.91（注意：绝对计数 num_used_tokens 才不含 mamba）；全注意力池满足 available + evictable + used <= max_total，差额 5,000 对应受保护或流式会话持有槽位，不是显存泄漏！",
+        "bad": "正确答案是 B。牢记 SchedulerStats 源码里的两条关键定义：① token_usage = max(full, every window, mamba) = 0.91；② available + evictable + used <= max_total，差额来自受保护/会话持有槽位而非泄漏。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在 SGLang 无阻塞 Prometheus 监控暴露器（prometheus_exposition.py）中，为何排队等待辅助子进程管道的锁超时（_LOCK_TIMEOUT_S = 10s）特意设为单次交换超时（_EXCHANGE_TIMEOUT_S = 5s）的两倍？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 为了让单次指标渲染可以额外多等 5 秒而永不重启辅助子进程"
+          },
+          {
+            "v": "B",
+            "t": "B. 让排在一个卡死辅助子进程之后的后续抓取请求有足够时间等到旧进程超时被替换，进而由新生辅助子进程成功服务而不是一起报错"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为辅助子进程每次响应必须导入一次 PyTorch，正好耗时 10 秒"
+          },
+          {
+            "v": "D",
+            "t": "D. 只是随意选取的经验数字，与交换超时之间没有任何因果联系"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "洞悉细节！当当前占有管道的请求遭遇静默挂死的子进程并在 5 秒后触发交换超时与重建替换时，后面排队的抓取请求因为锁超时设为 2×5s=10s，不会跟着陪葬，而是顺势由新建的健康辅助子进程完成渲染并返回！",
+        "bad": "正确答案是 B。源码明确注释：锁超时设为交换超时的 2 倍，正是为了让排在卡死交换之后的并发抓取请求能够撑过故障子进程被重建替换的窗口，由新子进程成功提供服务。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "关于逐层精度排障工具（dump_comparator.py 与 model_truncator.py）的工程特性，以下说法正确的有（多选）：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. model_truncator 会同步修改 config.json 的层数、过滤 model.safetensors.index.json 的权重映射并跳过裁空的分片文件"
+          },
+          {
+            "v": "B",
+            "t": "B. dump_comparator 在基准与待测张量原始 dtype 不同（如 FP32 vs BF16）时，会自动向较小精度降转后再算一次误差，帮助区分量化舍入与真实算法错"
+          },
+          {
+            "v": "C",
+            "t": "C. 当张量元素数超过 1,000 万时，dump_comparator 会跳过耗时较长的分位数（p1/p5/p95/p99）计算以防排障工具自身卡顿"
+          },
+          {
+            "v": "D",
+            "t": "D. 若目标目录与基准目录张量维数一致但基准多出前导为 1 的维度，dump_comparator 会直接放弃比对并报错退出"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "滴水不漏！A、B、C 全为源码真实特性；D 错，_try_unify_shape 会自动剥除基准张量多余的前导为 1 维度以实现自动形状对齐！",
+        "bad": "正确答案是 A、B、C。D 错误：_try_unify_shape 专门处理前导长度为 1 的多余维度，会自动连续 squeeze(0) 对齐目标形状后再比对。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "关于容量仿真器（sglang-simulator）的运行机制与多副本/流水线仿真策略，下列说法错误的是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 仿真器在元设备（meta device）上构造目标模型架构，从而无需加载真实权重即可精确核算单卡参数显存与原生 KV 池槽位数"
+          },
+          {
+            "v": "B",
+            "t": "B. 在多副本注意力数据并行（Attention DP）仿真中，各副本把本地批次汇聚到 0 号注意力 DP 卡统一预测耗时并广播，只有 0 号卡加载预测器"
+          },
+          {
+            "v": "C",
+            "t": "C. 多副本部署（--dp-size > 1 或 --attn-dp-size > 1）要求使用 BLOCKING 模式，而 OFFLINE 模式通过逻辑时钟快进不休眠"
+          },
+          {
+            "v": "D",
+            "t": "D. 仿真流水线并行（--pp-size > 1）时，相邻阶段之间必须真实传输完整的 FP16 激活张量载荷，否则无法统计阶段间通信耗时"
+          }
+        ],
+        "ans": [
+          "D"
+        ],
+        "ok": "精准识破！仿真 PP 时非末阶段之间仅通过原生代理对象交换极轻量的因果时序元数据，激活张量载荷为零（zero activation tensor payloads），阶段间通信耗时直接由配置的跳步通信开销模型注入！",
+        "bad": "本题选错误项，答案是 D。sglang-simulator 仿真 PP 时彻底消除真实激活搬运开销，阶段间仅通过 PPProxyTensors 交换轻量因果时序元数据（零激活载荷），故单台 CPU 主机就能流畅仿真多节点多卡 PP 部署。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fill1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "kv_canary 利用高速混合函数【空1】逐词元递推计算前缀链式哈希以防跨请求串号；同时为了捕获底层核越界写坏真实 KV 浮点数值，生产默认开启【空2】档真实数据摘要（仅哈希前 16 字节）。",
+        "blanks": [
+          {
+            "ph": "填 64 位哈希混合函数名",
+            "std": "SplitMix64",
+            "accept": [
+              "SplitMix64",
+              "splitmix64",
+              "splitmix64_mix3"
+            ]
+          },
+          {
+            "ph": "填生产默认摘要档位名",
+            "std": "PARTIAL（局部前 16 字节）",
+            "accept": [
+              "PARTIAL",
+              "partial",
+              "局部",
+              "局部前16字节",
+              "PARTIAL（局部前 16 字节）",
+              "前16字节"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "为了及时发现长期静置在基数树缓存中无人访问却被邻近越界写坏的潜伏槽位，kv_canary 支持每隔 N 个前向步执行一次全树【空1】巡检；在 EAGLE 草稿工作池中，由于输入词元轮转，物理槽位 p 存储的是位置【空2】词元的键值。",
+        "blanks": [
+          {
+            "ph": "填周期全树扫描英文或中文名",
+            "std": "扫盘（Sweep）",
+            "accept": [
+              "扫盘",
+              "sweep",
+              "Sweep",
+              "全树扫盘",
+              "全量扫盘",
+              "扫盘（Sweep）",
+              "周期扫盘"
+            ]
+          },
+          {
+            "ph": "填位置表达式",
+            "std": "p+1",
+            "accept": [
+              "p+1",
+              "p + 1",
+              "+1",
+              "偏移1",
+              "后一位"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "在注意力数据并行（DP Attention）锁步同步中，衡量某张卡因等待最繁忙卡或填充行而浪费算力的核心指标是【空1】；在数据并行协作标签中，SGLang 仅上报正在预填充的卡数而不单独上报解码卡数，目的是防止 Prometheus 出现【空2】。",
+        "blanks": [
+          {
+            "ph": "填算力浪费公式（英文或中文）",
+            "std": "max_tokens - local_tokens",
+            "accept": [
+              "max_tokens - local_tokens",
+              "max_tokens-local_tokens",
+              "最大词元数减本地词元数",
+              "最忙卡词元数减本卡词元数"
+            ]
+          },
+          {
+            "ph": "填时序库监控经典风险词",
+            "std": "基数爆炸（cardinality explosion）",
+            "accept": [
+              "基数爆炸",
+              "标签基数爆炸",
+              "cardinalityexplosion",
+              "高基数",
+              "基数爆炸（cardinality explosion）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "传统的同进程 Prometheus 指标渲染会因纯 Python 汇总工作进程文件而长时间占住【空1】，导致所有流式请求周期性卡顿；SGLang 改用轻量常驻辅助子进程，仅导入 prometheus_client 并通过【空2】回传长度前缀二进制帧以防杂乱打印破坏协议。",
+        "blanks": [
+          {
+            "ph": "填 Python 并发锁缩写或中文",
+            "std": "全局解释器锁（GIL）",
+            "accept": [
+              "GIL",
+              "gil",
+              "全局解释器锁",
+              "全局解释器锁（GIL）"
+            ]
+          },
+          {
+            "ph": "填隔离标准输出的通信通道",
+            "std": "专用管道文件描述符（独立管道 FD）",
+            "accept": [
+              "专用管道",
+              "独立管道",
+              "专用管道FD",
+              "独立管道FD",
+              "管道文件描述符",
+              "专用管道文件描述符",
+              "专用管道文件描述符（独立管道 FD）",
+              "专用二进制管道"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "逐层张量比对器使用高性能表格库【空1】读取并匹配基准与待测元数据表；在定位异常后，通过【空2】将扁平最大误差索引还原为多维张量坐标，直接暴露具体出错词元与通道。",
+        "blanks": [
+          {
+            "ph": "填列式表格库名",
+            "std": "Polars",
+            "accept": [
+              "Polars",
+              "polars"
+            ]
+          },
+          {
+            "ph": "填还原多维坐标的 PyTorch 函数或机制",
+            "std": "torch.unravel_index（多维坐标反查）",
+            "accept": [
+              "torch.unravel_index",
+              "unravel_index",
+              "_argmax_coord",
+              "多维坐标反查",
+              "torch.unravel_index（多维坐标反查）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "sglang-simulator 提供两种运行模式：适合极速回放长周期历史轨迹并推进逻辑时钟不休眠的【空1】模式，以及按预测耗时真实休眠、可直连常规压测客户端与路由网关的【空2】模式。",
+        "blanks": [
+          {
+            "ph": "填逻辑时钟快进模式名",
+            "std": "OFFLINE",
+            "accept": [
+              "OFFLINE",
+              "offline",
+              "离线",
+              "离线模式",
+              "OFFLINE模式"
+            ]
+          },
+          {
+            "ph": "填真实休眠阻塞模式名",
+            "std": "BLOCKING",
+            "accept": [
+              "BLOCKING",
+              "blocking",
+              "阻塞",
+              "阻塞模式",
+              "BLOCKING模式"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "kv_canary 链式哈希设计原理、三档真实摘要权衡与线上安全部署",
+        "prompt": "假设线上某千亿参数 MoE 集群在引入新版异步分级缓存卸载后，长对话中极低概率出现“回答突然串入别人上下文”或“末尾突然吐乱码”的幽灵故障。请详细说明如何启用 kv_canary 定位这两类截然不同的静默损坏，重点阐述：（1）伴生四字段中“链式前缀哈希”与“真实 KV 字节摘要”各自抓住哪类损坏，以及生产环境为何默认选 PARTIAL 而非 NONE 或 ALL；（2）为何必须在 log 模式下开启周期全树扫盘，以及如何防止巡检自身拖垮线上吞吐或产生假干净幻觉。",
+        "svg": null,
+        "demo": "1. 两类损坏的精准对应与摘要档位权衡：\n- “串入别人上下文”属于槽位映射错乱或前缀误拼：由 SplitMix64 链式前缀哈希（PREV_HASH）与 TOKEN/POSITION 捕获——第 p 槽的链式哈希递推绑定了从锚点到前序全部词元与位置，任何前序错槽或跨请求混用都会触发 VERIFY_CHAIN_HASH_MISMATCH 或位置/词元失配。\n- “末尾吐乱码（物理显存数值遭越界写坏或未传输完就被读）”属于真实张量内容损坏：由 REAL_KV_HASH 捕获，触发 VERIFY_REAL_KV_HASH_MISMATCH。\n- 档位权衡：NONE 无法捕获仅破坏真实浮点字节而不碰元数据的越界故障；ALL 全量哈希整个 KV 页的显存带宽开销过大，不适合全量线上常驻；PARTIAL 仅读取前 16 字节（硬上限），带宽开销微乎其微却足以捕捉错页、清零、未同步传输与绝大多数越界污染，是生产最优平衡点。\n2. 线上低扰动部署与防假干净防线：\n- 线上必须选用 log 模式（记录冲突告警但不抛异常中断在线请求），同时配置正整数 sweep_interval 周期遍历基数树全部静默驻留槽，抓出尚未被新请求命中的后台越界坏块。\n- 低开销不阻塞主路径：GPU 核仅原子写 8 字段环形冲突日志（跳过 0 号填充槽防误报），由独立 D2H 异步流拉回主机，绝不阻塞主推理计算流。\n- 防假干净护栏：确保所在硬件运行专属金丝雀 CUDA 核而非纯 torch 参考实现；若只能走参考实现，必须关闭解码计算图捕获（系统也会启动报错拦截），避免参考核未被录进图而永远虚报“零坏块”。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "pts": 4,
+            "k": "K1",
+            "label": "准确区分链式前缀哈希（抓跨请求串号/错槽）与真实 KV 字节摘要（抓越界写坏数值/传输未完成），并透彻权衡 NONE/PARTIAL(16B)/ALL 三档开销与检出率（4分）"
+          },
+          {
+            "id": "es1_r2",
+            "pts": 3,
+            "k": "K2",
+            "label": "说明线上应使用 log 模式 + 周期全树 sweep 扫盘发现静默潜伏坏块，并指出独立异步 D2H 流与环形日志确保不阻塞主计算流（3分）"
+          },
+          {
+            "id": "es1_r3",
+            "pts": 3,
+            "k": "K2",
+            "label": "阐述防假干净原理：无专属核退回纯 torch 参考核时必须禁解码图，否则参考逻辑进不了图导致永远假报健康，以及跳过 0 号填充槽防误报（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "可观测性深度排障：显存多池指标解读与无阻塞监控子进程架构",
+        "prompt": "（1）在部署一个同时包含全注意力层、滑动窗口层与 Mamba 线性状态层的混合模型时，运维同学发现 Prometheus 上 `kv_available_tokens + kv_evictable_tokens + kv_used_tokens` 小于 `max_total_num_tokens`，同时 `full_token_usage` 仅 0.50 但 `token_usage` 已飙到 0.94 且请求开始排队。请给出准确诊断；（2）详细解释 SGLang 的无阻塞 `/metrics` 架构如何同时解决“GIL 卡顿”“子进程内存膨胀”“stdout 杂乱打印破坏协议”与“子进程偶发挂死”四个工程问题。",
+        "svg": null,
+        "demo": "1. 混合模型显存指标精准诊断：\n- 三项之和小于 max_total_num_tokens 并非显存泄漏：按照 SchedulerStats 不变量，三者之和小于等于最大总槽数，中间差额是处于受保护状态或流式会话持有的未暴露槽位，属正常现象。\n- full_token_usage 仅 0.50 但 token_usage 高达 0.94 且请求排队：因为总瓶颈利用率 token_usage = max(full_token_usage, 各 window_token_usage, mamba_usage)。此时瓶颈不在全注意力 KV 池，而是滑动窗口池（swa_token_usage）或 Mamba 状态池（mamba_usage）已逼近 94% 触发了调度器准入背压！应立即排查对应窗口池或 Mamba 池配额比例。\n2. 无阻塞 /metrics 架构的四重工程解法：\n- 解决 GIL 卡顿：将耗时的多进程 Prometheus 注册表聚合渲染移出主 HTTP/Tokenizer 进程，交由常驻独立辅助子进程在独立 GIL 中执行，HTTP 协程仅异步 await 管道回包，彻底消除每秒抓取造成的全机流式停顿。\n- 解决内存膨胀：辅助子进程源码极度纯净，仅导入 prometheus_client，绝不导入 sglang 或 torch，避免拉入数 GB 深度学习框架与驱动上下文。\n- 解决 stdout 杂乱打印破坏协议：不复用 stdout 传输响应，而是在启动时开辟独立专用管道并传入文件描述符（argv[1]），传输带 8 字节长度前缀与 256MB 上限保护的二进制帧；stdout/stderr 仍原样透传服务端，第三方库或 sitecustomize 的任意打印均不影响帧解析。\n- 解决子进程偶发挂死：设置 5 秒单次交换超时与 10 秒（2倍）锁超时；一旦辅助子进程超时挂死即自动销毁并拉起新进程，排队的后续请求因锁超时更宽裕得以由新进程无缝接管。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "pts": 4,
+            "k": "K3",
+            "label": "准确解释三账本差额属受保护/会话持有槽位而非泄漏，并指出 token_usage 取 max(full, window, mamba) 定位瓶颈出在 SWA 或 Mamba 状态池（4分）"
+          },
+          {
+            "id": "es2_r2",
+            "pts": 3,
+            "k": "K4",
+            "label": "说明独立辅助子进程隔离 GIL 根治流式停顿，且仅导入 prometheus_client 不导 sglang/torch 防止内存膨胀（3分）"
+          },
+          {
+            "id": "es2_r3",
+            "pts": 3,
+            "k": "K4",
+            "label": "点出专用管道 FD 隔离 stdout/stderr 杂乱打印 + 帧上限防失步，以及 5s 交换超时与 10s 锁超时自动重启替换机制（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "pts": 14,
+        "ks": [
+          "K1",
+          "K4",
+          "K5",
+          "K6"
+        ],
+        "title": "压轴综合实战：三大生产级疑难现象端到端质量工程处置方案",
+        "prompt": "请仔细阅读下方《某大模型线上集群同时出现的三类生产级疑难现象》示意图。请你作为 SGLang 生产质量工程负责人，针对现象 A（每秒周期性卡顿）、现象 B（高并发长文本偶发胡言乱语）与现象 C（新硬件到货前在纯 CPU 上评估 2P1D vs 1P2D 配比），分别设计可立即落地的全套诊断与验证方案，要求覆盖具体工具模块、核心参数/模式选择及防踩坑要点。",
+        "svg": "<svg viewBox=\"0 0 780 186\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"生产集群三合一综合故障现场\">\n  <rect x=\"6\" y=\"6\" width=\"768\" height=\"174\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"390\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某大模型线上集群同时出现的三类生产级疑难现象</text>\n\n  <rect x=\"20\" y=\"46\" width=\"236\" height=\"118\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"138\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">现象 A：每秒周期性卡顿</text>\n  <text x=\"30\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">GPU 算力利用率平稳，但所有</text>\n  <text x=\"30\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">客户端流式输出每隔 1.0 秒</text>\n  <text x=\"30\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">集体冻结约 40 毫秒（恰好对</text>\n  <text x=\"30\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">齐运维 Prometheus 抓取周期）</text>\n\n  <rect x=\"272\" y=\"46\" width=\"236\" height=\"118\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"390\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">现象 B：长文本偶发胡言乱语</text>\n  <text x=\"282\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">模型升级某底层内核后，单次</text>\n  <text x=\"282\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">短请求正常，高并发复用前缀</text>\n  <text x=\"282\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">时偶发错乱；怀疑 KV 缓存被</text>\n  <text x=\"282\" y=\"152\" font-size=\"12\" fill=\"var(--warning)\">误覆盖或某层算子数值漂移</text>\n\n  <rect x=\"524\" y=\"46\" width=\"236\" height=\"118\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"642\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">现象 C：采购前配比评估</text>\n  <text x=\"534\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">新集群 32 张卡尚未到货，需</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">在纯 CPU 服务器上按历史真实</text>\n  <text x=\"534\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">时间戳流量评估 2P1D vs 1P2D</text>\n  <text x=\"534\" y=\"152\" font-size=\"12\" fill=\"var(--primary)\">及前缀缓存命中率与 TTFT</text>\n</svg>",
+        "demo": "1. 现象 A（每秒周期性 40ms 卡顿）处置方案：\n- 根因高度指向同进程 Prometheus 指标渲染在每秒抓取时占住主 HTTP/Tokenizer 进程 GIL 导致流式推送停顿。\n- 处置与验证：切换并确认启用 SGLang 基于专用管道轻量辅助子进程的异步 `/metrics` 暴露机制（prometheus_exposition.py），同时打开调度器互斥阶段墙钟监控（SchedulerStageMetricsRecorder）交叉验证调度器主循环本身无周期性阻塞，确认流式 ITL 尖峰归零。\n2. 现象 B（高并发长文本偶发胡言乱语）双轨精准定界方案：\n- 第一轨（排查 KV 缓存静默覆盖/串号）：在线上灰度节点开启 `kv_canary` 的 `log` 模式 + `PARTIAL`（16B）真实数据摘要 + 周期全树 `sweep` 扫盘（并确认未触发无专属核+解码图冲突）。若日志报出链式哈希或真实 KV 哈希失配，即可坐实 KV 缓存损坏及具体槽位。\n- 第二轨（排查升级内核数值漂移）：使用 `model_truncator.py` 将原超大模型裁切为 5 层合法 safetensors 迷你模型，在单卡快速复现。配合 `dumper.py` 分别导出旧版正常内核（基准）与新版内核（目标）的逐层中间张量，再用 `dump_comparator.py` 通过 Polars 配对、自动降精度复测与全零安全双精度相对误差公式找出首个 `rel_diff` 超标层及最大绝对误差精确多维坐标（`_argmax_coord`），必要时再结合 15.1 节的 `SGLANG_FORCE_FUSED_OP_BACKEND=torch` 二分锁定缺陷算子。\n3. 现象 C（无卡到货前纯 CPU 评估 2P1D vs 1P2D 配比）容量仿真方案：\n- 搭建 `tools/sglang-simulator` 纯 CPU 仿真环境（设置 `CUDA_VISIBLE_DEVICES=\"\"`、`SGLANG_USE_CPU_ENGINE=1`），使用目标硬件对应的 `aisimulate` 预测器配置（或真实采集训练的 ML 预测器，注意绝不使用已废弃的旧名 `aiconfigurator`），并从现网 `/server_info` 对齐 KV 数据类型、页大小与嵌入卸载选项。\n- 使用 `OFFLINE` 逻辑时钟模式配合 `PDDisaggBenchmarkRunner` 与历史真实时间戳流量（trace.jsonl），分别对 2P1D 与 1P2D 运行离线快进仿真：注意每次运行必须使用全新且服务端与压测端一致的 `SGLANG_SIMULATOR_OUTPUT_DIR`，确保压测适配器读取对应 `metrics.json` 中的逻辑时钟 TTFT、ITL、吞吐与前缀缓存命中率，最终得出最优采购与部署配比。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "pts": 3,
+            "k": "K4",
+            "label": "现象 A：精准定因同进程 /metrics 占 GIL，给出专用管道轻量辅助子进程方案并配合互斥阶段墙钟验证（3分）"
+          },
+          {
+            "id": "es3_r2",
+            "pts": 4,
+            "k": "K1",
+            "label": "现象 B 第一轨：给出线上灰度开启 kv_canary（log 模式 + PARTIAL 16B + 周期 sweep 扫盘）抓出链式/真实 KV 坏块（4分）"
+          },
+          {
+            "id": "es3_r3",
+            "pts": 3,
+            "k": "K5",
+            "label": "现象 B 第二轨：给出 model_truncator 裁层 + dumper/dump_comparator 逐层比对、降精度复测与精确误差坐标定位闭环（3分）"
+          },
+          {
+            "id": "es3_r4",
+            "pts": 4,
+            "k": "K6",
+            "label": "现象 C：给出纯 CPU 运行 sglang-simulator（meta 设备预算显存 + aisimulate/ML 预测器 + OFFLINE 逻辑时钟回放真实时间戳流量对比 2P1D/1P2D，且强调双端对齐全新输出目录与 /server_info 参数）（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "深度原理解析：容量仿真器的高保真秘密与多节点并行仿真机制",
+        "prompt": "相比于“用简单排队公式估算吞吐”或“完全重写一个独立离散事件仿真器”，SGLang 容量仿真器（sglang-simulator）为什么能做到既不需要真实 GPU 加载百 GB 权重、又高度逼近真实线上 SGLang 的缓存命中与排队行为？同时请说明：（1）在单机 CPU 上仿真跨节点流水线并行（PP）与多副本注意力数据并行（Attention DP）时，它如何处理显存预算、锁步长尾与阶段间通信；（2）使用 OFFLINE 模式压测时，为何服务端与压测客户端必须指向同一个全新的输出目录？",
+        "svg": null,
+        "demo": "1. 高保真且零真实 GPU 权重的核心秘密：\n- 代码零分叉复用：仿真器直接运行同一仓库中真实的 SGLang 调度器（Scheduler）、分页显存分配器（TokenToKVPoolAllocator）与基数树前缀缓存（RadixCache），因此连续批处理组批、分块预填充、缓存分裂、引用计数与 LRU/LFU 淘汰行为与真实线上 100% 同源，彻底避免了独立重造仿真器随着主干迭代而失真漂移的问题。\n- 元设备（meta device）精确显存建模：不加载任何真实权重文件，而是在 PyTorch meta 设备上按目标 TP/EP 拓扑与量化配置实例化模型骨架，再调用原生显存池配置器扣除单卡参数与缓冲区体积，一比一推导出目标加速卡上真实的 KV 池总槽位数与原生分页布局。\n- 仅替换模型前向为延迟预测器：根据每步实际调度批次的扩展长度与历史 KV 长度，调用 AISimulate/ML/Replay 预测器返回精准耗时。\n2. 复杂并行拓扑（Attention DP 与 PP）仿真机理：\n- Attention DP 锁步仿真：要求使用 BLOCKING 模式，各副本维护独立队列与前缀缓存；模型执行器建立 Gloo 通信组，每步将各副本本地 ScheduleBatch（含空闲卡）汇聚到注意力 DP 0 号卡，仅由 0 号卡加载预测器统一计算步耗时（按全局 MoE 与逐卡注意力或最忙卡估算），再广播给同 TP 组所有工作进程，精准复现多卡锁步等待最慢卡的木桶效应。\n- 流水线并行（PP）单机 CPU 折叠仿真：将阶段内的 TP/EP 折叠为每阶段 1 个原生 PP 调度进程（仍按完整 TP/EP 预算权重与 KV 容量），非末阶段之间仅通过原生 PPProxyTensors 交换极轻量的因果时序元数据（零激活张量载荷），并按配置注入跨阶段/跨节点通信跳步耗时（全解码用 decode_pp_comm_ms，含任意预填充则用 prefill 跳步耗时）。\n3. OFFLINE 模式双端共享全新输出目录的原因：\n- 在 OFFLINE 模式下，仿真器推进内部逻辑时钟而非真实墙钟，因此客户端真实挂表测出来的耗时毫无意义。\n- 服务端在仿真结束时把基于逻辑时钟记录的权威指标写入该目录的 `metrics.json`，而压测适配器作为独立进程必须读取同一目录下的 `metrics.json` 来生成最终吞吐/TTFT 报表；若目录不一致或未清理旧目录，压测端就会误读过期的历史指标或退回毫无意义的客户端墙钟值。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "pts": 4,
+            "k": "K6",
+            "label": "点明两大高保真支柱：① 100% 复用同仓真实调度器/分页分配器/RadixCache 消除仿真漂移；② meta 设备建模型骨架 + 原生池配置器精确核算真实 KV 容量并用预测器替代前向（4分）"
+          },
+          {
+            "id": "es4_r2",
+            "pts": 5,
+            "k": "K6",
+            "label": "准确说明 Attention DP（BLOCKING + Gloo 汇聚到 DP rank 0 统一预测并广播复现木桶效应）与 PP 折叠仿真（每阶段一进程、PPProxyTensors 零激活载荷仅传因果时序、按纯解码/含预填充区分通信跳步耗时）（5分）"
+          },
+          {
+            "id": "es4_r3",
+            "pts": 3,
+            "k": "K6",
+            "label": "讲清 OFFLINE 模式客户端墙钟无意义，双端独立进程必须共享同一全新输出目录以便压测端读取权威逻辑时钟 metrics.json 防读脏数据（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一解析：线上 KV 坏块巡检（kv_canary）链式校验与防假干净护栏（Q1~Q2, Q7~Q8, Q13~Q14, Q19）",
+      "svg_caption": "图 15.3-解1：kv_canary SplitMix64 链式前缀防串号公式与“无专属核禁解码图”防假干净正误对比",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"kv_canary 链式校验与图捕获失效根因对比图\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 kv_canary 两大硬核原理：链式前缀防篡改（左）与防解码图假干净（右）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"380\" height=\"148\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"210\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SplitMix64 链式哈希为何能抓住任何跨请求槽位串号？</text>\n  <text x=\"34\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• H₀ = splitmix64(链锚点 0xC0FFEE...)</text>\n  <text x=\"34\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• H_p = mix3(H_{p-1}, token_p, pos_p)</text>\n  <text x=\"34\" y=\"142\" font-size=\"12\" fill=\"var(--success)\">→ 第 p 槽不但绑定本词元和位置，还锁死全部历史前缀！</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 再叠加 REAL_KV_HASH（默认前 16B）：连底层内核</text>\n  <text x=\"34\" y=\"184\" font-size=\"12\" fill=\"var(--foreground)\">  越界写坏真实 KV 数值字节也能被当场抓获！</text>\n\n  <rect x=\"420\" y=\"48\" width=\"380\" height=\"148\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"610\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">为何无专属 CUDA 核的设备必须禁止解码图捕获？</text>\n  <text x=\"434\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 纯 torch 参考实现包含主机侧逻辑与 D2H 拷贝</text>\n  <text x=\"434\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">• 这些主机操作无法被录进 CUDA Graph 内部</text>\n  <text x=\"434\" y=\"142\" font-size=\"12\" fill=\"var(--error)\">• 线上重放图时，校验代码压根没跑 → 永远报告“干净”！</text>\n  <text x=\"434\" y=\"164\" font-size=\"12\" fill=\"var(--success)\">• 宁可启动报错（Fail-Fast），绝不留一个假装工作的</text>\n  <text x=\"434\" y=\"184\" font-size=\"12\" fill=\"var(--success)\">  金丝雀蒙蔽运维人员！</text>\n</svg>",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>Q1（判断 · ✗）&amp; Q7（多选 · ABD）&amp; Q13（填空：SplitMix64 / PARTIAL）</strong>：牢记金丝雀四字段（词元、位置、SplitMix64 链式前缀哈希、真实 KV 字节摘要）以及双 0 号填充槽跳过契约（故 Q1 错误）。生产默认 PARTIAL 仅扫前 16 字节以极低带宽抓出越界写坏；环形日志溢出只丢超额明细但单调计数器仍增（故 Q7 排除 C）。</li>\n  <li><strong>Q2（判断 · ✓）&amp; Q8（单选 · A）&amp; Q14（填空：扫盘 Sweep / p+1）</strong>：如上图右侧所示，纯 torch 参考核带主机工作和 D2H 拷贝，进不了 CUDA Graph，启动期拦截（Q2 正确）就是为了杜绝“巡检没跑却永远报健康”的致命假象。开启预填充 CP 时同时包外层和内层前向，解码经两层靠重入守卫只让最外层跑一次（Q8 选 A）。</li>\n</ul>\n<p><strong>【解答题 Q19 阅卷采分点提示】</strong></p>\n<p>务必把两类故障分别对号入座——“串入别人上下文”归链式前缀哈希抓，“物理数值越界乱码”归真实 KV 字节摘要抓；讲清 PARTIAL(16B) 相对 NONE 与 ALL 的权衡，再答出 log 模式 + 周期 sweep 扫盘 + 独立 D2H 流 + 禁解码图防假干净。</p>\n"
+    },
+    {
+      "title": "专题二解析：可观测性显存三账本、阶段墙钟与无阻塞 /metrics 子进程（Q3~Q4, Q9~Q10, Q15~Q16, Q20）",
+      "svg_caption": "图 15.3-解2：混合模型显存四区间守恒标尺（解 Q9）与专用管道异步 /metrics 根治 GIL 卡顿对比图",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"显存三账本守恒标尺与无阻塞监控暴露对比图\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 Q9 显存四区间标尺（上）与 /metrics 异步管道隔离机制（下）</text>\n\n  <!-- Top: Memory ruler -->\n  <text x=\"24\" y=\"58\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">全注意力 KV 池 100,000 槽守恒标尺（三项之和 95,000 ≤ 100,000，差额 5,000 非泄漏！）</text>\n  <rect x=\"24\" y=\"68\" width=\"424\" height=\"30\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"236\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">used 55,000（运行中锁定）</text>\n  <rect x=\"450\" y=\"68\" width=\"116\" height=\"30\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"508\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">evict 15k</text>\n  <rect x=\"568\" y=\"68\" width=\"192\" height=\"30\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"664\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">available 25,000（空闲）</text>\n  <rect x=\"762\" y=\"68\" width=\"38\" height=\"30\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"781\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">5k</text>\n  <text x=\"410\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">末尾 5,000 槽差额 = 受保护/会话持有槽位（非泄漏）；瓶颈 token_usage = max(full=0.55, swa=0.82, mamba=0.91) = 0.91！</text>\n\n  <!-- Bottom: GIL vs Subprocess -->\n  <rect x=\"24\" y=\"132\" width=\"376\" height=\"66\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"36\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">传统 make_asgi_app（同进程渲染）</text>\n  <text x=\"36\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">纯 Python 汇总多进程指标占住 GIL 几十毫秒</text>\n  <text x=\"36\" y=\"190\" font-size=\"12\" fill=\"var(--error)\">→ 分词器协程被卡死，每秒抓取即每秒停顿！</text>\n\n  <rect x=\"420\" y=\"132\" width=\"380\" height=\"66\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\"/>\n  <text x=\"432\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang 独立轻量辅助子进程 + 专用管道 FD</text>\n  <text x=\"432\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">仅导 prometheus_client，绝不导 torch，stdout 不混入帧</text>\n  <text x=\"432\" y=\"190\" font-size=\"12\" fill=\"var(--success)\">→ 独立 GIL + 超时自动重启替换，零阻塞流式响应！</text>\n</svg>",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>Q3（判断 · ✗）&amp; Q9（单选 · B）&amp; Q15（填空：max_tokens - local_tokens / 基数爆炸）</strong>：参照上方标尺图，全注意力池 55k + 15k + 25k = 95k &lt; 100k，差额 5,000 槽来自受保护或流式会话持有槽位，并非泄漏；总利用率 <code>token_usage</code> 取全部子池最大值 <code>max(0.55, 0.82, 0.91) = 0.91</code>（故 Q9 选 B）。同时牢记：阶段重叠标签只在首尾两点采样，绝非精确重叠秒数（Q3 错误）。</li>\n  <li><strong>Q4（判断 · ✗）&amp; Q10（单选 · B）&amp; Q16（填空：全局解释器锁 GIL / 专用管道文件描述符）</strong>：无阻塞监控的核心是“独立辅助子进程隔离 GIL + 不导 torch 省内存 + 专用管道 FD 隔离 stdout 杂乱打印 + 锁超时(10s)=2×交换超时(5s)让排队请求由重建的新进程无缝接管”（Q10 选 B）。</li>\n</ul>\n<p><strong>【解答题 Q20 阅卷采分点提示】</strong></p>\n<p>第（1）问紧扣“三账本不等式差额来源 + token_usage 取 max 短板定位 SWA/Mamba 池”；第（2）问逐一击破 GIL、内存膨胀、stdout 协议失步、挂死自愈四个痛点，切忌漏掉“专用管道 FD”与“2 倍锁超时”。</p>\n"
+    },
+    {
+      "title": "专题三解析：逐层张量精度诊断与零权重容量仿真器综合复盘（Q5~Q6, Q11~Q12, Q17~Q18, Q21~Q22）",
+      "svg_caption": "图 15.3-解3：debug_utils 逐层精度排障四步闭环与 sglang-simulator 模式及拓扑选型树",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"逐层精度诊断与无权重容量仿真器双闭环图\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">精度二分诊断闭环（左）与容量仿真器模式/预测器选型树（右）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"380\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"210\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">debug_utils 逐层精度诊断四步法</text>\n  <text x=\"34\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">1. model_truncator：60 层裁为 5 层，改写配置与索引</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">2. dumper：分别导出基准与待测模型每步逐层张量</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">3. dump_comparator：重排维度、算双精度相对误差</text>\n  <text x=\"34\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">   （用 torch.where 防全零 0/0 NaN）并定位最大误差坐标</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--success)\">4. 混合精度自动降转较小类型复测，剥离纯量化舍入差异</text>\n\n  <rect x=\"420\" y=\"48\" width=\"380\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"610\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">sglang-simulator 选型要点</text>\n  <text x=\"434\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 极速跑完长周期离线轨迹（如 1P2D/2P1D 对比）</text>\n  <text x=\"434\" y=\"114\" font-size=\"12\" fill=\"var(--primary)\">  → 选 OFFLINE（逻辑时钟不休眠，读共享目录 metrics.json）</text>\n  <text x=\"434\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 多副本 DP / Attention-DP 或直连真实压测客户端</text>\n  <text x=\"434\" y=\"158\" font-size=\"12\" fill=\"var(--warning)\">  → 选 BLOCKING（按预测休眠，DP 组由 rank 0 统一预测广播）</text>\n  <text x=\"434\" y=\"182\" font-size=\"12\" fill=\"var(--error)\">• 已彻底迁移至 aisimulate，旧名 aiconfigurator 无兼容直接报错</text>\n</svg>",
+      "body_html": "\n<p><strong>【客观题逐题核对】</strong></p>\n<ul>\n  <li><strong>Q5（判断 · ✗）&amp; Q11（多选 · ABC）&amp; Q17（填空：Polars / torch.unravel_index）</strong>：<code>dump_comparator</code> 用 <code>torch.where</code> 处理全零分母防止 0/0 NaN 且不触发主机同步（Q5 错误），用 <code>_try_unify_shape</code> 自动剥离前导为 1 维度（Q11 排除 D），异精度自动降转较小类型复测并反查精确多维误差坐标；<code>model_truncator</code> 同步裁层配置、索引表并跳过空分片。</li>\n  <li><strong>Q6（判断 · ✗）&amp; Q12（单选 · D）&amp; Q18（填空：OFFLINE / BLOCKING）</strong>：<code>sglang-simulator</code> 已彻底迁至 <code>aisimulate</code> 无旧名兼容层（Q6 错误）；仿真 PP 时阶段间通过 <code>PPProxyTensors</code> 仅传轻量因果时序元数据、<strong>零激活载荷</strong>（故 Q12 选错误的 D）。</li>\n</ul>\n<p><strong>【解答题 Q21 &amp; Q22 阅卷采分点提示】</strong></p>\n<p>Q21 是典型的“全栈生产救火综合题”，答题务必按现象 A（无阻塞管道监控）、现象 B（双轨并进：kv_canary 查静默坏块 + model_truncator/dump_comparator 查算子精度漂移）、现象 C（纯 CPU 运行 sglang-simulator OFFLINE 逻辑时钟回放真实时间戳流量对比 2P1D/1P2D）分块作答；Q22 重点答透“同仓代码零分叉复用 + meta 设备显存建模 + Attention DP 汇聚 rank 0 广播模拟木桶效应 + PP 零激活载荷折算 + OFFLINE 共享全新输出目录读权威逻辑时钟 metrics.json”。</p>\n"
+    }
+  ]
+}

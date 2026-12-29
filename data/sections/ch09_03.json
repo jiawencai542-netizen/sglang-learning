@@ -1,0 +1,885 @@
+{
+  "id": "ch09_03",
+  "chapter": 9,
+  "section": "9.3",
+  "title": "动态稀疏注意力池（DSA/HiSparse）、条件记忆层与专家分级驻留",
+  "subtitle": "纵览新一代稀疏、压缩与超大参数大模型在 SGLang 中的专属显存池与分级驻留体系：HiSparse、QSA/SDSA、DeepSeek-V4 多级压缩池、Engram 条件记忆层、Paged Experts 与 host_backed_experts。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "2.3 注意力机制演进（MHA/GQA/MLA）与混合专家基础组件",
+    "9.1 分层缓存 HiCache、外部存储连接器与统一虚拟显存（VMM）",
+    "9.2 局部滑动窗口（SWA）与混合线性注意力（Mamba）检查点缓存"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "动态稀疏注意力与 HiSparse 分层稀疏显存池",
+      "summary": "掌握 HiSparse 解码期 GPU 定长热工作集 + 锁页主存全量池架构、PD 分离直达主机传输、五步换入流及跨层共享索引预取重叠。"
+    },
+    {
+      "id": "K2",
+      "name": "QSA 与 SDSA 稀疏索引伴随显存池",
+      "summary": "对比 QSA 隐式整除压缩索引池（含 BF16 待压缩键环）与 SDSA 64 词元页 1:1 索引侧车的槽位映射、精度约束及卸载/传输边界。"
+    },
+    {
+      "id": "K3",
+      "name": "DeepSeek-V3/V4 专属多级压缩显存池体系",
+      "summary": "掌握 C1/C2/C4/C128 多比率压缩池、状态环形缓冲（含投机翻倍与在线 C128 单槽坍缩）、V4.1 FP4/FP8 混合布局及 HiSparse 分流规则。"
+    },
+    {
+      "id": "K4",
+      "name": "Engram 条件记忆层哈希查表与通信拓扑",
+      "summary": "掌握静态大记忆表（~189 GiB）的规范化压缩哈希与门控残差机制，对比 placement/replication/lookup 正交配置、NVLink 原地直读与 DP 全对全通信。"
+    },
+    {
+      "id": "K5",
+      "name": "专家分页驻留（Paged Experts）与无损波次执行",
+      "summary": "掌握单卡 GPU K 槽 + 锁页主存 + O_DIRECT 磁盘层三级驻留、多波次关闭核内求和的无损合并、融合主机拷贝、侧流预拷贝及 auto 定容逻辑。"
+    },
+    {
+      "id": "K6",
+      "name": "层粒度主机支撑专家（host_backed_experts）自动规划",
+      "summary": "掌握支持多卡并行的层粒度静态主机映射规划公式、缩放因子常驻 GPU 原则、跨卡最小显存同步及 1/16 驱动页表余量守卫。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 动态稀疏与分层稀疏（HiSparse / QSA / SDSA）",
+      "title": "既然每步只看 Top-K 历史词元，何必把全量 KV 锁死在昂贵显存里？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在百万词元级长上下文推理中，即便采用了潜在压缩注意力（MLA），随着并发解码请求数攀升，每条请求常驻 GPU 显存的完整历史键值依然迅速耗尽容量。但以 DeepSeek 稀疏注意力（DSA）、Qwen4-Exp（QSA）、SDSA 及 MiniMax M3 为代表的新一代模型在训练阶段就原生引入了<strong>动态稀疏索引选择机制</strong>：每一步解码只需先用极轻量的<strong>索引键（Index Key）</strong>粗筛出相关性最高的 <strong>Top-K</strong> 个历史位置（例如 2048 个词元），再仅对这 Top-K 个位置读取完整键值做精确注意力计算，精度与全注意力近乎无损！</p><p>SGLang 抓住这一结构性红利，构建了<strong>分层稀疏注意力显存池（HiSparse）</strong>，把“解码阶段全量 KV 驻留 GPU”彻底重构为“<strong>锁页 CPU 主机内存存全量 + GPU 仅留定长热工作集</strong>”的双层格局（当前需配合预填充-解码分离模式，且仅在解码实例上开启）：</p><ul><li><strong>PD 分离直达主机内存（Direct-to-Host）</strong>：预填充节点算完长提示词的 KV 后，通过支持主机内存注册的 RDMA 传输后端（如 NIXL 或 Mooncake）<strong>直接把全量 KV 写入解码节点的锁页 CPU 主机池</strong>，完全绕过临时 GPU 接收缓冲区；每条解码请求在 GPU 上只分配一块极小的定长热工作集（默认宽度为 <strong>2 倍精选词元数 Top-K</strong>，如 4096 槽位），使解码并发能力成倍跃升。</li><li><strong>五步动态换入流水线</strong>：每个解码步依次执行“生成新词元 → 索引器选出 Top-K 位置 → 定制 CUDA 换入核加载数据（若序列长度不超热缓冲宽度则走零换入快路径；长序列则执行<strong>命中检测 → 最近最少使用（LRU）重排 → 缺失条目由主存拷贝入热槽</strong>）→ 仅在热工作集上运行稀疏解码注意力 → 将上一步新产出词元的 KV <strong>异步急切回备</strong>至主机池”。</li><li><strong>跨层共享索引自动预取（Shared-Index Prefetch）</strong>：在支持多相邻层复用同一锚层 Top-K 索引结果（如 IndexShare）的模型中，锚层一算完索引，后续若干“跳过层”的工作集就已提前确定。HiSparse 锚层换入核自动记录缺失搬运计划（哪些主机槽搬进哪些设备热槽），随即在独立侧流上以极低计算单元占用的小网格纯拷贝核提前为跳过层重放搬运计划，将主机到设备的 PCIe 传输彻底隐藏在中间层的计算时间里！（注：流水线并行、Intel XPU、共享 KV 提供者归属同组或层模式不匹配时自动回退同步换入；投机解码通过多步换入核支持预取，如 Kimi-K3.1 DFLASH 块大小上限受 2048×8=16384 槽限制）。</li></ul><p>不同稀疏架构对“索引键”的组织方式也各具特色，SGLang 除 DSA 外还抽象出两类极富代表性的轻量稀疏索引显存池：</p><table class=\"tb-table\"><thead><tr><th>索引显存池</th><th>代表模型与底座</th><th>索引键组织与槽位映射</th><th>关键精度、页宽与传输边界</th></tr></thead><tbody><tr><td><strong>QSA 索引池</strong></td><td>Qwen4-Exp（混合全/线性池底座）</td><td>每请求维护 BF16 <strong>待压缩键/旋转位置环形缓冲</strong>（环宽向上取 2 的幂次）；满池页大小必须整除压缩比，使压缩槽直接由 <strong>满槽位 ÷ 压缩比</strong> 隐式算出，<strong>零额外所有权账本</strong></td><td>待压缩环恒定 BF16（便于求均值），压缩索引键可选 BF16 或 FP8；满池分片时压缩键仍保持全卡复制</td></tr><tr><td><strong>SDSA 索引池</strong></td><td>FlashInfer SDSA 架构（混合底座）</td><td>每个全注意力词元槽 1:1 伴随一个 BF16 索引键，直接复挂主 KV 分配器与基数树生命周期</td><td><strong>强制 KV 页大小为 64 的整数倍</strong>（对齐 FlashInfer 64 词元索引页）；可作为索引侧车随 HiCache 卸载，但当前拒绝 PD 分离直传</td></tr></tbody></table>",
+      "svg": "<svg viewBox=\"0 0 860 328\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"312\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">HiSparse 分层稀疏直达主机架构 与 DeepSeek-V4 / QSA / SDSA 多级压缩显存谱系</text>\n\n  <!-- Left: HiSparse Direct-to-Host + Shared-Index Prefetch -->\n  <rect x=\"22\" y=\"48\" width=\"402\" height=\"256\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"223\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① HiSparse 解码期直达主存（PD 分离）与共享索引预取</text>\n\n  <rect x=\"38\" y=\"84\" width=\"140\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"108\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefill GPU</text>\n  <text x=\"108\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">RDMA 直写主机池</text>\n\n  <line x1=\"178\" y1=\"106\" x2=\"218\" y2=\"106\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"222\" y=\"84\" width=\"186\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"315\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Decode 锁页主机全量池</text>\n  <text x=\"315\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无临时 GPU 接收区</text>\n\n  <line x1=\"315\" y1=\"128\" x2=\"315\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"366\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Top-K 换入</text>\n\n  <rect x=\"38\" y=\"156\" width=\"370\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"223\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单请求定长 GPU 热工作集（默认 2 × top_k）</text>\n  <text x=\"223\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短序列快路径 ｜ 长序列: 命中检测→LRU重排→缺失换入→异步急切回备</text>\n  <text x=\"223\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">锚层记录缺失计划 → 后续跳过层于侧流提前纯拷贝重放重叠掩盖延迟</text>\n\n  <rect x=\"38\" y=\"230\" width=\"370\" height=\"62\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"223\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">DeepSeek-V4 启用 HiSparse 时的精准分流</text>\n  <text x=\"223\" y=\"269\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 仅 C4 KV 走直达主机池按需换入</text>\n  <text x=\"223\" y=\"285\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">• C4 索引器与 C128 KV 保持 GPU 设备间直传（驻留显存）</text>\n\n  <!-- Right: Multi-level Compressed & Indexer Pools -->\n  <rect x=\"440\" y=\"48\" width=\"398\" height=\"256\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"639\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② 专属稀疏索引与多级压缩显存池横向对照</text>\n\n  <rect x=\"456\" y=\"84\" width=\"366\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"470\" y=\"104\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">DeepSeek-V4 多比率压缩池（C1 / C2 / C4 / C128）</text>\n  <text x=\"470\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 状态环宽：C4(8/投机16)，C128(128/256)，在线 C128 坍缩为 1 槽</text>\n  <text x=\"470\" y=\"139\" font-size=\"12\" fill=\"var(--muted-foreground)\">• V4.1 布局：C1/C2 潜变量配无损 V41_FP4；C4/C128 维持 FP8</text>\n\n  <rect x=\"456\" y=\"156\" width=\"366\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"470\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">QSA 压缩索引池（Qwen4-Exp）</text>\n  <text x=\"470\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• 页大小整除压缩比 → 压缩槽 = 满槽 // 压缩比（零额外账本）</text>\n  <text x=\"470\" y=\"211\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 每请求保留 BF16 待压缩键/RoPE 环（2的幂宽）；压缩键支持 BF16/FP8</text>\n\n  <rect x=\"456\" y=\"228\" width=\"366\" height=\"64\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"470\" y=\"248\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SDSA 逐槽索引池（FlashInfer 64 词元页）</text>\n  <text x=\"470\" y=\"266\" font-size=\"12\" fill=\"var(--foreground)\">• 每满池槽 1:1 伴随 BF16 索引键，强制页大小须为 64 的整数倍</text>\n  <text x=\"470\" y=\"283\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 作为 INDEXER 侧车随 KV 卸载 HiCache；当前拒绝 PD 直传</text>\n</svg>",
+      "svg_caption": "图 9.3-1 HiSparse 直达主机内存与共享索引预取架构（左）及 DeepSeek-V4 / QSA / SDSA 专属池横向对比（右）"
+    },
+    {
+      "badge": "板块二 · DeepSeek-V3/V4 多级压缩专属显存池",
+      "title": "当单层内部同时出现四种压缩比率与在线流式合并：DeepSeek-V4 压缩池揭秘",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在 DeepSeek-V3 引入多头潜在注意力（MLA）与 DeepSeek-V3.2 引入动态稀疏注意力（DSA）之后，<strong>DeepSeek-V4</strong> 进一步将长上下文显存压缩推向极致：同一模型内不仅交织了局部滑动窗口层，更在不同网络层部署了<strong>多级比率（压缩比 = 1、2、4、128）的层次化压缩键值池</strong>，并配套多精度稀疏索引器池（支持 BF16、FP8 及带每 32 维 ue8m0 指数缩放的 FP4 索引键，每词元仅占“<strong>索引头维度 ÷ 2 + 索引头维度 ÷ 32</strong>”字节）。</p><p>要让不同压缩比率的层在连续批处理、投机解码与分级卸载下协同工作，SGLang 的 DeepSeek-V4 专属显存池攻克了三项核心难题：</p><ol><li><strong>按比率与投机模式自适应的压缩状态环形缓冲</strong>：在凑满一个压缩块（例如每 4 个或每 128 个原始词元压缩成一个聚合条目）之前，每条请求需要一个轻量的暂存环形缓冲累积尚未归档的原始词元。常规解码下，C2、C4、C128 的状态环宽度分别为 <strong>2、8、128</strong>；一旦开启投机解码（MTP），因为验证批次会提前写入一批草稿词元，C4 环宽加倍至 <strong>16</strong>，C128 环宽加倍至 <strong>256</strong>（C2 则扩展为不小于“2 + 草稿数”的最小 2 的幂次），且验证完毕后通过专属清理核抹除未接受的 C128 草稿状态。更惊艳的是<strong>在线 C128 压缩模式</strong>：不再把 128 个原始词元攒进庞大环形缓冲，而是实时维护单份流式汇总状态（最大值、权重和与累加键值三元组），直接把每请求的 C128 状态环宽从 128 槽<strong>骤降至 1 槽</strong>（代价是与某些重放机制互斥）。</li><li><strong>V4 与 V4.1 混合精度布局精准匹配</strong>：在支持新一代硬件（如 SM100/SM103 FlashMLA 或 AMD gfx950 AITER 稀疏核）的 V4.1 布局下，系统针对不同压缩比实行精细差异化编码——压缩比为 1 和 2 的潜变量在模型内部天然已量化为 e2m1 配合每 16 元素 e4m3 缩放，因此选用<strong>V4.1 FP4 布局完全无损</strong>；而压缩比为 4 和 128 的条目未经 FP4 舍入，继续保持 <strong>FP8 精度</strong>；在统一 FP8 池模式下，还会把每行拆成紧密打包的 FP8 非位置编码池与平行的 BF16 旋转位置编码双镜像池，既省显存又保位置编码精度。</li><li><strong>与 HiSparse 联动的差异化层级分流</strong>：当 DeepSeek-V4 在解码节点开启 HiSparse 分层稀疏时，并非把所有压缩池一刀切全部扔到 CPU 主存！由于 C128 经过 128 倍极端压缩本就极省显存，而 C4 索引器每步都要高频全量打分，因此 PD 直达主机路径<strong>仅将体积最庞大的 C4 主 KV 写入解码锁页主机池</strong>按需换入，而将 <strong>C4 索引器与 C128 KV 保留在 GPU 之间设备直传常驻显存</strong>，把每一吉字节 HBM 都花在刀刃上。</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · Engram 条件记忆层原理与多维拓扑",
+      "title": "把 189 GiB 静态知识查表层搬出显存：DeepSeek-V4.1 Engram 哈希与直读架构",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>传统大语言模型把海量的事实性知识、固定搭配和实体记忆全部塞进密集或混合专家前馈网络的矩阵权重里，导致模型不得不消耗昂贵的矩阵乘算力去“回想”静态词组。<strong>DeepSeek-V4.1</strong> 创新地在模型的两层中嵌入了<strong>条件记忆层（Engram）</strong>：它将当前词元及其前序若干相邻词元（n-gram）通过多组哈希函数映射到两张超大规模的静态 FP8 查表矩阵中，取出对应行向量后经轻量投影矩阵与门控机制注入超连接（Hyper-Connection）残差流。</p><p>Engram 的工程特征极其鲜明：<strong>只做随机查表、绝不对其做大矩阵乘计算，却占据惊人的静态存储空间</strong>——在 DeepSeek-V4.1-Flash 中，两张 Engram 表合计高达约 <strong>189 GiB</strong>，甚至超过其他任何单一权重模块！如果小规模张量并行（如 TP=2 或 TP=4）强行把这两张表全放进 GPU 显存，单卡就会被吃掉近 50~95 GiB，彻底挤死 KV 缓存。为此，SGLang 构建了一套高度确定、零精度损失的哈希查表与三正交轴拓扑配置体系：</p><ul><li><strong>确定性规范化词表压缩与素数桶哈希</strong>：为使大小写、重音、多余空白等形态相近的词组共享记忆条目，启动时先对分词器词表执行多步规范化折叠生成压缩词表（用私有区哨兵字符防止单个空格词元被去空白折叠成空串，遇到不完整 UTF-8 字节词元则回退原始形式）；随后利用每层专属随机种子的<strong>奇数乘子</strong>（界定上限防 64 位整数溢出）与确定性米勒-拉宾素数判定生成的各头独立<strong>素数表长</strong>计算精确哈希行号，保证全集群查表结果比特一致。</li><li><strong>放置位置与复制策略</strong>：放置位置可选 <strong>GPU 显存</strong>（默认）或 <strong>CPU 主机内存</strong>（释放巨额 HBM 给 KV 缓存；单卡分片下必须开启 <strong>2 MiB 透明大页</strong>，否则页表抖动会让查表速度骤降数倍）。复制策略支持三种：<strong>不复制分片</strong>（默认，整表切分到张量并行组）、<strong>每节点完整副本</strong>（单节点经进程文件描述符共享一份完整主机表，要求单机同进程命名空间）、<strong>跨机组共享分片</strong>（跨多台同 NVLink 域服务器借 Fabric 句柄合持一份共享分片表，每卡仅存总表的“1 ÷ 组规模”，强制采用原地直读且不支持流水线并行）。在昇腾（Ascend）平台上，还支持跨独立 P/D 实例通过 MemFabric 主机池（A3/A5 节点内 MTE，A5 跨机由 AICPU 驱动 URMA）共享同一张 Engram 表，甚至允许预填充实例“零贡献内存只消费”、解码实例“全量贡献”。</li><li><strong>跨卡查表通信方式与自动选路</strong>：数据并行注意力下，每张卡都需要取回自己本地词元命中但存放在别的卡上的表行。当表驻留在 GPU 且并行组处于同一高速 NVLink 域（含多机 NVL72）时，自动策略首选<strong>对等原地直读（Peer Read）</strong>——每张卡直接透过 NVLink 读取目标卡显存上的行，完全零集合通信，实测比常规集合通信快 <strong>2.8 至 75 倍</strong>！当表放在主机内存或卡间无 NVLink 时，若开启 DP 注意力且 24 个哈希列恰好能被并行度整除（如 DP 2、3、4、6、8、12），自动策略优先选用<strong>全对全通信（All-to-All）</strong>——每卡只查自己负责的哈希列再点对点精准交换，通信字节量骤降至全归约（All-Reduce）与归约散射（Reduce-Scatter）的 <strong>1 ÷ 张量并行卡数</strong>！（注：ROCm gfx950 上的全聚集模式属于显式实验选项，自动策略永不选中）。此外，前向路径暗藏一条关键死锁防线：哪怕某张 DP 卡本轮输入词元数为 0（空闲卡），<strong>仍必须先执行查表操作加入全组集合通信</strong>，完成后才在零词元检查处短路返回，既防止其他卡在集合通信中永久死锁，又避免空张量送入后端 MXFP8 量化核报错。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 860 326\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"310\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">Engram 条件记忆层查表通信架构 与 Paged Experts / 层粒度主机专家分级驻留</text>\n\n  <!-- Left: Engram -->\n  <rect x=\"22\" y=\"48\" width=\"396\" height=\"254\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"220\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① DeepSeek-V4.1 Engram 条件记忆层（~189 GiB 静态表）</text>\n\n  <rect x=\"38\" y=\"84\" width=\"364\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"220\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">词元规范压缩 → 奇数乘子 + 素数桶哈希查表 → wkv 投影门控</text>\n  <text x=\"220\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">只查表不参与权重矩阵乘算力，门控注入超连接残差流（空 DP 先查后退）</text>\n\n  <rect x=\"38\" y=\"150\" width=\"174\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"125\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">NVLink 域内首选</text>\n  <text x=\"125\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">peer_read 原地直读</text>\n  <text x=\"125\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无集合通信，快 2.8~75×</text>\n\n  <rect x=\"228\" y=\"150\" width=\"174\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"315\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">跨机/主机表 DP 查表</text>\n  <text x=\"315\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">all_to_all (24列整除)</text>\n  <text x=\"315\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">流量仅 1/tp_size</text>\n\n  <rect x=\"38\" y=\"234\" width=\"364\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"220\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">主机表优化：单卡分片启 2 MiB 透明大页防数倍降速</text>\n  <text x=\"220\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨机 group_shards 经 Fabric 句柄直读；昇腾支持 MemFabric / URMA</text>\n\n  <!-- Right: Paged Experts vs Host-Backed Experts -->\n  <rect x=\"434\" y=\"48\" width=\"404\" height=\"254\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"636\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② MoE 专家分级驻留双路线：层内分页 vs 层粒度主机映射</text>\n\n  <!-- Paged Experts -->\n  <rect x=\"450\" y=\"84\" width=\"372\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"636\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Paged Experts（单卡 · 层内 K/E 动态换页 · 计算全留 GPU）</text>\n  <rect x=\"462\" y=\"112\" width=\"106\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"515\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU K 槽</text>\n  <text x=\"515\" y=\"147\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">融合拷贝/预拷</text>\n  <line x1=\"568\" y1=\"134\" x2=\"584\" y2=\"134\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"588\" y=\"112\" width=\"108\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"642\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">锁页主机 R 槽</text>\n  <text x=\"642\" y=\"147\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">包含式热备</text>\n  <line x1=\"696\" y1=\"134\" x2=\"712\" y2=\"134\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"716\" y=\"112\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"764\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">磁盘层 E</text>\n  <text x=\"764\" y=\"147\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">O_DIRECT</text>\n  <text x=\"636\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多波次闭关核内求和 → 写统一合并缓冲再求和（切波无损）</text>\n  <text x=\"636\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">auto 先保 1 全长 KV 请求、余量给 K；图批上限 K // (top_k × 行数)</text>\n\n  <!-- Host-Backed Experts -->\n  <rect x=\"450\" y=\"208\" width=\"372\" height=\"82\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"636\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">host_backed_experts（支持多卡 TP/EP · 层粒度静态映射）</text>\n  <text x=\"464\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• 跨组 MIN 归约空闲显存，扣固定底线 + 预留余量算出 GPU 路由层数</text>\n  <text x=\"464\" y=\"266\" font-size=\"12\" fill=\"var(--foreground)\">• 仅权重栈移锁页映射主机内存，缩放因子/偏置与路由全留 GPU HBM</text>\n  <text x=\"464\" y=\"283\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 分配前严守 1/16 GPU 页表余量防卡死驱动，并校验宿主机可用 RAM</text>\n</svg>",
+      "svg_caption": "图 9.3-2 DeepSeek-V4.1 Engram 静态记忆层查表通信路径（左）与 MoE 专家分页/层粒度主机驻留双方案（右）"
+    },
+    {
+      "badge": "板块四 · 专家分级驻留：Paged Experts 与层粒度主机映射",
+      "title": "16 GB 消费级显卡也能跑 137 GiB 超大 MoE！专家动态分页与层粒度主机支撑",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>在混合专家（MoE）大模型中，路由专家权重通常占据总参数量的 85%~95%，但每个词元实际只激活全部 E 个专家里的极少数（Top-K 个），且相邻解码步的激活专家高度局部复用。面对单卡或多卡显存装不下完整专家权重的痛点，SGLang 提供了两套互补的<strong>专家分级驻留方案</strong>，共同坚守一条黄金原则：<strong>只卸载专家存储，计算 100% 留在 GPU 融合算子内执行</strong>（迥异于把计算搬到慢速 CPU 的传统卸载）。</p><p><strong>路线一：层内专家粒度动态分页（Paged Experts，面向单卡极致压榨）</strong>。每个 MoE 层在 GPU 上只维护一张 <strong>K 槽驻留表</strong>（<code>Top-K ≤ K ≤ E</code>），全部 E 个专家存放于锁页主机内存，若连主机内存也不够装（例如 62 GB 内存跑 137 GiB 的 DeepSeek-V4-Flash 专家权重），可开启<strong>第三级 NVMe 磁盘层</strong>（锁页主机保 R 个包含式热行，全量 E 个专家存盘，采用<strong>直接磁盘 I/O</strong> 绕过系统页缓存并发直读；首次启动边按 K 组映射加载重排边写入缓存文件并保持至少 8 GiB 磁盘余量，采用临时暂存文件原子重命名防损坏；后续重启秒级加载且每次抽样多组专家重跑校验防文件篡改）。其核心运行机制有四大亮点：</p><ol><li><strong>多波次（Waves）无损合并执行</strong>：单步路由到的去重专家若超过 K（如长预填充块），拆成多波（每波 ≤ K 个专家，已驻留者优先，逐出波外 LRU 专家腾槽）。每波把专家号重映射为 0..K-1 槽号，调用包装好的融合 MoE 核函数但<strong>关闭其内部最后的 Top-K 求和</strong>，把已乘过路由权重的逐条目输出写进一张共享合并缓冲；待所有波次全部算完后，再统一执行一次标准 Top-K 求和——数学上与非分页全量执行完全等价、严格不依赖切波顺序（无量化、FP8、INT8 在确定性模式下比特级完全一致；而核内强制 16 位分波求和的 FlashInfer Cutlass 运行器因结果依赖当前驻留切波，在确定性推理模式下会被主动拒绝）。</li><li><strong>捕获解码图、融合主机拷贝与下层预拷贝</strong>：当单步总路由条目满足“词元数 × 每词元激活专家数 ≤ K”（即单波必装得下，普通解码图批上限为“K ÷ 每词元激活专家数”，NEXTN 投机则再除以每请求验证行数）时，整步可收入 CUDA 计算图零主机同步运行：GPU 决策核原地完成 LRU 淘汰并写计划，搬运核直接经统一虚拟地址从锁页主机读出缺失专家；在支持的融合主机拷贝路径下甚至省去独立搬运核——决策核给缺失专家编码特殊编号 <strong>“K + 专家编号”</strong>，MoE 计算线程块均匀分散发起，边从主机读出写入热槽边完成矩阵乘，自然重叠驻留专家的计算耗时！同时，侧流利用本层输入提前套用<strong>下一层路由器</strong>，把最多 <strong>3 个</strong>预测命中但尚未驻留的下层专家预拷贝进空闲 LRU 槽，直接把下一层换页踢出关键路径。若启用了磁盘层且解码等待磁盘超 2 秒，则允许放弃等待并在恢复线性循环状态后重放该步（因此与会双重累加状态的在线压缩、统一显存、ReplaySSM 等特性在捕图下互斥）。</li><li><strong>智能自动定容（Auto）</strong>：在默认自动模式下遵循<strong>“KV 缓存优先、专家吃剩余”</strong>铁律——先保证静存预算至少留足 1 条模型满上下文长度请求的 KV 空间（如指定更大并发目标则尽量保留），剩余显存逐槽平分给全部 MoE 层扩大 K 值，彻底避免把显存全给专家导致连一条请求都跑不起来的窘境。</li></ol><p><strong>路线二：层粒度静态主机支撑（面向多卡 TP/EP 并行）</strong>。Paged Experts 当前严格限定单 GPU，在多卡张量并行或专家并行集群中遇到模型总权重略超集群总显存时，SGLang 为 Ergo 等架构打造了<strong>层粒度主机映射方案</strong>。在模型权重分配之前，规划器首先跨并行通信组在 CPU 上以 64 位整数执行<strong>最小值全归约</strong>统一各卡空闲与总显存；接着精准核算每个路由层的专家权重栈大小与必须常驻 GPU HBM 的<strong>固定显存底线</strong>（注意：即便某路由层被划入主机内存，也仅是庞大的门控/上投影与下投影专家权重栈迁至 CUDA 统一映射锁页主存，而嵌入层、输出头、注意力、稠密/共享前馈、路由器、归一化以及<strong>全部路由专家的量化缩放因子与偏置依然常驻 GPU HBM</strong>！）。随后按公式扣除预留余量“<strong>max(空闲显存 × (1 - 静态占比) + 总显存 ÷ 16, 总显存 ÷ 16)</strong>”与固定底线，算出 GPU 能稳妥容纳的路由层数，让前部路由层常驻显存、尾部路由层自动挂载主机映射视图。正式分配前，系统还会执行两道硬健康校验：校验宿主机剩余物理内存足够承接所有主存层，并校验 GPU 剩余显存不低于总容量的 <strong>1/16</strong>——因为映射主机内存需要消耗 GPU 硬件页表空间，耗尽页表余量会直接导致显卡驱动假死！同时在层模块上保存主机张量别名防止垃圾回收导致悬空指针。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "前沿稀疏、多级压缩、条件记忆层与专家分级驻留全景演进沙盘",
+    "subtitle": "串联追踪 HiSparse 直达主存与共享索引预取、DeepSeek-V4/QSA/SDSA 专属池、Engram 哈希查表直读、Paged Experts 波次融合换页及 host_backed_experts 层切分的 5 步真实机理。",
+    "steps": [
+      {
+        "badge": "第 1 步 · HiSparse 直达主存与共享索引预取",
+        "title": "PD 分离 RDMA 直写解码锁页主机，锚层缺失计划由侧流提前重放掩盖 PCIe 延迟",
+        "desc": "Prefill 节点算完 4 万词元长上下文后，经 NIXL/Mooncake 直接将全量 KV 写入 Decode 节点的锁页 CPU 主机池（零临时 GPU 缓冲）；解码期每请求 GPU 仅留 2×top_k 热槽，锚层算完 Top-K 立刻把缺失计划交由侧流提前为后续跳过层纯拷贝预取。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · HiSparse 直达主机接收与热工作集按需换入</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefill → Decode RDMA</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全量 KV 直写解码主存</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过临时 GPU 接收区</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">锚层 Top-K + 换入核</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">命中检测 → LRU 重排</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅换入缺失页并记录计划</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跳过层侧流预取重叠</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">极小网格纯拷贝重放计划</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">IO 隐藏于中间层计算中</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">上步产出新词元 KV 同步走异步急切回备至主机池，维持主存全量最新</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">突破：每解码请求 GPU 仅占定长热工作集，长上下文解码并发度成倍跃升</text></svg>",
+        "metrics": [
+          {
+            "label": "单请求 GPU 热槽",
+            "value": "定长 2 × top_k",
+            "tone": "success"
+          },
+          {
+            "label": "PD 写入落点",
+            "value": "直达解码锁页主存",
+            "tone": "primary"
+          },
+          {
+            "label": "跳过层 IO 优化",
+            "value": "侧流小网格纯拷重放",
+            "tone": "success"
+          },
+          {
+            "label": "新产出词元备份",
+            "value": "异步急切回备主存",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：单卡解码并发容量大幅解放，共享索引跳过层几乎零换入停顿。",
+        "points": [
+          "HiSparse 仅在 PD 分离的解码实例上启用；短序列（长度 ≤ 热槽）自动走零换入快路径。",
+          "锚层换入核记录缺失计划供跳过层侧流重放，把原本串在关键路径上的 PCIe 拷贝与中间层计算完美重叠。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · DeepSeek-V4 多级压缩与 QSA/SDSA 索引池",
+        "title": "多比率压缩池按需匹配 FP4/FP8 与在线单槽环，轻量索引池零账本挂载满池生命周期",
+        "desc": "DeepSeek-V4 依据层压缩比构建 C1/C2（V41_FP4 无损）与 C4/C128（FP8）专属池，在线 C128 压缩把状态环从 128 槽压至 1 槽；QSA 通过满槽整除压缩比省去独立账本，SDSA 则按 64 词元页挂接 1:1 BF16 索引侧车。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · DeepSeek-V4 多级压缩池与 QSA / SDSA 索引协同</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">DSV4 多比率压缩</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">C1/C2→FP4 ｜ C4/128→FP8</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">在线 C128 环宽仅 1 槽</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">QSA 压缩索引伴随池</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">压缩槽 = 满槽 // 压缩比</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零独立账本 + BF16 待压环</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SDSA 64 页索引侧车</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每槽 1:1 BF16 索引键</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">强制页大小整除 64</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">DSV4 启用 HiSparse 时仅 C4 KV 下沉主机，C4 索引器与 C128 KV 留在显存直传</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核心：用极薄的索引键/压缩潜变量池撬动百万级上下文稀疏检索与低显存驻留</text></svg>",
+        "metrics": [
+          {
+            "label": "在线 C128 状态环宽",
+            "value": "128 槽 → 1 槽",
+            "tone": "success"
+          },
+          {
+            "label": "DSV4 HiSparse 分流",
+            "value": "仅 C4 KV 下沉主存",
+            "tone": "primary"
+          },
+          {
+            "label": "QSA 压缩槽公式",
+            "value": "full_slot // ratio",
+            "tone": "success"
+          },
+          {
+            "label": "SDSA 强制页对齐",
+            "value": "64 的整数倍",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：异构多比率压缩与轻量索引键协同运作，长上下文单词元显存成本跌至历史新低。",
+        "points": [
+          "DeepSeek-V4 启用 HiSparse 时绝不把 C4 索引器和极小的 C128 KV 赶去主存，保持二者设备直传常驻显存。",
+          "QSA 待压缩原始键环恒为 BF16 以保障均值精度，SDSA 索引侧车随 HiCache 卸载但拒绝 PD 直传。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · Engram 条件记忆层哈希查表与通信选路",
+        "title": "189 GiB 静态表按拓扑灵活落位，NVLink 原地直读与全对全通信削减数倍延迟",
+        "desc": "输入词元经规范化压缩（私有哨兵护单空格）与奇数乘子素数桶哈希定位静态记忆行；同 NVLink 域内 GPU 表自动选零集合通信的 peer_read 原地直读，跨机或主机表在 DP 注意力下优先选通信量仅 1/tp_size 的 all_to_all，且空闲 DP 卡必先参查再退。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · Engram 条件记忆层哈希查表与零集合通信直读</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">规范化词元 + n-gram</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">私有哨兵护单空格</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">奇数乘子 + 素数桶哈希</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">自动选通信路径</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NVLink 选 peer_read 直读</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨机/主存选 all_to_all</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">wkv 投影 + 残差门控</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">空 DP 先参与查表防死锁</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">随后零词元短路跳过门控</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">189 GiB 静态表放主机内存省下巨额 HBM 给 KV，但单卡分片须启 2 MiB 透明大页</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">加速：NVLink 域 peer_read 较集合通信快 2.8~75×；DP 下 all_to_all 仅传 1/tp_size</text></svg>",
+        "metrics": [
+          {
+            "label": "静态表总规模",
+            "value": "~189 GiB (2层 FP8)",
+            "tone": "warning"
+          },
+          {
+            "label": "NVLink 自动查表",
+            "value": "peer_read (2.8~75×)",
+            "tone": "success"
+          },
+          {
+            "label": "DP 整除自动查表",
+            "value": "all_to_all (1/TP量)",
+            "tone": "primary"
+          },
+          {
+            "label": "CPU 单卡表必备",
+            "value": "2 MiB 透明大页",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：海量静态知识查表不再挤占 KV 显存，全组 DP 通信零死锁、零冗余流量。",
+        "points": [
+          "Engram 表只做查表不做权重矩阵乘，搬至主机内存释放 HBM 给 KV 缓存时务必确认 2 MiB 透明大页生效。",
+          "空闲 DP 卡虽无词元可做门控，但必须先执行查表加入集体通信，否则其他活跃卡将永久死锁。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · Paged Experts 三级换页与无损波次融合",
+        "title": "K 槽 GPU 驻留 + 锁页主存 + O_DIRECT 磁盘层，融合拷贝与侧流预拷把换页藏入计算",
+        "desc": "单卡显存放不下全部 E 个 MoE 专家时，Paged Experts 按 auto 优先保留 1 全长 KV 请求后把余量全给 K 槽；捕获解码用 K+expert 编码融合主机拷贝并侧流预拷下层最多 3 个专家；预填充多波次关闭核内求和写合并缓冲后统一求和保无损。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · Paged Experts 波次换页、融合主机拷贝与下层预拷</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">捕获解码 GPU 决策核</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">tokens × top_k ≤ K 单波</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">融合拷贝编码 id=K+expert</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">侧流下层预测预拷</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">用本层输入预测下层路由</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">预拷最多 3 个缺失专家</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">预填充多波次无损合并</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">关核内 top-k 写合并缓冲</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全波结束统一执行 top-k 求和</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">主机内存不足时启用磁盘层（O_DIRECT 绕过页缓存），解码等待超 2 秒可回滚重放</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">精度保证：所有专家计算留在 GPU 融合核内，无量化/FP8/INT8 与非分页比特级一致</text></svg>",
+        "metrics": [
+          {
+            "label": "捕获图解码批上限",
+            "value": "K // (top_k × 行数)",
+            "tone": "primary"
+          },
+          {
+            "label": "融合拷贝缺失编码",
+            "value": "K + expert",
+            "tone": "success"
+          },
+          {
+            "label": "侧流下层预拷上限",
+            "value": "最多 3 个预测专家",
+            "tone": "warning"
+          },
+          {
+            "label": "磁盘层读取方式",
+            "value": "O_DIRECT 绕过页缓存",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：计算 100% 留驻 GPU 融合核，单张 16 GB 显卡流畅运行 137 GiB 超大 MoE 专家。",
+        "points": [
+          "关闭核内 top-k 求和并经统一合并缓冲最终求和，使切波顺序不影响最终数学结果。",
+          "磁盘层首次启动按 K 组映射流式落盘（保留 ≥ 8 GiB 磁盘空余），后续重启经多组抽样校验安全复用。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · host_backed_experts 多卡层粒度自动切分",
+        "title": "跨并行组共识空闲显存，按固定底线与 1/16 页表守卫自动切分 GPU 与主机路由层",
+        "desc": "面对多卡 TP/EP 集群，host_backed_experts 跨组以 CPU int64 做 MIN 归约统一空闲显存，扣除固定常驻底线（含全部专家缩放因子与偏置）和 1/16 预留余量后算出 GPU 路由层数，仅将尾部路由层权重栈映入锁页主机内存并严守 1/16 驱动页表余量。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/><text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · host_backed_experts 多卡层粒度切分与页表底线守护</text><rect x=\"20\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/><text x=\"114\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">跨组 MIN 归约显存</text><text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">CPU int64 精确同步字节</text><text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">扣固定底线与 1/16 余量</text><rect x=\"226\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/><text x=\"320\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前后层静态切分驻留</text><text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前部路由层留 GPU HBM</text><text x=\"320\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">尾部层映射锁页主机内存</text><rect x=\"432\" y=\"50\" width=\"188\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/><text x=\"526\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双侧健康硬门槛校验</text><text x=\"526\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">校验宿主机 RAM 够装主存层</text><text x=\"526\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">留 1/16 显存护驱动页表</text><line x1=\"208\" y1=\"91\" x2=\"222\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/><line x1=\"414\" y1=\"91\" x2=\"428\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/><text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">即使专家权重栈移往主机映射，量化缩放因子、偏置与路由器依然全部常驻 GPU</text><rect x=\"20\" y=\"188\" width=\"600\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全景闭环：从稀疏 KV、多级压缩、静态记忆表到 MoE 专家权重，全链路突破单卡显存天花板</text></svg>",
+        "metrics": [
+          {
+            "label": "切分粒度与并发",
+            "value": "层粒度 · 支持 TP/EP",
+            "tone": "primary"
+          },
+          {
+            "label": "缩放因子与偏置",
+            "value": "全部常驻 GPU HBM",
+            "tone": "success"
+          },
+          {
+            "label": "驱动页表硬底线",
+            "value": "≥ 1/16 GPU 总显存",
+            "tone": "warning"
+          },
+          {
+            "label": "跨卡同步类型",
+            "value": "CPU int64 MIN 归约",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：全集群路由层静态切分一致，宿主机内存与 GPU 驱动页表双双安全受控。",
+        "points": [
+          "映射主机张量需要消耗 GPU 硬件页表，启动分配前必须守住 1/16 显存底线防止驱动卡死。",
+          "所有路由层的缩放因子与偏置体积极小但访问频繁，始终计入固定 GPU 底线留在显存内。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "在全面掌握 HiSparse、QSA/SDSA、DeepSeek-V4 多级压缩池、Engram 条件记忆层以及 Paged Experts / host_backed_experts 的原理体系之后，下面逐一对照 SGLang 仓库中的真实核心源码实现。",
+    "dictionary": [
+      {
+        "concept": "HiSparse 分层稀疏设备池与主存缓冲",
+        "symbol": "HiSparseDSATokenToKVPool / HiSparseHiCacheBuffer",
+        "file": "python/sglang/srt/mem_cache/hisparse_memory_pool.py",
+        "note": "继承 DSA/MHA 池并注入逻辑到设备热槽映射翻译，索引缓冲按 host_to_device_ratio 扩展覆盖全量主存。"
+      },
+      {
+        "concept": "DeepSeek-V4 多比率压缩池与状态环公式",
+        "symbol": "get_compress_state_ring_size / resolve_compressed_kv_layout / DeepSeekV4TokenToKVPool",
+        "file": "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
+        "note": "根据压缩比与投机草稿数计算状态环宽（在线 C128 坍缩至 1），按 V4.1 规则为 C1/C2 选用无损 FP4。"
+      },
+      {
+        "concept": "QSA 隐式整除压缩索引池与 SDSA 64 页侧车",
+        "symbol": "QSATokenToKVPool / SdsaTokenToKVPool",
+        "file": "python/sglang/srt/mem_cache/qsa_kv_pool.py",
+        "note": "QSA 以 full_slot // ratio 零账本映射压缩索引槽；SDSA（sdsa_kv_pool.py）按 64 词元页 1:1 伴随 BF16 索引键。"
+      },
+      {
+        "concept": "Engram 词表压缩、素数哈希与前向防死锁门控",
+        "symbol": "build_compressed_token_map / Engram.forward",
+        "file": "python/sglang/srt/layers/engram.py",
+        "note": "含私有哨兵保护单空格规范化、确定性素数表长、先执行全组集合查表再零词元短路防 DP 死锁。"
+      },
+      {
+        "concept": "Paged Experts 单卡层内分页与三级存储模块",
+        "symbol": "PagedExpertsMethod / DiskTier / PreCopy",
+        "file": "python/sglang/srt/layers/moe/paged_experts/method.py",
+        "note": "包装融合 MoE 方法为 K 槽 GPU 表 + 锁页主机 + O_DIRECT 磁盘层，实现多波次合并与融合拷贝。"
+      },
+      {
+        "concept": "层粒度主机支撑专家自动规划与页表守卫",
+        "symbol": "compute_ergo_host_backed_plan / allocate_host_backed_weight",
+        "file": "python/sglang/srt/layers/moe/host_backed_experts.py",
+        "note": "跨组 MIN 归约显存、保留 1/16 KV 与驱动页表底线切分 GPU/主机路由层并保存主机张量防回收。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片一：DeepSeek-V4 压缩环宽与 V4.1 布局判定",
+        "title": "get_compress_state_ring_size 与 resolve_compressed_kv_layout",
+        "file": "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
+        "lines": "L76-L97, L198-L220",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>DeepSeek-V4 同时支持压缩比 1/2/4/128、投机解码（MTP）以及在线流式 C128 压缩。<code>get_compress_state_ring_size</code> 作为池分配器与预算规划器共同调用的单一真相源，精确决定每条请求的状态暂存环宽度：在线 C128 仅需保存单个 <code>(max, sum, kv)</code> 汇总态而坍缩为 1 槽；常规离线模式下 C4/C128 为 8/128 槽，开启投机后因验证写入超前草稿而加倍为 16/256 槽。</p><p>紧随其后的 <code>resolve_compressed_kv_layout</code> 揭示了 V4.1 精度演进规则：由于压缩比 1 和 2 的潜变量本身已完成 e2m1（每 16 元素配 e4m3 缩放）舍入，使用 <code>V41_FP4</code> 存储完全无损；而压缩比 4 和 128 未经 FP4 舍入，默认维持 <code>V41</code>（FP8）避免精度劣化。</p>",
+        "code": "def get_compress_state_ring_size(compress_ratio: int, num_draft_tokens: int = 0) -> int:\n    assert compress_ratio in [2, 4, 128], f\"Unsupported {compress_ratio = }\"\n    is_speculative = num_draft_tokens > 0\n    if compress_ratio == 2:\n        # C2 成对压缩：无投机需 2 槽；投机时环宽取 >= (2 + 草稿数) 的最小 2 的幂次\n        return 2 if not is_speculative else (1 << (num_draft_tokens + 1).bit_length())\n    # 在线 C128 仅保存单份流式 (max, sum, kv) 汇总态，不再缓存 128 个原始词元，环宽骤降为 1\n    if compress_ratio == 128 and ONLINE_C128:\n        if is_speculative and not envs.SGLANG_EXPERIMENTAL_ONLINE_C128_MTP.get():\n            raise AssertionError(\"online c128 does not support MTP\")\n        return 1\n    # 离线模式：开启投机时将常规 8/128 槽环宽翻倍至 16/256 槽容纳验证草稿写入\n    return (16 if compress_ratio == 4 else 256) if is_speculative else (8 if compress_ratio == 4 else 128)\n\ndef resolve_compressed_kv_layout(kv_layout: KVLayout, compress_ratio: int, option: Optional[str] = None) -> KVLayout:\n    if option == \"auto\":\n        option = None\n    if kv_layout is KVLayout.V4:\n        return KVLayout.V4                      # V4 主缓存仅配对 V4 (FP8) 压缩缓存\n    # V4.1 下：ratio 1/2 潜变量本已是 e2m1+e4m3，默认用 V41_FP4 完全无损；ratio 4/128 保持 FP8\n    use_fp4 = option == \"fp4\" or (option is None and compress_ratio in (1, 2))\n    encoding = KVLayout.V41_FP4 if use_fp4 else KVLayout.V41\n    return encoding.with_interleaved(kv_layout.is_interleaved)"
+      },
+      {
+        "tab_label": "卡片二：Engram 前向防 DP 死锁与可中断图逃逸",
+        "title": "Engram.forward 集合查表先行原则与零词元短路防御",
+        "file": "python/sglang/srt/layers/engram.py",
+        "lines": "L2250-L2285",
+        "explain_html": "<p><strong>核心设计逻辑：</strong><code>Engram.forward</code> 表面上看只有寥寥三十行，却凝结了分布式大模型推理系统的三道关键防线：① 在可中断预填充计算图（Breakable CUDA Graph）中，由于每次重放由调度器暂存的新记忆行不同，模块先分配输出缓冲再借 <code>_bcg_engram_embed</code>（带 <code>@eager_on_graph</code> 逃逸装饰器）在图分段之间安全拉取暂存行；② <strong>查表永远排在空批次检查之前</strong>——在 DP 注意力下，即使本卡是一个零词元的空闲批次，也必须先参加全组的分布式查表集体通信，否则其他正在等待通信完成的活跃卡会永久死锁！③ 查表完成后才检查 <code>x.shape[0] == 0</code> 短路返回，防止零行张量进入 <code>wkv</code> 背后的 MXFP8 量化核函数引发空矩阵维度异常。</p>",
+        "code": "def forward(\n    self, x: torch.Tensor, hash_ids: torch.Tensor,\n    forward_batch: Optional[ForwardBatch] = None, *,\n    input_ids: torch.Tensor, cp_all_tokens: bool = False, gate_basis: torch.Tensor | None = None,\n) -> torch.Tensor:\n    # 铁律：即便本卡是空闲 DP-Attention 批次，查表也必须先执行，确保全组同步参与集合通信防死锁！\n    if (\n        self.embed.staged_by_scheduler\n        and forward_batch is not None\n        and forward_batch.forward_mode.is_extend_without_speculative()\n        and is_in_breakable_cuda_graph()\n    ):\n        # 可中断预填充图每次重放暂存行均变化，通过急切逃逸钩子在图分段间填充查表结果\n        emb = self.embed.new_rows(hash_ids)\n        _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)\n    else:\n        # 优先反量化调度器预暂存行，否则执行常规表查找（peer_read / all_to_all / all_reduce）\n        emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)\n    if x.shape[0] == 0:\n        # 集体查表已完成；此处短路跳过投影与门控，防止空 M 维度导致后端 MXFP8 量化核报错\n        return x\n    # 将查到的静态记忆行经 wkv 投影为键值并门控注入超连接残差流 x\n    return self.gate(x, self.project(emb), input_ids=input_ids, gate_basis=gate_basis)"
+      },
+      {
+        "tab_label": "卡片三：host_backed_experts 自动切分与页表守卫",
+        "title": "compute_ergo_host_backed_plan 预算规划与 allocate_host_backed_weight 页表守卫",
+        "file": "python/sglang/srt/layers/moe/host_backed_experts.py",
+        "lines": "L252-L296, L441-L491",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>与单卡层内分页的 Paged Experts 不同，<code>host_backed_experts.py</code> 面向多卡并行提供层粒度静态主机映射规划。<code>compute_ergo_host_backed_plan</code> 从全组 <code>MIN</code> 归约后的空闲 GPU 显存中，严格扣除 <code>reserved_gpu_bytes</code>（运行时松弛加至少 1/16 的 KV 缓存底线，且不低于 1/16 的驱动底线）以及 <code>fixed_gpu_bytes</code>（涵盖所有非专家层以及全部路由层的量化缩放因子与偏置），将剩余净预算整除单层专家权重字节数得到 GPU 驻留路由层数。</p><p>真正执行映射分配时，<code>allocate_host_backed_weight</code> 先经 <code>_check_host_mapping_gpu_headroom</code> 检查 GPU 剩余显存不低于总量的 1/16（因为映射锁页主机张量会消耗 GPU 硬件页表，耗尽余量会导致驱动卡死），再调用 <code>allocate_mapped_host_tensor</code> 分配统一寻址映射张量，并把 CPU 侧别名存入 <code>layer._host_backed_weights</code> 防止对象被提前垃圾回收。</p>",
+        "code": "def compute_ergo_host_backed_plan(\n    *, num_routed_layers: int, per_layer_weight_bytes: int, fixed_gpu_bytes: int,\n    free_gpu_bytes: int, total_gpu_bytes: int, mem_fraction_static: float | None = None,\n) -> HostBackedExpertPlan:\n    mfs = _DEFAULT_MEM_FRACTION_STATIC if mem_fraction_static is None else min(max(float(mem_fraction_static), 0.0), 1.0)\n    runtime_slack = int(math.ceil(free_gpu_bytes * (1.0 - mfs)))        # 运行时激活松弛空间\n    kv_reserve = int(math.ceil(total_gpu_bytes * _MIN_KV_CACHE_GPU_FRACTION))   # 至少保留 1/16 给 KV 缓存\n    driver_floor = int(math.ceil(total_gpu_bytes * _MIN_FREE_GPU_FRACTION))     # 至少保留 1/16 护驱动页表\n    reserved_gpu_bytes = max(runtime_slack + kv_reserve, driver_floor)\n    # 扣除预留与固定常驻底线（含全部专家缩放因子/偏置），算出可容纳的 GPU 路由层数\n    budget_for_experts = free_gpu_bytes - reserved_gpu_bytes - fixed_gpu_bytes\n    gpu_expert_layers = max(0, min(num_routed_layers, budget_for_experts // per_layer_weight_bytes))\n    return HostBackedExpertPlan(\n        num_routed_layers=num_routed_layers, gpu_expert_layers=gpu_expert_layers,\n        host_expert_layers=num_routed_layers - gpu_expert_layers,\n        per_layer_weight_bytes=per_layer_weight_bytes, fixed_gpu_bytes=fixed_gpu_bytes,\n        reserved_gpu_bytes=reserved_gpu_bytes, min_free_gpu_bytes=free_gpu_bytes, total_gpu_bytes=total_gpu_bytes,\n    )\n\ndef allocate_host_backed_weight(layer, name: str, shape: tuple[int, ...], *, dtype, device=None, zero=False):\n    target_device = torch.get_default_device() if device is None else torch.device(device)\n    # 强校验 GPU 空闲显存 >= 1/16 总显存，防止主机映射耗尽 GPU 硬件页表导致驱动假死\n    _check_host_mapping_gpu_headroom(target_device, f\"Host-backed experts ({name})\")\n    mapped = allocate_mapped_host_tensor(shape, dtype=dtype, device=target_device, zero=zero)\n    layer._host_backed_weights[name] = mapped.host   # 在层对象上保活 CPU 别名，防止提前回收\n    return mapped.device                             # 返回供 GPU 核函数直接寻址的设备视图"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "HiSparse 分层稀疏注意力可以独立部署在普通的单机混部推理实例上，且在 PD 分离模式下应当同时在预填充实例和解码实例上都开启该开关。",
+        "ans": "F",
+        "ok": "判断正确！HiSparse 当前强依赖 PD 分离模式，并且只能开启在解码（decode）实例上，由预填充实例将 KV 经 RDMA 直接写进解码实例的锁页主机内存池。",
+        "bad": "判断错误。官方文档明确规定：HiSparse 目前必须配合 PD 分离模式，且仅在 decode 实例上启用（prefill 端不开启）。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "QSA 压缩索引池严格要求全注意力 KV 页大小是压缩比的整数倍，从而可以直接通过“满池槽位整除压缩比”确定压缩索引槽位，无需维护一套独立的槽位所有权账本。",
+        "ans": "T",
+        "ok": "判断正确！因为页大小整除压缩比保证了没有任何压缩组跨页断裂，compressed_slot = full_slot // ratio，生命周期完全搭便车于主 KV 分配器与基数树。",
+        "bad": "判断错误。该表述完全符合 QSATokenToKVPool 源码设计：page_size % qsa_compress_ratio == 0 使压缩槽直接由 full_slot // ratio 推导，零额外所有权账本。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在 DeepSeek-V4 启用 HiSparse 分层稀疏注意力时，为了最大化节省解码节点 GPU 显存，C4 主 KV、C4 索引器以及 C128 KV 都会一并经直达主机路径写入解码节点的 CPU 锁页内存。",
+        "ans": "F",
+        "ok": "判断正确！DeepSeek-V4 直达主机路径仅把体积最大的 C4 KV 写入解码主机池，而将高频全量打分的 C4 索引器与极轻量的 C128 KV 保留在 GPU 之间设备直传。",
+        "bad": "判断错误。官方文档明确指出：DeepSeek-V4 下直达主机路径仅写入 C4 KV，而 c4_indexer 与 C128 KV 始终保留 GPU 设备间直传。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在开启数据并行注意力（DP Attention）的 DeepSeek-V4.1 服务中，如果某张卡本轮输入词元数为 0（空闲批次），Engram 层可以立刻在入口处跳过查表直接返回以节省通信开销。",
+        "ans": "F",
+        "ok": "判断正确！DP 注意力下 Engram 查表属于全组参与的集体通信，空闲卡若跳过查表会令其他活跃卡永久死锁；必须先执行查表，完成后再在零词元检查处短路跳过投影门控。",
+        "bad": "判断错误。这是极具杀伤力的分布式死锁陷阱：空闲 DP 卡必须先参与 Engram 查表集体通信，随后才在 x.shape[0] == 0 处短路返回。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "Paged Experts 将放不进显存的路由专家存放在锁页主机内存或磁盘层，但所有被路由激活的专家矩阵乘计算依然 100% 在 GPU 融合 MoE 核函数内执行，而非迁移到 CPU 上计算。",
+        "ans": "T",
+        "ok": "判断正确！Paged Experts 仅卸载专家“存储”而非“计算”，这也是它与传统 CPU 专家计算卸载的根本分水岭。",
+        "bad": "判断错误。该表述完全正确：Paged Experts 仅由主机/磁盘承担专家存储，计算始终在 GPU 融合 MoE 核函数内执行。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在 host_backed_experts 层粒度主机映射模式下，当某路由 MoE 层被划分到锁页主机内存时，该层的权重矩阵、量化缩放因子与偏置都会一并迁出 GPU HBM 以极致压缩显存占用。",
+        "ans": "F",
+        "ok": "判断正确！仅有庞大的 w13_weight / w2_weight 专家权重栈迁至锁页主机映射，全部路由专家的量化缩放因子与偏置均计入固定底线常驻 GPU HBM。",
+        "bad": "判断错误。host_backed_experts.py 明确将所有路由专家的缩放因子与偏置（per_layer_scale_bytes）计入 fixed_gpu_bytes 常驻 GPU HBM，只迁移权重栈本身。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "（多选）关于 HiSparse 分层稀疏注意力的解码工作流与跨层共享索引自动预取（Shared-Index Prefetch），以下哪些表述是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当请求序列长度不超过单请求热工作集宽度（device_buffer_size）时，换入核走快速路径，无需触发主存拷贝"
+          },
+          {
+            "v": "B",
+            "t": "B. 在支持锚层与后续跳过层共享同一组 Top-K 索引的模型中，锚层换入核记录缺失计划，跳过层则在独立侧流上以小网格纯拷贝核提前重放，把 I/O 隐藏在中间层计算里"
+          },
+          {
+            "v": "C",
+            "t": "C. 解码每步算出新词元后，会异步急切地将上一词元的 KV 从设备热缓冲回备到主机全量池"
+          },
+          {
+            "v": "D",
+            "t": "D. 在流水线并行（PP）或 Intel XPU 平台上，共享索引自动预取会进一步加速成全异步跨阶段重叠"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 均准确对应 HiSparse 设计；D 错误，在流水线并行、XPU、共享 KV 归属同组或层模式不匹配时，HiSparse 会自动回退为同步换入。",
+        "bad": "选择有误。正确答案为 A、B、C。D 错误：在流水线并行（PP）与 XPU 上 HiSparse 回退采用同步换入，不启用异步侧流预取。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "对比 QSA 索引池（QSATokenToKVPool）与 SDSA 索引池（SdsaTokenToKVPool），以下哪一项特征描述完全准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. QSA 的待压缩键环形缓冲可以设为 FP8 省显存，而压缩键必须固定 BF16"
+          },
+          {
+            "v": "B",
+            "t": "B. SDSA 强制要求 KV 页大小为 64 的整数倍以对齐 FlashInfer 索引页，每个满池槽 1:1 伴随一个 BF16 索引键，支持 HiCache 侧车卸载但拒绝 PD 直传"
+          },
+          {
+            "v": "C",
+            "t": "C. QSA 与 SDSA 都需要独立维护一棵与主 KV 分离的专用索引基数树"
+          },
+          {
+            "v": "D",
+            "t": "D. SDSA 允许 page_size = 16，并默认走 PD 分离直接传输索引键"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "辨析极其精准！A 颠倒了 QSA 的精度规则（待压缩环恒为 BF16，压缩键可选 BF16/FP8）；C 错在两者均搭便车于主 KV 基数树生命周期；D 错在 SDSA 强制整除 64 且拒 PD 直传。",
+        "bad": "选择有误。正确答案是 B：SDSA 固定 BF16 索引键与 64 词元索引页对齐，支持 HiCache INDEXER 侧车但被 PD 分离拒绝。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "在 DeepSeek-V4 专属压缩显存池中，关于压缩状态环形缓冲宽度与 V4.1 压缩布局选择，下列哪组对应完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 离线 C4 常规 8 槽 / 投机 16 槽；在线 C128 压缩坍缩为 1 槽；V4.1 下 C1/C2 选用无损 V41_FP4 而 C4/C128 保持 FP8"
+          },
+          {
+            "v": "B",
+            "t": "B. 离线 C4 常规 4 槽 / 投机 8 槽；在线 C128 压缩需要 256 槽；V4.1 下所有压缩比强制统一用 FP4"
+          },
+          {
+            "v": "C",
+            "t": "C. 离线 C128 常规 64 槽 / 投机 128 槽；在线 C128 压缩默认全面支持所有 MTP 投机模式"
+          },
+          {
+            "v": "D",
+            "t": "D. V4.1 下 C4/C128 潜变量原生已做 FP4 舍入，故 C4/C128 用 FP4 而 C1/C2 用 BF16"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "完全精准！每个数字和精度配对都与 deepseek_v4_memory_pool.py 源码丝毫不差！",
+        "bad": "选择有误。正确答案是 A：离线 C4 为 8/16、C128 为 128/256、在线 C128 仅留单组 (max, sum, kv) 坍缩为 1 槽；V4.1 下 ratio 1/2 潜变量天然 e2m1+e4m3 故配无损 V41_FP4，而 ratio 4/128 保持 FP8。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "某团队部署 DeepSeek-V4.1-Flash（8 卡单机全 NVLink 域 + 启用 DP 注意力），在以下两种不同 Engram 放置配置下，lookup=\"auto\" 分别会自动解析为哪种查表通信策略？① placement=\"gpu\"（默认）；② placement=\"cpu\"（释放显存给 KV 缓存）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. ① 选 all_reduce；② 选 all_gather"
+          },
+          {
+            "v": "B",
+            "t": "B. ① 选 peer_read（经 NVLink 原地直读，无集合通信）；② 选 all_to_all（24 个哈希列整除 TP=8，流量仅 1/8）"
+          },
+          {
+            "v": "C",
+            "t": "C. ① 选 all_to_all；② 选 peer_read"
+          },
+          {
+            "v": "D",
+            "t": "D. ① 与 ② 均强制选 reduce_scatter"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "判断神准！GPU + 同 NVLink 域下 auto 必选最快的 peer_read；移入主机内存后退选集合通信，在 DP 注意力且 24 列整除 TP=8 时 auto 优选流量仅 1/8 的 all_to_all！",
+        "bad": "选择有误。正确答案是 B：GPU 表且同 NVLink 域 auto 选 peer_read；CPU 表且 24 哈希列整除 TP=8 的 DP 注意力下 auto 选 all_to_all（且 auto 永不选 all_gather）。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "观察下图给出的 Paged Experts 单卡部署参数（K = 32 驻留槽，路由 top_k = 8），场景 A 中普通解码捕获 CUDA 计算图的最大批大小上限，以及场景 B 中融合主机拷贝核函数为缺失专家 15 编排的输入 ID 分别是多少？",
+        "svg": "<svg viewBox=\"0 0 760 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"153\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"380\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图算上限：某 MoE 模型启用 Paged Experts（层内 K = 32 驻留槽，路由 top_k = 8）</text>\n\n  <rect x=\"26\" y=\"48\" width=\"336\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"194\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">场景 A · 普通自回归解码（每请求 1 行）</text>\n  <text x=\"194\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单波全图条件：tokens × top_k ≤ K</text>\n  <text x=\"194\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">最大捕获解码图批量大小 = ?</text>\n\n  <rect x=\"398\" y=\"48\" width=\"336\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"566\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">场景 B · 启用融合主机拷贝（GPU 决策核）</text>\n  <text x=\"566\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">缺失专家 15 被选中需换入（K = 32）</text>\n  <text x=\"566\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">融合核函数接收的编码专家 ID = ?</text>\n\n  <text x=\"380\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">提示：回忆 Paged Experts 捕获解码图批上限公式与融合主机拷贝对缺失专家的 ID 编码规则</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 最大批大小 = 4；缺失专家编码 ID = 47"
+          },
+          {
+            "v": "B",
+            "t": "B. 最大批大小 = 32；缺失专家编码 ID = 15"
+          },
+          {
+            "v": "C",
+            "t": "C. 最大批大小 = 8；缺失专家编码 ID = -15"
+          },
+          {
+            "v": "D",
+            "t": "D. 最大批大小 = 4；缺失专家编码 ID = 23"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "手算精准！捕获图批上限 = K // (top_k × 1) = 32 // 8 = 4；融合主机拷贝缺失专家编码 = K + expert = 32 + 15 = 47！",
+        "bad": "计算有误。正确答案是 A：图批上限 = K // top_k = 32 // 8 = 4；融合主机拷贝把需要从主存换入的专家编为 K + expert = 32 + 15 = 47。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "（多选）对比 Paged Experts 与 host_backed_experts 两套专家分级驻留方案，以下哪些工程特征与约束是真实存在的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Paged Experts 当前仅支持单 GPU（启动时拒绝 TP/EP/PP/DP 并行），而 host_backed_experts 支持多卡 TP/EP 并通过跨组 CPU int64 MIN 归约统一空闲显存"
+          },
+          {
+            "v": "B",
+            "t": "B. host_backed_experts 在映射锁页主机张量前会校验 GPU 剩余显存不低于总量的 1/16，防止主机映射耗尽 GPU 硬件页表导致驱动卡死"
+          },
+          {
+            "v": "C",
+            "t": "C. Paged Experts 在默认 auto 模式下会优先把显存分给 K 槽驻留全部专家，剩下多少再给 KV 缓存"
+          },
+          {
+            "v": "D",
+            "t": "D. Paged Experts 启用磁盘层配合解码 CUDA 图时，若等待磁盘读出超过 2 秒，会放弃等待并在恢复循环状态后重放该步，因此拒绝 ReplaySSM、统一显存与在线压缩等会重复累加状态的特性"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "精准避开 C 陷阱！Paged Experts 的 auto 模式严格遵守“KV 缓存优先（至少保 1 全长请求），余量才分给 K 槽”，与 C 正好相反！A、B、D 均 100% 源自真实文档与源码。",
+        "bad": "选择有误。正确答案为 A、B、D。C 错误：Paged Experts 的 auto 模式是“KV Cache comes first”（先保障至少 1 个全上下文请求），剩余预算再分配给 K 槽专家。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "HiSparse 解码实例默认单请求 GPU 热缓冲宽度为【空1】倍 top_k；在 PD 分离模式下，预填充节点通过 RDMA 将全量 KV 经【空2】路径直接写入解码节点的锁页 CPU 主机池，省去临时 GPU 接收区。",
+        "blanks": [
+          {
+            "ph": "填入倍数数字",
+            "std": "2",
+            "accept": [
+              "2",
+              "两",
+              "二",
+              "2倍",
+              "2x"
+            ]
+          },
+          {
+            "ph": "填入路径名称",
+            "std": "直达主机内存（Direct-to-Host）",
+            "accept": [
+              "直达主机",
+              "直达主机内存",
+              "Direct-to-Host",
+              "direct-to-host",
+              "直达主存",
+              "直达主机内存（Direct-to-Host）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "QSA 压缩索引池的待压缩键环形缓冲恒定采用【空1】精度以保证求均值准确；而 SDSA 索引池为对齐 FlashInfer 索引页布局，强制要求主 KV 页大小必须是【空2】的整数倍。",
+        "blanks": [
+          {
+            "ph": "填入数据类型",
+            "std": "BF16（bfloat16）",
+            "accept": [
+              "BF16",
+              "bf16",
+              "bfloat16",
+              "torch.bfloat16",
+              "BF16（bfloat16）"
+            ]
+          },
+          {
+            "ph": "填入页宽数字",
+            "std": "64",
+            "accept": [
+              "64",
+              "64词元",
+              "64个词元"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "DeepSeek-V4 开启在线 C128 压缩模式时，只维护单组流式 (max, sum, kv) 状态，使每请求 C128 状态环宽从 128 槽骤降至【空1】槽；而在 DeepSeek-V4.1 布局中，压缩比为 1 和 2 的潜变量因原生已是 e2m1+e4m3，默认采用无损的【空2】编码存储。",
+        "blanks": [
+          {
+            "ph": "填入数字",
+            "std": "1",
+            "accept": [
+              "1",
+              "一",
+              "1槽",
+              "一槽"
+            ]
+          },
+          {
+            "ph": "填入布局编码名",
+            "std": "V41_FP4（FP4）",
+            "accept": [
+              "V41_FP4",
+              "FP4",
+              "fp4",
+              "v41_fp4",
+              "V41_FP4（FP4）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "将 DeepSeek-V4.1 的 189 GiB Engram 静态表以单卡分片方式放入主机内存（placement=cpu）时，必须启用【空1】透明大页否则查表会降速数倍；而在同 NVLink 域内将表放于 GPU 时，auto 模式首选零集合通信的【空2】原地直读策略。",
+        "blanks": [
+          {
+            "ph": "填入大页规格",
+            "std": "2 MiB",
+            "accept": [
+              "2MiB",
+              "2MB",
+              "2M",
+              "2 MiB",
+              "2 MB"
+            ]
+          },
+          {
+            "ph": "填入策略英文名",
+            "std": "peer_read",
+            "accept": [
+              "peer_read",
+              "peerread",
+              "原地直读",
+              "peer_read（原地直读）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "Paged Experts 在解码侧流中利用本层输入套用下一层路由器，最多提前预拷贝【空1】个预测缺失专家；当启用磁盘层且主机放不下全量专家时，磁盘读取采用【空2】标志绕过操作系统页缓存并发直读。",
+        "blanks": [
+          {
+            "ph": "填入数字",
+            "std": "3",
+            "accept": [
+              "3",
+              "三",
+              "3个"
+            ]
+          },
+          {
+            "ph": "填入系统调用标志",
+            "std": "O_DIRECT",
+            "accept": [
+              "O_DIRECT",
+              "o_direct",
+              "directIO",
+              "直接IO",
+              "直接I/O"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "host_backed_experts 在规划多卡层粒度切分前，会跨越并行组在 CPU 上以 64 位整数执行【空1】归约统一各卡空闲显存；并在每次映射锁页主机张量前强制校验 GPU 至少保留总显存的【空2】作为驱动硬件页表安全底线。",
+        "blanks": [
+          {
+            "ph": "填入归约算子",
+            "std": "最小值（MIN）",
+            "accept": [
+              "MIN",
+              "min",
+              "最小值",
+              "all_reduce(MIN)",
+              "最小值（MIN）"
+            ]
+          },
+          {
+            "ph": "填入分数",
+            "std": "1/16",
+            "accept": [
+              "1/16",
+              "十六分之一",
+              "6.25%",
+              "0.0625"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "title": "架构综合：长上下文稀疏与多级压缩显存池协同设计",
+        "prompt": "某线上集群需要部署支持超长上下文的稀疏/压缩大模型。请分别回答：（1）HiSparse 在 PD 分离解码节点中，如何通过“直达主机内存 + 锚层共享索引侧流预取”同时突破显存并发瓶颈与 PCIe 换入延迟？（2）DeepSeek-V4 接入 HiSparse 时为何只将 C4 主 KV 放入解码主机池，而将 C4 索引器与 C128 KV 保留在显存？开启在线 C128 压缩为何能让状态环宽坍缩为 1 槽？（3）简述 QSA 压缩索引池与 SDSA 索引池在槽位映射与硬性页宽约束上的核心区别。",
+        "demo": "（1）HiSparse 双重突破机理：\n- 突破显存并发瓶颈：在 PD 分离下，Prefill 节点通过支持主机内存的 RDMA（NIXL/Mooncake）将全量长上下文 KV 直接写入 Decode 节点的锁页主机内存，完全免去临时 GPU 接收区；Decode GPU 每条请求仅维护定长热工作集（默认 2×top_k 槽位），使每请求显存占用与上下文总长度解耦，并发度大幅跃升。\n- 隐藏 PCIe 换入延迟：对于锚层与后续跳过层共享同一组 Top-K 选择的模型（如 IndexShare），锚层换入核记录下本次缺失搬运计划，随后立即在独立侧流上以小网格纯拷贝核提前为跳过层重放搬运计划，让主机→设备的 KV 搬运与中间层前向计算并行重叠，把换入开销移出解码关键路径。\n（2）DeepSeek-V4 分流与在线 C128 原理：\n- 精准分流原因：C4 主 KV 压缩比小、占据绝大部分容量，且稀疏注意力每步只读取 Top-K 切片，最适合放主存按需换入；C4 索引器每步需全量高频打分，C128 经 128 倍极端压缩体积极小，二者留在显存走设备间直传性价比最高。\n- 在线 C128 单槽坍缩：离线模式下每请求需 128 槽环形缓冲暂存未满块的原始词元（投机翻倍至 256 槽）；在线 C128 改为流式维护单份聚合状态 (max, sum, kv)，无需留存原始词元序列，因而每请求状态环直接缩减为 1 槽。\n（3）QSA 与 SDSA 区别：\n- QSA 强制满池页大小整除压缩比，使压缩索引槽位直接等于 full_slot // compress_ratio（零额外账本），并附带每请求 BF16 待压缩键/RoPE 环（2 的幂宽），压缩键可选 BF16/FP8。\n- SDSA 为每个全注意力槽 1:1 维护一个 BF16 索引键，强制主 KV 页大小为 64 的整数倍以对齐 FlashInfer 索引页，支持作为 INDEXER 侧车卸载 HiCache，但拒绝 PD 直传。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【K1 · 4分】讲清 PD 直达主机内存解耦单请求 GPU 显存占用，以及锚层记录缺失计划 + 跳过层侧流小网格纯拷贝重放重叠隐藏延迟的机理。"
+          },
+          {
+            "id": "r1_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【K3 · 4分】准确解释 DeepSeek-V4 仅 C4 KV 下沉主存、C4 索引器与 C128 留显存的理由，以及在线 C128 维护单份 (max,sum,kv) 状态使环宽坍缩为 1 槽。"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【K2 · 4分】清晰对比 QSA（页整除压缩比零账本 + BF16 待压缩环）与 SDSA（1:1 BF16 索引键 + 页大小整除 64 + 拒 PD 直传）。"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 10,
+        "ks": [
+          "K4"
+        ],
+        "title": "分布式拓扑选型：DeepSeek-V4.1 Engram 189 GiB 记忆表部署优化与防死锁",
+        "prompt": "某团队有两套硬件环境需部署 DeepSeek-V4.1-Flash（Engram 静态表共 189 GiB）：环境甲为单机 4 卡（单卡 80 GB HBM，含高并发长上下文需求，KV 显存吃紧）；环境乙为单机 8 卡全 NVLink 域（显存充裕，开启 DP 注意力）。（1）请分别为环境甲、环境乙设计最优的 Engram 配置（placement、lookup 及关键宿主机系统优化），并量化说明理由；（2）为何在 DP 注意力下，Engram 前向逻辑绝不能把“零词元空闲批次短路检查”写在查表操作之前？",
+        "demo": "（1）两套环境的最优配置与量化依据：\n- 环境甲（4 卡 80 GB、KV 显存吃紧）：若把 189 GiB 表放 GPU，每卡需分摊约 47.25 GiB 静态表权重，留给模型其余权重与长上下文 KV 缓存的显存将所剩无几。最优配置为 placement=\"cpu\"（replication=\"none\"），把 189 GiB 表迁入宿主机内存，为每卡直接释放 ~47 GiB 宝贵 HBM 给 KV 缓存；在 DP 注意力下 24 个哈希列可被 TP=4 整除，lookup=\"auto\" 将自动选中通信量仅为 all_reduce 四分之一（1/4）的 all_to_all。宿主机必须确保开启 2 MiB 透明大页（并核查启动日志大页覆盖率），否则主机随机查表页表缺失会导致数倍降速。\n- 环境乙（8 卡全 NVLink、显存充裕）：8 卡均摊后每卡仅占约 23.6 GiB，留足了 KV 空间；保持默认 placement=\"gpu\" 与 lookup=\"auto\"，系统检测到 TP 组处于单一 NVLink 域会自动解析为 peer_read 原地直读——每张卡直接跨 NVLink 拉取目标卡分片行，零集合通信开销，比 all_to_all 快 2.8~7.5 倍。\n（2）防死锁原理：在 DP 注意力模式下，各卡独立持有本卡请求批次，可能出现卡 0 有 100 个词元而卡 1 恰好为 0 个词元（空闲批次）的情况。如果卡 1 在入口看到 x.shape[0] == 0 就提前短路返回而跳过查表，其余 7 张活跃卡进入查表集体通信（all_to_all / all_reduce / reduce_scatter）后将永远等不到卡 1 汇合，瞬间触发全组死锁！因此源码强制先执行查表完成集体通信同步，随后再在零词元处短路跳过投影与门控（同时保护 wkv 背后的 MXFP8 量化核函数不因空矩阵 M=0 崩溃）。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K4",
+            "pts": 6,
+            "label": "【K4 · 6分】为环境甲给出 placement=cpu + all_to_all（1/4 流量）+ 2 MiB 透明大页及单卡 ~47 GiB 量化分析（3分）；为环境乙给出 placement=gpu + peer_read 零集合直读及 ~23.6 GiB 分析（3分）。"
+          },
+          {
+            "id": "r2_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【K4 · 4分】讲透空闲 DP 卡先参查再短路的双重原因：防止集体通信全组死锁（2分）+ 保护后续 MXFP8 量化核防空矩阵维度报错（2分）。"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "title": "机制深挖：Paged Experts 无损波次执行、融合主机拷贝与磁盘层重放约束",
+        "prompt": "一台配备单张 16 GB GPU、62 GB 系统内存与高速 PCIe 5.0 NVMe SSD 的工作站，计划借助 Paged Experts 运行总专家权重达 137 GiB 的 DeepSeek-V4-Flash 模型。请回答：（1）请解释 Paged Experts 如何通过 GPU K 槽 + 锁页主机 R 行 + NVMe 磁盘层三级结构以及“首次映射流式写盘”在不爆内存的前提下完成启动与运行？（2）预填充阶段路由专家数远超 K 时，多波次执行如何保证数学结果严格不依赖切波顺序？（3）开启磁盘层并保留解码 CUDA 图时，遇到慢磁盘读如何处理，为何此时必须禁用 ReplaySSM、统一显存与在线压缩？",
+        "demo": "（1）三级结构与不爆内存启动流：\n- 首次启动写盘机制：当 137 GiB 专家远超 62 GB 系统内存时，要求权重为逐专家独立张量的可映射 safetensors 文件。启动时每次仅从映射文件按 K 个专家一组回放加载（Marlin 路径顺带完成布局重排），直接写入正在构建的每层专家磁盘缓存文件，并及时将已处理的映射页归还操作系统内核（全程校验并保持至少 8 GiB 磁盘空余），从而全程无需在内存中同时装下 137 GiB 专家！后续重启直接抽样校验多组专家并秒级复用盘文件。\n- 运行期三级包容架构：全量 E 专家在磁盘，锁页主机内存保留 R 个包含式热行（从盘读入时走 O_DIRECT 绕过系统页缓存并发直读，替换掉 LRU 主机行且无需写回磁盘），GPU 维持 K 个热槽从主机行拷贝或经融合拷贝（缺失专家编码 K+expert 边读边算）装填，所有矩阵乘计算始终在 GPU 融合核内完成。\n（2）多波次无损数学保证：把本步全部去重激活专家切分为若干不超过 K 个专家的波次（已驻留者优先排第一波，逐出波外 LRU 槽换入）；每波调用融合 MoE 核函数时关闭其最后的 top-k 求和阶段，直接输出已乘以路由权重的逐 (token, expert) 条目写进统一合并缓冲；待所有波次全部落入合并缓冲后，再统一执行标准 top-k 求和。因此无论专家如何切波、以何种顺序执行，每个 (token, expert) 项精确写入唯一位置后按固定顺序累加，数学结果与非分页完全等价。\n（3）磁盘超时重放与特性互斥：捕获解码图时若某缺失专家仅在磁盘上，规划核将状态写往锁页主机唤醒主机线程并发读盘，GPU 在该层等待；若等待超过 2 秒放弃等待，本步继续执行完毕后由主机将专家补齐并重放该解码步（混合线性模型会在执行前先备份循环状态、重放前还原）。因为普通解码步只覆写自身 KV 与输出，重放幂等；但 ReplaySSM、统一显存、专家分布记录器与在线 C128 压缩会在步内不可逆地累积内部状态，一旦重放就会把同一解码步的状态累加两次导致结果错乱，故启动时强制拒绝组合使用。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】讲清首次按 K 组映射流式落盘归还页（不爆 62 GB RAM）及 GPU K 槽 / 锁页含 R 行 / O_DIRECT 磁盘层三级包容运行机制。"
+          },
+          {
+            "id": "r3_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】准确阐述“多波次关闭核内 top-k 求和 → 输出乘权条目写入统一合并缓冲 → 全波结束统一求和”实现切波顺序无关无损合并的原理。"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】阐明 2 秒超时放弃等待并还原循环状态后重放解码步的机制，指出 ReplaySSM / 统一显存 / 在线压缩因会双重累加状态而被强制拒绝。"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "定量计算与工程对比：host_backed_experts 层粒度显存切分与两种路线选型",
+        "prompt": "某多卡集群（TP=4）运行一款 Ergo MoE 模型，单卡总显存 total = 80 GiB，加载前经跨组最小值归约测得单卡空闲显存 free = 76 GiB，静态显存占比 mfs = 0.875。已知该模型共有 40 个路由 MoE 层，单卡固定常驻底线（含嵌入、注意力、稠密/共享层及全部 40 层路由专家缩放因子与偏置）fixed_gpu_bytes = 20 GiB，每个路由层本地专家权重栈 per_layer_weight_bytes = 1.6 GiB。（1）请严格按 host_backed_experts.py 的预算公式，手算单卡 reserved_gpu_bytes、可用于专家的净预算 budget_for_experts、最终驻留 GPU 的路由层数 gpu_expert_layers 与迁往锁页主存的层数 host_expert_layers；（2）估算每张卡需要多少宿主机可用内存承接这些主存层，并说明为何在调用映射分配前还要额外守住 GPU 剩余显存 ≥ 5 GiB（即 80 / 16）？（3）总结生产中何时应选 Paged Experts、何时应选 host_backed_experts。",
+        "demo": "（1）严格公式手算过程：\n- 运行时松弛空间 runtime_slack = free × (1 - mfs) = 76 × (1 - 0.875) = 76 × 0.125 = 9.5 GiB。\n- 最低 KV 缓存保留底线 kv_reserve = total / 16 = 80 / 16 = 5.0 GiB。\n- 驱动页表安全底线 driver_floor = total / 16 = 80 / 16 = 5.0 GiB。\n- 总预留显存 reserved_gpu_bytes = max(runtime_slack + kv_reserve, driver_floor) = max(9.5 + 5.0, 5.0) = 14.5 GiB。\n- 专家权重净预算 budget_for_experts = free - reserved_gpu_bytes - fixed_gpu_bytes = 76 - 14.5 - 20 = 41.5 GiB。\n- 驻留 GPU 路由层数 gpu_expert_layers = floor(41.5 / 1.6) = floor(25.9375) = 25 层（裁剪至 [0, 40]）。\n- 迁往锁页主机内存的路由层数 host_expert_layers = 40 - 25 = 15 层（即前 25 个路由层留 GPU，后 15 个路由层移主机）。\n（2）宿主机内存需求与 1/16 页表守卫：\n- 每卡需锁页主机内存 = 15 × 1.6 = 24.0 GiB（4 卡整机共需约 96 GiB 可用宿主机内存，启动前通过 psutil 校验不足即提前报错）。\n- 守住 5 GiB（total / 16）底线原因：将大块锁页主机内存通过 CUDA 统一地址映射到 GPU 地址空间，需要消耗 GPU 自身的硬件页表结构；一旦 GPU 空闲显存被榨干至低于 1/16，驱动页表分配受阻会引发整卡驱动假死或崩溃。\n（3）双路线选型指南：\n- 选 Paged Experts：单 GPU 场景（如工作站/单卡推理机）、专家总量远超单卡显存甚至超过主机 RAM（需三层磁盘支持），希望借助层内热点专家高局部性动态换页与融合拷贝获得最优单卡吞吐。\n- 选 host_backed_experts：多卡并行集群（TP / EP）且模型权重略超集群总显存，需要全组一致、确定性的层粒度静态主机映射切分，且宿主机内存足以装下尾部主存层。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 6,
+            "label": "【K6 · 6分】准确逐步算出 runtime_slack=9.5 GiB、kv_reserve=5.0 GiB、reserved=14.5 GiB、budget=41.5 GiB、GPU 驻留 25 层与主机托管 15 层。"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【K6 · 3分】算出每卡主存需求 24.0 GiB，并解释“主机映射消耗 GPU 硬件页表，需守住 1/16 显存防驱动卡死”。"
+          },
+          {
+            "id": "r4_3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【K5/K6 对比 · 3分】准确总结单卡层内动态换页（Paged Experts，支持三级磁盘）与多卡层粒度静态映射（host_backed_experts，支持 TP/EP）的适用边界。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · HiSparse 分层稀疏与 QSA / SDSA / DeepSeek-V4 压缩池（对应 Q1~Q3、Q7~Q9、Q13~Q15、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 218\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"206\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.3-A HiSparse 共享索引跨层预取时间轴 与 QSA / SDSA / DSV4 关键约束对照</text>\n\n  <!-- Left: Shared-index prefetch timeline -->\n  <rect x=\"20\" y=\"46\" width=\"390\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"215\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">共享索引（IndexShare）主计算流 vs 预取侧流重叠</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">主计算流：</text>\n  <rect x=\"102\" y=\"77\" width=\"86\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"145\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">锚层换入+算</text>\n  <rect x=\"194\" y=\"77\" width=\"94\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"241\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">跳过层1直算</text>\n  <rect x=\"294\" y=\"77\" width=\"96\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"342\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">跳过层2直算</text>\n\n  <text x=\"34\" y=\"128\" font-size=\"12\" fill=\"var(--warning)\">预取侧流：</text>\n  <rect x=\"146\" y=\"113\" width=\"98\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"195\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">重放层1纯拷</text>\n  <rect x=\"250\" y=\"113\" width=\"98\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"299\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">重放层2纯拷</text>\n  <text x=\"34\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 锚层换入核记录缺失计划，跳过层侧流以极小网格纯拷重放</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 同步回退场景：PP 并行、XPU、共享 KV 归属同组或布局不匹配</text>\n\n  <!-- Right: QSA / SDSA / DSV4 -->\n  <rect x=\"424\" y=\"46\" width=\"376\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"612\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">QSA / SDSA / DeepSeek-V4 三类硬指标速记</text>\n  <text x=\"438\" y=\"95\" font-size=\"12\" fill=\"var(--foreground)\">• QSA：页大小必须整除压缩比，compressed_slot = full // ratio；</text>\n  <text x=\"452\" y=\"113\" font-size=\"12\" fill=\"var(--muted-foreground)\">待压缩键环必为 BF16，压缩键可选 BF16 / FP8_E4M3。</text>\n  <text x=\"438\" y=\"137\" font-size=\"12\" fill=\"var(--foreground)\">• SDSA：1:1 BF16 索引键，强制页大小整除 64（拒 PD 直传）。</text>\n  <text x=\"438\" y=\"161\" font-size=\"12\" fill=\"var(--foreground)\">• DSV4：常规环宽 C4=8/C128=128，投机翻倍 16/256；</text>\n  <text x=\"452\" y=\"179\" font-size=\"12\" fill=\"var(--success)\">开启在线 C128 压缩则只存 (max,sum,kv)，环宽骤降为 1 槽！</text>\n</svg>",
+      "svg_caption": "解析图 9.3-A HiSparse 共享索引跨层侧流预取重叠时间轴与 QSA / SDSA / DeepSeek-V4 硬约束速记",
+      "body_html": "<p><strong>核心规律：</strong>稀疏与压缩显存池的本质是<strong>分层分级匹配访问频度与体积</strong>——高频极小元数据（索引键、C128 极压块）留显存，低频大体积主体（DSA/C4 全量 KV）下沉锁页主机内存按 Top-K 换入。</p><ul><li><strong>Q1（错）&amp; Q7（ABC）&amp; Q13（2 / 直达主机内存 Direct-to-Host）</strong>：切记 HiSparse 强绑定 PD 分离且仅开在解码端；PP 与 XPU 下自动回退同步换入。</li><li><strong>Q2（对）&amp; Q8（B）&amp; Q14（BF16 / 64）</strong>：对比速记——QSA 待压缩环恒 BF16、压缩键可选 BF16/FP8、靠页大小整除压缩比省去账本；SDSA 1:1 BF16 索引键、强制页宽整除 64、拒 PD 直传。</li><li><strong>Q3（错）&amp; Q9（A）&amp; Q15（1 / V41_FP4）</strong>：DeepSeek-V4 三大必考点——HiSparse 仅 C4 KV 下沉主存（C4 索引器与 C128 留显存）；在线 C128 维护单份 <code>(max,sum,kv)</code> 环宽坍缩为 1 槽；V4.1 下 C1/C2 潜变量本已 e2m1+e4m3 故配无损 <code>V41_FP4</code>。</li><li><strong>Q19 阅卷点拨（12 分）</strong>：三大问均分 4 分，分别对应 HiSparse 显存/IO 双突破、DSV4 分流与在线单槽环、QSA/SDSA 核心对比，踩点清晰即可拿满。</li></ul>"
+    },
+    {
+      "title": "专题二 · DeepSeek-V4.1 Engram 条件记忆层拓扑选路与防死锁（对应 Q4、Q10、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 218\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"206\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.3-B Engram 自动查表决策树（auto）与空闲 DP 批次防死锁时序</text>\n\n  <rect x=\"24\" y=\"48\" width=\"236\" height=\"58\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"142\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 驻留 + CUDA + 同 NVLink 域？</text>\n  <text x=\"142\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">是 → peer_read 原地直读（零集合）</text>\n\n  <line x1=\"260\" y1=\"77\" x2=\"296\" y2=\"77\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"278\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">否</text>\n\n  <rect x=\"300\" y=\"48\" width=\"244\" height=\"58\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"422\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">DP 注意力 + 24 哈希列整除 TP？</text>\n  <text x=\"422\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">是 → all_to_all（流量 1/tp_size）</text>\n\n  <line x1=\"544\" y1=\"77\" x2=\"580\" y2=\"77\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"562\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">否</text>\n\n  <rect x=\"584\" y=\"48\" width=\"212\" height=\"58\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"690\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">回退常规集合通信</text>\n  <text x=\"690\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">all_reduce / reduce_scatter</text>\n\n  <!-- Bottom critical rules -->\n  <rect x=\"24\" y=\"122\" width=\"772\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">三大易错红线（高频考陷阱）</text>\n  <text x=\"38\" y=\"165\" font-size=\"12\" fill=\"var(--foreground)\">1. 空闲 DP 批次（x.shape[0]==0）必须先执行 embed 查表加入全组集合通信，之后才能短路返回（避免死锁 &amp; 护 MXFP8 空 M）。</text>\n  <text x=\"38\" y=\"187\" font-size=\"12\" fill=\"var(--foreground)\">2. ROCm 的 all_gather 永不被 auto 自动选中；CPU 单卡分片表依赖 2 MiB 透明大页，缺失会降速数倍；DeepSeek-V4 无 Engram 拒用此配置。</text>\n</svg>",
+      "svg_caption": "解析图 9.3-B Engram auto 自动查表选路决策树与空闲 DP 批次防死锁红线",
+      "body_html": "<p><strong>核心规律：</strong>Engram 约 189 GiB 的静态表只查不乘，选型核心就是<strong>“算清每卡分摊 HBM vs 通信带宽成本”</strong>，执行核心则是<strong>“全组 DP 通信零缺席防死锁”</strong>。</p><ul><li><strong>Q4（错）&amp; Q10（B）&amp; Q16（2 MiB / peer_read）</strong>：<code>auto</code> 决策优先级非常直观——① GPU 驻留 + 同 NVLink 域 → 直接选零集合通信的 <code>peer_read</code>；② 否则（如放 CPU 内存）且 DP 注意力下 24 列整除 TP → 选流量仅 <code>1/tp_size</code> 的 <code>all_to_all</code>；③ 其余回退 <code>all_reduce</code> / <code>reduce_scatter</code>（ROCm <code>all_gather</code> 永不自动选）。</li><li><strong>Q20 阅卷点拨（10 分）</strong>：环境甲（4 卡 80 GB）单卡若放 GPU 需吃 ~47 GiB，务必果断放 CPU + 2 MiB 透明大页 + <code>all_to_all</code>；环境乙（8 卡全 NVLink）单卡仅 ~23.6 GiB，留 GPU 享 <code>peer_read</code> 极速；第（2）问同时答出“防 DP 集体通信死锁”与“护 MXFP8 量化核空 M”拿满 4 分。</li></ul>"
+    },
+    {
+      "title": "专题三 · Paged Experts 三级换页无损合并与 host_backed_experts 手算（对应 Q5、Q6、Q11、Q12、Q17、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 222\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 9.3-C Paged Experts 无损波次合并流水 与 host_backed_experts 层粒度预算公式</text>\n\n  <!-- Left: Wave Merge -->\n  <rect x=\"20\" y=\"46\" width=\"388\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Paged Experts 多波次为何结果严格不依赖切波方式？</text>\n  <rect x=\"34\" y=\"80\" width=\"166\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"117\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">波次 1（≤K 已驻留优先）</text>\n  <rect x=\"216\" y=\"80\" width=\"178\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"305\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">波次 2（淘汰波外 LRU 换入）</text>\n  <line x1=\"117\" y1=\"116\" x2=\"178\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"305\" y1=\"116\" x2=\"250\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"34\" y=\"140\" width=\"360\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">关核内求和 → 写入统一合并缓冲 → 全波结束统一 top-k 求和</text>\n  <text x=\"214\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">反例：flashinfer_cutlass 核内求和返回16位分波偏和，故被确定性模式拒绝</text>\n\n  <!-- Right: host_backed_experts formula -->\n  <rect x=\"422\" y=\"46\" width=\"378\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"611\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">host_backed_experts 层粒度显存切分预算公式</text>\n  <text x=\"436\" y=\"95\" font-size=\"12\" fill=\"var(--foreground)\">1. reserved = max(free × (1 - mfs) + total/16, total/16)</text>\n  <text x=\"436\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">2. budget = free - reserved - fixed_gpu_bytes</text>\n  <text x=\"436\" y=\"141\" font-size=\"12\" fill=\"var(--primary)\">3. gpu_expert_layers = clip(budget // per_layer, 0, N)</text>\n  <text x=\"436\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">• fixed_gpu_bytes 含嵌入/注意力/稠密共享FFN + 全部缩放因子与偏置</text>\n  <text x=\"436\" y=\"186\" font-size=\"12\" fill=\"var(--error)\">• 映射前检查 GPU 剩余 ≥ total/16，否则页表耗尽会卡死显卡驱动</text>\n</svg>",
+      "svg_caption": "解析图 9.3-C Paged Experts 多波次无损合并流水线与 host_backed_experts 显存切分预算公式",
+      "body_html": "<p><strong>核心规律：</strong>专家分级驻留绝不把矩阵乘赶去 CPU，而是按单卡/多卡场景分治——单卡选层内动态分页（Paged Experts，可下探至 O_DIRECT 磁盘层），多卡选层粒度静态主机映射（<code>host_backed_experts</code>）。</p><ul><li><strong>Q5（对）&amp; Q11（A：4 / 47）&amp; Q17（3 / O_DIRECT）</strong>：看图计算题 Q11 牢记两式——捕获解码图批上限 = <code>K // (top_k × rows) = 32 // 8 = 4</code>；融合主机拷贝缺失专家编码 = <code>K + expert = 32 + 15 = 47</code>。</li><li><strong>Q6（错）&amp; Q12（ABD）&amp; Q18（最小值 MIN / 1/16）</strong>：牢记两条易错反直觉细节——Paged Experts 的 <code>auto</code> 是“KV 优先保单全长请求、余量给 K 槽”；<code>host_backed_experts</code> 仅迁移专家权重栈本身，全部量化缩放因子与偏置仍常驻 GPU HBM，且必须保留至少 1/16 GPU 总显存护航硬件页表。</li><li><strong>Q21（12 分）&amp; Q22（12 分）阅卷点拨</strong>：Q21 务必答全首次按 K 组映射流式写盘不爆 RAM、多波次关核内求和经统一合并缓冲无损合并、以及磁盘 2 秒超时重放与状态累加特性互斥三大块；Q22 严格核对每步算术：<code>9.5 + 5.0 = 14.5 GiB</code> → 净预算 <code>41.5 GiB</code> → <code>floor(41.5 / 1.6) = 25</code> 层留 GPU、<code>15</code> 层迁主存（单卡 <code>24.0 GiB</code>），每步公式清晰即可稳拿满分！</li></ul>"
+    }
+  ]
+}

@@ -1,0 +1,928 @@
+{
+  "id": "ch05_02",
+  "chapter": 5,
+  "section": "5.2",
+  "title": "前向执行批次（ForwardBatch）只读规范与注意力后端派发",
+  "subtitle": "深入剖析调度批次到前向执行批次的纯只读转换红线、八大前向模式、冻结控制上下文、小元数据核函数直写、四大主流注意力后端（FA3/FA4/FlashInfer/Triton）选型与三方法元数据契约。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "4.2 连续批处理与调度批次",
+    "2.3 注意力机制演进（MHA/GQA/MLA）",
+    "5.1 ModelRunner 组件化初始化"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "ForwardBatch 纯只读转换规范与历史豁免边界",
+      "summary": "理解两级批次抽象解耦逻辑，掌握转换工厂绝不原地篡改输入调度批次的开源红线、关键字覆写约定及三条受控豁免边界。"
+    },
+    {
+      "id": "K2",
+      "name": "八大前向执行模式与图重放/隐藏态捕获判定",
+      "summary": "准确区分扩展、解码、混合、空闲、目标验证、草稿扩展、预建与扩散八大前向模式的语义归类、计算图准入及隐藏态三级全序。"
+    },
+    {
+      "id": "K3",
+      "name": "冻结前向控制上下文与小元数据核函数直写优化",
+      "summary": "掌握不可变单次前向控制上下文如何派生池引用并防误改，以及用计算核函数直写小整型数组绕开拷贝引擎排队拥堵的原理。"
+    },
+    {
+      "id": "K4",
+      "name": "注意力后端注册表、能力标记与三层组合装配铁律",
+      "summary": "理解工厂注册表与能力集合同步机制，掌握“先合双模式 → 再套架构包装 → 后包双批次重叠”的三层装配顺序与草稿覆盖规则。"
+    },
+    {
+      "id": "K5",
+      "name": "FA3 / FA4 / FlashInfer / Triton 四大主流后端特性与选型",
+      "summary": "掌握四大 CUDA 注意力后端的硬件约束、FA3 超宽头维/图掩码透明升级 FA4、FlashInfer 交叉注意力与 Triton 零主机长度拷贝特性。"
+    },
+    {
+      "id": "K6",
+      "name": "三方法前向元数据契约、共享读栅栏与热路径逐层派发",
+      "summary": "掌握图外/图内元数据二分铁律、共享读结束时机四档声明驱动 WAR 同步，以及 RadixAttention 融合写与按模式路由机制。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 两级批次解耦与纯只读转换红线（K1, K2）",
+      "title": "为什么 ForwardBatch 转换工厂必须把调度批次视为严格只读？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在 SGLang 的运行主干中，每一轮推理批次都会经历一次关键的身份交接：调度器在主机侧维护高层抽象的<strong>调度批次（ScheduleBatch）</strong>，存放活跃请求对象列表、队列状态、内存分配器记账以及采样状态；而在进入模型执行引擎前，系统会通过统一工厂方法把它转换为面向 GPU 算子的<strong>前向执行批次（ForwardBatch）</strong>，聚合词元编号、请求槽位行号、序列长度、输出写入槽位、多模态元信息与采样批次信息等设备侧张量。</p><p>在这个交接边界上，SGLang 设立了一条写入开源工程规范的<strong>核心红线：前向执行批次的构造工厂必须把输入的调度批次视为严格只读，绝不允许原地篡改调度批次上的字段</strong>。为什么要如此严格地捍卫这条边界？原因有二：第一，在单机异步重叠调度模式下，当前批次刚送进 GPU 前向流，CPU 调度器就立刻开始为下一轮迭代推进同一个调度批次的状态；如果转换工厂悄悄回写了调度批次上的标志位或张量引用，就会引发跨步的数据竞争与难以复现的隐蔽错乱。第二，在投机解码（目标验证与多步草稿扩展）和双批次重叠场景下，同一调度批次可能衍生出多个前向执行批次，一旦某个工厂篡改了上游对象，其余分支就会读到被污染的状态。</p><p>因此，任何只针对单次前向生效的覆写需求——例如强制指定隐藏状态捕获级别、是否返回归一化前的隐藏状态、投机不规则验证布局、位置编码覆写、跨阶段低秩适配器集合以及本步写槽窗口——都必须作为<strong>显式仅关键字参数</strong>传入转换工厂，由新生成的前向执行批次单独持有。需要注意的是，在调用转换工厂<strong>之前</strong>的组批准备阶段向调度批次写入输出槽位和序列长度，属于调度准备职责，不在本条红线禁区；而转换工厂内部目前仅出于历史兼容保留三条受控豁免（且严禁新增）：① 序列长度总和的缺失回填（待整体迁移至已提交键值长度后彻底移除）；② 共享采样信息子对象上的语法与金丝雀标识写入（待独立采样前向拷贝算子落地后消除）；③ 多维旋转位置编码偏移缓存的记忆化。除此之外，一切新增状态写入都必须落在前向执行批次自身。</p><p>承接上层多样化的推理范式，前向执行批次以轻量级的<strong>八大前向执行模式（ForwardMode）</strong>精确驱动下游算子路由与计算图准入：</p><table class='tb-table'><thead><tr><th>前向模式</th><th>核心语义</th><th>是否默认归属广义扩展</th><th>是否可走解码级计算图</th></tr></thead><tbody><tr><td><strong>扩展（EXTEND）</strong></td><td>存在零长度或已命中前缀缓存的新提示词段计算（即广义预填充）。</td><td>是</td><td>否（走预填充图或即时）</td></tr><tr><td><strong>解码（DECODE）</strong></td><td>每条活跃请求推进单步解码生成。</td><td>否</td><td>是</td></tr><tr><td><strong>分块混合（MIXED）</strong></td><td>开启分块预填充时，同一批次同时混合预填充块与解码请求。</td><td>是</td><td>否（走预填充图或即时）</td></tr><tr><td><strong>空闲占位（IDLE）</strong></td><td>数据并行注意力下某工作卡分得零条请求，用于保持跨卡集合通信一致。</td><td>否</td><td>是</td></tr><tr><td><strong>目标验证（TARGET_VERIFY）</strong></td><td>投机解码中，目标大模型批量验证草稿模型提出的多个候选词元。</td><td>是</td><td>是</td></tr><tr><td><strong>草稿扩展（DRAFT_EXTEND_V2）</strong></td><td>投机解码中，草稿模型以固定输出形状扩展上下文。</td><td>仅显式开启参数时为是</td><td>否（按需走预填充图）</td></tr><tr><td><strong>预建就绪（PREBUILT）</strong></td><td>预填充-解码分离集群中，解码工作器接收键值已传输就绪、待起步解码的批次。</td><td>否</td><td>否（准备态）</td></tr><tr><td><strong>扩散扩展（DLLM_EXTEND）</strong></td><td>扩散大语言模型专用的块级并行去噪前向。</td><td>是</td><td>是</td></tr></tbody></table><p>与模式同样精巧的是<strong>隐藏状态捕获模式</strong>的三级全序设计：不捕获（NULL）小于 仅捕获末尾词元（LAST）小于 捕获全部词元（FULL）。当调用方未显式覆盖时，转换工厂会取“批次请求需求、服务端全局配置与投机解码输入需求”三者的最大值（草稿工作器的请求侧基线恒为不捕获），使得低捕获需求的请求可以直接复用同一套按高档位捕获的静态计算图，避免计算图变体组合爆炸。</p>",
+      "svg": "<svg viewBox=\"0 0 860 275\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"调度批次到前向执行批次的纯只读转换边界与控制上下文图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"267\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">从调度批次到前向执行批次：纯只读转换红线、不可变控制上下文与模式分流</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">严禁在转换工厂内原地改写调度批次；单次前向覆写必须经显式关键字参数与冻结控制上下文传递</text>\n\n  <!-- Left: ScheduleBatch -->\n  <rect x=\"20\" y=\"66\" width=\"196\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"118\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">调度批次（主机侧）</text>\n  <text x=\"32\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 请求对象列表与逻辑状态</text>\n  <text x=\"32\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 准备阶段已写槽位与长度</text>\n  <text x=\"32\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 供重叠调度下轮继续演进</text>\n  <rect x=\"32\" y=\"164\" width=\"172\" height=\"24\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"118\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">转换期间严格只读！</text>\n\n  <!-- Arrow with gate -->\n  <line x1=\"216\" y1=\"132\" x2=\"296\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"224\" y=\"96\" width=\"66\" height=\"26\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"257\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">纯只读</text>\n  <text x=\"257\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅关键字</text>\n  <text x=\"257\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">覆写参数</text>\n\n  <!-- Middle: ForwardBatch -->\n  <rect x=\"300\" y=\"66\" width=\"234\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"417\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">前向执行批次（设备侧）</text>\n  <text x=\"314\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 核心张量：词元/行号/长度/写槽</text>\n  <text x=\"314\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 8大前向模式 + 隐藏态捕获级别</text>\n  <text x=\"314\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 多模态偏移 / 投机与束搜索输入</text>\n  <text x=\"314\" y=\"170\" font-size=\"12\" fill=\"var(--primary)\">• 轻量元数据支持核函数直写免堵</text>\n  <text x=\"314\" y=\"188\" font-size=\"12\" fill=\"var(--muted-foreground)\">（最多256整型/发射，绕开拷贝引擎）</text>\n\n  <!-- Arrow to ForwardContext + Dispatch -->\n  <line x1=\"534\" y1=\"132\" x2=\"574\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Right: ForwardContext + Mode routing -->\n  <rect x=\"578\" y=\"66\" width=\"262\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"709\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">冻结前向控制上下文 + 模式分流</text>\n  <text x=\"592\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 冻结持有活跃注意力后端（派生两级池）</text>\n  <text x=\"592\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 需覆写时仅能复制新对象并退出恢复</text>\n  <text x=\"592\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">图路径：DECODE / VERIFY / IDLE / DLLM</text>\n  <text x=\"592\" y=\"172\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">扩展路径：EXTEND / MIXED（可走预填充图）</text>\n  <text x=\"592\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">分离就绪：PREBUILT ｜ 草稿扩展：DRAFT_EXTEND</text>\n\n  <!-- Bottom rule bar -->\n  <rect x=\"20\" y=\"212\" width=\"820\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"232\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">历史豁免禁增红线：</text>\n  <text x=\"150\" y=\"232\" font-size=\"12\" fill=\"var(--foreground)\">仅容忍①长度总和回填、②共享采样信息子对象写、③多维位置偏移缓存记忆化三项历史遗留；</text>\n  <text x=\"34\" y=\"249\" font-size=\"12\" fill=\"var(--muted-foreground)\">其余一切新需求必须走前向工厂关键字参数，绝不允许向输入调度批次写入任何状态。</text>\n</svg>",
+      "svg_caption": "图 5.2-1 调度批次到前向执行批次的纯只读转换边界、冻结控制上下文与八大前向模式路由"
+    },
+    {
+      "badge": "板块二 · 冻结控制上下文与小元数据核函数直写（K3）",
+      "title": "如何优雅传递深层控制配置，并消除几十字节元数据引发的拷贝引擎堵塞？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>大型神经网络往往包含数十上百层，每一层注意力模块和混合专家模块在执行时都需要知道：当前应调用哪个注意力后端？键值缓存池和逐层路由器在哪？数据并行聚合后本卡实际有效的非填充词元数是多少？双批次重叠的子批次行区间从哪到哪？如果把这些控制句柄逐层塞进模型前向函数的参数列表，不仅接口冗长不堪，还会污染与开源社区对齐的模型代码；但如果放进随处可读写的普通全局变量，又极易在多步投机解码或双批次重叠切换时发生误改和脏状态残留。</p><p>SGLang 的解法是引入<strong>冻结不可变的前向控制上下文（ForwardContext）</strong>：执行引擎在每一次前向计算的最外层通过上下文管理器发布一个全新构造的冻结上下文实例，退出时（无论正常返回还是抛出异常）必定无损恢复先前的上下文。该设计具有三大精妙之处：</p><ul><li><strong>单一强制锚点派生全部显存池引用</strong>：控制上下文唯一强制持有的核心字段就是当前活跃的注意力后端。由于每个注意力后端在构造阶段都会缓存键值显存池、逐层路由器与请求映射池的引用，深层网络算子只要读取当前上下文中的注意力后端，就能顺藤摸瓜拿到全部活跃池引用，彻底消灭多份全局指针不同步的隐患。</li><li><strong>冻结防篡改与受控副本覆写</strong>：控制上下文被声明为冻结结构，任何代码试图在深层算子中直接原地改写其字段都会在写入瞬间抛出异常。当投机解码草稿循环需要临时借用目标模型的冻结键值视图，或双批次重叠需要切分左右两个微批次时，只能通过基于旧上下文生成新副本的方式进入嵌套作用域，退出后自动还原。</li><li><strong>延迟解析动态边界</strong>：对于混合专家计算所需的非填充有效词元数，控制上下文并不在构造瞬间拍下死快照，而是保存一个由前向批次提供的延迟读取句柄，从而确保在批次完成数据并行填充整备之后、乃至在双批次重叠子批次切换时，依然能读到最新且静态地址稳定的张量。</li></ul><p>在将主机侧元数据送往 GPU 的底层通道上，SGLang 还解决了一个极为隐蔽的硬件级性能陷阱——<strong>拷贝引擎排队拥堵</strong>。在预填充-解码分离架构或分层缓存异步恢复场景中，GPU 的主机到设备（H2D）DMA 拷贝引擎经常被几十兆到数百兆的大块键值缓存恢复传输占满。此时，如果主前向流仅仅想把包含各并行卡词元计数的十几个整型数字通过传统的锁页内存异步拷贝送往 GPU，这区区几十字节的小数据竟然会被迫排在庞大键值拷贝任务的队尾苦等，白白造成数毫秒的端到端延迟尖刺！</p><p>为此，SGLang 实现了<strong>小元数据核函数直写优化</strong>：当在 CUDA 设备上开启对应开关或处于直连恢复解码模式时，引擎不再调用 DMA 拷贝引擎，而是直接发起一个极轻量的 GPU 计算核函数，把这些整型数值直接打包在核函数发射参数中由计算引擎一步写入目标显存缓冲区。为了不触发硬件核函数参数上限并控制即时编译变体数量有界，每次核函数发射最多携带 <strong>256 个整数</strong>，且缓冲区长度在不超过单次发射上限时向上对齐至 2 的幂次（超过则按 256 的整数倍对齐），最终切出前段有效长度返回。这样既彻底绕开了拥堵的拷贝引擎，又避免为每一种长度反复编译核函数。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 注意力后端注册表与三层组合装配铁律（K4）",
+      "title": "二十余种硬件与算法后端如何通过装饰器注册表与三层包装有序协同？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>现代大模型推理面临着空前的硬件与算法异构性：芯片横跨 NVIDIA（Ampere、Hopper、Blackwell）、AMD ROCm、昇腾 NPU、寒武纪 MLU、摩尔线程、Intel XPU/AMX；算法横跨标准多头/分组查询注意力、多头潜在注意力（MLA）、动态稀疏注意力、混合滑动窗口以及 Mamba2/GDN/短卷积等混合线性注意力。SGLang 通过集中式的<strong>注意力后端注册表（Attention Registry）</strong>将“名称解析、能力声明、平台适配与组合装配”彻底解耦。</p><p>每一种注意力后端都通过注册装饰器挂入全局工厂表，同时装饰器接收两项显式<strong>能力声明标志</strong>并实时维护对应的全局能力集合：第一项是<strong>页主序布局能力标记</strong>，声明该后端的核函数能够按张量步幅直接读取页主序键值视图（这是启用统一虚拟显存池的前提）；第二项是<strong>全量预填充图能力标记</strong>，声明该后端能够构建全量预填充计算图所需的元数据。当某个名称被重新注册覆盖时，注册表会同步更新或清除对应能力集合中的旧标记，杜绝陈旧能力声明把新工厂放行到不兼容的内存布局或计算图模式中。</p><p>当模型同时需要“预填充与解码异构后端”（例如预填充用 FA3 冲算力，解码用 TRT-LLM 或 FlashInfer 冲访存带宽）、“混合线性/稀疏层架构”以及“双批次计算通信重叠”时，SGLang 严格执行<strong>三层分层装配铁律</strong>：</p><ol><li><strong>第一层：先合成双模式全注意力混合后端</strong>。如果解析出的预填充后端与解码后端名称不同（且不是草稿工作器的单后端强制覆盖），引擎先分别构建预填充与解码两个叶子全注意力后端，再用<strong>双模式混合注意力后端（HybridAttnBackend）</strong>将二者封装为一个统一对象。运行时该对象按前向模式自动分流：解码或空闲模式无条件路由至解码子后端；常规扩展与分块混合无条件路由至预填充子后端；投机解码的目标验证模式则依据“投机注意力模式”配置决定路由至解码子后端还是预填充子后端。此外，当投机草稿切换为目标模型的冻结键值池视图时，该混合后端的属性设置器会把新的池引用递归同步给两个子后端，确保真正的底层读核函数不会还盯着旧池；在多头潜在注意力分块前缀场景下，它也会显式把分块元数据规划委托给预填充子后端，防止缓存命中批次读到陈旧的算子计划。</li><li><strong>第二层：外层统一套一次模型架构包装器</strong>。在拿到完整的全注意力后端（单一后端或双模式混合后端）后，再根据模型配置统一套上一次<strong>架构包装器</strong>——例如将全注意力层与 GDN、Mamba2、短卷积、KDA 或稀疏注意力层按层号分发的混合线性注意力后端。源码中专门强调了一个极易踩坑的反模式：<strong>绝不能先给预填充和解码叶子后端各自套上线性包装器，再去组合成双模式混合后端</strong>——否则会在同一个模型内重复构造两套独立的线性侧分发器与循环状态元数据，白白翻倍初始化开销，还会导致单次前向仅更新其中一侧而造成状态分裂！</li><li><strong>第三层：最外层按需套双批次重叠包装器与草稿隔离规则</strong>。若目标工作器启用了双批次计算通信重叠（TBO），则在最外层构造双实例重叠注意力后端；而在投机解码下，若草稿工作器配置了专属注意力后端，它会在解析阶段直接返回单一草稿覆盖后端（预填充与解码共用同一后端、不拆分），且草稿侧绝不覆盖进程级的目标配置。此外，对于启用了统一显存池且开启解码上下文并行（DCP）的投机目标工作器，装配完毕还会立刻校验承接目标验证的那个子后端是否明确声明支持解码上下文并行目标验证，提前在启动阶段拦截不兼容组合，避免拖到线上首次验证才崩溃。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 280\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"注意力后端三层装配架构与图外图内三方法契约图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"272\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">注意力后端三层分层装配架构 &amp; 图外/图内三方法元数据生命周期契约</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">严格遵循“先合预填充与解码 → 再统一套模型架构包装 → 最后按需套双批次重叠”，杜绝线性侧后端重复构造</text>\n\n  <!-- Left: 3-layer assembly -->\n  <rect x=\"20\" y=\"64\" width=\"424\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"86\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">左侧：注意力后端三层装配铁律</text>\n\n  <rect x=\"34\" y=\"98\" width=\"184\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"126\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">预填充叶子后端</text>\n  <text x=\"126\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 FA3 / FA4 / FlashInfer</text>\n\n  <rect x=\"242\" y=\"98\" width=\"188\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"336\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码叶子后端</text>\n  <text x=\"336\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 TRTLLM / Triton / FA3</text>\n\n  <line x1=\"126\" y1=\"142\" x2=\"180\" y2=\"158\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"336\" y1=\"142\" x2=\"280\" y2=\"158\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"34\" y=\"160\" width=\"396\" height=\"36\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"232\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 1 层：双模式混合后端（按前向模式动态路由至预填充或解码子后端）</text>\n  <line x1=\"232\" y1=\"196\" x2=\"232\" y2=\"210\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"34\" y=\"212\" width=\"396\" height=\"36\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.15\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"232\" y=\"234\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 2/3 层：统一架构包装器（混合线性/稀疏）→ 按需外包双批次重叠</text>\n\n  <!-- Right: 3-method metadata contract -->\n  <rect x=\"462\" y=\"64\" width=\"378\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"476\" y=\"86\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">右侧：三方法前向元数据契约（图外/图内二分）</text>\n\n  <rect x=\"476\" y=\"98\" width=\"350\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"490\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 图外准备（位于图捕获上下文之外）</text>\n  <text x=\"490\" y=\"137\" font-size=\"12\" fill=\"var(--foreground)\">承担主机运算、动态形状规划、工作区切换与快照；</text>\n  <text x=\"490\" y=\"151\" font-size=\"12\" fill=\"var(--muted-foreground)\">捕获时传捕获标志，重放与即时路径复用同一方法</text>\n\n  <line x1=\"651\" y1=\"156\" x2=\"651\" y2=\"170\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"476\" y=\"172\" width=\"350\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"490\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 图内准备（录进 CUDA 图，重放时自动执行）</text>\n  <text x=\"490\" y=\"211\" font-size=\"12\" fill=\"var(--foreground)\">仅允许静态形状纯 GPU 核函数！</text>\n  <text x=\"490\" y=\"225\" font-size=\"12\" fill=\"var(--error)\">严禁读主机标量、转 CPU、转列表或动态分配显存</text>\n\n  <text x=\"476\" y=\"250\" font-size=\"12\" fill=\"var(--muted-foreground)\">③ 即时总入口默认按序调用“图外 + 图内”，兼顾双路径复用</text>\n</svg>",
+      "svg_caption": "图 5.2-2 注意力后端三层组合装配铁律与“图外/图内”三方法元数据生命周期契约"
+    },
+    {
+      "badge": "板块四 · 四大主流 CUDA 注意力后端深度对比与选型边界（K5）",
+      "title": "FA3、FA4、FlashInfer 与 Triton 各擅胜场在哪里？如何精准避坑？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在 NVIDIA GPU 生产部署中，绝大多数性能调优与疑难排障最终都会落在四大主力注意力后端的选择与协同上：<strong>FlashAttention v3（FA3）</strong>、<strong>FlashAttention v4（FA4）</strong>、<strong>FlashInfer</strong> 以及 <strong>Triton</strong>。深刻理解它们各自的硬件代际定位、算子能力边界与隐蔽交互规则，是排查注意力异常的必修内功。</p><table class='tb-table'><thead><tr><th>主流后端</th><th>硬件代际与架构定位</th><th>核心工程特性与独门优势</th><th>关键边界限制与避坑红线</th></tr></thead><tbody><tr><td><strong>FA3</strong></td><td>NVIDIA Ampere（SM80，非 MLA）与 Hopper（SM90）；摩尔线程另配专属实现。</td><td>充分压榨 Hopper 异步张量核与流水线；支持预计算调度元数据提速；解码期原生支持 FP8 E4M3 查询量化以配合低比特键值池。</td><td>原生内核头维度止步于 256 且无图像掩码；<strong>非吸收式 MLA 层若头维超 256 或需图像掩码，会自动透明升级至 FA4 内核</strong>；开启上下文并行或数据并行注意力时自动关闭调度元数据预计算，防止分块合并核函数越界读取陈旧缓冲；预填充期保留 16 位查询以防文本捕获的预填充图在重放图像批次路由至 FA4 时类型失配。</td></tr><tr><td><strong>FA4</strong></td><td>新一代 CuTe 内核架构，主力覆盖 Blackwell（SM100/SM120）及前沿架构，同时承接 FA3 的升级回退层。</td><td>原生突破 256 头维度限制、原生支持图像掩码与多种前沿扩散语言模型定制路由；在 SM120 架构上自动挂载专属运行时调度策略。</td><td>开启批大小无关的<strong>确定性推理模式</strong>时，必须在首个 FA4 内核编译之前激活批不变全局开关（对纯 FA4 后端以及 FA3 中触发升级的 FA4 层均同等生效）。</td></tr><tr><td><strong>FlashInfer</strong></td><td>跨多代 NVIDIA GPU 的高性能模板化分页注意力库。</td><td>注册工厂按是否采用多头潜在注意力自动分派常规分页后端或 MLA 后端；原生擅长编码器-解码器交叉注意力、共享前缀束搜索、多样本并行打分；在 Blackwell SM100 混合 GDN 量化场景可暴露 FP8 反量化工作区并与 TRT-LLM 解码搭档。</td><td>依赖图外阶段执行主机端计划与工作区准备，对请求长度主机数组与临时工作区管理有明确前置要求。</td></tr><tr><td><strong>Triton</strong></td><td>基于 Triton 编译器的高可移植性通用 GPU 注意力后端。</td><td>高度灵活、全平台易适配新注意力变体；<strong>明确声明无需主机端序列长度</strong>，在异步重叠调度中可省去每步无谓的设备到主机同步拷贝！</td><td>明确<strong>不支持编码器-解码器交叉注意力</strong>（若用于交叉注意力模型会在注册创建阶段直接断言报错并引导改用 FlashInfer）。</td></tr></tbody></table><p>在实际选型中，还有一个经典的<strong>硬件约束组合规则</strong>值得牢记：在 Blackwell 显卡上部署混合门控线性注意力（Hybrid GDN）模型时，注册表会严格校验预填充与解码后端必须落在芯片对应的白名单内（SM100 允许 Triton、TRT-LLM MHA、FA4 与 FlashInfer；SM120 允许 Triton、TRT-LLM MHA 与 FlashInfer），而在昇腾 NPU 上则强制要求两端统一为 Ascend 后端。如果错配了不支持的组合，注册表会在初始化阶段立刻抛出明确诊断信息，绝不让隐患潜伏至推理期。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 三方法元数据契约、共享读栅栏与热路径逐层派发（K6）",
+      "title": "从图外/图内元数据准备到每一层 RadixAttention 的极致低开销执行",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>为了让二十余种注意力后端既能在即时执行（Eager）路径流畅运行，又能无缝接入静态 CUDA 计算图与异步重叠调度，SGLang 对 注意力后端 基类实施了彻底的接口收敛——全面废弃历史上容易产生代码分叉的“计算图捕获专属回调”和“计算图重放专属回调”，将其统一重构为<strong>三方法前向元数据初始化契约</strong>：</p><ol><li><strong>图外元数据准备</strong>：永远运行在 CUDA 计算图捕获上下文之外（捕获时传入“正在捕获”标记，重放与即时执行时该标记为假）。一切涉及主机端循环计算、读取标量、动态形状规划、切换临时工作区或快照元数据的非图可录制逻辑，都必须安放在此方法中。</li><li><strong>图内元数据准备</strong>：专门承载能够被录进 CUDA 计算图的静态形状纯 GPU 操作，在捕获阶段运行于图录制区间内部，在重放阶段随着计算图一键自动回放。它的铁律是<strong>严禁出现任何引起主机同步或动态分配的操作</strong>（如把张量标量读回主机、转到 CPU、转为 Python 列表或按动态维度新申请显存）——一旦违背，CUDA 计算图捕获会当场失败。</li><li><strong>即时总入口</strong>：面向常规即时执行路径，默认实现就是极其简洁地依次调用“图外元数据准备”与“图内元数据准备”，使绝大多数后端只需维护一套清晰的两段式逻辑即可同时服务即时与计算图两条通路。</li></ol><p>在异步重叠调度中，CPU 提前准备下一轮批次并覆写共享输入缓冲区时，必须等待 GPU 完成对上一轮共享缓冲区的读取（即<strong>写后读 WAR 冒险防护</strong>）。如果保守地等整次前向计算全部结束才放行，会浪费大量重叠窗口。SGLang 在基类上引入了四档精度的<strong>共享读取结束时机声明（SharedReadEnds）</strong>：重放前（图外准备结束即不再读共享缓冲）、重放内（图内元数据准备结束即不再读）、重放后（未做元数据快照，须等整图重放完）与未知（未经审计，退回粗粒度整步前向栅栏）。对于解码与目标验证，默认在图内准备后结束；对于预填充，若后端支持对延迟读取的共享缓冲拍下快照，可将释放点大幅提前至重放前；而组合包装器则始终取全部子后端中的最晚阶段，保证并行绝对安全。</p><p>当元数据准备就绪、执行流真正进入每一层的 <strong>RadixAttention</strong> 热路径时，派发遵循三条高效链路：</p><ul><li><strong>算子融合优先</strong>：若传入了位置索引且满足融合条件，优先调用“旋转位置编码 + 键值缓存写入”融合核函数，在一次显存读写中同时完成旋转编码与物理键值槽写入，并将后续“保存键值缓存”标志置为假以防重复写入。</li><li><strong>预填充计算图边界切出</strong>：如果当前正处于分段或全量预填充计算图作用域内且为扩展模式，则通过退出图的即时注意力包装切出真实非填充词元切片交给活跃后端计算，随后把尾部填充行清零，确保后续计算图片段读不到脏填充数据。</li><li><strong>按前向模式精准分流</strong>：进入活跃注意力后端的统一前向入口后，先判<strong>空闲模式（IDLE）</strong>——直接返回一个形状匹配的空占位张量、完全不发射任何注意力核函数，用零算力开销维持数据并行通信步调；若是<strong>解码模式</strong>则派发至解码内核；若是昇腾 NPU 下的分块混合模式则派发至专属混合内核；其余广义扩展模式（含常规预填充、CUDA 下的混合批次与目标验证等）则统一派发至扩展内核执行。</li></ul>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：一条分块混合批次从纯只读转换到 FA3/FA4 热路径执行全追踪",
+    "subtitle": "追踪调度批次经只读转换、小元数据核函数直写、双模式混合后端元数据二分准备、逐层 RoPE 融合与 FA3→FA4 透明升级到共享读栅栏释放的完整流转。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 纯只读转换",
+        "title": "调度批次经只读转换工厂构建前向执行批次",
+        "desc": "包含 2 条预填充请求与 6 条解码请求的混合调度批次进入转换工厂，遵循严格只读红线产出设备侧前向执行批次。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：调度批次送入纯只读转换工厂，生成前向执行批次</text>\n\n  <rect x=\"20\" y=\"48\" width=\"268\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">输入：调度批次（只读快照）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 含 2 条预填充 + 6 条解码（MIXED）</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 总输入词元：518（含前缀缓存命中）</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 准备阶段已填好输出槽与序列长度</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">• 转换过程严禁回写任何新字段</text>\n\n  <line x1=\"288\" y1=\"107\" x2=\"344\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"316\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">纯只读</text>\n\n  <rect x=\"348\" y=\"48\" width=\"272\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"362\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">输出：前向执行批次</text>\n  <text x=\"362\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 模式：MIXED（属于广义扩展模式）</text>\n  <text x=\"362\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 隐藏态捕获：取请求/服务端/投机最大</text>\n  <text x=\"362\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 派生最后预填充块标记与双向掩码区间</text>\n  <text x=\"362\" y=\"152\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 显式关键字传入返回归一化前隐藏态开关</text>\n\n  <rect x=\"20\" y=\"180\" width=\"600\" height=\"50\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"201\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">异步重叠保障：下轮调度继续修改调度批次状态，与本轮前向批次互不踩踏。</text>\n  <text x=\"34\" y=\"220\" font-size=\"12\" fill=\"var(--muted-foreground)\">批次内多模态词元模态掩码与请求级输入候选选择器均在本地新对象上派生。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "前向执行模式",
+            "value": "MIXED（广义扩展）",
+            "tone": "primary"
+          },
+          {
+            "label": "批次有效词元数",
+            "value": "518 词元",
+            "tone": "primary"
+          },
+          {
+            "label": "调度批次原地改动",
+            "value": "0 处（严格只读）",
+            "tone": "success"
+          },
+          {
+            "label": "隐藏态捕获级别",
+            "value": "取三方最大值",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "红线守卫：所有单次覆写均通过显式关键字参数传递，绝不污染输入调度批次",
+        "points": [
+          "将请求列表、准备好的输出写槽与序列长度映射为面向 GPU 的前向执行批次对象。",
+          "基于请求与解码集合派生“最后预填充块”标记与双向注意力块区间，不改写源批次。",
+          "隐藏态捕获按 NULL < LAST < FULL 取请求、服务端与投机输入最大值，最大化计算图复用。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 上下文与直写",
+        "title": "发布冻结前向控制上下文 + 核函数直写小元数据绕开拥堵",
+        "desc": "执行引擎发布不可变的单次前向控制上下文，同时对各卡词元计数小数组启用计算核函数直写，绕开忙碌的主机到设备拷贝引擎。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 2：发布冻结前向控制上下文 + 小元数据核函数直写绕开拷贝拥堵</text>\n\n  <rect x=\"20\" y=\"46\" width=\"290\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">拷贝引擎传统路径（可能被堵住）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 后台主机 KV 恢复正占满 H2D 引擎</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--error)\">• 锁页小数组拷往 GPU 被迫排长队</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 仅几十字节计数却拖慢整步前向</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">✗ 产生毫秒级队列尾延迟</text>\n\n  <rect x=\"330\" y=\"46\" width=\"290\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"344\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核函数直写路径（绕开拷贝引擎）</text>\n  <text x=\"344\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 整型计数直接作为核函数标量参数</text>\n  <text x=\"344\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 每次发射上限 256 个整数，2的幂对齐</text>\n  <text x=\"344\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 走计算引擎直接落入 GPU 缓冲区</text>\n  <text x=\"344\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 零队列阻塞且编译变体数有界</text>\n\n  <rect x=\"20\" y=\"182\" width=\"600\" height=\"48\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"203\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同时进入冻结控制上下文作用域：绑定双模式混合后端（预填充 FA3 + 解码 FlashInfer）</text>\n  <text x=\"34\" y=\"221\" font-size=\"12\" fill=\"var(--foreground)\">深层网络直接通过上下文获取活跃后端与两级显存池路由器，写入任何字段都将立即报错拦阻。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "控制上下文状态",
+            "value": "冻结不可变",
+            "tone": "success"
+          },
+          {
+            "label": "小元数据传输通路",
+            "value": "计算核函数直写",
+            "tone": "success"
+          },
+          {
+            "label": "单次发射整型上限",
+            "value": "256 整型/次",
+            "tone": "primary"
+          },
+          {
+            "label": "拷贝引擎排队延迟",
+            "value": "0 ms（彻底绕开）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "上下文已绑定双模式混合后端（预填充 FA3 + 解码 FlashInfer），深层算子派生两级池引用",
+        "points": [
+          "控制上下文被冻结，深层算子若误改任何控制字段会在写入瞬间报错；需覆写必须生成新副本。",
+          "小元数据按核函数标量参数直接落入 GPU 显存，彻底躲过后台大块 KV 恢复造成的 DMA 拥堵。",
+          "缓冲区长度在单次发射内向上对齐至 2 的幂次，保证即时编译核函数变体数量有界。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 元数据二分",
+        "title": "双模式后端路由至预填充子后端，执行图外与图内两段准备",
+        "desc": "混合注意力后端识别当前为 MIXED 模式，自动选中 FA3 预填充子后端，先后完成图外主机规划与图内纯 GPU 静态形状索引构建。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 3：双模式后端按前向模式选中预填充子后端，执行图外/图内两段元数据初始化</text>\n\n  <rect x=\"20\" y=\"48\" width=\"184\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"112\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">模式路由器判定</text>\n  <text x=\"112\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">当前模式：MIXED</text>\n  <text x=\"112\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">非解码/空闲/验证</text>\n  <text x=\"112\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 选中 FA3 预填充后端</text>\n\n  <line x1=\"204\" y1=\"102\" x2=\"228\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"232\" y=\"48\" width=\"184\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"324\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 图外元数据准备</text>\n  <text x=\"324\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">构建前缀与查询累计长度</text>\n  <text x=\"324\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核算分块合并计划</text>\n  <text x=\"324\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（DP/CP 下禁用预计算）</text>\n\n  <line x1=\"416\" y1=\"102\" x2=\"440\" y2=\"102\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"48\" width=\"176\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"532\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 图内元数据准备</text>\n  <text x=\"532\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">纯 GPU 静态形状核函数</text>\n  <text x=\"532\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生成分页表索引映射</text>\n  <text x=\"532\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">零主机同步读值</text>\n\n  <rect x=\"20\" y=\"172\" width=\"600\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">特例提示：若为 Triton 后端，因其声明无需主机端序列长度，重叠调度还可省去设备到主机拷贝！</text>\n  <text x=\"34\" y=\"216\" font-size=\"12\" fill=\"var(--muted-foreground)\">若是混合线性模型，外层架构包装器此时还会同步初始化线性注意力侧（如 GDN）的状态元数据。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "激活子后端",
+            "value": "FA3（预填充侧）",
+            "tone": "primary"
+          },
+          {
+            "label": "图外准备职责",
+            "value": "主机规划与工作区",
+            "tone": "warning"
+          },
+          {
+            "label": "图内准备红线",
+            "value": "零同步/零动态分配",
+            "tone": "success"
+          },
+          {
+            "label": "预计算调度元数据",
+            "value": "CP/DP下自动关闭",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "三方法契约生效：先图外准备再图内准备，彻底替代已废弃的捕获/重放分离接口",
+        "points": [
+          "双模式混合后端将解码/空闲交由解码子后端、常规扩展交由预填充子后端，目标验证按投机模式路由。",
+          "图外准备承担主机端长度累计与工作区切换；图内准备严格限制为纯 GPU 静态形状核函数。",
+          "若本部署采用 Triton 后端，因其声明无需主机端序列长度，重叠调度还可彻底省去每步 D2H 拷贝。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 逐层热派发",
+        "title": "RadixAttention 融合写键值，并按层头维度触发 FA3 → FA4 透明升级",
+        "desc": "模型逐层执行注意力：入口处先将旋转位置编码与键值写入融为单核；常规 128 维层走 FA3，遇到 512 维特殊层自动透明升级至 FA4。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 4：逐层 RadixAttention 热路径派发——RoPE 融合写与 FA3→FA4 透明升级</text>\n\n  <rect x=\"20\" y=\"48\" width=\"180\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"110\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">入口：融合 RoPE + 写 KV</text>\n  <text x=\"110\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位置编码与键值写入合一</text>\n  <text x=\"110\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单核完成减少显存往返</text>\n  <text x=\"110\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">关闭后续重复保存标志</text>\n\n  <line x1=\"200\" y1=\"105\" x2=\"224\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"228\" y=\"48\" width=\"184\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">常规层（头维度 = 128）</text>\n  <text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">版本判定 ≤ 256 且无图掩码</text>\n  <text x=\"320\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 派发 FA3 扩展内核</text>\n  <text x=\"320\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读取完整前缀+新词元</text>\n\n  <line x1=\"412\" y1=\"105\" x2=\"436\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"440\" y=\"48\" width=\"180\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"530\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">特殊层（头维度 = 512）</text>\n  <text x=\"530\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">超出 FA3 256 维上限</text>\n  <text x=\"530\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 透明升级 FA4 内核</text>\n  <text x=\"530\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需更换整个后端实例</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"34\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">注意：若本步为 IDLE 模式，后端直接返回未初始化占位张量、彻底跳过注意力核函数，</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅维持跨卡集合通信步调一致，避免数据并行集群中忙碌卡与空闲卡死锁。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "RoPE + 写 KV 融合",
+            "value": "已启用（单核写）",
+            "tone": "success"
+          },
+          {
+            "label": "128 维常规层内核",
+            "value": "FA3 扩展内核",
+            "tone": "primary"
+          },
+          {
+            "label": "512 维超宽层内核",
+            "value": "透明升级 FA4",
+            "tone": "warning"
+          },
+          {
+            "label": "IDLE 模式核函数数",
+            "value": "0 次（直接跳过）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "热路径高效执行：融合写置关闭重复保存标志，FA3 保留 16 位查询兼容图像批次升级路径",
+        "points": [
+          "融合核函数在一次显存读写内同步完成旋转编码与物理槽写入，随后将保存键值标志置假防重写入。",
+          "非吸收式 MLA 下，单层头维超过 256 或含图像掩码时，FA3 后端在层粒度自动切换至 FA4 内核。",
+          "数据并行下处于 IDLE 空闲模式的卡直接返回占位空张量跳过注意力算子，避免算力浪费与通信死锁。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 栅栏释放",
+        "title": "按共享读结束时机释放异步写后读栅栏，无损还原控制上下文",
+        "desc": "前向执行结束，后端向调度器汇报细粒度共享读结束事件以解锁下一轮共享缓冲写入，退出作用域时无损还原前向控制上下文。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：前向收尾、共享读结束栅栏（WAR）释放与控制上下文无损还原</text>\n\n  <rect x=\"20\" y=\"48\" width=\"286\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">细粒度共享读结束声明（SharedReadEnds）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 解码/验证：默认在图内元数据后结束</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 预填充快照：若无延迟读可提前至重放前</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 包装器对多个子后端取最晚结束阶段</text>\n\n  <line x1=\"306\" y1=\"101\" x2=\"334\" y2=\"101\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"338\" y=\"48\" width=\"282\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"352\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">上下文退出与下轮切换</text>\n  <text x=\"352\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 退出前向作用域，恢复先前控制上下文</text>\n  <text x=\"352\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 调度器按读完事件放行下轮共享写</text>\n  <text x=\"352\" y=\"132\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 下步 DECODE 自动切换解码后端！</text>\n\n  <rect x=\"20\" y=\"170\" width=\"600\" height=\"60\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全链路闭环达成：零调度批次污染 ｜ 零拷贝引擎拥堵 ｜ 双模式无缝切换 ｜ 细粒度 WAR 同步</text>\n  <text x=\"34\" y=\"216\" font-size=\"12\" fill=\"var(--muted-foreground)\">输出词表对数几率与专家分布指标封装为统一执行结果，交还采样管线产出下一词元。</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "包装器读完时机",
+            "value": "取子后端最晚阶段",
+            "tone": "primary"
+          },
+          {
+            "label": "WAR 写后读栅栏",
+            "value": "细粒度事件已放行",
+            "tone": "success"
+          },
+          {
+            "label": "控制上下文状态",
+            "value": "已无损恢复前态",
+            "tone": "success"
+          },
+          {
+            "label": "下步 DECODE 路由",
+            "value": "自动切 FlashInfer",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "本步闭环完成：零数据竞争、零拷贝拥堵、跨步按模式无感切换最优注意力后端",
+        "points": [
+          "SharedReadEnds 枚举让经过审计的后端把 WAR 释放点提前至重放前或重放内，显著扩大 CPU-GPU 重叠窗口。",
+          "包装器对全部子后端取最晚结束阶段，防止某一侧尚未读完共享数据就被下轮调度覆写。",
+          "下一轮转为纯 DECODE 模式时，双模式混合后端无需任何重建即可无缝路由至 FlashInfer 解码后端。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "现在我们将纯只读转换规范、八大前向模式、冻结控制上下文、三方法元数据契约与双模式混合路由直接对照到 SGLang 真实源码，逐行剖析每一条工程防线背后的实现细节。",
+    "dictionary": [
+      {
+        "concept": "前向执行批次与纯只读转换工厂",
+        "symbol": "ForwardBatch / ForwardBatch.init_new",
+        "file": "python/sglang/srt/model_executor/forward_batch_info.py",
+        "note": "承载 GPU 前向张量与元数据；init_new 必须把 ScheduleBatch 视为只读，通过 kw-only 参数接收单次覆写，并支持核函数直写小元数据。"
+      },
+      {
+        "concept": "八大前向执行模式与隐藏态捕获全序",
+        "symbol": "ForwardMode / CaptureHiddenMode",
+        "file": "python/sglang/srt/model_executor/forward_mode.py",
+        "note": "无重型依赖的模式枚举，定义 is_extend / is_cuda_graph 等路由谓词及 NULL < LAST < FULL 全序隐藏态捕获级别。"
+      },
+      {
+        "concept": "冻结前向控制上下文与上下文管理器",
+        "symbol": "ForwardContext / forward_context",
+        "file": "python/sglang/srt/model_executor/forward_context.py",
+        "note": "以冻结 dataclass 持有活跃 attn_backend 并派生两级池引用，强制使用 dataclasses.replace 做嵌套覆写并在退出时恢复。"
+      },
+      {
+        "concept": "注意力后端统一基类与三方法契约",
+        "symbol": "AttentionBackend / SharedReadEnds",
+        "file": "python/sglang/srt/layers/attention/base_attn_backend.py",
+        "note": "定义图外/图内/即时三方法元数据初始化契约、SharedReadEnds 四档 WAR 同步声明以及按模式分流的统一 forward 入口。"
+      },
+      {
+        "concept": "注意力后端注册表与架构包装器",
+        "symbol": "register_attention_backend / attn_backend_wrapper",
+        "file": "python/sglang/srt/layers/attention/attention_registry.py",
+        "note": "集中注册 FA3/FA4/FlashInfer/Triton 等后端并同步能力标记集合；在双模式混合后端外层统一包裹混合线性/稀疏侧后端。"
+      },
+      {
+        "concept": "双模式混合后端与 FA3/FA4 层级路由",
+        "symbol": "HybridAttnBackend / FlashAttentionBackend._ver_for",
+        "file": "python/sglang/srt/layers/attention/hybrid_attn_backend.py",
+        "note": "按 ForwardMode 动态路由预填充与解码子后端并递归同步冻结 KV 池；FlashAttentionBackend 对超 256 维或图像掩码层自动升级 FA4。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：ForwardBatch 纯只读转换工厂",
+        "title": "ForwardBatch.init_new（纯只读规范、关键字覆写与三级隐藏态全序）",
+        "file": "python/sglang/srt/model_executor/forward_batch_info.py",
+        "lines": "L1065-L1165",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与接口契约</strong>：位置参数仅接收上游只读的 <code>ScheduleBatch</code> 和当前 <code>ModelRunner</code>，所有单次前向专属覆写（如 <code>capture_hidden_mode</code>、<code>return_hidden_states_before_norm</code>、<code>ragged_verify_layout</code>、<code>iteration_ids</code>）全部强制为 <code>*</code> 之后的仅关键字参数，杜绝通过改写调度批次传递控制意图。</li><li><strong>隐藏态与扩展字段解析</strong>：未显式指定捕获模式时，通过全序 <code>max()</code> 合并请求需求、服务端配置与投机输入需求（草稿侧请求基线固定为 <code>NULL</code>）；对解码/空闲模式主动清空扩展专属长度列表，避免脏字段透传。</li><li><strong>明确标注受控豁免</strong>：源码在第 1124 行专门写明 <code>seq_lens_sum</code> 回填是受控历史豁免，并在 <code>.claude/rules/forward-batch-init-new-purity.md</code> 中明令禁止再新增任何对 <code>ScheduleBatch</code> 的就地修改。</li></ul>",
+        "code": "@classmethod\ndef init_new(\n    cls,\n    batch: ScheduleBatch,\n    model_runner: ModelRunner,\n    *,\n    # 所有单次前向覆写必须经仅关键字参数传入，严禁改写 ScheduleBatch\n    capture_hidden_mode: Optional[CaptureHiddenMode] = None,\n    return_hidden_states_before_norm: bool,\n    ragged_verify_layout: Optional[RaggedVerifyLayout] = None,\n    iteration_ids: Optional[IterationIds] = None,\n    write_cols: Optional[Cols] = None,\n):\n    # 1. 未显式覆盖时，按 NULL < LAST < FULL 取三方最大值以共享同一套计算图\n    if capture_hidden_mode is None:\n        request_capture_hidden_mode = (\n            CaptureHiddenMode.NULL\n            if model_runner.is_draft_worker\n            else max(\n                batch.return_hidden_states_mode,\n                get_server_return_hidden_states_mode(),\n            )\n        )\n        capture_hidden_mode = get_required_capture_hidden_mode(\n            request_capture_hidden_mode, batch.spec_info\n        )\n    # 2. 解码与空闲模式显式置空扩展期专属长度列表\n    if batch.forward_mode.is_decode_or_idle():\n        extend_seq_lens = extend_prefix_lens = extend_logprob_start_lens = None\n    else:\n        extend_seq_lens = batch.extend_lens\n        extend_prefix_lens = batch.prefix_lens\n        extend_logprob_start_lens = batch.extend_logprob_start_lens\n    # 3. 历史受控豁免之一：seq_lens_sum 缺失回填（待迁移至已提交 KV 长度后移除）\n    seq_lens_cpu = batch.seq_lens_cpu\n    if batch.seq_lens_sum is None and seq_lens_cpu is not None:\n        batch.seq_lens_sum = int(seq_lens_cpu.sum())\n    # 4. 构造面向 GPU 算子的 ForwardBatch，仅只读引用或派生本地新字段\n    ret = cls(\n        forward_mode=batch.forward_mode,\n        batch_size=len(batch.seq_lens),\n        input_ids=batch.input_ids,\n        req_pool_indices=batch.req_pool_indices,\n        seq_lens=batch.seq_lens,\n        out_cache_loc=batch.out_cache_loc,\n        seq_lens_sum=batch.seq_lens_sum,\n        capture_hidden_mode=capture_hidden_mode,\n        return_hidden_states_before_norm=return_hidden_states_before_norm,\n    )"
+      },
+      {
+        "tab_label": "卡片 2：注意力后端三方法契约与热路径分流",
+        "title": "AttentionBackend 三方法元数据契约与 forward 按模式分流",
+        "file": "python/sglang/srt/layers/attention/base_attn_backend.py",
+        "lines": "L172-L228 & L416-L458",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>元数据二分设计理由</strong>：早期把图捕获与图重放拆成独立方法导致大量重复代码且极易遗漏同步更新；新契约按“能否被 CUDA 图录制”一刀切分为图外准备（主机/动态逻辑）和图内准备（纯 GPU 静态形状核函数），即时入口 <code>init_forward_metadata</code> 默认按序串联二者。</li><li><strong>图内硬禁令</strong>：任何重写 <code>init_forward_metadata_in_graph</code> 的后端都绝不能调用 <code>.item()</code>、<code>.cpu()</code>、<code>.tolist()</code> 或动态形状 <code>torch.empty()</code>，确保图捕获零崩溃。</li><li><strong>热路径四向分流</strong>：<code>forward()</code> 首判 <code>IDLE</code> 直接返回未初始化空占位张量（零核函数开销）；次判 <code>DECODE</code> 进解码内核；再判 NPU 专属 <code>MIXED</code> 内核；其余广义扩展模式（含 CUDA 下的 MIXED 与 TARGET_VERIFY）统一走 <code>forward_extend</code>。</li></ul>",
+        "code": "def init_forward_metadata(self, forward_batch: ForwardBatch):\n    # 即时执行总入口：默认依次调用图外准备与图内准备，一套逻辑复用两条路径\n    self.init_forward_metadata_out_graph(forward_batch)\n    self.init_forward_metadata_in_graph(forward_batch)\n\ndef init_forward_metadata_out_graph(\n    self, forward_batch: ForwardBatch, in_capture: bool = False\n):\n    # 图外准备（位于 with graph.capture() 之外）：承载主机规划、动态形状、快照与工作区切换\n    # 仅在捕获与重放行为确有差异时读取 in_capture 标志\n    pass\n\ndef init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):\n    # 图内准备（录进 CUDA 图，重放时自动执行）：只允许静态形状纯 GPU 核函数\n    # 铁律：严禁调用 .item() / .cpu() / .tolist() 或动态形状 torch.empty()\n    pass\n\n@debug_kernel_api\ndef forward(self, q, k, v, layer: RadixAttention, forward_batch: ForwardBatch,\n            save_kv_cache: bool = True, **kwargs):\n    # 1. 空闲占位模式：免发射任何注意力核函数，直接返回形状匹配的空占位张量\n    if forward_batch.forward_mode.is_idle():\n        return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)\n    # 2. 纯解码模式：路由至单步解码核函数\n    elif forward_batch.forward_mode.is_decode():\n        return self.forward_decode(q, k, v, layer, forward_batch,\n                                   save_kv_cache=save_kv_cache, **kwargs)\n    # 3. 昇腾 NPU 专属混合模式分支\n    elif forward_batch.forward_mode.is_mixed() and is_npu():\n        return self.forward_mixed(q, k, v, layer, forward_batch,\n                                  save_kv_cache=save_kv_cache, **kwargs)\n    # 4. 其余广义扩展模式（EXTEND、CUDA MIXED、TARGET_VERIFY 等）统一进扩展核函数\n    else:\n        return self.forward_extend(q, k, v, layer, forward_batch,\n                                   save_kv_cache=save_kv_cache, **kwargs)"
+      },
+      {
+        "tab_label": "卡片 3：双模式混合后端动态路由与池同步",
+        "title": "HybridAttnBackend._select_backend、needs_cpu_seq_lens 与冻结池递归传播",
+        "file": "python/sglang/srt/layers/attention/hybrid_attn_backend.py",
+        "lines": "L44-L118 & L163-L186",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>路由策略</strong>：根据 <code>ForwardMode</code> 精准分派——<code>DECODE/IDLE</code> 永远走解码后端，<code>TARGET_VERIFY</code> 由 <code>speculative_attention_mode</code> 决定走解码还是预填充后端，其余扩展走预填充后端。</li><li><strong>避免无谓 D2H 拷贝的精妙计算</strong>：<code>needs_cpu_seq_lens</code> 只在解码后端需要主机长度、或者“投机验证路由到预填充后端且预填充后端需要主机长度”时才为真；如果预填充后端需要 CPU 长度但投机循环根本不调用它，就不会强迫每步解码都执行耗时的设备到主机拷贝。</li><li><strong>冻结键值视图递归传播</strong>：当草稿模型前向临时把 <code>token_to_kv_pool</code> 切换为目标模型的池时，属性 setter 会同步刷新两个子后端的池引用，确保底层读写指向正确显存池；同时在图状态初始化时按需同时为预填充侧（如扩散或预填充验证）初始化图状态。</li></ul>",
+        "code": "# 仅在投机解码循环实际会调用到的子后端需要主机长度时，才开启每步 D2H 拷贝\nself.needs_cpu_seq_lens = decode_backend.needs_cpu_seq_lens or (\n    self.spec_attn_is_prefill and prefill_backend.needs_cpu_seq_lens\n)\n\n@token_to_kv_pool.setter\ndef token_to_kv_pool(self, pool) -> None:\n    # 投机草稿切换为目标冻结 KV 视图时，必须把新池同步传播到两个子后端\n    self._token_to_kv_pool = pool\n    for child in (self.prefill_backend, self.decode_backend):\n        if getattr(child, \"token_to_kv_pool\", None) is not pool:\n            child.token_to_kv_pool = pool\n\ndef target_verify_backend(self) -> AttentionBackend:\n    # 目标验证子后端由 speculative_attention_mode 配置决定\n    return self.decode_backend if self.spec_attn_is_decode else self.prefill_backend\n\ndef _select_backend(self, forward_mode: ForwardMode) -> AttentionBackend:\n    # 1. 解码或数据并行空闲模式：恒走解码后端\n    if forward_mode.is_decode_or_idle():\n        return self.decode_backend\n    # 2. 投机解码目标验证：走 target_verify_backend()\n    elif forward_mode.is_target_verify():\n        return self.target_verify_backend()\n    # 3. 常规预填充、分块混合与扩散扩展：恒走预填充后端\n    else:\n        return self.prefill_backend\n\ndef init_forward_metadata_out_graph(self, forward_batch, in_capture: bool = False):\n    # 将图外与图内元数据准备均透明路由给本步选中的子后端\n    self._select_backend(forward_batch.forward_mode).init_forward_metadata_out_graph(\n        forward_batch, in_capture=in_capture\n    )"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "根据 SGLang 的前向执行批次纯只读规范，不仅转换工厂内部禁止修改输入调度批次，连进入转换工厂之前的组批准备阶段也严禁向调度批次写入输出写槽与序列长度张量。",
+        "ans": "F",
+        "ok": "判断正确！纯只读红线的管辖范围是从输入调度批次进入前向转换工厂开始的；进入转换工厂之前的组批准备阶段写入输出写槽与序列长度属于调度准备职责，完全合法且在禁区之外。",
+        "bad": "判断错误。进入转换工厂之前的组批准备阶段负责填充输出写槽与序列长度，属于合法的调度准备职责，不在前向转换纯只读红线的禁止范围内。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在 SGLang 的八大前向执行模式中，草稿扩展模式（DRAFT_EXTEND_V2）在默认调用广义扩展判定谓词时返回假，仅当调用方显式要求包含草稿扩展时才被归为扩展模式。",
+        "ans": "T",
+        "ok": "判断正确！广义扩展判定默认包含 EXTEND、MIXED、TARGET_VERIFY 与 DLLM_EXTEND，而 DRAFT_EXTEND_V2 只有在显式传入包含参数为真时才被纳入。",
+        "bad": "判断错误。此说法完全正确！默认广义扩展谓词不包含草稿扩展模式，必须显式传入包含草稿扩展的开关参数才返回真。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "SGLang 的前向控制上下文（ForwardContext）被设计为冻结不可变对象，如果双批次重叠子批次或草稿循环需要单次覆写其中的字段，应当通过生成替换副本并进入嵌套上下文作用域的方式实现。",
+        "ans": "T",
+        "ok": "判断正确！冻结结构能第一时间拦截深层算子的意外原地篡改；需要单次覆写时必须构造新副本并由上下文管理器在退出（含异常）时自动恢复先前上下文。",
+        "bad": "判断错误。此说法正确！前向控制上下文是冻结不可变的，覆写只能通过复制替换生成新对象并在嵌套作用域退出时无损还原。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在注意力后端注册表中，如果使用同一个名称重新注册一个不含页主序能力声明的新后端工厂，系统会保留该名称历史上曾经声明过的页主序能力标记以保持向后兼容。",
+        "ans": "F",
+        "ok": "判断正确！重新注册同名工厂时，注册表会同步更新或从能力集合中移除旧标记，绝不保留陈旧标记，防止新工厂被误放行到它未支持的内存布局或计算图模式中。",
+        "bad": "判断错误。重新注册同名后端会同步覆写其全部能力标记（未声明则从集合移除），绝不能遗留陈旧能力标记导致不兼容运行崩溃。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 SGLang 中，Triton 注意力后端支持纯 GPU 侧构建元数据并声明无需主机端序列长度，因此既能省去异步重叠中的每步设备到主机同步拷贝，也能直接用于编码器-解码器模型的交叉注意力计算。",
+        "ans": "F",
+        "ok": "判断正确！前半句正确（Triton 确实声明无需主机端序列长度），但后半句错误——Triton 注意力后端明确不支持编码器-解码器交叉注意力，遇到交叉注意力模型会断言失败并引导切换至 FlashInfer。",
+        "bad": "判断错误。Triton 后端虽然声明无需主机端序列长度，但明确不支持编码器-解码器交叉注意力，交叉注意力场景需改用 FlashInfer。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在注意力后端三方法元数据契约中，图内元数据准备方法（运行于 CUDA 计算图捕获区间内部）允许按当前批次实际最大长度动态申请一块临时显存，只要用完及时释放即可。",
+        "ans": "F",
+        "ok": "判断正确！图内元数据准备被录制进静态 CUDA 计算图，严禁调用主机同步读值（如取标量、转 CPU、转列表）或动态形状显存分配；所有非图可录制逻辑必须放到图外元数据准备中。",
+        "bad": "判断错误。图内元数据准备严禁任何主机同步读值或动态形状显存分配，否则会破坏计算图捕获；动态与主机侧逻辑必须放在图外元数据准备中。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "【多选】以下哪些操作属于 SGLang《ForwardBatch.init_new 纯只读规范》当前明确列出并容忍的三项历史豁免（且严禁再新增）？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 调度批次上序列长度总和缺失时的整数回填（待迁移至已提交键值长度后移除）"
+          },
+          {
+            "v": "B",
+            "t": "B. 共享采样信息子对象上的语法与金丝雀标识写入（待独立采样前向拷贝算子落地后消除）"
+          },
+          {
+            "v": "C",
+            "t": "C. 多维旋转位置编码（mRoPE）位置偏移重复缓存的记忆化写入"
+          },
+          {
+            "v": "D",
+            "t": "D. 为投机验证或草稿扩展在调度批次上直接覆盖隐藏状态捕获模式或输入词元张量"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 正是规范文档白纸黑字列出的仅存三项受控历史豁免；D 严重违背红线——隐藏状态捕获模式等单次前向覆写必须经仅关键字参数传入，绝不可回写调度批次。",
+        "bad": "正确答案是 A、B、C。D 属于典型违规行为，所有单次前向覆写都必须通过转换工厂的仅关键字参数传递，绝不能篡改输入调度批次。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "以下哪一组前向执行模式（ForwardMode）全部被 SGLang 判定为允许进入解码级 CUDA 计算图快路径（is_cuda_graph 返回真）？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 解码（DECODE）、目标验证（TARGET_VERIFY）、空闲占位（IDLE）、扩散扩展（DLLM_EXTEND）"
+          },
+          {
+            "v": "B",
+            "t": "B. 扩展（EXTEND）、分块混合（MIXED）、解码（DECODE）、预建就绪（PREBUILT）"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅纯解码（DECODE）一种模式，目标验证与空闲占位均必须退回即时执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 解码（DECODE）、草稿扩展（DRAFT_EXTEND_V2）、预建就绪（PREBUILT）、扩展（EXTEND）"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！源码中解码级 CUDA 计算图判定恰好覆盖 DECODE、TARGET_VERIFY、IDLE 与 DLLM_EXTEND 四种模式；标准 EXTEND 与 MIXED 走独立的预填充图或即时路径，PREBUILT 为分离解码接手态。",
+        "bad": "答案应选 A。解码级计算图覆盖解码、目标验证、空闲占位与扩散扩展四种模式，不包含标准扩展、混合批次与预建态。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "为什么 SGLang 在开启特定优化或直连恢复解码场景下，选择使用专门的轻量计算核函数将少量整型元数据（如各并行卡词元数）直写入 GPU，而不是采用常规的锁页内存异步拷贝（H2D copy）？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 PyTorch 不支持将 64 位整型张量通过锁页内存异步拷贝到 GPU"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为常规锁页内存拷贝会排队在 DMA 拷贝引擎上，若后台正在执行大块键值缓存恢复传输，区区几十字节元数据会被堵在队尾拖慢整步前向；核函数直写走计算引擎彻底绕开拷贝拥堵"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为核函数直写能把元数据直接存入模型权重显存区域以节省二级键值池空间"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为锁页内存异步拷贝无法在多卡张量并行模式下正常工作"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！当拷贝引擎忙于后台大块主机键值恢复传输时，常规 H2D 小拷贝会陷入队列头阻塞；通过计算核函数以标量参数直接写入显存（每次发射上限 256 个整数且对齐变体数），可完全绕开拷贝引擎排队。",
+        "bad": "答案应选 B。核心动因是规避 DMA 拷贝引擎上的队尾拥堵：大块 KV 恢复会占满拷贝引擎，走计算引擎的轻量核函数直写能让小元数据零排队立刻落位。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 760 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"157\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某混合线性注意力模型（全注意力层 + 线性门控层）配置了不同的预填充与解码后端，现对比两种装配方案：</text>\n\n  <rect x=\"18\" y=\"40\" width=\"352\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">方案甲：先合双模式，再统一套线性包装</text>\n  <text x=\"32\" y=\"82\" font-size=\"12\" fill=\"var(--foreground)\">[预填充后端 + 解码后端] → 双模式混合后端</text>\n  <text x=\"32\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">  → 外层统一包裹 1 份混合线性架构包装器</text>\n  <text x=\"32\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">（全局仅创建 1 个线性注意力侧后端实例）</text>\n\n  <rect x=\"390\" y=\"40\" width=\"352\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"404\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">方案乙：各自先套线性包装，再合双模式</text>\n  <text x=\"404\" y=\"82\" font-size=\"12\" fill=\"var(--foreground)\">[预填充+线性包装 A] 与 [解码+线性包装 B]</text>\n  <text x=\"404\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">  → 外层包裹为双模式混合后端</text>\n  <text x=\"404\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">（系统内存在 2 个独立的线性侧后端实例）</text>\n</svg>",
+        "text": "【看图辨析】针对图中为混合线性注意力模型配置异构预填充/解码后端的两种装配方案，下列评价哪一项准确符合 SGLang 的设计铁律？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 方案乙更优，因为预填充与解码各持一套独立的线性包装器可以并发更新循环状态"
+          },
+          {
+            "v": "B",
+            "t": "B. 方案甲正确，应先用双模式混合后端合并两个全注意力子后端，再在最外层统一套一次架构包装器；方案乙会重复创建两份线性侧分发器与状态，造成冗余初始化与状态分裂"
+          },
+          {
+            "v": "C",
+            "t": "C. 方案甲与方案乙在运行期完全等价，底层注册表会自动把方案乙的两份线性侧后端合并为单例"
+          },
+          {
+            "v": "D",
+            "t": "D. 两种方案都不合法，混合线性注意力模型绝对禁止在预填充与解码阶段使用不同的全注意力子后端"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！SGLang 严格采用方案甲：先将预填充与解码全注意力叶子后端合成为双模式混合后端，再在外层只套一次架构包装器，保证全局只有一份线性侧分发器与统一状态；方案乙会导致双倍初始化与状态撕裂。",
+        "bad": "答案应选 B。单次前向仅会激活一侧全注意力子后端，若像方案乙那样分别套架构包装器，会重复初始化两套线性侧分发器与状态元数据，造成严重冗余与状态分裂。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "【多选】关于 FlashAttention v3（FA3）与 FlashAttention v4（FA4）后端在 SGLang 中的协同与边界约束，下列哪些描述是真实的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在非吸收式 MLA 模型中，当某层的头维度超过 256 或需要处理图像掩码时，FA3 后端会自动将该层路由升级至 FA4 内核执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 当启用预填充上下文并行或数据并行注意力时，FA3 后端会主动关闭调度元数据预计算，防止跨卡实时长度变化导致分块合并核函数读到陈旧缓冲而越界"
+          },
+          {
+            "v": "C",
+            "t": "C. 开启确定性推理模式时，必须在首个 FA4 内核编译前激活批不变全局开关（同时覆盖纯 FA4 后端和 FA3 内部升级的 FA4 层）"
+          },
+          {
+            "v": "D",
+            "t": "D. FA3 后端在文本预填充捕获计算图时同样会将查询张量量化为 FP8 E4M3，以便在重放图像批次路由至 FA4 时进一步加速"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 均直接对应 FlashAttentionBackend 中的关键工程防线；D 错误——FA3 仅在解码期启用 FP8 E4M3 查询量化，预填充期必须保持 16 位查询，因为文本捕获的预填充图在重放图像批次时会路由至需要非量化 16 位查询的 FA4 内核。",
+        "bad": "正确答案是 A、B、C。D 颠倒了预填充保护规则：预填充期 FA3 刻意不量化查询张量，正是为了确保文本捕获的预填充图能够兼容重放图像批次时走 FA4（要求 16 位查询）。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在注意力后端执行热路径与异步写后读（WAR）同步中，下列哪项描述是完全准确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当处于数据并行空闲模式（IDLE）时，注意力后端仍需发射一次批大小为 1 的真实注意力核函数，再把结果乘以 0"
+          },
+          {
+            "v": "B",
+            "t": "B. 若 RadixAttention 在入口处成功执行了“旋转位置编码 + 键值写入”融合核函数，会将保存键值缓存标志置为假，避免后续注意力内核重复写入"
+          },
+          {
+            "v": "C",
+            "t": "C. 组合包装器在汇总多个子后端的共享读结束时机（SharedReadEnds）时，取所有子后端中最先结束的那个阶段作为整体释放点"
+          },
+          {
+            "v": "D",
+            "t": "D. 双模式混合后端在任何情况下只要预填充子后端需要主机端序列长度，就必须强制每步解码循环都执行设备到主机长度拷贝"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！融合核函数在单次访问内同步完成旋转编码与物理槽写入，随后关闭重复保存标志；A 错在 IDLE 模式直接返回空占位张量、零核函数发射；C 错在包装器须取最晚结束阶段（max）防数据竞争；D 错在仅当投机验证确实路由至预填充子后端时才计入其主机长度需求。",
+        "bad": "答案应选 B。A 错误，IDLE 模式不发射注意力核函数；C 错误，包装器取最晚阶段而非最早阶段；D 错误，若投机循环不调用预填充后端，不会无谓强加每步 D2H 拷贝。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "按照 SGLang 前向转换纯只读红线，前向执行批次转换工厂必须将输入调度批次视为只读；任何只针对单次前向生效的覆写设置都必须通过转换工厂的【空1】传入，严禁原地修改调度批次字段；而转换工厂在捕获隐藏状态时遵循【空2】小于 LAST 小于 FULL 的三级全序并取三方最大值。",
+        "blanks": [
+          {
+            "ph": "空1：参数传递形式",
+            "std": "仅关键字参数",
+            "accept": [
+              "仅关键字参数",
+              "关键字参数",
+              "显式关键字参数",
+              "kw-only参数",
+              "kw_only参数",
+              "kw-only",
+              "keyword-only"
+            ]
+          },
+          {
+            "ph": "空2：最低档隐藏态捕获枚举名",
+            "std": "NULL",
+            "accept": [
+              "null",
+              "不捕获",
+              "capturehiddenmode.null",
+              "空"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "在八大前向执行模式中，数据并行注意力下用于承载无请求工作卡、保持集合通信同步且跳过注意力核函数的模式称为【空1】；预填充-解码分离架构中，解码工作器用于表示键值已传输完成、可直接进入解码阶段的批次模式称为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：空闲占位模式名",
+            "std": "IDLE",
+            "accept": [
+              "idle",
+              "空闲模式",
+              "空闲占位",
+              "空闲占位模式",
+              "forwardmode.idle"
+            ]
+          },
+          {
+            "ph": "空2：分离解码预建就绪模式名",
+            "std": "PREBUILT",
+            "accept": [
+              "prebuilt",
+              "预建就绪",
+              "预建模式",
+              "预建就绪模式",
+              "forwardmode.prebuilt"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "前向控制上下文（ForwardContext）唯一强制持有的核心字段是当前活跃的【空1】（深层网络通过它顺势派生出两级显存池与逐层路由器）；小元数据核函数直写优化每次核函数发射最多携带【空2】个整数，以避免超出硬件参数上限并控制编译变体数有界。",
+        "blanks": [
+          {
+            "ph": "空1：唯一强制持有的对象名称",
+            "std": "注意力后端",
+            "accept": [
+              "注意力后端",
+              "活跃注意力后端",
+              "attn_backend",
+              "attentionbackend",
+              "attention_backend"
+            ]
+          },
+          {
+            "ph": "空2：单次发射整型数量上限（数字）",
+            "std": "256",
+            "accept": [
+              "256",
+              "256个",
+              "二百五十六"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "注意力后端注册装饰器在登记工厂函数时，同步维护两项能力声明集合：用于判定后端核函数能否按步幅直接读取统一虚拟显存池的【空1】能力集合，以及判定后端能否构建全量预填充图元数据的【空2】能力集合。",
+        "blanks": [
+          {
+            "ph": "空1：键值内存布局能力名",
+            "std": "页主序键值布局",
+            "accept": [
+              "页主序键值布局",
+              "页主序布局",
+              "页主序",
+              "page_major_kv_layout",
+              "pagemajorkvlayout"
+            ]
+          },
+          {
+            "ph": "空2：预填充计算图能力名",
+            "std": "全量预填充计算图",
+            "accept": [
+              "全量预填充计算图",
+              "全量预填充图",
+              "full_prefill_cuda_graph",
+              "fullprefillcudagraph"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在非吸收式多头潜在注意力场景下，FA3 原生核函数支持的头维度上限为【空1】，一旦某层头维度超限或需要图像掩码，FA3 后端会自动将该层升级至【空2】内核执行。",
+        "blanks": [
+          {
+            "ph": "空1：FA3 头维度上限数值",
+            "std": "256",
+            "accept": [
+              "256",
+              "256维"
+            ]
+          },
+          {
+            "ph": "空2：升级目标内核版本名",
+            "std": "FA4",
+            "accept": [
+              "fa4",
+              "flashattention4",
+              "flashattention v4",
+              "4"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "注意力后端基类以【空1】与【空2】两段式方法替代了旧版图捕获/重放分离接口，并通过四档共享读结束时机声明（SharedReadEnds）向调度器汇报写后读（WAR）异步栅栏的安全释放点。",
+        "blanks": [
+          {
+            "ph": "空1：位于图捕获之外的方法职责",
+            "std": "图外元数据准备",
+            "accept": [
+              "图外元数据准备",
+              "图外准备",
+              "init_forward_metadata_out_graph",
+              "out_graph"
+            ]
+          },
+          {
+            "ph": "空2：位于图捕获之内的方法职责",
+            "std": "图内元数据准备",
+            "accept": [
+              "图内元数据准备",
+              "图内准备",
+              "init_forward_metadata_in_graph",
+              "in_graph"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "两级批次解耦、纯只读红线与前向模式路由机制解析",
+        "prompt": "请系统回答：\n（1）为什么 SGLang 要将批次状态拆分为调度批次（ScheduleBatch）与前向执行批次（ForwardBatch），并严格禁止转换工厂原地修改输入调度批次？请结合异步重叠调度与投机解码说明后果。\n（2）在八大前向执行模式中，为什么 IDLE（空闲占位）被纳入解码级计算图快路径却在注意力后端中完全跳过核函数发射？为什么隐藏状态捕获模式采用 NULL < LAST < FULL 全序取最大值？",
+        "demo": "（1）两级批次解耦与纯只读红线的工程动因：\n① 职责分层：调度批次面向主机侧调度器，管理请求对象、队列与分配器账本；前向执行批次面向 GPU 算子，聚合低层设备张量、前向模式与单次控制标记。\n② 严禁原地改写调度批次的后果：在异步重叠调度中，CPU 调度器会在当前前向批次仍在 GPU 流上执行时立刻继续演进下一轮调度批次；在投机解码与双批次重叠下，同一调度批次会被多次消费衍生不同前向批次。若转换工厂原地篡改调度批次字段，会直接造成跨步数据竞争或分支状态串台。因此单次覆写必须经仅关键字参数传入工厂，除三条明确标注的历史遗留豁免外绝不容忍新写入。\n（2）IDLE 模式与隐藏态捕获全序的巧妙设计：\n① IDLE 模式产生于数据并行注意力中某张工作卡分得零条请求但其余卡有请求时：将其纳入解码级计算图快路径并由注意力后端直接返回空占位张量（零注意力核函数计算），既不浪费算力，又能保证该空闲卡与忙碌卡按完全一致的步调进入跨卡集合通信，彻底防止集群死锁；\n② 隐藏态捕获按 NULL < LAST < FULL 全序取“批次请求需求、服务端配置与投机输入需求”三者最大值，使低捕获需求请求能直接共享高档位已捕获的静态计算图，避免因捕获档位不同而导致计算图数量成倍膨胀。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确阐明调度批次（主机高层状态）与前向执行批次（GPU 低层张量）的职责边界"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】结合异步重叠调度与投机/多路消费讲清篡改输入调度批次会导致数据竞争与串台，须走仅关键字覆写"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】阐明 IDLE 模式走图快路径且跳过注意力核函数是为了零开销维持数据并行集合通信防死锁"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】讲清 NULL < LAST < FULL 全序取最大值能让低需求请求共享高档位静态计算图"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "title": "冻结前向控制上下文、小元数据核函数直写与细粒度 WAR 同步协同",
+        "prompt": "在大规模生产集群中，主路径上极小的元数据开销与同步粒度往往决定端到端尾延迟。请深入剖析：\n（1）ForwardContext 如何做到“只强制持有注意力后端一个字段就能让深层算子访问两级池”，且为何必须冻结不可变？\n（2）在分离式解码或分层缓存恢复场景下，几十字节的并行计数元数据采用普通锁页内存异步拷贝会遇到什么硬件瓶颈？SGLang 的核函数直写方案是如何解决且如何控制即时编译开销的？\n（3）注意力后端的共享读结束时机（SharedReadEnds）分为哪四档？组合包装器如何汇总子后端声明以保障异步重叠写后读（WAR）安全？",
+        "demo": "（1）冻结控制上下文设计原理：\n① 单锚点派生：每个注意力后端在初始化阶段均已缓存键值显存池、逐层路由器与请求映射池引用，因此控制上下文只需强制持有活跃注意力后端，深层网络算子即可统一派生出全部活跃池句柄，消除多套全局指针失步隐患；\n② 冻结防篡改：声明为冻结结构使得任何原地写尝试当场报错；当草稿冻结键值视图或双批次重叠子批次需要单次覆写时，必须构造替换副本并在上下文管理器退出（含异常）时自动恢复原值，确保嵌套隔离零泄漏。\n（2）拷贝引擎拥堵与核函数直写破局：\n① 硬件瓶颈：大块主机键值缓存异步恢复会占满 GPU 的主机到设备（H2D）DMA 拷贝引擎，导致普通锁页内存异步拷贝小数组被迫排在庞大传输队尾，造成毫秒级尾延迟尖刺；\n② 核函数直写：将整型数组直接作为轻量计算核函数的标量参数经计算引擎一步写入 GPU 显存，彻底绕开拷贝引擎；每次发射限定最多 256 个整数以避开核函数参数表上限，且单次发射内缓冲向上对齐到 2 的幂次（超出按 256 整数倍对齐），确保编译变体数量严格有界。\n（3）共享读结束时机与包装器汇总规则：\n四档依次为：重放前（PRE_REPLAY，图外准备完即释放）、重放内（IN_REPLAY，图内准备完释放）、重放后（POST_REPLAY，无快照须等整图重放完）与未知（UNKNOWN，退回粗粒度整步前向栅栏）。组合包装器对全部子后端取“最晚结束阶段”（按序取最大值），确保所有分支彻底读完共享缓冲后才允许调度器覆写下一轮输入，严防写后读冒险。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】讲清控制上下文经活跃注意力后端派生全部显存池引用，及冻结+副本覆写防深层串台机制"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准分析 DMA 拷贝引擎被大块 KV 传输堵塞的瓶颈，以及 256 整型/次与 2 的幂对齐控编译变体的直写原理"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】完整答出 SharedReadEnds 四档时机及其把异步 WAR 释放点前移扩大重叠窗口的作用"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】准确说明组合包装器对子后端取最晚结束阶段以彻底杜绝写后读数据竞争"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "异构注意力后端组合装配与四大主流 CUDA 后端生产选型方案设计",
+        "prompt": "请针对以下三个真实生产部署需求，给出 SGLang 注意力后端选型与装配分析：\n（1）场景一：在 NVIDIA Hopper（SM90）集群部署包含部分 512 维超宽头维度与图像输入的多模态大模型，且希望开启数据并行注意力与解码期 FP8 键值缓存。选用 FA3 后端时，系统内部会自动触发哪三项保护或协同动作？\n（2）场景二：部署一个编码器-解码器（含交叉注意力）模型，运维试图指定 Triton 后端来省去主机端序列长度拷贝，启动时为什么会失败？应改选什么后端？\n（3）场景三：为混合门控线性注意力模型（Hybrid GDN）配置“预填充 FlashInfer + 解码 TRT-LLM MHA”的异构双后端。请按正确层次画出（或用步骤写清）三层装配顺序，并解释如果草稿模型采用冻结键值视图，双模式混合后端如何避免底层读到旧池，以及如何避免无谓的每步解码 D2H 序列长度拷贝？",
+        "demo": "（1）场景一（Hopper + 超宽头维 + 图像 + DP 注意力 + FP8 KV）FA3 内部三大自动机制：\n① 层级透明升级：对于超过 FA3 256 维上限的 512 维注意力层以及包含图像掩码的批次，FA3 后端在层与批次粒度自动升级路由至 FA4 内核执行；\n② 禁用预计算调度元数据：检测到启用数据并行注意力，主动关闭 FA3 调度元数据预计算，防止跨卡实时长度变动使分块合并核函数读到陈旧缓冲而越界；\n③ 查询量化分期保护：解码期允许对 FA3 常规层启用 FP8 E4M3 查询量化，但预填充期刻意保持 16 位非量化查询，确保文本捕获的预填充图在重放图像批次路由至 FA4 时不会发生类型冲突。\n（2）场景二（编码器-解码器交叉注意力）：\nTriton 后端在注册工厂中显式断言拒绝编码器-解码器交叉注意力模型，启动会立即报错拦截；应改用原生支持交叉注意力与灵活分页布局的 FlashInfer 后端。\n（3）场景三（Hybrid GDN 异构双后端装配与细节保护）：\n① 正确三层顺序：先实例化 FlashInfer（预填充）与 TRT-LLM MHA（解码）两个全注意力叶子后端 → 第一层封装为双模式混合后端（HybridAttnBackend）→ 第二层在最外层仅套一次 HybridLinearAttnBackend 架构包装器（内配单一 GDN 线性侧后端，避免重复构造两份线性状态）→ 第三层若开双批次重叠再外包 TBO 后端；\n② 冻结键值视图传播：双模式混合后端覆写键值池属性设置器，一旦池引用切换为目标冻结池，立刻递归同步给预填充与解码两个子后端；\n③ 避免无谓 D2H 拷贝：双模式混合后端仅在“解码子后端需要主机长度”或“投机验证明确路由到预填充子后端且其需要主机长度”时才声明需要主机长度，否则不强迫每步解码循环都执行 D2H 拷贝。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】完整答出 FA3 的三项机制：超 256 维/图掩码升级 FA4、DP 注意力关预计算防越界、预填充保留 16 位 Q 兼容图像重放"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 2,
+            "label": "【2分】指出 Triton 拒绝交叉注意力并给出改选 FlashInfer 的正确方案"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确给出“先合双模式 → 再统一套一次线性包装 → 后按需套 TBO”三层顺序及杜绝双线性实例理由"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确说明键值池 setter 递归下发子后端与 needs_cpu_seq_lens 仅计入解码循环实际调用子后端的机制"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K6"
+        ],
+        "title": "【看图评审排障】前向批次纯只读红线与图内元数据契约双违规修复",
+        "prompt": "请仔细阅读上方代码评审现场图中的两处高危违规实现（违规点 ① 与违规点 ②），以 SGLang 资深审稿人视角给出专业评审意见与完整重构方案：\n（1）针对违规点 ①（在转换工厂中原地修改输入调度批次的隐藏态模式属性）：请说明它违反了哪条开源红线、在什么真实并发或投机场景下会引发灾难性 Bug，以及应当如何重构接口参数？\n（2）针对违规点 ②（在图内元数据准备方法中回传 GPU 最大长度标量至主机，并据此动态新分配显存缓冲区）：请说明它违反了三方法契约的哪条铁律、在 CUDA 计算图捕获时会直接触发什么错误，并分步骤给出将其拆解为“图初始化预分配 + 图外准备 + 图内准备”的规范修复方案？",
+        "svg": "<svg viewBox=\"0 0 760 175\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"167\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">代码评审现场图：某开发者为新注意力后端提交的补丁包含两处高危违规</text>\n\n  <rect x=\"18\" y=\"46\" width=\"352\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"32\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">违规点 ①：前向批次转换工厂内部</text>\n  <text x=\"32\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">为支持草稿验证的特殊隐藏态捕获需求，</text>\n  <text x=\"32\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">直接在转换工厂里原地改写了输入调度批次的</text>\n  <text x=\"32\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">隐藏态模式属性，供后续前向调用链读取。</text>\n\n  <rect x=\"390\" y=\"46\" width=\"352\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"404\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">违规点 ②：后端图内元数据准备方法</text>\n  <text x=\"404\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">在图内元数据准备函数中读取了序列最大长度</text>\n  <text x=\"404\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">的 GPU 标量回传至主机，并按该动态数值现场</text>\n  <text x=\"404\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">新分配了一块临时分页索引显存缓冲区。</text>\n</svg>",
+        "demo": "（1）违规点 ① 评审与重构：\n• 违反红线：直接违反《ForwardBatch.init_new 纯只读规范》（转换工厂必须将输入调度批次视为严格只读，且该修改不在三条受控历史豁免之列）；\n• 线上危害：在异步重叠调度中，CPU 调度器会复该调度批次继续推进下一轮迭代；在投机解码下，目标前向与多步草稿前向共享同一调度批次。原地改写其隐藏态模式会导致草稿扩展或下一轮正常批次被强行开启全量隐藏态捕获，引发显存暴涨、计算图匹配失败或结果错乱；\n• 重构方案：绝不写回调度批次，改为通过转换工厂与工作器前向入口的显式仅关键字参数（capture_hidden_mode）传入单次覆写值，仅保存在新构造的 ForwardBatch 实例中。\n（2）违规点 ② 评审与重构：\n• 违反铁律：违反三方法元数据契约中“图内元数据准备只能包含静态形状纯 GPU 操作，严禁主机同步读值（.item()/.cpu()/.tolist()）与动态形状显存分配”的铁律；\n• 触发故障：CUDA 计算图捕获区间内禁止任何隐式设备到主机同步及非图内存池的动态形状控制流，捕获阶段将直接抛出流捕获非法操作异常而崩溃；\n• 三步规范修复：\n  ① 在计算图初始化阶段（init_cuda_graph_state）按最大批大小与最大词元数一次性预分配固定设备地址的静态索引缓冲区；\n  ② 将所有需要读取主机标量、规划动态长度或执行主机计算的逻辑全部迁移至图外元数据准备方法（init_forward_metadata_out_graph），在进入计算图录制或重放前完成；\n  ③ 图内元数据准备方法（init_forward_metadata_in_graph）仅保留静态形状的纯 GPU 核函数，就地填充已预分配的静态缓冲区，从而安全录进计算图并随重放自动执行。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】精准识别违规点 ① 违反纯只读红线，并结合异步重叠或投机解码说明状态污染与串台危害"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】给出通过仅关键字参数传入单次覆写、仅保存于前向执行批次实例的规范重构方案"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】精准指出违规点 ② 违反图内零同步/零动态分配铁律，并阐明会导致 CUDA 图捕获直接失败报错"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】完整给出“图状态阶段预分配静态缓冲 + 主机规划迁回图外 + 图内仅留纯 GPU 静态核函数”三步修复方案"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：纯只读转换边界与八大前向执行模式精解（精解 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">图文解析 1：纯只读转换红线边界 &amp; 八大前向模式分类真值矩阵</text>\n\n  <!-- Left: Purity rule -->\n  <rect x=\"20\" y=\"46\" width=\"366\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">ForwardBatch.init_new 纯只读边界速查</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--success)\">✓ 边界外合法：进入转换前，组批准备写入长度/写槽</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--success)\">✓ 正确覆写：走转换工厂仅关键字参数传递单次覆写</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--warning)\">△ 仅存 3 项历史豁免（严禁新增）：</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">  1) 长度总和回填 2) 采样信息子对象写 3) mRoPE 缓存</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--error)\">✗ 绝对禁止：原地修改输入调度批次控制标志或张量</text>\n  <text x=\"34\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">  危害：异步重叠与多步投机下引发隐蔽串台与数据竞争</text>\n\n  <!-- Right: 8 ForwardModes -->\n  <rect x=\"404\" y=\"46\" width=\"396\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"418\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">八大 ForwardMode 归类核心辨析</text>\n  <text x=\"418\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 广义扩展（默认）：EXTEND、MIXED、TARGET_VERIFY、DLLM</text>\n  <text x=\"418\" y=\"112\" font-size=\"12\" fill=\"var(--warning)\">• 易错点：DRAFT_EXTEND_V2 仅在显式置位时才算扩展！</text>\n  <text x=\"418\" y=\"134\" font-size=\"12\" fill=\"var(--success)\">• 走解码级 CUDA 图：DECODE、TARGET_VERIFY、IDLE、DLLM</text>\n  <text x=\"418\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• PREBUILT：分离式解码器专用于接手已传完 KV 的批次</text>\n  <text x=\"418\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• IDLE：数据并行空闲卡跳过注意力核函数，只保集合通信</text>\n  <text x=\"418\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 隐藏态捕获全序：NULL &lt; LAST &lt; FULL（取最大以共享图）</text>\n</svg>",
+      "svg_caption": "解析图 5.2-A ForwardBatch.init_new 纯只读边界与八大 ForwardMode 分类真值矩阵",
+      "body_html": "<p><strong>核心规律总结：</strong>牢记“一道边界、三个豁免、八种模式”。进入转换工厂前的组批准备可写调度批次，进入转换工厂后调度批次立刻只读；单次覆写一律走仅关键字参数。</p><ul><li><strong>Q1（✗）、Q7（ABC）与 Q13（仅关键字参数；NULL）</strong>：三条受控历史豁免分别是长度总和回填、共享采样信息子对象写和 mRoPE 偏移缓存记忆化；新增代码绝不许加第四条！隐藏态全序为 NULL &lt; LAST &lt; FULL，默认取请求、服务端与投机输入三方最大值以复用静态图。</li><li><strong>Q2（✓）、Q8（A）与 Q14（IDLE；PREBUILT）</strong>：最容易混淆的是 <code>DRAFT_EXTEND_V2</code>（默认不归属 <code>is_extend</code>，需显式开启参数）和 <code>is_cuda_graph</code> 集合（包含 DECODE、TARGET_VERIFY、IDLE、DLLM_EXTEND 四项，不含常规 EXTEND 与 MIXED）。</li><li><strong>Q19（10 分）采分提示</strong>：两小问分别扣紧“重叠调度/投机多路复用防状态污染”和“IDLE 零算力保通信步调防死锁 + 隐藏态全序控计算图变体数”，每点答全即可满分。</li></ul>"
+    },
+    {
+      "title": "专题二：四大主流 CUDA 注意力后端特性对比与避坑指南（精解 Q5、Q11、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">图文解析 2：四大主流 CUDA 注意力后端能力雷达与选型决策树</text>\n\n  <!-- 4 cards side by side -->\n  <rect x=\"20\" y=\"48\" width=\"186\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"113\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">FA3</text>\n  <text x=\"32\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件：SM80~SM90</text>\n  <text x=\"32\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 头维上限 256，超限</text>\n  <text x=\"32\" y=\"129\" font-size=\"12\" fill=\"var(--success)\">  或图掩码自动升 FA4</text>\n  <text x=\"32\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 解码支持 FP8 Q 量化</text>\n  <text x=\"32\" y=\"170\" font-size=\"12\" fill=\"var(--muted-foreground)\">• CP/DP下关预计算元数据</text>\n  <text x=\"32\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 预填充保留 16位 Q</text>\n\n  <rect x=\"218\" y=\"48\" width=\"186\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"311\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">FA4</text>\n  <text x=\"230\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 新一代 CuTe 内核</text>\n  <text x=\"230\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 主力 SM100 / SM120</text>\n  <text x=\"230\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 支持超宽头维与图掩码</text>\n  <text x=\"230\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• SM120 配专属策略</text>\n  <text x=\"230\" y=\"172\" font-size=\"12\" fill=\"var(--warning)\">• 确定性模式须在首次</text>\n  <text x=\"230\" y=\"190\" font-size=\"12\" fill=\"var(--warning)\">  编译前启批不变开关</text>\n\n  <rect x=\"416\" y=\"48\" width=\"186\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"509\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">FlashInfer</text>\n  <text x=\"428\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 自动区分常规与 MLA</text>\n  <text x=\"428\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 强于分页/交叉注意力</text>\n  <text x=\"428\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 支持束搜索共享前缀</text>\n  <text x=\"428\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 需在图外执行主机计划</text>\n  <text x=\"428\" y=\"172\" font-size=\"12\" fill=\"var(--muted-foreground)\">• SM100 混合 GDN 量化</text>\n  <text x=\"428\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">  提供 FP8 反量化工作区</text>\n\n  <rect x=\"614\" y=\"48\" width=\"186\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\"/>\n  <text x=\"707\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">Triton</text>\n  <text x=\"626\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 高移植性编译器内核</text>\n  <text x=\"626\" y=\"112\" font-size=\"12\" fill=\"var(--success)\">• 声明无需主机序列长度</text>\n  <text x=\"626\" y=\"132\" font-size=\"12\" fill=\"var(--success)\">  省去每步 D2H 同步拷贝</text>\n  <text x=\"626\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">• 不支持编码-解码器</text>\n  <text x=\"626\" y=\"172\" font-size=\"12\" fill=\"var(--error)\">  交叉注意力（须换 FI）</text>\n  <text x=\"626\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 全平台通用适配基准</text>\n</svg>",
+      "svg_caption": "解析图 5.2-B FA3 / FA4 / FlashInfer / Triton 四大主流后端核心能力与约束对照",
+      "body_html": "<p><strong>选型与排障心法：</strong>记住每个后端最鲜明的“杀手锏”与“一票否决边界”——FA3 止步 256 维且可自动升级 FA4；FA4 主战 Blackwell 并须编译前启批不变；FlashInfer 通吃交叉注意力与束搜索；Triton 无需主机长度但拒载交叉注意力。</p><ul><li><strong>Q5（✗）与 Q17（256；FA4）</strong>：Triton 虽具备 <code>needs_cpu_seq_lens = False</code> 的低同步优势，但明确不支持编码器-解码器交叉注意力；FA3 遇头维超过 256 或图像掩码时自动无缝切换至 FA4 内核。</li><li><strong>Q11（ABC）</strong>：注意 D 选项的隐蔽陷阱——FA3 在解码期可量化查询为 FP8 E4M3，但在预填充期必须保持 16 位查询，否则文本捕获的预填充图在重放含图像掩码的批次并转交 FA4 时会因为 FA4 期望 16 位查询而报错！</li><li><strong>Q21（12 分）阅卷要点</strong>：第一问必须把 FA3 在该复合场景下的三个动作（超 256 维与图掩码升 FA4、DP 注意力关调度元数据预计算防合并核越界、预填充保留 16 位 Q）全部点出；第三问切勿遗漏双模式后端递归传播冻结池与精简主机长度需求的两个细节。</li></ul>"
+    },
+    {
+      "title": "专题三：三层装配反模式、冻结上下文、核函数直写与图外/图内契约修复（精解 Q3、Q4、Q6、Q9、Q10、Q12、Q15、Q16、Q18、Q20、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">图文解析 3：三层装配反模式避坑 &amp; 图外/图内元数据红线修复架构</text>\n\n  <!-- Left: Wrapper order pitfall -->\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">装配次序对比（精解 Q10 与 Q16）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--success)\">✓ 正确（先合双模式，再包架构包装器）：</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">  1 个混合后端 + 1 份线性侧状态，初始化零冗余</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--error)\">✗ 错误（先各自包线性包装器，再合双模式）：</text>\n  <text x=\"34\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  重复创建 2 份线性侧分发器与独立状态元数据，</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--muted-foreground)\">  但单次前向仅会激活一侧，导致显存浪费与状态撕裂</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--warning)\">另：目标冻结 KV 视图切换时须递归同步至所有子后端</text>\n\n  <!-- Right: Out-graph vs In-graph fix -->\n  <rect x=\"420\" y=\"46\" width=\"380\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"434\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">违规点 ② 修复路径（精解 Q22）</text>\n  <text x=\"434\" y=\"92\" font-size=\"12\" fill=\"var(--error)\">✗ 原代码把同步读标量+动态分配放进“图内准备”</text>\n  <text x=\"434\" y=\"110\" font-size=\"12\" fill=\"var(--muted-foreground)\">  后果：CUDA 图捕获遇主机同步立刻崩溃报错</text>\n  <line x1=\"610\" y1=\"120\" x2=\"610\" y2=\"140\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"434\" y=\"158\" font-size=\"12\" fill=\"var(--success)\">✓ 修复步骤：1) 主机读值与规划迁回“图外准备”；</text>\n  <text x=\"434\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">  2) 索引缓冲在图初始化阶段按最大容量预分配静态张量；</text>\n  <text x=\"434\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">  3) “图内准备”只留静态形状纯 GPU 核函数原地填充</text>\n</svg>",
+      "svg_caption": "解析图 5.2-C 后端三层装配正误对照与图内元数据违规三步修复架构",
+      "body_html": "<p><strong>底层性能优化与架构治理双主线：</strong>本专题串联了控制面（冻结上下文 + 三层装配 + 能力标记同步）与数据面（核函数直写绕 DMA 堵车 + 三方法图外/图内二分 + 细粒度 WAR 释放）。</p><ul><li><strong>Q3（✓）、Q9（B）与 Q15（注意力后端；256）</strong>：控制上下文只强制持有一个活跃注意力后端就能顺势派生出全部池引用；核函数直写把小整型计数以标量参数经计算引擎写入显存（上限 256 整型/次），彻底绕开被大块 KV 恢复占满的 DMA 拷贝引擎。</li><li><strong>Q4（✗）、Q10（B）与 Q16（页主序键值布局；全量预填充计算图）</strong>：同名后端重注册必须覆写能力标记集合防脏放行；混合线性架构下必须按方案甲“先合双模式 → 再统一包一次线性包装器”，严防重复实例化两套线性侧状态。</li><li><strong>Q6（✗）、Q12（B）与 Q18（图外元数据准备；图内元数据准备）</strong>：图内准备严禁主机同步与动态显存分配；入口融合 RoPE 与写 KV 后立即置假保存标志避免双写；包装器汇总 <code>SharedReadEnds</code> 必须取所有子后端最晚阶段（max）。</li><li><strong>Q20（12 分）与 Q22（12 分）采分要点</strong>：Q22 评审排障务必双管齐下——违规点 ① 指出违背纯只读红线并改为仅关键字参数覆写；违规点 ② 指出违背图内零同步/零动态分配铁律，并完整给出“图状态阶段预分配静态缓冲 → 主机规划迁图外 → 图内仅留纯 GPU 静态填充核函数”三步重构方案。</li></ul>"
+    }
+  ]
+}

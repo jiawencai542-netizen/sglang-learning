@@ -1,0 +1,958 @@
+{
+  "id": "ch11_02",
+  "chapter": 11,
+  "section": "11.2",
+  "title": "超长序列上下文并行：Prefill CP 与 Decode DCP 分片机制",
+  "subtitle": "攻克十万乃至百万词元级长上下文推理的内存墙与首字延迟墙：深入剖析预填充 Zigzag 锯齿与 Interleave 交错均衡策略、DSA 按层切分缓存，以及解码 DCP 虚拟加宽页映射、精确 LSE 合并与跨子系统协同。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "2.3 注意力机制演进（MHA/GQA/MLA）与混合专家基础组件",
+    "3.1 两级键值显存池架构与分页显存分配器",
+    "9.3 动态稀疏注意力池（DSA/HiSparse）",
+    "11.1 多卡多机并行基石（TP/PP/DP/DP Attention）"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "预填充上下文并行（Prefill CP）定位、拓扑约束与策略抽象",
+      "summary": "厘清张量并行、预填充上下文并行与解码上下文并行的本质分工，掌握注意力拓扑乘积约束、过程级策略单例与投机草稿运行期挂起机制。"
+    },
+    {
+      "id": "K2",
+      "name": "Zigzag 锯齿负载均衡分片算法与双向因果边界维护",
+      "summary": "理解因果掩码计算量递增导致的顺序切分偏载，掌握单请求切 2C 块首尾配对算法、余数分配、2C 最小长度门槛、早晚块独立因果长度以及分段图约束。"
+    },
+    {
+      "id": "K3",
+      "name": "Interleave 交错轮询分片、DSA 稀疏适配与按层缓存切分",
+      "summary": "掌握批级展平取模轮询分片及其跨请求边界保持机制、为何动态稀疏注意力必须采用交错策略、进入线性注意力前的顺序还原以及 PD 预填充专属缓存按层切分。"
+    },
+    {
+      "id": "K4",
+      "name": "解码上下文并行（Decode DCP）虚拟加宽布局与嵌套约束",
+      "summary": "掌握 DCP 破解吸收式 MLA 键值冗余的循环条带存储法则（虚拟容量与虚拟页加宽 c 倍、取模归属、整除物理槽）、注意力 TP 内严格嵌套约束与原地分片索引压缩。"
+    },
+    {
+      "id": "K5",
+      "name": "DCP 精确 LSE 合并数学原理、对数底数陷阱与三代通信后端",
+      "summary": "掌握局部输出与对数和指数（LSE）的数学精确合并公式、自然底 e 与以 2 为底的后端底数差异陷阱、查询投影复制权衡以及 ag_rs / a2a / Blackwell fi_a2a 通信演化。"
+    },
+    {
+      "id": "K6",
+      "name": "DCP 跨系统组合边界（投机解码、PD 分离重排、HiCache L2 与 DSA）",
+      "summary": "掌握 DCP 与投机解码草稿复制、PD 分离等宽或 1→c 精准挑行重排、HiCache L2 零集体通信分片搬运，以及 DSA 索引键复制与 Hy4 沉降项防重复折叠机制。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 问题本源与 Prefill CP 两种负载均衡分片（K1, K2）",
+      "title": "为什么超长序列需要沿序列维切分？Zigzag 锯齿策略如何抹平因果计算偏载？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在 11.1 节中我们看到，张量并行沿着“注意力头与权重通道”切分计算，数据并行沿着“请求批次”切分计算。可当单条推理请求本身就长达 128K 甚至 1M 词元时，这两把剪刀都开始失灵：一方面，单条超长提示词无法靠数据并行拆给多卡，而单靠扩大张量并行度又受限于分组查询注意力的键值头数或单潜在头的压缩结构，导致大量重复计算（例如动态稀疏注意力中的索引器打分在多张张量并行卡上被迫各自重算一遍）；另一方面，在生成阶段的超长上下文中，多头潜在注意力（MLA）的单潜在键值缓存会被全部张量并行卡完整复制，单卡显存瞬间枯竭。</p><p>为此，SGLang 沿着第三条正交坐标轴——<strong>序列长度维度（词元位置维）</strong>——引入了两个彼此独立、分别主攻推理两大阶段的上下文并行体系：<strong>预填充上下文并行（Prefill CP，简称 PCP）</strong>与<strong>解码上下文并行（Decode CP，简称 DCP）</strong>。前者将一条长提示词的新增词元切分给同组多卡协同完成高算力密度的预填充（与注意力张量并行、注意力数据并行共同折叠在张量并行组内部，严格满足<strong>张量并行度 = 注意力数据并行度 × 注意力上下文并行度 × 注意力张量并行度</strong>），后者则在解码阶段把历史键值缓存按词元位置条带化打散到多卡上以突破显存与带宽瓶颈。</p><p>在工程抽象上，SGLang 将 Prefill CP 的词元排布策略从具体的模型网络和注意力核函数中彻底剥离出来，统一封装为进程级<strong>上下文并行策略接口</strong>，把每一步动态生成的切分索引、局部序列长度与反向重排映射全部存放在当步前向批次的上下文并行元数据中。更精巧的是，当目标模型启用 Prefill CP 而同进程内的投机草稿模型仅以纯张量并行运行时，引擎通过一个可自动恢复的禁用上下文管理器在草稿步骤临时挂起目标策略，退出时（含异常）无损恢复，确保双模型互不干扰。</p><p>现在来看 Prefill CP 最核心的算法难题：<strong>因果掩码下的负载均衡</strong>。自回归大模型的预填充采用严格下三角因果注意力——第 1 个词元只需要与前 1 个键值做点积，第 10,000 个词元却要与前 10,000 个键值做点积！如果天真地把一条 16 词元的提示词按顺序连续切给 4 张卡（0 号卡领 0～3，3 号卡领 12～15），3 号卡承担的注意力乘加运算量几乎是 0 号卡的 6 倍，前三张卡早早算完却不得不空转等待 3 号卡收尾，多卡加速比大幅崩塌。</p><p><strong>锯齿均衡分片策略（Zigzag）</strong>用极其优雅的对称配对法则根除了这一顽疾：对于规模为 <em>C</em> 的上下文并行组，将批次内<strong>每一条请求</strong>的新增待扩展词元单独切分为 <strong>2C 个连续块</strong>（若长度不能整除 2C，余数按 1 个词元依次补给最靠前的若干块，通信缓冲按需补齐），然后让编号为 <em>r</em> 的显卡同时领走<strong>第 r 号早期轻负载块</strong>与<strong>第 (2C − 1 − r) 号晚期重负载块</strong>！例如在 4 卡环境下，序列被切成 B0 至 B7 共 8 块：0 号卡拿最轻的 B0 与最重的 B7，1 号卡拿 B1 与 B6，2 号卡拿 B2 与 B5，3 号卡拿中间的 B3 与 B4。每一对块的平均历史长度恰好完全相等，四张卡的因果注意力计算量实现数学意义上的精确均分，同时每块内部又保持了内存连续性，极度契合 FlashAttention 与 TensorRT-LLM 核函数的分块访存！</p><p>在具体执行细节上，Zigzag 策略严守三条关键机制：① <strong>独立双段因果元数据</strong>：元数据分别为每条请求的早块和晚块各自记录查询长度与完整键值历史长度（包含前缀缓存命中的已存历史），因此虽然某张卡只持有本地两小块查询，全收集并按原序重排新键值后，早块与晚块都能精准看到各自完整的合法因果前缀，绝不会错看未来词元或漏看历史缓存；② <strong>最小长度准入红线</strong>：默认要求批次中每条请求的新增词元数都不小于 <strong>2 × 上下文并行度</strong>（防止某张卡分不到词元导致核函数收到空块崩溃），仅当所用预填充后端明确支持空块且非混合解码批次时，才放宽为只要最长请求不小于 2C 即可启用；③ <strong>后端与分段计算图适配</strong>：配合 FlashAttention 时分别对早块、晚块执行两次变长注意力计算，配合 TensorRT-LLM 多头注意力时构建合并锯齿页表执行单次合并变长调用；而当前共享的预填充可中断计算图路径明确限定为必须同时满足“Zigzag 策略 + TensorRT-LLM 多头注意力后端 + 注意力上下文并行度等于张量并行度”。</p>",
+      "svg": "<svg viewBox=\"0 0 860 315\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Prefill CP 因果偏载问题与 Zigzag 锯齿分片、Interleave 交错分片对照图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"307\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">预填充上下文并行（Prefill CP=4，16 词元示例）：为何朴素切分失衡？Zigzag 与 Interleave 如何均衡？</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">因果掩码下第 t 个词元须回看前 t+1 个键值（计算量呈下三角递增），必须让各卡分摊等量的前后位置词元</text>\n\n  <!-- Left: Naive split (unbalanced) -->\n  <rect x=\"20\" y=\"62\" width=\"254\" height=\"232\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例：连续顺序切分（严重偏载）</text>\n  <rect x=\"34\" y=\"96\" width=\"226\" height=\"28\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--border)\"/>\n  <text x=\"44\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">卡 0：[0..3] · 极轻（约 10 单位）</text>\n  <rect x=\"34\" y=\"130\" width=\"226\" height=\"28\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--border)\"/>\n  <text x=\"44\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">卡 1：[4..7] · 较轻（约 26 单位）</text>\n  <rect x=\"34\" y=\"164\" width=\"226\" height=\"28\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.22\" stroke=\"var(--error)\"/>\n  <text x=\"44\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">卡 2：[8..11] · 偏重（约 42 单位）</text>\n  <rect x=\"34\" y=\"198\" width=\"226\" height=\"28\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.30\" stroke=\"var(--error)\"/>\n  <text x=\"44\" y=\"216\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">卡 3：[12..15] · 极重（约 58 单位）</text>\n  <text x=\"34\" y=\"250\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">卡 3 负载接近卡 0 的 6 倍！</text>\n  <text x=\"34\" y=\"272\" font-size=\"12\" fill=\"var(--muted-foreground)\">卡 0/1/2 早早算完死等卡 3 拖尾</text>\n\n  <!-- Middle: Zigzag -->\n  <rect x=\"292\" y=\"62\" width=\"272\" height=\"232\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"306\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">策略一：Zigzag 锯齿首尾配对</text>\n  <text x=\"306\" y=\"102\" font-size=\"12\" fill=\"var(--muted-foreground)\">每条请求切 2C=8 块，卡 r 取 B(r)+B(7−r)</text>\n  <rect x=\"306\" y=\"112\" width=\"244\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">卡 0：B0(0-1) + B7(14-15) = 34 单位</text>\n  <rect x=\"306\" y=\"146\" width=\"244\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">卡 1：B1(2-3) + B6(12-13) = 34 单位</text>\n  <rect x=\"306\" y=\"180\" width=\"244\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">卡 2：B2(4-5) + B5(10-11) = 34 单位</text>\n  <rect x=\"306\" y=\"214\" width=\"244\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"232\" font-size=\"12\" fill=\"var(--foreground)\">卡 3：B3(6-7) + B4(8-9)   = 34 单位</text>\n  <text x=\"306\" y=\"264\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">四卡精确均衡且保留局部连续块</text>\n  <text x=\"306\" y=\"282\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：密集 GQA/FA3/TRTLLM 预填充</text>\n\n  <!-- Right: Interleave -->\n  <rect x=\"582\" y=\"62\" width=\"258\" height=\"232\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"596\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">策略二：Interleave 交错轮询</text>\n  <text x=\"596\" y=\"102\" font-size=\"12\" fill=\"var(--muted-foreground)\">按批展平取模 r, r+4, r+8, r+12</text>\n  <rect x=\"596\" y=\"112\" width=\"230\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"606\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">卡 0：词元 0, 4, 8, 12（均布全序）</text>\n  <rect x=\"596\" y=\"146\" width=\"230\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"606\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">卡 1：词元 1, 5, 9, 13（均布全序）</text>\n  <rect x=\"596\" y=\"180\" width=\"230\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"606\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">卡 2：词元 2, 6, 10, 14（均布全序）</text>\n  <rect x=\"596\" y=\"214\" width=\"230\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"606\" y=\"232\" font-size=\"12\" fill=\"var(--foreground)\">卡 3：词元 3, 7, 11, 15（均布全序）</text>\n  <text x=\"596\" y=\"264\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨请求不重置，原位置号不变</text>\n  <text x=\"596\" y=\"282\" font-size=\"12\" fill=\"var(--muted-foreground)\">必选：DSA 稀疏索引 / DeepSeek-V4</text>\n</svg>",
+      "svg_caption": "图 11.2-1 预填充上下文并行（CP=4）下连续切分偏载反例、Zigzag 锯齿首尾配对与 Interleave 交错轮询对比"
+    },
+    {
+      "badge": "板块二 · Interleave 交错分片、DSA 稀疏适配与按层缓存切分（K3）",
+      "title": "为什么动态稀疏注意力必须用交错分片？PD 预填充如何再把缓存按层拆开？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>既然 Zigzag 策略既均衡又保留块连续性，为什么 SGLang 还要专门设计第二套截然不同的分片策略——<strong>交错轮询分片（Interleave）</strong>？答案藏在以 DeepSeek-V3.2、DeepSeek-V4 与 GLM-5 系列为代表的新一代<strong>动态稀疏注意力（DSA）</strong>架构中。</p><p>与标准稠密注意力不同，DSA 模型在每一层都要先运行一个轻量级稀疏索引器，为每个查询词元从全量历史中实时筛选出最相关的前 K 个稀疏键值槽位，再只对这 K 个稀疏槽位执行注意力计算。稀疏注意力本就按词元粒度离散访存，不再依赖大段连续查询块；相反，如果一个批次内混杂了长短不一的多条请求，或者每条请求内部不同段落的稀疏热点分布不均，将词元以最细粒度均匀撒播到所有显卡上能实现最彻底的索引器算力与显存访存均衡。</p><p><strong>交错轮询分片（Interleave）的核心规则</strong>极为简洁：设上下文并行组规模为 <em>C</em>，将整个批次所有请求的新增待扩展词元首尾相接展平为一维序列（<strong>跨请求边界绝不重置计数</strong>），编号为 <em>r</em> 的显卡直接按步长 <em>C</em> 取走展平索引为 <strong>r, r + C, r + 2C, ...</strong> 的全部词元。举个直观例子：假设批次内有两条请求，长度分别为 5 和 3（展平共 8 个词元，编号 0～7），在 CP=4 下，0 号卡拿展平位置 0 和 4（都属请求 1），1 号卡拿位置 1（属请求 1）和位置 5（恰好是请求 2 的第 1 个新词元）。尽管展平取模跨越了请求边界，但每个词元始终保留自己原始的旋转位置编码编号，且按请求维护的分片元数据精确划定了每条请求的起止边界与因果历史范围，确保绝不发生跨请求串话。</p><p>在工程落地中，Interleave 策略还涉及三项极具特色的协同机制：</p><table class='tb-table'><thead><tr><th>协同维度</th><th>核心工程机制与约束</th><th>设计意图</th></tr></thead><tbody><tr><td><strong>DSA 稀疏模型强绑定</strong></td><td>DeepSeek-V3.2、GLM-5 等 DSA 模型在 Prefill CP 下<strong>必须选用 Interleave 策略</strong>（当前禁用 Zigzag），且保持数据并行度为 1、注意力上下文并行度等于张量并行度，各卡仅计算本地分片查询对应的稀疏索引，再全收集索引键与潜在键值完成稀疏注意力。</td><td>把原本在每张 TP 卡上完整重复的稀疏索引器计算精确均摊为 1/C，消除算力冗余。</td></tr><tr><td><strong>混合线性注意力顺序还原</strong></td><td>对于包含线性递推状态层（如 KDA/Mamba）的混合模型，序列递推强依赖词元严格按时间先后顺序排列；因此在离开交错注意力层、进入线性注意力混合层之前，必须通过全收集加索引重排将交错布局还原为连续原序（即时模式剔除物理补零，图模式保形状由序列掩码屏蔽补零行）。</td><td>兼顾注意力层的交错均衡与线性状态递推层的时间因果正确性。</td></tr><tr><td><strong>PD 预填充按层切分缓存（LayerSplit）</strong></td><td>在支持 DSA 的分离式部署中，可开启<strong>DSA 缓存按层切分</strong>：每张 CP 卡仅持久持有模型中一段连续网络层的键值与索引缓存，访问远端层时临时借用可复用的暂存缓冲。<strong>严格限定</strong>于“PD 预填充节点 + Interleave 策略 + 流水线并行度为 1”，支持 Mooncake/NIXL 传输后端，绝不开启于解码节点、非分离部署或投机草稿工作器。</td><td>计算沿词元交错切分、存储沿层数切分双重正交降本，在不改变计算均衡的前提下把预填充节点单卡 KV 显存占用大幅压缩至 1/C。</td></tr></tbody></table><p>此外，当 Prefill CP 与流水线并行组合时，即时执行器会在相邻流水线阶段之间直接传递各卡本地的上下文分片隐藏状态，直到最后一个流水线阶段才执行全收集汇总，既减少了跨机点对点传输的数据量，又把高频的上下文集合通信牢牢锁在单台服务器机内高速互联之中。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · Decode DCP 破局显存墙与虚拟加宽条带映射（K4）",
+      "title": "解码期 MLA 显存如何化整为零？虚拟加宽页表怎样做到零偏载与透明寻址？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>预填充阶段是计算密集型任务，Prefill CP 切分的是“新增输入词元的计算”；但一旦请求进入漫长的自回归<strong>解码阶段</strong>，每步每条请求只产出 1 个新词元，瓶颈瞬间从“算力”切换为<strong>“超长历史键值缓存的显存容量与访存带宽”</strong>。对于 DeepSeek-V3/R1、Kimi-K3 等采用吸收式多头潜在注意力（Absorbed MLA）的模型而言，所有查询头共享同一份低秩压缩潜在键值向量。在纯张量并行下，即便把 128 个查询头拆到 8 张显卡上，每张显卡仍然不得不保存并读取<strong>百分之百相同的完整历史键值缓存</strong>——这不仅让单卡显存瞬间见底，更使每一步解码的显存带宽浪费了 8 倍！</p><p>也许有读者会问：11.1 节的数据并行注意力（DPA）不是已经消除了 MLA 的键值重复吗？没错，DPA 通过把不同请求分给不同显卡解决了“多请求总吞吐”的显存冗余，但它<strong>无法缩短单条超长请求的解码延迟，也无法让单条请求突破单张显卡的显存天花板</strong>。如果线上需要低延迟服务单条 256K 甚至 1M 词元的超长对话，或者在 32 卡集群中既想通过 DPA 维持 4 组独立副本并发、又想让每组内部的 8 张卡共同分担单条超长序列的键值存储与读取，就必须请出<strong>解码上下文并行（Decode Context Parallelism，简称 DCP）</strong>！</p><p>DCP 的核心拓扑红线非常清晰：<strong>DCP 组必须严格嵌套在一个注意力张量并行组内部，绝不能跨越注意力数据并行副本的边界</strong>，即必须同时满足 <strong>注意力张量并行度 = 张量并行度 / 注意力数据并行度</strong> 且 <strong>注意力张量并行度 能被 DCP 宽度整除</strong>。例如在 64 卡集群中，若注意力数据并行度为 4，则每组注意力张量并行宽度为 16，此时可设 DCP=16（或 8、4、2），形成 4 个互不干扰的 16 卡副本；但若强行设 DCP=32，虽然 64 能被 32 整除（需要注意当前启动脚本仅校验了总张量并行度整除 DCP 的弱条件，运维与部署者必须主动守住强嵌套条件！），却会导致一个 DCP 组横跨两个服务不同请求的 DP 副本，引发灾难性的跨请求数据错乱！</p><p>在显存布局上，DCP 展现了极高水准的系统抽象——<strong>共享虚拟加宽分配器 + 循环条带化物理存储</strong>。设 DCP 组宽度为 <em>c</em>，每张物理显卡拥有物理词元槽容量 <em>C</em> 与物理分页大小 <em>P</em>，DCP 向外暴露出一个对调度器与基数树几乎完全透明的加宽逻辑视图：</p><ul><li><strong>虚拟容量与分页同步加宽 c 倍</strong>：逻辑总容量 = <strong>C × c</strong>，逻辑分页大小 = <strong>P × c</strong>。每一次分配一个加宽逻辑页，恰好在组内全部 <em>c</em> 张物理卡上各对应落位 1 个完整的物理页。</li><li><strong>按逻辑槽位循环条带化归属</strong>：对任意虚拟槽位编号 <em>v</em>，其物理归属显卡由取模决定：<strong>owner(v) = v mod c</strong>；而在该归属卡本地物理显存池中占据的行号由整除决定：<strong>physical(v) = floor(v / c)</strong>。例如 DCP=4 时，0 号卡存槽位 0, 4, 8, ...，1 号卡存 1, 5, 9, ...，2 号卡存 2, 6, 10, ...，3 号卡存 3, 7, 11, ...。无论一条序列动态增长到多少个词元，任意两张卡上存储的词元数量之差永远不超过 1 个词元，彻底根除了动态解码中的显存与带宽倾斜！</li><li><strong>统一页表、原地设备端分片压缩</strong>：所有 DCP 卡维护完全一致的请求到虚拟词元槽位映射表；在每一步解码前向准备阶段，DCP 规划器（Planner）先依据取模规则算出本卡实际拥有的局部序列长度，再发射一个轻量级 GPU 核函数在设备端原地筛选出满足 <em>槽位 mod c == 本卡号</em> 的全部索引并压缩回索引张量前缀，最后经由编号转换器折算为本地物理行号。而在带缓存前缀的扩展阶段（Extend），规划器则会先行定位各卡本地拥有的历史前缀物理槽，再按需经跨卡全收集复原连续前缀键值参与预填充（或在昇腾 NPU 上智能按搬运字节量二选一：新词元较少时走查询收集加局部合并，新词元超过缓存前缀约 1/178 或高于 4096 阈值时切回全收集前缀键值，防止 FP32 合并缓冲撑爆显存）。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 860 310\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Decode DCP 虚拟加宽地址映射、循环条带化存储与打包全对全 LSE 精确合并数据流图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"302\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解码上下文并行（Decode DCP，以 c=4 为例）：虚拟加宽地址空间与 LSE 精确合并闭环</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">嵌套约束：Attn-TP 宽度必须整除 DCP 宽度且严禁跨注意力 DP 副本边界；每卡物理仅存约 1/c 的 MLA 潜在键值</text>\n\n  <!-- Step 1: Virtual allocator -->\n  <rect x=\"20\" y=\"62\" width=\"230\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 共享虚拟加宽页映射</text>\n  <text x=\"34\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">虚拟总容量 = 物理容量 C × c</text>\n  <text x=\"34\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">虚拟页大小 = 物理页 P × c</text>\n  <text x=\"34\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">归属卡号：owner(v) = v mod c</text>\n  <text x=\"34\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">本地物理槽：floor(v / c)</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">任意时刻各卡长度差 ≤ 1 词元</text>\n\n  <line x1=\"250\" y1=\"136\" x2=\"278\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Local striped KV & local attn -->\n  <rect x=\"282\" y=\"62\" width=\"256\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"296\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 持全组查询头 + 读本地 1/4 键值</text>\n  <rect x=\"296\" y=\"96\" width=\"228\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"306\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">卡 0：位 0,4,8... → 局部 (O₀, LSE₀)</text>\n  <rect x=\"296\" y=\"124\" width=\"228\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"306\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">卡 1：位 1,5,9... → 局部 (O₁, LSE₁)</text>\n  <rect x=\"296\" y=\"152\" width=\"228\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"306\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">卡 2：位 2,6,10.. → 局部 (O₂, LSE₂)</text>\n  <rect x=\"296\" y=\"180\" width=\"228\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"306\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">卡 3：位 3,7,11.. → 局部 (O₃, LSE₃)</text>\n\n  <line x1=\"538\" y1=\"136\" x2=\"566\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3: A2A + Exact LSE Merge -->\n  <rect x=\"570\" y=\"62\" width=\"270\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"584\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 打包全对全交换 + 精确合并</text>\n  <text x=\"584\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">按头打包交换 (O_r, LSE_r) → 每卡收齐</text>\n  <text x=\"584\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">自己所辖注意力头在全部 c 卡的分片</text>\n  <rect x=\"584\" y=\"134\" width=\"242\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"705\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">LSE = logsumexp_r (LSE_r)</text>\n  <text x=\"705\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">O = Σ_r exp(LSE_r − LSE) · O_r</text>\n  <text x=\"584\" y=\"198\" font-size=\"12\" fill=\"var(--success)\">→ 还原与标准 TP 一致的本地头分片</text>\n\n  <!-- Bottom comparison strip -->\n  <rect x=\"20\" y=\"224\" width=\"820\" height=\"68\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"246\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">查询投影复制（--dcp-replicate-q-proj）与通信极简演进：</text>\n  <text x=\"34\" y=\"266\" font-size=\"12\" fill=\"var(--foreground)\">• 传统 ag_rs：3 次集合通信（查询全收集 + LSE 全收集 + FP32 输出归约散射） → a2a 收集查询：2 次 → a2a / fi_a2a + 复制查询：仅 1 次打包全对全！</text>\n  <text x=\"34\" y=\"284\" font-size=\"12\" fill=\"var(--error)\">• 精度生死线：必须严格匹配后端 LSE 对数底数（FlashMLA/CuteDSL/FA3 用自然底 e；FlashInfer/TRT-LLM 用底 2），混用必致跨卡权重灾难性失真。</text>\n</svg>",
+      "svg_caption": "图 11.2-2 Decode DCP（c=4）虚拟加宽地址映射、循环条带化物理存储、打包全对全与精确 LSE 合并完整数据流"
+    },
+    {
+      "badge": "板块四 · 精确 LSE 合并数学原理、对数底数陷阱与三代通信后端（K5）",
+      "title": "每张卡只看了 1/c 的历史，如何用一次通信把局部注意力精确拼成全局精确解？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>采用循环条带化切分后，每张 DCP 卡的显存里只有这条请求约 1/<em>c</em> 的历史键值。解码算注意力时，每张卡都会持有本 DCP 组内全部查询头，用这些查询头对自己本地那 1/<em>c</em> 的键值执行一次标准的局部 FlashMLA / 吸收式 MLA 注意力计算。问题来了：Softmax 归约的分母涉及全部历史词元的指数求和，只靠各卡本地算出的局部注意力输出向量直接求平均是<strong>完全错误</strong>的！</p><p>DCP 借助经典的<strong>在线对数和指数精确合并（Exact Log-Sum-Exp Reduction）</strong>定理实现了数学无损拼接：每张卡的局部注意力核函数除了返回基于本地 1/<em>c</em> 键值归一化后的局部输出向量 <em>O<sub>r</sub></em> 外，还会额外返回一个标量统计量——本分片所有注意力打分的对数指数和 <strong>LSE<sub>r</sub></strong>（即局部 Softmax 分母的对数）。只要汇总某一个注意力头在全部 <em>c</em> 张卡上的局部统计量，即可用两行公式算出与全量历史注意力<strong>数学严格等价</strong>（仅差浮点加法结合序）的全局精确输出：</p><ol><li><strong>合成全局对数分母</strong>：<strong>LSE<sub>全局</sub> = logsumexp<sub>r=0..c−1</sub>(LSE<sub>r</sub>)</strong>（等价于把各卡局部 Softmax 分母求和后再取对数，但全程在对数域计算彻底杜绝指数上溢或下溢）；</li><li><strong>重加权精确归并</strong>：<strong>O<sub>全局</sub> = Σ<sub>r=0..c−1</sub> exp(LSE<sub>r</sub> − LSE<sub>全局</sub>) · O<sub>r</sub></strong>。每个分片的权重因子 <em>exp(LSE<sub>r</sub> − LSE<sub>全局</sub>)</em> 恰好等于“该分片局部分母占全局总分母的精确比例”，将原先被局部分母除掉的输出完美缩放回全局统一尺度后再求和！同时在工程实现中必须对可能出现空分片（例如极短序列某张卡分到 0 个键值时局部 LSE 为负无穷）做非数与无穷大置零保护，防止 NaN 污染全局结果。</li></ol><p>这里潜伏着一道极易酿成精度惨案的<strong>底层算子红线——LSE 对数底数一致性</strong>！为了榨干 GPU 硬件指数指令性能，不同注意力核函数返回的 LSE 采用了不同的对数底数：<strong>FlashMLA、CuteDSL MLA、FA3 与 AITER 返回以自然常数 e 为底的自然对数（ln）</strong>，而 <strong>FlashInfer MLA 与 TensorRT-LLM 生成核函数返回以 2 为底的二进制对数（log<sub>2</sub>）</strong>！如果在合并算子中误把以 2 为底的 LSE 当作自然对数去算 <em>exp(Δ)</em> 而非 <em>2<sup>Δ</sup></em>，跨卡 Softmax 权重就会发生指数级畸变，模型输出立刻崩溃为胡言乱语。因此 SGLang 专门在布局模块中精准维护了各后端的底数映射表，并在合并核函数中严格成对匹配自然指数与以 2 为底指数运算。</p><p>为了把每层解码中跨卡交换与合并的延迟压缩到极限，SGLang 还结合<strong>查询投影复制优化</strong>（在启动时一次性全收集查询投影与吸收键投影权重，令每张卡本地直接算出全组查询头，以少量静态权重显存和本地矩阵乘换取每层少做一次查询全收集；支持半精度、脑浮点及 128×128 分块 FP8 权重）迭代出了<strong>三代 DCP 通信后端</strong>：</p><table class='tb-table'><thead><tr><th>通信后端</th><th>单层 MLA 集合通信组成</th><th>适用硬件平台与核心特征</th></tr></thead><tbody><tr><td><strong>ag_rs（全收集 + 归约散射）</strong></td><td>查询全收集 + LSE 全收集 + FP32 局部加权输出归约散射（共 <strong>3 次</strong>集合通信）。</td><td>不支持全对全优化路径的硬件平台兜底选项；通信延迟最高，仅作兼容后备。</td></tr><tr><td><strong>a2a（打包全对全）</strong></td><td>未复制查询时为“查询全收集 + 打包全对全”（2 次）；配合<strong>查询投影复制</strong>后压缩为<strong>仅 1 次打包 NCCL 全对全</strong>！</td><td>CUDA / ROCm / Intel XPU 通用低延迟主干路径：按注意力头把局部输出与 LSE 打包一次性交换，使每张卡直接集齐本卡负责的注意力头在全组的分片，随后本地融合核完成精确合并。</td></tr><tr><td><strong>fi_a2a（FlashInfer 多节点直通全对全）</strong></td><td>配合查询投影复制，全程<strong>仅 1 次 FlashInfer MNNVL 直通全对全</strong>，绕过常规通信栈。</td><td>Blackwell 架构（如 GB200/GB300 多节点 NVLink 域或单机内）默认自动选用的极速路径；启动时须在计算图捕获之前完成工作区初始化与跨卡屏障同步，否则先发送方写入对端未就绪队列会直接死锁。</td></tr></tbody></table><p>值得注意的是，DCP 并非只服务于 MLA 模型：在 Blackwell SM100 显卡上，对于各卡持有相同键值头的分组查询注意力模型（如 Qwen3.5），也支持搭配 TensorRT-LLM 多头解码后端执行 DCP 解码（采用查询全收集 + 局部核函数 + LSE 全收集与输出全归约，暂不走全对全后端，且仅限非分离单机/非投机模式）。总体而言，DCP 以每层一次极轻量的、与上下文长度完全无关的集合通信代价，换来了随上下文线性增长的键值显存容量与访存带宽 <em>c</em> 倍提升，上下文越长收益越惊人。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · DCP 跨子系统协同组合边界（K6）",
+      "title": "当 DCP 遇上投机解码、PD 分离、HiCache L2 与动态稀疏注意力，系统如何协同？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在真实的超大规模线上推理集群中，DCP 绝不会孤立存在，它往往需要与投机解码、预填充-解码分离（PD Disaggregation）、分层主机卸载（HiCache L2）以及动态稀疏注意力（DSA）深度叠加。每一种组合背后都有极其严谨的数据一致性边界与不支持清单，掌握这些边界是从“懂原理”进阶到“能排障”的关键分水岭：</p><table class='tb-table'><thead><tr><th>协同组合</th><th>核心数据布局与运行机制</th><th>不可逾越的边界与限制</th></tr></thead><tbody><tr><td><strong>DCP × 投机解码</strong></td><td><strong>目标模型条带化、草稿模型全量复制</strong>：DCP 只切分庞大目标模型的 MLA 键值缓存，轻量草稿模型的键值缓存在每张 DCP 卡上完整复制并跳过 DCP 元数据；目标模型在验证多步草稿词元与常规解码时统一使用支持 DCP 的专用核函数（如 CuteDSL MLA），依据循环映射构建本地页表，并显式传入组规模、本卡编号与<strong>全局序列长度</strong>确保多草稿并行验证的因果掩码精确无误。</td><td>DCP 节省的是目标大模型长上下文显存，不缩减草稿显存；在 GLM-5.2/5.3 叠加 MTP 草稿时限定单链 EAGLE 验证模式（分支宽为 1，草稿词元数 = 步数 + 1）。</td></tr><tr><td><strong>DCP × PD 分离式推理</strong></td><td>预填充节点上的连续稠密分页无法直接按块硬拷进解码节点的循环条带物理池。为此，传输规划器借助解码端的 DCP 元数据，由发送端精准挑选并打包每个目标解码卡归属的行，并在传输计划中携带<strong>精确词元总数</strong>，防止未填满的尾部物理页把陈旧脏行泄露给解码端。</td><td><strong>仅允许两类合法宽变迁移</strong>：① 两端 DCP 宽度相等（走常规等宽分页直传）；② 预填充侧 DCP=1 → 解码侧 DCP=c（走 MLA 词元精准挑行重排）。<strong>其余任意跨宽组合（如 2→8）一律拒绝！</strong>且要求使用 Mooncake 或 NIXL、物理分页与数据类型匹配、预填充侧注意上下文并行度为 1，并暂不支持解码侧基数树与 HiCache。</td></tr><tr><td><strong>DCP × HiCache L2（主机卸载）</strong></td><td>L1 显存与 L2 主机内存共用同一套加宽逻辑页空间（每页 <em>P × c</em> 槽），但每张 GPU 及对应的主机缓冲仅存放自己归属的 <em>P</em> 行。发起主机与设备互传前，各卡独立筛选自己拥有的位置并按 <em>floor(i / c)</em> 映射到物理槽，以完整加宽页为单位各自独立搬运，<strong>全程零跨卡集合通信</strong>！混合模型中的线性状态继续走独立请求级主机池。</td><td>当前限定于 MLA 的 L1/L2 分层缓存；L3 外部存储、HiSparse、非 MLA 键值主机池、投机解码与 PD 解码暂不与该组合叠加。</td></tr><tr><td><strong>DCP × DSA（GLM-5.2/5.3, Hy4）</strong></td><td>DSA 需在全局范围内打分选出前 K 个稀疏槽位，因此默认保持<strong>目标潜在键值按位置条带化，而轻量索引键（index-K）缓存全量复制</strong>在每张卡上（也有前沿变体如 Kimi-K3.1 将索引键也条带化再精确合并各卡局部前 K）：每卡先对全序打分拿到全局前 K 槽位，再用 Triton 核把属于本卡的槽位重映射到本地物理行（共享前 K 的相邻层直接复用映射），算完局部稀疏注意力后照常走 DCP 合并。由于预填充/验证/解码走同一稀疏路径，永不触发前缀键值全收集。</td><td>索引键复制会按 <em>c</em> 倍增加其占单卡预算比例；特别对于带可学习<strong>注意力沉降项（Attention Sink）</strong>的 Hy4 模型，由于底层 TRT-LLM 稀疏核不接受沉降参数，引擎通过把 <em>exp(sink)</em> 折叠进局部 LSE 来实现，此时<strong>每张卡虽算出全组所有头，但必须只折叠自己所辖那些头的沉降项</strong>，否则跨卡 LSE 合并时会把同一个沉降项重复累加 <em>c</em> 次导致严重精度崩塌！</td></tr></tbody></table><p>综合全节，Prefill CP 与 Decode DCP 分别攻克了超长上下文推理的“算力首字延迟”与“显存带宽解码吞吐”两大山峰，配合 11.1 节的 TP/PP/DPA 与下一节的大规模专家并行 EP，共同拼成了现代百万上下文推理集群的完整并行蓝图。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：从 16K 提示 Prefill CP 均衡预填充到 24K 长上下文 Decode DCP 精确合并",
+    "subtitle": "五步追踪超长上下文请求如何历经 Zigzag 锯齿分片、Interleave DSA 交错与按层切分、DCP 虚拟加宽页映射、单次打包全对全 LSE 合并以及多子系统协同。",
+    "steps": [
+      {
+        "badge": "步骤 1 · Zigzag 预填充",
+        "title": "Prefill CP=4 将 16,384 新词元切 8 块首尾配对",
+        "desc": "单条携带 8,192 缓存前缀的 16,384 词元新提示进入 4 卡 Prefill CP 组，经 Zigzag 锯齿配对后四卡因果计算量严格相等。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：超长请求 Prefill CP=4 锯齿分片（Zigzag 首尾配对）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"44\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">输入新词元：16,384 词元（另有 8,192 缓存前缀）→ 均分 2×4 = 8 个连续块（每块 2,048）</text>\n  <text x=\"320\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先校验长度 ≥ 2×CP=8 通过准入门槛，切分早块与晚块并独立记录含前缀的因果长度</text>\n\n  <rect x=\"20\" y=\"102\" width=\"142\" height=\"78\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"91\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CP 卡 0</text>\n  <text x=\"91\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">早块 B0 + 晚块 B7</text>\n  <text x=\"91\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">共 4,096 查询</text>\n\n  <rect x=\"173\" y=\"102\" width=\"142\" height=\"78\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"244\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CP 卡 1</text>\n  <text x=\"244\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">早块 B1 + 晚块 B6</text>\n  <text x=\"244\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">共 4,096 查询</text>\n\n  <rect x=\"326\" y=\"102\" width=\"142\" height=\"78\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"397\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CP 卡 2</text>\n  <text x=\"397\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">早块 B2 + 晚块 B5</text>\n  <text x=\"397\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">共 4,096 查询</text>\n\n  <rect x=\"479\" y=\"102\" width=\"141\" height=\"78\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"549\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CP 卡 3</text>\n  <text x=\"549\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">早块 B3 + 晚块 B4</text>\n  <text x=\"549\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">共 4,096 查询</text>\n\n  <rect x=\"20\" y=\"192\" width=\"600\" height=\"40\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">四卡因果注意力乘加算力完全相等（不均衡率 = 0%），全收集并重排新 KV 后并发完算！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "总分块数（2×CP）",
+            "value": "8 块（每块 2048）",
+            "tone": "primary"
+          },
+          {
+            "label": "单卡早/晚配对",
+            "value": "B(r) + B(7−r)",
+            "tone": "success"
+          },
+          {
+            "label": "因果算力偏载率",
+            "value": "0.0%（精确均衡）",
+            "tone": "success"
+          },
+          {
+            "label": "最小准入长度",
+            "value": "≥ 8 词元（2×CP）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：长度准入检验 → 2C 分块配对 → 独立早/晚因果长度生成 → 全收集 KV 并发完算",
+        "points": [
+          "若改用连续顺序切分，3 号卡因果乘加量接近 0 号卡的 6 倍；Zigzag 首尾配对让四卡平均历史长度完全相等。",
+          "早块与晚块各自独立维护含 8,192 缓存前缀的完整历史长度，保证精确因果掩码且不丢失前缀缓存。",
+          "每块内部保持物理连续，直接契合 FlashAttention 与 TRT-LLM 多头注意力变长核函数。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · Interleave & LayerSplit",
+        "title": "DSA 稀疏场景切入交错分片与预填充按层缓存切分",
+        "desc": "面对动态稀疏注意力多请求混合批次，Interleave 跨请求展平按模 4 轮询分片，配合 PD 预填充专属按层切分缓存降低显存。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 2：DSA 稀疏场景交错分片（Interleave）与预填充按层切分缓存</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"60\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">跨请求展平交错分配（请求 1 长 5 + 请求 2 长 3，CP=4）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">卡 0 得展平位 [0, 4] ｜ 卡 1 得 [1, 5(属请求2首词)] ｜ 卡 2 得 [2, 6] ｜ 卡 3 得 [3, 7]</text>\n\n  <rect x=\"20\" y=\"120\" width=\"290\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">稀疏索引器零冗余计算</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">每张卡只计算自身查询对应的稀疏索引</text>\n  <text x=\"34\" y=\"184\" font-size=\"12\" fill=\"var(--foreground)\">全收集索引键与 MLA 键值后跑稀疏注意力</text>\n  <text x=\"34\" y=\"206\" font-size=\"12\" fill=\"var(--muted-foreground)\">各词元始终保持原始位置编码与请求边界</text>\n\n  <rect x=\"330\" y=\"120\" width=\"290\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"344\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">PD 预填充专属：缓存按层切分</text>\n  <text x=\"344\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">仅在 PD 预填充节点 + PP=1 启用</text>\n  <text x=\"344\" y=\"184\" font-size=\"12\" fill=\"var(--foreground)\">卡 0 存层 0~14，卡 1 存层 15~29 ...</text>\n  <text x=\"344\" y=\"206\" font-size=\"12\" fill=\"var(--muted-foreground)\">远端层用暂存区，经 Mooncake/NIXL 直传解码</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "DSA 唯一支持策略",
+            "value": "Interleave 交错",
+            "tone": "warning"
+          },
+          {
+            "label": "稀疏索引计算开销",
+            "value": "降为单卡 1/4",
+            "tone": "success"
+          },
+          {
+            "label": "按层缓存单卡显存",
+            "value": "降为单卡 1/4",
+            "tone": "success"
+          },
+          {
+            "label": "LayerSplit 生效前提",
+            "value": "PD 预填充 + PP=1",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：展平取模分片 → 局部稀疏索引打分 → 按层持缓存 + 暂存远端层 → 线性层前顺序还原",
+        "points": [
+          "Interleave 在多请求展平序列上直接按 r, r+C, r+2C 取模，跨请求不重置计数但完整保留原始位置编号与请求边界。",
+          "在 PD 预填充节点叠加 DSA 缓存按层切分时，计算按词元交错分片、存储按层区间分片，互不干扰。",
+          "若模型包含线性递推混合层，离开交错注意力后须重排回原词元时间顺序再喂入线性状态层。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · DCP 虚拟条带",
+        "title": "解码进入 DCP=4：虚拟页加宽 4 倍，原地压缩各卡物理索引",
+        "desc": "物理每卡容量 65,536、物理页 64 映射为虚拟容量 262,144、虚拟页 256；24,578 词元历史经取模循环落盘至四卡物理池。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 3：进入 Decode DCP=4，虚拟加宽页映射与原地分片索引压缩</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"52\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">物理每卡容量 C=65,536，物理页 P=64 → 虚拟加宽容量 = 262,144，虚拟页 = 256</text>\n  <text x=\"320\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求历史共 24,578 词元：共享逻辑页表按 owner(v) = v mod 4 切分至各卡物理槽 floor(v/4)</text>\n\n  <rect x=\"20\" y=\"110\" width=\"142\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"91\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">DCP 卡 0</text>\n  <text x=\"91\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位 0,4,8...</text>\n  <text x=\"91\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">6,145 词元</text>\n\n  <rect x=\"173\" y=\"110\" width=\"142\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"244\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">DCP 卡 1</text>\n  <text x=\"244\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位 1,5,9...</text>\n  <text x=\"244\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">6,145 词元</text>\n\n  <rect x=\"326\" y=\"110\" width=\"142\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"397\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">DCP 卡 2</text>\n  <text x=\"397\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位 2,6,10...</text>\n  <text x=\"397\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">6,144 词元</text>\n\n  <rect x=\"479\" y=\"110\" width=\"141\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"549\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">DCP 卡 3</text>\n  <text x=\"549\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">位 3,7,11...</text>\n  <text x=\"549\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">6,144 词元</text>\n\n  <rect x=\"20\" y=\"194\" width=\"600\" height=\"38\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"217\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">规划核函数在设备端原地压缩本卡索引并改写局部长度，每卡读写 KV 带宽立降 75%！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "虚拟容量 / 虚拟页",
+            "value": "262,144 / 256",
+            "tone": "primary"
+          },
+          {
+            "label": "四卡分片长度分布",
+            "value": "6145,6145,6144,6144",
+            "tone": "success"
+          },
+          {
+            "label": "最大跨卡长度差",
+            "value": "≤ 1 词元",
+            "tone": "success"
+          },
+          {
+            "label": "单卡 KV 读带宽下降",
+            "value": "−75%（1/4）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：校验 Attn-TP % DCP == 0 → 逻辑映射 owner=v%4 → GPU 核原地压缩本地索引",
+        "points": [
+          "每次分配 1 个 256 词元虚拟页，恰好自动在 4 张卡上各落位 1 个 64 词元物理页，动态生长始终保持差值 ≤ 1。",
+          "DCP 规划器发射 GPU 核在设备端原地筛选 loc % 4 == dcp_rank 的索引并覆写局部序列长度，零主机同步停顿。",
+          "嵌套约束严禁 DCP 组跨注意力 DP 副本边界，确保同组四卡始终共同服务同一批请求。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 打包 A2A 与 LSE 合并",
+        "title": "启用查询投影复制，仅 1 次打包全对全完成精确跨卡合并",
+        "desc": "四张卡本地算出全组 64 个查询头并对各自 1/4 MLA 键值算局部输出与 LSE，经 1 次打包全对全交换后本地精确合并。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 4：查询投影复制 + 单次打包全对全（A2A）+ 精确 LSE 合并</text>\n\n  <rect x=\"20\" y=\"48\" width=\"176\" height=\"114\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 复制查询投影</text>\n  <text x=\"108\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地直算全组 64 头 Q</text>\n  <text x=\"108\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">省去每层查询全收集</text>\n  <text x=\"108\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">各卡跑本地 1/4 MLA</text>\n\n  <line x1=\"196\" y1=\"105\" x2=\"220\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"48\" width=\"184\" height=\"114\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"316\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 1 次打包全对全</text>\n  <text x=\"316\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">打包发送 [O_r, LSE_r]</text>\n  <text x=\"316\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每卡收齐自己 16 个头</text>\n  <text x=\"316\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Blackwell 走 fi_a2a</text>\n\n  <line x1=\"408\" y1=\"105\" x2=\"432\" y2=\"105\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"436\" y=\"48\" width=\"184\" height=\"114\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"528\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 精确 LSE 权重合并</text>\n  <text x=\"528\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">校验后端底数（e 或 2）</text>\n  <text x=\"528\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 exp(LSE_r−LSE) 加权</text>\n  <text x=\"528\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">输出与全量注意力等价</text>\n\n  <rect x=\"20\" y=\"176\" width=\"600\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">每层解码通信成本从 3 次（ag_rs）压缩为 1 次上下文无关打包全对全！</text>\n  <text x=\"320\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">除浮点归约顺序外数学完全精确，且无缝衔接常规 TP 输出投影层</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "每层 DCP 通信次数",
+            "value": "仅 1 次（A2A/FI）",
+            "tone": "success"
+          },
+          {
+            "label": "数学精度误差",
+            "value": "无损精确（仅浮点序）",
+            "tone": "success"
+          },
+          {
+            "label": "LSE 底数核验",
+            "value": "严格匹配 e 或 2",
+            "tone": "warning"
+          },
+          {
+            "label": "合并后输出布局",
+            "value": "标准 TP 本地 16 头",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：本地算全组 Q → 局部 MLA 产出 (O_r, LSE_r) → 1 次打包 A2A → 精确 LSE 重加权",
+        "points": [
+          "查询投影复制以静态权重显存换取省去每层查询全收集，使 a2a 与 Blackwell fi_a2a 均压缩为单次上下文无关集合通信。",
+          "全局合并先求全局对数分母 logsumexp，再以 exp(LSE_r − LSE) 重加权各卡局部输出，并对空分片做非数清零防护。",
+          "必须严防后端底数混用：FlashMLA/CuteDSL/FA3 用自然对数底 e，FlashInfer/TRT-LLM 用底 2。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 多子系统协同",
+        "title": "叠加投机解码、PD 分离精准重排与 HiCache L2 零通信卸载",
+        "desc": "验证 DCP 与三大高频生产特性协同时的分工边界：草稿全复制保速、PD 1→4 挑行防脏尾、HiCache 独立搬运零通信。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 5：DCP 与投机解码、PD 分离重排及 HiCache L2 协同运行</text>\n\n  <rect x=\"20\" y=\"48\" width=\"190\" height=\"128\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">DCP × 投机解码</text>\n  <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 草稿 KV 全量复制（零切分）</text>\n  <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 目标验证用 cutedsl_mla</text>\n  <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 传入全局长度保因果掩码</text>\n  <text x=\"32\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 节省目标长上下文显存</text>\n\n  <rect x=\"225\" y=\"48\" width=\"190\" height=\"128\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">DCP × PD 分离重排</text>\n  <text x=\"237\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 仅允许等宽或 1→c 重排</text>\n  <text x=\"237\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 发送端按目标 DCP 挑行</text>\n  <text x=\"237\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 携带精确词元数防脏尾页</text>\n  <text x=\"237\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 需 Mooncake/NIXL + CP=1</text>\n\n  <rect x=\"430\" y=\"48\" width=\"190\" height=\"128\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"525\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">DCP × HiCache L2</text>\n  <text x=\"442\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• L1/L2 共用加宽逻辑页 P×c</text>\n  <text x=\"442\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 各卡按 i→floor(i/c) 筛选</text>\n  <text x=\"442\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 独立 H2D/D2H 搬运本分片</text>\n  <text x=\"442\" y=\"160\" font-size=\"12\" fill=\"var(--success)\">• 零 DCP 跨卡集合通信！</text>\n\n  <rect x=\"20\" y=\"190\" width=\"600\" height=\"42\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"215\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Prefill CP 压首字延迟 + Decode DCP 扩解码上下文容量 = 百万级长上下文端到端闭环</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "投机草稿 KV 策略",
+            "value": "全量复制（跳过 DCP）",
+            "tone": "primary"
+          },
+          {
+            "label": "PD 合法跨宽路径",
+            "value": "等宽 或 1 → c 重排",
+            "tone": "warning"
+          },
+          {
+            "label": "HiCache L2 跨卡通信",
+            "value": "0 次（各卡独立搬运）",
+            "tone": "success"
+          },
+          {
+            "label": "Hy4 沉降项折叠规则",
+            "value": "仅折叠本卡所辖头",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：目标核传全局长度校验草稿 ｜ 发送端按精确词元数挑行 ｜ L2 独立按 floor(i/c) 卸载",
+        "points": [
+          "PD 分离从 DCP=1 预填充向 DCP=4 解码传 KV 时，发送端按目标 DCP 归属挑行打包并附精确词元数，避免尾页脏数据泄露。",
+          "HiCache L2 共用加宽逻辑页空间，各卡独立筛选自有槽位并折算物理槽后各自执行 H2D/D2H，无需任何 DCP 集合通信。",
+          "Hy4 模型带可学习注意力沉降项时，每张卡只把沉降折叠进自己负责的注意力头 LSE 中，杜绝跨卡合并重复计数 c 次。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "原理与数学推导已全部清晰。现在我们将 Prefill CP 策略接口与草稿挂起上下文、Zigzag 锯齿分片元数据构造以及 Decode DCP 设备端原地分片规划器精准映射到 SGLang 仓库中的真实源码文件。",
+    "dictionary": [
+      {
+        "concept": "上下文并行策略抽象基类与草稿挂起上下文",
+        "symbol": "ContextParallelStrategy / init_cp_strategy / disable_cp_strategy",
+        "file": "python/sglang/srt/layers/cp/base.py",
+        "note": "隔离词元分片策略与注意力核函数实现，管理进程级懒加载单例，并在 TP-only 投机草稿执行期间安全挂起与恢复目标 CP 策略。"
+      },
+      {
+        "concept": "Zigzag 锯齿均衡分片策略实现",
+        "symbol": "ZigzagCPStrategy / ZigzagContextParallelMetadata",
+        "file": "python/sglang/srt/layers/cp/zigzag.py",
+        "note": "实施 2×CP 最小长度准入检查、每请求 2C 分块首尾配对、余数前倾分配、反向重排索引以及 FlashAttention/TRT-LLM 早晚块几何元数据构造。"
+      },
+      {
+        "concept": "Interleave 交错轮询分片与顺序还原",
+        "symbol": "InterleaveCPStrategy / cp_interleave_to_sequence_order",
+        "file": "python/sglang/srt/layers/cp/interleave.py",
+        "note": "实现批级展平按模 C 轮询分片（适配 DSA 稀疏索引器与 DeepSeek-V4），并在进入线性递推状态层前提供高效顺序还原。"
+      },
+      {
+        "concept": "Decode DCP 元数据规划器（扩展与解码）",
+        "symbol": "prepare_decode_context_parallel_metadata / plan_dcp_decode_metadata",
+        "file": "python/sglang/srt/layers/dcp/planner.py",
+        "note": "分别在扩展阶段准备本地前缀槽位与全收集缓冲，以及在解码阶段调用设备端核函数原地压缩本卡 KV 索引并改写局部长度。"
+      },
+      {
+        "concept": "DCP 地址布局映射与 LSE 底数判定表",
+        "symbol": "dcp_local_row / get_dcp_lens / is_mla_dcp_lse_base_on_e",
+        "file": "python/sglang/srt/layers/dcp/layout.py",
+        "note": "封装循环条带归属计算、分片长度公式、稀疏 top-k 本地重映射，以及区分各 MLA 注意力后端 LSE 是自然底 e 还是底 2 的权威判定。"
+      },
+      {
+        "concept": "DCP 精确 LSE 合并与多代通信后端",
+        "symbol": "cp_lse_ag_out_rs_mha / cp_lse_ag_out_rs_mla / init_fi_a2a_workspace",
+        "file": "python/sglang/srt/layers/dcp/comm.py",
+        "note": "实现 MHA 与 MLA 的精确对数和指数合并、FP8 键值按 uint8 原始字节全收集，以及 Blackwell 平台 FlashInfer MNNVL 直通全对全工作区初始化。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：Prefill CP 策略接口与草稿挂起",
+        "title": "ContextParallelStrategy、disable_cp_strategy 与 init_cp_strategy（布局解耦与双角色保护）",
+        "file": "python/sglang/srt/layers/cp/base.py",
+        "lines": "L99-L336",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>策略与核函数解耦</strong>：抽象基类 <code>ContextParallelStrategy</code> 定义了 <code>can_apply</code>（准入裁决）、<code>build_metadata</code>（单步前向元数据构建）、<code>shard_hidden_states</code> / <code>shard_position_ids</code>（入层切分）、<code>gather_kv_cache</code> / <code>materialize_full_kv</code>（全量键值物化）与 <code>run_attention</code>（后端派发）整套契约，使模型前向代码无需硬编码具体分片算法。</li><li><strong>进程级三态缓存与安全挂起</strong>：模块级单例 <code>_STRATEGY</code> 用 <code>None</code> 表示未初始化（支持多进程反序列化后在工作进程中懒初始化恢复），用 <code>False</code> 缓存明确禁用的状态；当投机草稿以纯 TP 模式运行时，<code>disable_cp_strategy()</code> 上下文管理器在 <code>try/finally</code> 中临时清空缓存并在退出时无损还原，杜绝异常泄漏污染目标模型。</li></ul>",
+        "code": "class ContextParallelStrategy(ABC):\n    \"\"\"封装进程级 Prefill 上下文并行词元布局策略的抽象基类。\"\"\"\n    name: str\n    kind: ContextParallelStrategyKind\n    cp_kv_sharded: bool = False  # 标识是否开启 KV 按层/分片存储\n\n    def split_before_forward(self, forward_batch, input_ids, positions, input_embeds=None):\n        # 在进入模型前向前，将输入词元、位置编号与多模态嵌入统一切分到当前 CP 卡\n        if input_ids is not None:\n            forward_batch.cp_input_ids = self.shard_hidden_states(input_ids, forward_batch)\n        forward_batch.positions = self.shard_position_ids(positions, forward_batch)\n        if input_embeds is not None:\n            return self.shard_hidden_states(input_embeds, forward_batch)\n        return None\n\n@contextmanager\ndef disable_cp_strategy():\n    # 投机解码 TP-only 草稿模型执行期间，临时挂起目标模型缓存的 CP 策略\n    global _STRATEGY\n    strategy = _STRATEGY\n    _STRATEGY = None  # 配合外层禁用拓扑作用域，避免懒加载重建目标策略\n    try:\n        yield\n    finally:\n        _STRATEGY = strategy  # 无论正常返回还是异常，确保无损恢复目标策略\n\ndef init_cp_strategy(*, enable_prefill_cp: bool, cp_size: int, cp_strategy: str, cp_kv_layout=None):\n    global _STRATEGY\n    if not enable_prefill_cp or cp_size <= 1:\n        _STRATEGY = False  # 显式缓存禁用态，避免后续反复读取配置\n        return\n    kind = ContextParallelStrategyKind.from_string(cp_strategy)\n    if kind == ContextParallelStrategyKind.ZIGZAG:\n        _STRATEGY = ZigzagCPStrategy(cp_size=cp_size)\n    elif kind == ContextParallelStrategyKind.INTERLEAVE:\n        _STRATEGY = InterleaveCPStrategy(cp_size=cp_size)"
+      },
+      {
+        "tab_label": "卡片 2：Zigzag 锯齿准入与 2C 配对",
+        "title": "ZigzagCPStrategy.can_apply 与 build_metadata（2C 门槛、余数前倾与首尾配对索引）",
+        "file": "python/sglang/srt/layers/cp/zigzag.py",
+        "lines": "L154-L282",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>准入防呆门禁（<code>can_apply</code>）</strong>：首先确保 CP 规模大于 1 且批次总词元数不少于 <code>2 * cp_size</code>，且当前处于允许上下文并行的扩展前向模式；随后核验每条请求的扩展长度——默认要求<strong>最短请求</strong>不小于 <code>2 * cp_size</code> 以防出现空块，仅当后端支持空块且非混合批次时才放宽为检查最长请求。</li><li><strong>2C 块切分与对称索引构造（<code>build_metadata</code>）</strong>：对批次内每条请求独立除以 <code>2 * cp_size</code>，余数 <code>rem</code> 按每个 1 词元优先加给最靠前的 <code>rem</code> 个块；计算各卡真实分摊词元数时，将卡 <code>r</code> 的第 <code>r</code> 块与第 <code>2C - 1 - r</code> 块求和配对，并构造正向抽取列表 <code>zigzag_index</code>（先汇总本卡全部请求的早块，再汇总全部请求的晚块）供后续全收集与还原原序使用。</li></ul>",
+        "code": "def can_apply(self, num_tokens: int, forward_batch) -> bool:\n    # 1. 基础门槛：CP 规模必须 > 1，且总词元数至少够给每卡分配早/晚各 1 个词元\n    if self.cp_size <= 1 or num_tokens < self.cp_size * 2:\n        return False\n    forward_mode = getattr(forward_batch, \"forward_mode\", None)\n    if forward_mode is not None and not forward_mode.is_context_parallel_extend():\n        return False\n    extend_lens = getattr(forward_batch, \"extend_seq_lens_cpu\", None)\n    if extend_lens:\n        lengths = [int(length) for length in extend_lens]\n        # 仅当后端显式允许空块且非混合解码批时，放宽为检查 max(lengths)\n        short_ok = self._short_requests_allowed and forward_mode is not None and not forward_mode.is_mixed()\n        if (max(lengths) if short_ok else min(lengths)) < self.cp_size * 2:\n            return False\n    return self._prefill_backend_supports_cp()\n\ndef build_metadata(self, num_tokens: int, seqs_len, extend_seqs_len=None):\n    cp_segment_num = self.cp_size * 2  # 每条请求切分为 2C 个连续块\n    per_seq_block_sizes, split_list = [], []\n    for length in extend_seqs_len:\n        base, rem = length // cp_segment_num, length % cp_segment_num\n        # 余数优先分配给最靠前的 rem 个块，保证块大小极差 ≤ 1\n        block_sizes = [base + 1 if bid < rem else base for bid in range(cp_segment_num)]\n        per_seq_block_sizes.append(block_sizes)\n        split_list.extend(block_sizes)\n    # 每张卡 r 领走每条请求的早块 r 与晚块 (2C - 1 - r)，实现因果计算量精确均衡\n    per_rank_actual_token = [\n        sum(bsizes[r] + bsizes[cp_segment_num - 1 - r] for bsizes in per_seq_block_sizes)\n        for r in range(self.cp_size)\n    ]\n    cp_rank = self.cp_rank\n    # 正向抽取索引：先排本卡全部请求的早块，再排全部请求的晚块\n    zigzag_index = list(range(cp_rank, cp_rank + bs * cp_segment_num, cp_segment_num)) + \\\n                   list(range(cp_segment_num - cp_rank - 1, bs * cp_segment_num, cp_segment_num))"
+      },
+      {
+        "tab_label": "卡片 3：DCP 解码原地分片规划",
+        "title": "plan_dcp_decode_metadata 与 cp_lse_ag_out_rs_mha（原地索引压缩与底数匹配 LSE 合并）",
+        "file": "python/sglang/srt/layers/dcp/planner.py",
+        "lines": "L161-L221",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与原地分片契约</strong>：<code>plan_dcp_decode_metadata</code> 接收全组共享的逻辑键值长度 <code>kv_lens</code>、偏移指针 <code>kv_indptr</code> 与逻辑槽位索引 <code>kv_indices</code>。首先调用 <code>update_local_kv_lens_for_dcp</code> 算出本卡按循环条带实际拥有的局部长度，接着在计算图重放模式（<code>init_metadata_replay=True</code>）下直接从 CPU 快照读取总长以避免设备同步，否则从局部长度求最大与总长。</li><li><strong>零主机阻塞 GPU 压缩</strong>：按 <code>(bs, ceil(max_local_len / 128))</code> 网格发射自定义核函数 <code>update_kv_lens_and_indices</code>，在显存中将满足 <code>loc % dcp_size == dcp_rank</code> 的加宽槽位紧凑拷贝到 <code>local_kv_indices</code>，随后原地回写 <code>kv_indices</code>、<code>kv_lens</code> 与 <code>kv_indptr</code>，并返回本卡有效前缀长度供上层 <code>translate_dcp_read_ids</code> 折算本地物理行号。</li></ul>",
+        "code": "def plan_dcp_decode_metadata(kv_lens, kv_indptr, kv_indices, init_metadata_replay, fast_decode_kwargs, bs) -> int:\n    parallel = get_parallel()\n    # 1. 计算每条请求在本 DCP 卡上的实际局部 KV 长度（依据循环条带归属公式）\n    local_kv_lens = kv_lens.clone()\n    update_local_kv_lens_for_dcp(local_kv_lens)\n    local_kv_lens.clamp_(min=0)\n    # 2. 图重放时直接读 CPU 预存长度数组，避免 .item() 触发 GPU->CPU 同步停顿\n    if not init_metadata_replay:\n        max_local_len = int(local_kv_lens.max().item()) if local_kv_lens.numel() > 0 else 0\n        total_local_len = int(local_kv_lens.sum().item()) if local_kv_lens.numel() > 0 else 0\n    else:\n        arr = fast_decode_kwargs[\"kv_len_arr_cpu\"]\n        max_local_len = int(arr.max().item()) if arr.numel() > 0 else 0\n        total_local_len = int(arr.sum().item()) if arr.numel() > 0 else 0\n    # 3. 构造局部前缀和指针，发射 Triton 核按 loc % dcp_size == dcp_rank 紧凑过滤索引\n    local_kv_lens_cumsum = kv_indptr.new_zeros((bs + 1,))\n    local_kv_lens_cumsum[1 : bs + 1] = torch.cumsum(local_kv_lens, dim=0)\n    local_kv_indices = kv_indices.new_empty(total_local_len)\n    BLOCK_SIZE = 128\n    num_blocks = (max_local_len + BLOCK_SIZE - 1) // BLOCK_SIZE if max_local_len > 0 else 1\n    update_kv_lens_and_indices[(bs, num_blocks)](\n        kv_lens, kv_indptr, kv_indices, local_kv_lens, local_kv_lens_cumsum,\n        local_kv_indices, dcp_rank=parallel.dcp_rank, dcp_world_size=parallel.dcp_size, BLOCK_SIZE=BLOCK_SIZE,\n    )\n    # 4. 原地回写压缩后的加宽索引与局部长度，返回有效长度供后续折算物理行号\n    kv_indices[:total_local_len] = local_kv_indices[:total_local_len]\n    kv_lens.copy_(local_kv_lens)\n    kv_indptr[: bs + 1] = local_kv_lens_cumsum[: bs + 1]\n    return total_local_len"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "预填充上下文并行（Prefill CP）会在张量并行度之外额外乘出一批 GPU，因此开启 TP=4 且 Attn-CP=2 时至少需要 8 张显卡。",
+        "ans": "F",
+        "ok": "判断正确！Prefill CP 是在既有张量并行组内部进行二次细分，不额外增加 GPU 乘数，严格满足 TP = Attn-DP × Attn-CP × Attn-TP；TP=4、Attn-CP=2、Attn-DP=1 时总卡数仍为 4 张（此时 Attn-TP=2）。",
+        "bad": "判断错误。Prefill CP 与 Attn-DP 一样折叠在 TP 组内部，TP=4 且 Attn-CP=2 仅需 4 张显卡（注意力张量并行度自动缩减为 2）。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在 Zigzag 锯齿分片策略中，当某条请求命中了历史前缀缓存时，切分出的早块与晚块仍然各自记录包含历史缓存前缀在内的完整键值长度，从而避免早块或晚块漏看已缓存历史。",
+        "ans": "T",
+        "ok": "判断正确！Zigzag 元数据会结合每条请求的前缀偏移量分别计算早块与晚块的完整键值历史长度，确保每个查询块都能精准关注到其全部合法因果历史（含缓存前缀）。",
+        "bad": "判断错误。此说法完全正确！Zigzag 分别为早、晚两块记录包含已缓存前缀在内的完整因果键值长度，确保与未切分前数学完全等价。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "对于 DeepSeek-V3.2、GLM-5 等动态稀疏注意力（DSA）模型，开启预填充上下文并行时既可以使用 Zigzag 策略也可以使用 Interleave 策略，且 DSA 缓存按层切分（LayerSplit）可同时开启在解码节点上以节省解码显存。",
+        "ans": "F",
+        "ok": "判断正确！这里有两处错误：① DSA 模型当前仅支持 Interleave 策略而不可用 Zigzag；② DSA 缓存按层切分严格限定于 PD 预填充节点（且需 PP=1），严禁开启于解码节点或非分离节点。",
+        "bad": "判断错误。DSA 模型必须用 Interleave（当前不支持 Zigzag），且 LayerSplit 只能开启在 PD 预填充节点上，解码节点禁止启用。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在解码上下文并行（Decode DCP）与数据并行注意力（DPA）叠加部署时，只要总张量并行度能被 DCP 宽度整除，即使 DCP 宽度大于单个注意力张量并行组宽度，也完全可以安全运行。",
+        "ans": "F",
+        "ok": "判断正确！DCP 组必须严格嵌套在一个注意力张量并行组与一个注意力 DP 副本内部（要求 Attn-TP % DCP == 0）；若 DCP 宽度超过 Attn-TP，就会横跨不同请求的 DP 副本边界导致严重串话错算。",
+        "bad": "判断错误。虽然当前启动校验仅检查了 TP % DCP == 0，但真正的安全拓扑约束必须是 Attn-TP % DCP == 0，否则 DCP 组会跨越不同 DP 副本边界！"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "解码上下文并行（DCP）通过跨卡汇总局部输出与对数和指数（LSE）进行重加权合并时，不同底层注意力后端返回的 LSE 对数底数并不一致（部分以自然常数 e 为底、部分以 2 为底），合并算子必须严格匹配对应底数否则跨卡权重会严重失真。",
+        "ans": "T",
+        "ok": "判断正确！FlashMLA、CuteDSL MLA、FA3 返回自然对数（底 e），而 FlashInfer MLA 与 TRT-LLM 返回二进制对数（底 2）；合并核函数必须成对使用 ln/exp 或 log2/exp2，混用会导致权重灾难性偏差。",
+        "bad": "判断错误。此说法完全正确！不同注意力后端的 LSE 对数底数存在 e 与 2 之分，严格对齐底数是 DCP 精确合并的生命线。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "当 Decode DCP 与 HiCache L2（主机内存卸载）组合使用时，为了保持全局加宽页表一致，每次设备与主机之间搬运键值缓存页前都必须在 DCP 组内执行一次跨卡全收集。",
+        "ans": "F",
+        "ok": "判断正确！L1 与 L2 共用加宽逻辑页空间，各卡独立筛选属于自己的位置并按 floor(i/c) 映射到本地物理槽，各自独立完成 H2D/D2H 分片搬运，全程零 DCP 跨卡集合通信！",
+        "bad": "判断错误。DCP × HiCache L2 以完整加宽页为单位由每张卡独立搬运自己的物理分片，完全不需要任何跨卡集合通信。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "在 8 卡集群上部署模型并开启预填充上下文并行，配置为张量并行度 TP=8、注意力数据并行度 Attn-DP=2、注意力上下文并行度 Attn-CP=2，同时专家并行度 EP=8。下列关于各子并行组宽度的说法哪一项正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 注意力张量并行度 Attn-TP = 2，全集群仅需 8 张显卡，且 FFN/MoE 层可独立使用 EP=8 拓扑"
+          },
+          {
+            "v": "B",
+            "t": "B. 注意力张量并行度 Attn-TP = 4，全集群共需 16 张显卡"
+          },
+          {
+            "v": "C",
+            "t": "C. 注意力张量并行度 Attn-TP = 1，因为启用 CP 后会自动强制关闭注意力张量并行"
+          },
+          {
+            "v": "D",
+            "t": "D. 该配置非法，因为开启 Prefill CP 时严禁同时开启专家并行 EP"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！根据正交恒等式 TP = Attn-DP × Attn-CP × Attn-TP，代入 8 = 2 × 2 × Attn-TP 得 Attn-TP = 2，全部折叠在 8 张卡内；同时注意力层与专家层可独立采用不同并行布局（EP=8），由层边界原语桥接。",
+        "bad": "答案应选 A。TP(8) = Attn-DP(2) × Attn-CP(2) × Attn-TP(2)，总卡数仍为 8 张，且注意力布局与 MoE 专家并行布局（EP=8）可以正交独立组合。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "在 CP=4 的 Zigzag 锯齿分片策略下，一条新增长度为 19 个词元（编号 0～18）的请求会被切分为 2×4 = 8 个连续块。按照 SGLang 的余数分配与首尾配对规则，0 号卡和 3 号卡分别领到哪几号词元？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 0 号卡领 [0,1,2] 与 [17,18]（共 5 词）；3 号卡领 [9,10] 与 [11,12]（共 4 词）"
+          },
+          {
+            "v": "B",
+            "t": "B. 0 号卡领 [0,1] 与 [16,17,18]（共 5 词）；3 号卡领 [6,7] 与 [8,9]（共 4 词）"
+          },
+          {
+            "v": "C",
+            "t": "C. 0 号卡领 [0,4,8,12,16]（共 5 词）；3 号卡领 [3,7,11,15]（共 4 词）"
+          },
+          {
+            "v": "D",
+            "t": "D. 19 不能被 8 整除，Zigzag 会直接报错拒绝处理该请求"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！19 ÷ 8 = 2 余 3，余数优先补给最靠前的 3 块，故 8 块大小依次为 [3, 3, 3, 2, 2, 2, 2, 2]：B0=[0,1,2]、B1=[3,4,5]、B2=[6,7,8]、B3=[9,10]、B4=[11,12]、B5=[13,14]、B6=[15,16]、B7=[17,18]。0 号卡领 B0+B7=[0,1,2]+[17,18]；3 号卡领 B3+B4=[9,10]+[11,12]！",
+        "bad": "答案应选 A。19 = 8×2 + 3，余数 3 优先加给前 3 块（B0,B1,B2 各 3 词，B3..B7 各 2 词），再按 B(r)+B(7−r) 首尾配对即可精准算出。C 是 Interleave 的分配方式。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": true,
+        "text": "【多选】关于 Prefill CP 的 Interleave（交错轮询）策略及其与 DSA、线性注意力与 PD 分离的协同机制，下列叙述正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Interleave 沿批次展平的新增词元序列按模 C 轮询分配，在多请求批次中不会于请求边界重置取模计数"
+          },
+          {
+            "v": "B",
+            "t": "B. 启用 Interleave 后，被分到各卡上的词元仍保持其原始旋转位置编码编号，并依靠按请求分片元数据维护因果范围"
+          },
+          {
+            "v": "C",
+            "t": "C. 对于含线性递推状态层的混合模型，在离开交错注意力层进入线性层之前，必须将隐藏状态重排还原回连续词元时间顺序"
+          },
+          {
+            "v": "D",
+            "t": "D. DSA 缓存按层切分（LayerSplit）允许在 PP=4 的多机流水线预填充节点以及投机解码草稿工作器上同时启用"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部真实准确；D 错误，DSA 缓存按层切分明确要求 PP=1（且限于 PD 预填充节点与 Interleave 策略），并明确不应用于投机草稿工作器。",
+        "bad": "答案应选 ABC。D 错误：LayerSplit 严格要求 PD 预填充节点 + Interleave + PP=1，且不应用于草稿工作器。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 760 170\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"162\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某解码上下文并行集群（DCP 大小 c = 4）的虚拟地址空间与 11 个词元逻辑槽位（编号 0 ~ 10）</text>\n\n  <rect x=\"18\" y=\"42\" width=\"724\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"380\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">逻辑虚拟槽位序列：v = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10（物理每卡页大小 P = 16，容量 C = 10,000）</text>\n\n  <rect x=\"18\" y=\"96\" width=\"352\" height=\"58\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"32\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">虚拟映射公式回顾</text>\n  <text x=\"32\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">归属卡 owner(v) = v mod c；本地物理槽 = floor(v / c)</text>\n\n  <rect x=\"390\" y=\"96\" width=\"352\" height=\"58\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"404\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">待核算目标</text>\n  <text x=\"404\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">逻辑槽位 v = 9 落在哪张卡的几号物理槽？虚拟页大小是多少？</text>\n</svg>",
+        "text": "【看图核算】结合上方 DCP（c = 4，单卡物理页 P = 16，单卡物理容量 C = 10,000）虚拟地址空间示意图，逻辑槽位 v = 9 将存储在哪张物理卡的几号物理槽？该集群对外暴露的虚拟页大小与虚拟总容量各是多少？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 存储在 2 号卡的 1 号物理槽；虚拟页大小 16，虚拟总容量 10,000"
+          },
+          {
+            "v": "B",
+            "t": "B. 存储在 1 号卡的 2 号物理槽；虚拟页大小 64，虚拟总容量 40,000"
+          },
+          {
+            "v": "C",
+            "t": "C. 存储在 1 号卡的 3 号物理槽；虚拟页大小 64，虚拟总容量 40,000"
+          },
+          {
+            "v": "D",
+            "t": "D. 存储在 3 号卡的 2 号物理槽；虚拟页大小 4，虚拟总容量 2,500"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！owner(9) = 9 mod 4 = 1 号卡；physical(9) = floor(9 / 4) = 2 号物理槽；虚拟页大小 = P × c = 16 × 4 = 64；虚拟总容量 = C × c = 10,000 × 4 = 40,000！",
+        "bad": "答案应选 B。套用循环条带映射四公式：owner(9) = 9 mod 4 = 1，physical(9) = floor(9 / 4) = 2，虚拟页 = 16×4 = 64，虚拟总容量 = 10,000×4 = 40,000。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "在 Blackwell 多节点 NVLink（GB200/GB300 MNNVL）域内部署启用查询投影复制（--dcp-replicate-q-proj）的 MLA 解码 DCP 服务时，默认自动选用的通信后端以及每层 MLA 所需的 DCP 集合通信次数分别是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 默认选用 ag_rs，每层需要 3 次集合通信"
+          },
+          {
+            "v": "B",
+            "t": "B. 默认选用 a2a，每层需要 2 次集合通信（查询全收集 + 打包全对全）"
+          },
+          {
+            "v": "C",
+            "t": "C. 默认选用 fi_a2a（FlashInfer MNNVL 直通全对全），每层仅需 1 次集合通信"
+          },
+          {
+            "v": "D",
+            "t": "D. 默认不触发任何集合通信，仅靠本地单卡输出完成解码"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "选择正确！当 DCP 组位于 Blackwell 同一 MNNVL 域内时，默认自动解析为 fi_a2a 后端；叠加查询投影复制省去每层查询全收集后，每层 MLA 仅剩 1 次打包全对全通信！",
+        "bad": "答案应选 C。Blackwell 同 MNNVL 域自动优先选择 fi_a2a，配合查询投影复制后每层仅需 1 次打包全对全通信。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": true,
+        "text": "【多选】下列关于 Decode DCP 与其他推理子系统组合运行机制的说法中，正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. DCP 与投机解码叠加时，草稿模型的 KV 缓存全量复制在每张 DCP 卡上，只有目标模型的 MLA 键值缓存按位置条带化"
+          },
+          {
+            "v": "B",
+            "t": "B. DCP 与 PD 分离叠加时，仅支持“两端 DCP 宽度相等”或“预填充 DCP=1 向解码 DCP=c 词元重排”两种路径，其余跨宽迁移会被拒绝"
+          },
+          {
+            "v": "C",
+            "t": "C. DCP 叠加带可学习注意力沉降项的 Hy4 模型时，每张卡计算全组所有头但仅折叠本卡所辖头的沉降项，防止跨卡 LSE 合并把同一沉降项重复加 c 次"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 Kimi K3 等混合模型上开启 DCP 后，请求索引的线性注意力状态（KDA）也会与 MLA 一起条带化，从而令 KDA 并发上限同步扩大 c 倍"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部精准无误；D 错误，在 Kimi K3 等混合架构上，DCP 只作用于 MLA 层，请求级 KDA 状态保持原样不被条带化，因此 DCP 增大的是长上下文 KV 容量，并不会提高 KDA 的并发请求上限。",
+        "bad": "答案应选 ABC。D 错误：DCP 仅切分 MLA 键值缓存，请求级 KDA 状态维持原映射，因此无法突破 KDA 并发数上限。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "SGLang 将 Prefill CP 的词元排布算法与注意力核函数解耦，统一抽象为进程级【空1】单例；当同进程内仅采用纯张量并行的投机解码草稿模型运行时，引擎通过【空2】上下文管理器临时挂起目标策略并在退出时无损恢复。",
+        "blanks": [
+          {
+            "ph": "空1：上下文并行策略抽象类名或中文名",
+            "std": "上下文并行策略",
+            "accept": [
+              "上下文并行策略",
+              "contextparallelstrategy",
+              "cp策略",
+              "策略接口",
+              "上下文并行策略接口"
+            ]
+          },
+          {
+            "ph": "空2：挂起目标策略的上下文名称",
+            "std": "禁用上下文并行策略",
+            "accept": [
+              "禁用上下文并行策略",
+              "disable_cp_strategy",
+              "disablecpstrategy",
+              "禁用cp策略",
+              "策略挂起上下文",
+              "挂起上下文"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "在规模为 C 的 Prefill CP 组中，Zigzag 策略将每条请求的新增词元切分为【空1】个连续块，编号为 r 的显卡领走第 r 块与第 (2C − 1 − r) 块；当前共享的预填充可中断计算图路径要求采用 Zigzag 策略、TensorRT-LLM 多头注意力后端，且满足【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：每条请求切分的块数表达式",
+            "std": "2C",
+            "accept": [
+              "2c",
+              "2×c",
+              "2*c",
+              "2倍cp",
+              "两倍",
+              "2cp"
+            ]
+          },
+          {
+            "ph": "空2：可中断预填充图对 CP 与 TP 的宽度等式",
+            "std": "注意力上下文并行度等于张量并行度",
+            "accept": [
+              "注意力上下文并行度等于张量并行度",
+              "cp等于tp",
+              "cp=tp",
+              "cp==tp",
+              "attn_cp_size==tp_size",
+              "attn_cp==tp",
+              "上下文并行度等于张量并行度"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "在动态稀疏注意力（DSA）的分离式预填充节点上，启用【空1】特性可将不同网络层的键值与索引缓存所有权切分到各 CP 卡，访问远端层时借用暂存区；该特性除了限定使用 Interleave 策略与 PD 预填充模式外，还硬性要求流水线并行度等于【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：按层切分缓存的特性名称",
+            "std": "DSA缓存按层切分",
+            "accept": [
+              "dsa缓存按层切分",
+              "缓存按层切分",
+              "按层切分",
+              "layersplit",
+              "layer split",
+              "dsa cache layersplit",
+              "enable_dsa_cache_layer_split",
+              "dsa按层切分"
+            ]
+          },
+          {
+            "ph": "空2：要求的流水线并行度数值",
+            "std": "1",
+            "accept": [
+              "1",
+              "pp=1",
+              "pp==1",
+              "一",
+              "单阶段"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "在解码上下文并行（DCP）与数据并行注意力（DPA）组合部署时，为防止 DCP 组横跨不同注意力副本导致串话，必须严格满足强拓扑嵌套条件：【空1】能被 DCP 宽度整除；运行期解码元数据规划器会在设备端调用核函数按【空2】条件原地过滤压缩本卡拥有的逻辑槽位索引。",
+        "blanks": [
+          {
+            "ph": "空1：必须整除 DCP 宽度的子组宽度名",
+            "std": "注意力张量并行度",
+            "accept": [
+              "注意力张量并行度",
+              "attn_tp_size",
+              "attntpsize",
+              "attn-tp",
+              "注意力tp",
+              "注意力tp宽度"
+            ]
+          },
+          {
+            "ph": "空2：判断槽位归属本卡的取模条件表达式",
+            "std": "槽位 mod dcp_size == dcp_rank",
+            "accept": [
+              "槽位moddcp_size==dcp_rank",
+              "vmodc==r",
+              "v%c==r",
+              "loc%dcp_size==dcp_rank",
+              "p%c==r",
+              "pmodc==r",
+              "取模等于本卡号",
+              "槽位取模等于本卡号",
+              "位置modc==r",
+              "slot%dcp_size==dcp_rank"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在 DCP 局部注意力合并阶段，每张卡的核函数除返回局部归一化输出外，还返回对数指数和【空1】用于跨卡精确重加权；通过开启【空2】在启动期一次性收集查询投影与吸收键投影权重，可将每层 MLA 的集合通信压缩为仅 1 次打包全对全。",
+        "blanks": [
+          {
+            "ph": "空1：用于精确合并的统计量缩写或中文名",
+            "std": "LSE",
+            "accept": [
+              "lse",
+              "对数和指数",
+              "对数指数和",
+              "logsumexp",
+              "log-sum-exp"
+            ]
+          },
+          {
+            "ph": "空2：消除每层查询全收集的权重优化开关名",
+            "std": "查询投影复制",
+            "accept": [
+              "查询投影复制",
+              "复制查询投影",
+              "dcp-replicate-q-proj",
+              "dcp_replicate_q_proj",
+              "replicate_q_proj",
+              "q投影复制",
+              "查询复制"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "当 PD 分离传输把 DCP=1 的稠密预填充 KV 重排发送给 DCP=c 的条带化解码端时，传输规划必须在计划中显式携带【空1】以防止未满尾页中的陈旧脏行泄露；而在常规 DSA 叠加 DCP（如 GLM-5.3）时，目标潜在键值按位置条带化，但【空2】缓存默认在每张卡上全量复制以支持全局前 K 筛选。",
+        "blanks": [
+          {
+            "ph": "空1：防止部分尾页脏行泄露的关键字段",
+            "std": "精确词元数",
+            "accept": [
+              "精确词元数",
+              "准确词元数",
+              "精确token数",
+              "词元总数",
+              "实际词元数",
+              "exact token count",
+              "token数"
+            ]
+          },
+          {
+            "ph": "空2：在每张卡全量复制用于全局打分的缓存名",
+            "std": "索引键",
+            "accept": [
+              "索引键",
+              "index-k",
+              "index_k",
+              "indexk",
+              "索引k",
+              "稀疏索引键",
+              "indexer k"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "title": "Prefill CP 因果负载均衡数学推演与 Zigzag / Interleave 工程选型",
+        "prompt": "假设某超长序列预填充场景（无历史前缀缓存，单条提示长度 L = 16 个词元，CP = 4），定义第 t 个词元（t = 0, 1, ..., 15）的因果注意力计算代价为 t + 1。\n（1）请定量对比“连续顺序切分（每卡 4 个连续词元）”与“Zigzag 锯齿首尾配对分片”两种方式下，4 张显卡各自的计算代价以及最慢卡与最快卡的负载比；\n（2）解释为什么在 DeepSeek-V3.2、GLM-5 等动态稀疏注意力（DSA）模型上必须选用 Interleave 而非 Zigzag，并说明 Interleave 跨越请求边界取模时如何保证不错乱位置编码与因果历史？\n（3）若在 PD 分离预填充节点上叠加 DSA 缓存按层切分（LayerSplit），请指出必须同时满足的四项配置前置条件。",
+        "demo": "（1）因果计算代价定量对比（总计算量 Σ_{t=0..15}(t+1) = 136）：\n• 连续顺序切分：\n  卡 0（t=0..3）：1+2+3+4 = 10；\n  卡 1（t=4..7）：5+6+7+8 = 26；\n  卡 2（t=8..11）：9+10+11+12 = 42；\n  卡 3（t=12..15）：13+14+15+16 = 58；\n  最慢卡 / 最快卡负载比 = 58 / 10 = 5.8 倍，严重偏载！\n• Zigzag 锯齿首尾配对（切 2C=8 块，每块 2 词元）：\n  卡 0（B0[0,1] + B7[14,15]）：(1+2) + (15+16) = 34；\n  卡 1（B1[2,3] + B6[12,13]）：(3+4) + (13+14) = 34；\n  卡 2（B2[4,5] + B5[10,11]）：(5+6) + (11+12) = 34；\n  卡 3（B3[6,7] + B4[8,9]）：(7+8) + (9+10) = 34；\n  四卡负载比 = 34 / 34 = 1.0，实现数学精确均衡！\n（2）DSA 必选 Interleave 的理由与边界保护：\n• 原因：DSA 稀疏注意力先经轻量索引器为每个词元筛选离散的全局 top-k 槽位，不再依赖大块连续查询，且稀疏索引器与混合请求批次需要极细粒度的全序均匀散布，因此 DSA 后端仅支持 Interleave 策略（禁用 Zigzag），将索引器计算精确均摊为 1/C；\n• 边界保护：尽管 Interleave 在展平批序列上跨请求边界按 r, r+C, r+2C 取模，但每个词元保留自身原始旋转位置编码，同时按请求构造的分片元数据精确记录每条请求在各卡的起止偏移与因果历史长度，确保绝不跨请求越界注意力。\n（3）DSA 缓存按层切分（LayerSplit）的四项前置条件：\n① 必须运行在 PD 分离的预填充工作器（非解码、非非分离节点）；② 开启 Prefill CP 且策略为 Interleave；③ 流水线并行度严格等于 PP=1；④ 传输后端为受支持引擎（Mooncake/Mooncake_TCP 或 GPU NIXL），且不应用于投机草稿工作器。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确算出连续切分四卡代价 [10,26,42,58]（比值 5.8）与 Zigzag 四卡均为 34（比值 1.0）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】阐明 DSA 稀疏索引器均摊需 Interleave 策略，且跨请求取模通过保留原位置编号+按请求元数据维持因果边界"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】答全 LayerSplit 四项前置条件（PD 预填充节点、Interleave、PP=1、受支持传输后端且不含草稿）"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】点明 Prefill CP 按序列词元维切分并把原本多卡重复的索引器计算与层缓存分摊的架构价值"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "Decode DCP 精确 LSE 合并数学推导与三代通信后端性能权衡",
+        "prompt": "某 MLA 模型开启 Decode DCP（c = 2）。对于某个特定注意力头，当前解码查询向量在 0 号卡本地键值分片上的局部归一化输出为 O₀ = 2.0，局部以自然常数 e 为底的对数和指数统计量 LSE₀ = ln(3)；在 1 号卡本地分片上的局部归一化输出为 O₁ = 6.0，LSE₁ = ln(1) = 0。\n（1）请依据 DCP 精确合并公式，分步推导全局 LSE 以及最终精确输出 O（并验证为何不能简单取 (O₀ + O₁) / 2 = 4.0）；\n（2）请说明当某条极短请求仅含 1 个词元（1 号卡分到 0 个键值）时，合并代码应如何防范非数（NaN）污染？\n（3）对比 ag_rs、a2a（收集 Q / 复制 Q）与 Blackwell fi_a2a 三代通信后端的单层集合通信次数，并分析开启“查询投影复制（--dcp-replicate-q-proj）”是以什么工程代价换取什么收益，以及该优化对权重数据类型有何限制？",
+        "demo": "（1）精确 LSE 合并分步推导：\n• 第一步求全局对数分母：LSE_全局 = logsumexp(ln 3, ln 1) = ln(e^{ln 3} + e^{ln 1}) = ln(3 + 1) = ln(4)；\n• 第二步求两卡重加权系数：\n  w₀ = exp(LSE₀ − LSE_全局) = exp(ln 3 − ln 4) = 3 / 4 = 0.75；\n  w₁ = exp(LSE₁ − LSE_全局) = exp(ln 1 − ln 4) = 1 / 4 = 0.25；\n• 第三步精确加权求和：O_全局 = 0.75 × 2.0 + 0.25 × 6.0 = 1.5 + 1.5 = 3.0。\n• 简均错误原因：0 号卡分片的局部 Softmax 分母（3）是 1 号卡（1）的 3 倍，占据全局注意力总权重的 75%，直接算术平均 (2+6)/2=4.0 抹平了分片概率质量差异，严重偏离精确 Softmax 解 3.0。\n（2）空分片 NaN 防护机制：\n当 1 号卡无键值时，其局部 LSE₁ 为 −∞，局部输出也可能出现 NaN 或无穷大。在合并计算中，对权重因子 scale 与局部输出均需执行非数/正负无穷置零保护（nan_to_num 将 NaN/±Inf 映射为 0.0），保证空分片对全局加权和贡献精确为 0 而不污染有效卡结果。\n（3）三代通信后端对比与查询投影复制权衡：\n• 集合通信次数：ag_rs 需 3 次（查询全收集 + LSE 全收集 + FP32 输出归约散射）；a2a 配合收集 Q 需 2 次（查询全收集 + 打包 A2A）；a2a 配合复制 Q 仅需 1 次打包 NCCL A2A；Blackwell 同 MNNVL 域内 fi_a2a 配合复制 Q 仅需 1 次 FlashInfer MNNVL 直通全对全；\n• 查询投影复制权衡：启动时一次性收集查询投影与吸收键投影权重并在每卡本地计算全组查询头，用“略微增加的静态权重显存 + 本地矩阵乘计算量”换取“每层彻底省去 1 次延迟敏感的查询全收集”；\n• 数据类型限制：吸收键投影权重必须为 BF16/FP16，查询投影可为未量化 BF16/FP16 或 128×128 分块 FP8（收集权重与分块缩放因子后统一后处理），不满足条件的层自动回退至查询全收集。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精确推导 LSE_全局 = ln(4)、权重 0.75 与 0.25、最终输出 O = 3.0，并阐明简均 4.0 错误根因"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K5",
+            "pts": 2,
+            "label": "【2分】说明空分片 LSE=−∞ 风险及对权重和局部输出做 nan_to_num 置零保护机制"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】准确列出 ag_rs(3次)、a2a 收集 Q(2次)、a2a/fi_a2a 复制 Q(1次) 及 fi_a2a 的 Blackwell MNNVL 适用前提"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】阐明查询投影复制“静态权重+本地 GEMM 换省去每层查询全收集”的权衡，并答出 BF16/FP16 与 128×128 分块 FP8 限制"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5",
+          "K6"
+        ],
+        "title": "【看图排障】32 卡 DPA + Decode DCP 集群三类典型生产异常定位与修复",
+        "prompt": "请结合上方故障情景图，逐一剖析该 32 卡集群在启用 DPA + Decode DCP 后出现的异常 1、异常 2 与异常 3 的深层根因，并给出可立即落地的精准修复方案：\n（1）异常 1（TP=32, Attn-DP=4, DCP=16 逃过启动校验却线上串话）：计算该配置下的真实 Attn-TP 宽度，解释为何会发生跨副本混算，并给出两种合法拓扑修复方案；\n（2）异常 2（LSE 对数底数错配）：结合 FlashInfer MLA / TRT-LLM 与 FlashMLA / CuteDSL MLA 的底数差异，推导底数错配导致的权重偏差机理与修复措施；\n（3）异常 3（PD 分离从 DCP=2 迁移到 DCP=8 遭拒）：阐明为何不能直接按页硬拷贝以及传输规划器放行的两条合法迁移路径，同时补全 DCP × PD 分离还必须满足的四项配套条件。",
+        "svg": "<svg viewBox=\"0 0 760 185\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"177\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">故障情景图：某 32 卡超长上下文集群开启 DPA + Decode DCP 后暴露三处异常</text>\n\n  <rect x=\"18\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"30\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">异常 1：非法嵌套拓扑</text>\n  <text x=\"30\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">配置：TP=32, Attn-DP=4</text>\n  <text x=\"30\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">同时设 DCP=16（32%16==0）</text>\n  <text x=\"30\" y=\"128\" font-size=\"12\" fill=\"var(--error)\">启动未报错，线上解码却</text>\n  <text x=\"30\" y=\"148\" font-size=\"12\" fill=\"var(--error)\">把不同请求 KV 跨副本混算！</text>\n\n  <rect x=\"264\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"276\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">异常 2：LSE 底数错配</text>\n  <text x=\"276\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">局部 MLA 核返回以 2 为底的</text>\n  <text x=\"276\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">LSE（如 FlashInfer MLA）</text>\n  <text x=\"276\" y=\"128\" font-size=\"12\" fill=\"var(--warning)\">合并算子却误按自然底 e</text>\n  <text x=\"276\" y=\"148\" font-size=\"12\" fill=\"var(--warning)\">计算 exp(LSE_r − LSE)！</text>\n\n  <rect x=\"510\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"522\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">异常 3：PD 跨宽切换拒载</text>\n  <text x=\"522\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">预填充节点配置 DCP=2，</text>\n  <text x=\"522\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">解码节点配置 DCP=8，</text>\n  <text x=\"522\" y=\"128\" font-size=\"12\" fill=\"var(--primary)\">发起 KV 分离传输直接被</text>\n  <text x=\"522\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">传输规划器拒绝并报错！</text>\n</svg>",
+        "demo": "（1）异常 1 根因与修复：\n• 根因：TP=32 且 Attn-DP=4 时，每个注意力副本内部的注意力张量并行宽度 Attn-TP = 32 / 4 = 8。强行设定 DCP=16 虽然侥幸满足当前启动脚本的弱校验（32 % 16 == 0），却违反了真正的嵌套红线 Attn-TP % DCP == 0，导致一个 16 卡 DCP 组横跨了 2 个服务完全不同请求的 DP 副本，在全对全合并时将不同请求的注意力输出混算；\n• 修复方案：方案一保持 Attn-DP=4，将 DCP 降至整除 8 的合法值（如 DCP=8 或 4）；方案二保持 DCP=16，将 Attn-DP 降至 2（使 Attn-TP = 16，恰好满足 16 % 16 == 0）。\n（2）异常 2 根因与修复：\n• 根因：FlashInfer MLA 与 TRT-LLM 核返回的 LSE 以 2 为底，而 FlashMLA、CuteDSL MLA 与 FA3 返回以自然常数 e 为底；若把以 2 为底的差值 Δ = LSE_r − LSE 直接代入 exp(Δ) 而非 exp2(Δ)（且求 logsumexp 时未乘以 ln 2 换底），实际缩放系数会从正确的 2^Δ 畸变为 e^Δ，放大/扭曲跨卡相对权重（偏差因子达 (e/2)^Δ），导致输出精度彻底崩溃；\n• 修复：依据后端底数判定表（如 is_mla_dcp_lse_base_on_e）严格分支：底为 2 时先乘 ln 2 换底求全局 LSE 再用 exp2 计算重加权系数（或在 Triton 合并核显式传入 is_lse_base_on_e=False）。\n（3）异常 3 根因与完整合法条件：\n• 根因：DCP 的循环条带物理池与普通稠密页布局不同，不同非 1 宽度（2→8）的条带重排映射极为复杂且未开放，传输规划器仅放行两类安全路径：① 两端 DCP 宽度完全相等（同编号卡走常规页传输）；② 预填充侧 DCP=1 → 解码侧 DCP=c（由发送端借助解码 DCP 元数据按词元挑行打包重排，并携带精确词元数防尾页脏行）；\n• 修复与配套条件：将预填充节点调整为 DCP=1（或两端同设为 DCP=8），并同步满足四项配套前提：① 使用 Mooncake 或 NIXL 传输引擎；② 两端物理页大小与 KV 数据类型严格一致；③ 预填充侧注意力上下文并行度（Attn-CP）为 1；④ 禁用解码侧基数树缓存与 HiCache。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准算出 Attn-TP=8、指出 DCP=16 横跨两个 DP 副本及启动弱校验盲区，并给出两种合法拓扑修复"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰辨别两类后端 LSE 底数（e vs 2），阐明 exp 与 exp2 错配导致的权重畸变及换底/分支修复法"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】准确答出 PD×DCP 仅放行“等宽”或“1→c 挑行重排”两路径并指出将预填充改为 DCP=1 或两端等宽"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】补齐 Mooncake/NIXL、物理页与数据类型匹配、预填充 Attn-CP=1 及禁用解码基数树/HiCache 等配套限制"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K4"
+        ],
+        "title": "Decode DCP 与投机解码、HiCache L2 及 DSA（含 Hy4 沉降项）系统集成架构分析",
+        "prompt": "某大模型服务团队计划在超长上下文集群上依次叠加三项特性：DCP × 投机解码、DCP × HiCache L2、DCP × DSA（含带注意力沉降项的 Hy4 模型）。请你以系统架构师视角逐一回答：\n（1）在 DCP × 投机解码中，目标模型与草稿模型的 KV 缓存分别采取何种存储策略？目标模型在多词元并行验证时如何借助专用核函数确保跨条带因果掩码正确？\n（2）在 DCP × HiCache L2 中，逻辑页空间如何组织？为何各张 GPU 与主机内存互传时完全不需要任何 DCP 跨卡集合通信？\n（3）在 DCP × DSA 架构中，潜在键值与索引键（index-K）的存储分工有何不同？对于 Hy4 模型中可学习的注意力沉降项，底层 TRT-LLM 稀疏核不原生接收沉降参数时，SGLang 如何将其折入合并流程并避免被重复计数 c 次？",
+        "demo": "（1）DCP × 投机解码双策略与因果验证：\n• 存储分工：目标大模型的 MLA 潜在键值按位置循环条带化切分到 c 张卡以释放海量长上下文显存；轻量草稿模型的 KV 缓存则在每张 DCP 卡上完整复制并直接跳过 DCP 元数据，避免极小草稿模型承担额外通信延迟；\n• 因果验证：目标模型在验证草稿与解码时调用 DCP 感知的专用 MLA 核函数（cutedsl_mla），根据 owner(p) = p mod c 构建各卡本地页表，并显式传入 cp_world、cp_rank 与完整的全局 KV 长度，使多步并行验证的因果掩码始终看见全序列位置，返回局部 (O, LSE) 后走常规打包 A2A 精确合并。\n（2）DCP × HiCache L2 组织与零跨卡通信原理：\n• 页空间组织：L1 显存与 L2 主机内存统一使用加宽逻辑页空间（每页 P × c 逻辑槽），但每张 GPU 及其对应的主机内存缓冲仅实际分配并存储属于本卡的 P 行物理数据；\n• 零集合通信原理：由于循环归属规则 owner(i) = i mod c 是全组确定性静态映射，发起 H2D 或 D2H 搬运前，每张卡只需独立过滤出自己拥有的逻辑槽位并映射至 floor(i / c)，按完整加宽页独立完成各自 1/c 物理分片的 PCIe 拷贝，完全不需要跨卡交换任何数据或做集合通信。\n（3）DCP × DSA 分工与 Hy4 注意力沉降防重复折叠：\n• 存储分工：目标 MLA 潜在键值按词元位置条带化存储，而体积较小的索引键（index-K）缓存在每张卡上全量复制（按加宽虚拟槽寻址）；每张卡先独立对全序列打分选出一致的全局 top-k 槽位，再经单次 Triton 核将本卡拥有的槽位映射到本地物理行（相邻共享 top-k 的层直接复用该映射），全程无需全收集前缀键值；\n• Hy4 沉降项防重复计数：可学习沉降项会向每个注意力头的 Softmax 分母额外贡献 exp(sink)。因 TRT-LLM 稀疏核不接受 sink 参数，引擎通过把 exp(sink) 折叠进局部返回的 LSE 来数学等价实现；关键约束在于：尽管每张卡算出全组所有收集头的局部注意力，但每张卡只折叠自己所辖那些注意力头的沉降项（其余头不折），这样经过跨 c 张卡的全局 LSE 合并后，每个头的沉降项恰好只被计入 1 次，绝不重复累加 c 次！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确区分目标条带化 vs 草稿全量复制，并讲清 cutedsl_mla 传入 cp_world/cp_rank/全局长度保证多草稿因果掩码正确"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】讲透 L1/L2 共用 P×c 加宽逻辑页而各卡仅存 P 物理行，借助静态确定性映射 i→floor(i/c) 实现零跨卡集体通信独立搬运"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】阐明 DSA 潜在键值条带化 + 索引键全量复制选全局 top-k 再映射本地行，避免前缀 KV 全收集"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】精准点明 Hy4 将 exp(sink) 折入局部 LSE 时“每卡仅折叠自身所辖头的沉降项”以防跨卡合并重复计入 c 次"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Prefill CP 因果负载均衡（Zigzag vs Interleave）与 DSA 按层切分（精解 Q1、Q2、Q3、Q7、Q8、Q9、Q13、Q14、Q15、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">图文解析 1：Zigzag 锯齿分片 vs Interleave 交错分片全维度对比速查</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Zigzag 锯齿策略（按请求切 2C 块首尾配对）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 块分配：每条请求单独重启切 2C 块，余数优先前块</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 配对律：卡 r 领早块 B(r) 与晚块 B(2C−1−r)</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 准入红线：默认要求最短请求扩展长度 ≥ 2×CP</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 后端与图：支持 FA3/FA4/TRTLLM_MHA；分段预填充图</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--muted-foreground)\">  当前仅支持 Zigzag + TRTLLM_MHA + Attn-CP==TP</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">• 禁忌：不可用于 DSA 稀疏模型（DeepSeek-V3.2/GLM-5）</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Interleave 交错策略（批级展平按模 C 轮询）</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 索引律：卡 r 领展平位置 r, r+C, r+2C（跨请求不重置）</text>\n  <text x=\"432\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 因果保护：原位置编码不变，按请求元数据维护因果边界</text>\n  <text x=\"432\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 核心适配：DSA 稀疏索引器与 DeepSeek-V4 唯一支持策略</text>\n  <text x=\"432\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 线性注意力衔接：进入递推混合层前须按序重排回原词元序</text>\n  <text x=\"432\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">• 叠加 LayerSplit：仅限 PD 预填充 + Interleave + PP=1，</text>\n  <text x=\"432\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">  按层切分 KV 与索引缓存所有权，且绝不应用于草稿模型</text>\n</svg>",
+      "svg_caption": "解析图 11.2-A Zigzag 锯齿分片与 Interleave 交错分片核心规则、准入红线及 DSA LayerSplit 对比",
+      "body_html": "<p><strong>核心对比抓手：</strong>判断 Prefill CP 策略题，抓住“<strong>按谁切、怎么配、给谁用</strong>”三句话——Zigzag 按<strong>单条请求</strong>切 2C 块首尾配对（<code>B(r)+B(2C−1−r)</code>，余数给前块），适合稠密注意力与 TRT-LLM 分段预填充图；Interleave 按<strong>全批展平</strong>取模轮询（<code>r, r+C, r+2C</code>，跨请求不重置），是 DSA 稀疏注意力与 DeepSeek-V4 的必选方案。</p><ul><li><strong>Q1（✗）、Q7（A）与 Q13（上下文并行策略；禁用上下文并行策略）</strong>：Prefill CP 折叠在 TP 组内（TP = Attn-DP × Attn-CP × Attn-TP），不额外增卡；草稿模型运行期借 <code>disable_cp_strategy</code> 临时挂起目标策略并保证异常无损恢复。</li><li><strong>Q2（✓）、Q8（A）与 Q14（2C；注意力上下文并行度等于张量并行度）</strong>：Q8 核算：19 ÷ 8 = 2 余 3，前 3 块各 3 词、后 5 块各 2 词，故 B0=[0,1,2]、B7=[17,18] 归 0 号卡，B3=[9,10]、B4=[11,12] 归 3 号卡。</li><li><strong>Q3（✗）、Q9（ABC）、Q15（DSA 缓存按层切分；1）与 Q19（10 分）</strong>：DSA 严禁使用 Zigzag，且 LayerSplit 仅限 PD 预填充 + Interleave + PP=1，禁用在解码与草稿端；Q19 务必完整列出连续切分 [10,26,42,58]（5.8 倍失衡）对比 Zigzag [34,34,34,34]（1.0 精确均衡）。</li></ul>"
+    },
+    {
+      "title": "专题二：Decode DCP 虚拟加宽映射标尺、LSE 精确合并与三代通信后端（精解 Q4、Q5、Q10、Q11、Q16、Q17、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">图文解析 2：DCP 虚拟地址标尺核算 &amp; 三代通信后端单层集合通信次序对照</text>\n\n  <text x=\"20\" y=\"54\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">【标尺例算】DCP 宽度 c=4，物理页 P=16 → 虚拟页 = 16×4 = 64；逻辑槽 v=9：</text>\n  <rect x=\"20\" y=\"64\" width=\"780\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <rect x=\"20\" y=\"64\" width=\"260\" height=\"36\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"150\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">归属卡 = 9 mod 4 = 1 号卡</text>\n  <rect x=\"280\" y=\"64\" width=\"260\" height=\"36\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"410\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">本地物理槽 = floor(9 / 4) = 2</text>\n  <rect x=\"540\" y=\"64\" width=\"260\" height=\"36\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\"/>\n  <text x=\"670\" y=\"87\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">11 词元分布：[3, 3, 3, 2]（差 ≤ 1）</text>\n\n  <rect x=\"20\" y=\"114\" width=\"248\" height=\"94\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--muted-foreground)\"/>\n  <text x=\"34\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">后端 1：ag_rs（兼容兜底）</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">① 查询全收集（AG）</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">② LSE 全收集（AG）</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--error)\">③ FP32 输出归约散射（共3次）</text>\n\n  <rect x=\"286\" y=\"114\" width=\"248\" height=\"94\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">后端 2：a2a（通用主干）</text>\n  <text x=\"300\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 收集 Q：查询 AG + 打包 A2A (2次)</text>\n  <text x=\"300\" y=\"178\" font-size=\"12\" fill=\"var(--success)\">• 复制 Q：仅 1 次打包 NCCL A2A！</text>\n  <text x=\"300\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">CUDA/ROCm/XPU 跨机默认优选</text>\n\n  <rect x=\"552\" y=\"114\" width=\"248\" height=\"94\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"566\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">后端 3：fi_a2a（极速直通）</text>\n  <text x=\"566\" y=\"158\" font-size=\"12\" fill=\"var(--success)\">• 复制 Q：仅 1 次 FlashInfer</text>\n  <text x=\"566\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">  MNNVL 多节点互联直通全对全</text>\n  <text x=\"566\" y=\"196\" font-size=\"12\" fill=\"var(--warning)\">限定 Blackwell 同 MNNVL 域内</text>\n</svg>",
+      "svg_caption": "解析图 11.2-B DCP 虚拟加宽地址标尺核算（c=4, v=9）与 ag_rs / a2a / fi_a2a 通信演化对照",
+      "body_html": "<p><strong>核心公式清单：</strong>① 虚拟容量 = C×c，虚拟页 = P×c；② 归属卡 <code>owner(v) = v mod c</code>，本地物理槽 <code>floor(v/c)</code>；③ 精确合并 <code>LSE = logsumexp(LSE_r)</code>，<code>O = Σ exp(LSE_r − LSE)·O_r</code>。</p><ul><li><strong>Q10（B）与 Q16（注意力张量并行度；槽位 mod dcp_size == dcp_rank）</strong>：槽位 v=9、c=4 时，9 mod 4 = 1（1 号卡），floor(9/4) = 2（2 号物理槽），虚拟页 16×4=64，虚拟总容量 10,000×4=40,000。切记不要把余数和商写反！</li><li><strong>Q5（✓）、Q11（C）与 Q17（LSE；查询投影复制）</strong>：开启查询投影复制省去每层查询全收集后，<code>a2a</code> 与 Blackwell MNNVL 域内默认的 <code>fi_a2a</code> 均将每层 MLA 通信压缩至极致的 <strong>1 次打包全对全</strong>。</li><li><strong>Q20（12 分）阅卷要点</strong>：数值推导必须完整给出 LSE_全局 = ln(4)、权重 3/4 与 1/4、精确解 3.0，并阐明简均 4.0 忽略了分片 Softmax 分母权重差；别漏掉空分片 <code>nan_to_num</code> 防护及查询复制的 BF16/FP16/128×128 分块 FP8 权重约束。</li></ul>"
+    },
+    {
+      "title": "专题三：DCP 嵌套红线、底数陷阱与跨子系统集成排障（精解 Q6、Q12、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 230\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">图文解析 3：DCP 三大高危线上故障定位与架构级修复指南</text>\n\n  <rect x=\"20\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">修复 1：严守嵌套包含公式</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">TP=32, Attn-DP=4 时，每组</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">Attn-TP 宽度仅为 32/4 = 8！</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--error)\">设 DCP=16 横跨两个不同 DP 副本</text>\n  <text x=\"34\" y=\"156\" font-size=\"12\" fill=\"var(--success)\">修复：将 DCP 调至 ≤ 8（整除 8）</text>\n  <text x=\"34\" y=\"178\" font-size=\"12\" fill=\"var(--muted-foreground)\">（如 DCP=8 或将 Attn-DP 改为 2）</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">记住：必须 Attn-TP % DCP == 0</text>\n\n  <rect x=\"286\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">修复 2：对齐 LSE 对数底数</text>\n  <text x=\"300\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">自然底 e：logsumexp + exp()</text>\n  <text x=\"300\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  (FlashMLA / CuteDSL / FA3)</text>\n  <text x=\"300\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">以 2 为底：换底乘 ln2 + exp2()</text>\n  <text x=\"300\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">  (FlashInfer MLA / TRT-LLM)</text>\n  <text x=\"300\" y=\"178\" font-size=\"12\" fill=\"var(--error)\">底数错配令权重偏差 e^(Δ)/2^(Δ)</text>\n  <text x=\"300\" y=\"198\" font-size=\"12\" fill=\"var(--success)\">并须做 nan_to_num 防空分片 NaN</text>\n\n  <rect x=\"552\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"566\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">修复 3：PD 跨宽传输合法矩阵</text>\n  <text x=\"566\" y=\"92\" font-size=\"12\" fill=\"var(--success)\">✓ 允许路径 A：P 侧与 D 侧等宽</text>\n  <text x=\"566\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  （直接走常规分页原样拷贝）</text>\n  <text x=\"566\" y=\"134\" font-size=\"12\" fill=\"var(--success)\">✓ 允许路径 B：P 侧 DCP=1 →</text>\n  <text x=\"566\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  D 侧 DCP=c（发送端精准挑行重排）</text>\n  <text x=\"566\" y=\"176\" font-size=\"12\" fill=\"var(--error)\">✗ 拒绝 2→8 等其余跨宽迁移</text>\n  <text x=\"566\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">修复：P 侧改 DCP=1（或两端等宽）</text>\n</svg>",
+      "svg_caption": "解析图 11.2-C DCP 三大线上故障（跨副本嵌套、LSE 底数错配、PD 跨宽拒载）定位与修复全景",
+      "body_html": "<p><strong>高频易错红线总汇：</strong>① DPA+DCP 必须守住强条件 <code>Attn-TP % DCP == 0</code>（不能只看 <code>TP % DCP == 0</code>）；② FlashMLA/CuteDSL/FA3 的 LSE 底为 <strong>e</strong>，FlashInfer/TRT-LLM 为 <strong>2</strong>；③ PD 传输仅放行<strong>等宽</strong>或 <strong>1→c 挑行重排</strong>；④ HiCache L2 搬运<strong>零跨卡集体通信</strong>；⑤ Hy4 沉降项<strong>每卡仅折叠本卡所辖头</strong>。</p><ul><li><strong>Q4（✗）、Q6（✗）、Q12（ABC）与 Q18（精确词元数；索引键）</strong>：Q12 中 D 是经典迷惑项——Kimi K3 等混合模型开启 DCP 只切分 MLA 键值缓存，请求级 KDA 状态保持原样，故不扩大 KDA 并发上限；PD 挑行传输携带精确词元数防未满尾页泄脏行。</li><li><strong>Q21（12 分）看图排障评分提示</strong>：异常 1 务必点破 Attn-TP = 32/4 = 8 而 DCP=16 横跨两个 DP 副本；异常 2 讲清底 2 与底 e 错用引发 <code>(e/2)^Δ</code> 权重失真；异常 3 答全合法迁移矩阵与 4 项配套约束即可拿满分。</li><li><strong>Q22（12 分）系统集成评分提示</strong>：紧扣“草稿全复制 + 目标 cutedsl_mla 传全局长度”“HiCache 静态取模独立搬运零通信”“DSA 索引键复制 + Hy4 仅折本卡所辖头防沉降累加 c 次”三大主轴即可条理拿满。</li></ul>"
+    }
+  ]
+}

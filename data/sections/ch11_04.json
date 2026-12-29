@@ -1,0 +1,928 @@
+{
+  "id": "ch11_04",
+  "chapter": 11,
+  "section": "11.4",
+  "title": "分离式推理集群：PD/EPD 三分离、KV 高速传输与动态角色切换",
+  "subtitle": "拆解大规模线上推理集群的终极解耦形态：PD 双端握手队列与延迟预分配策略、Mooncake/NIXL/Mori/Ascend 高速传输体系、多模态 EPD 三分离与全局视觉缓存，以及零 KV 重分配的在线角色动态切换。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.3 基数树缓存核心算法与引用计数保护",
+    "5.3 CUDA 计算图捕获与分段退出",
+    "10.4 视觉编码器数据并行与多模态混合调度",
+    "11.1 多卡多机并行基石与 11.2 Decode DCP 分片"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "PD 分离双端握手状态机、KVPoll 五态协议与中止排空防线",
+      "summary": "理解一体化调度下预填充抢占与 DPA 失衡痛点，掌握引导房间号路由、预填充与解码双端队列链、KVPoll 五态演化、单词元直答优化、KV 校验和以及中止防写穿延迟释放机制。"
+    },
+    {
+      "id": "K2",
+      "name": "三种解码侧 KV 预分配策略（early / prefill_start / prefill_complete）",
+      "summary": "掌握三种策略在解码显存占用、分块计算与传输重叠度、乐观预填充、超时起算点上的本质权衡，以及两端一致校验与不支持特性边界。"
+    },
+    {
+      "id": "K3",
+      "name": "五大 KV 高速传输后端（Mooncake/NIXL/Mori/Ascend）与暂存环缓冲",
+      "summary": "掌握 Mooncake（含 AWS EFA 禁 VMM 红线与 MNNVL）、NIXL（UCX/LIBFABRIC 及环境变量优先级）、Mori（ROCm）、Ascend（MemFabric/TENT）特性，以及非 MLA 暂存环缓冲限制。"
+    },
+    {
+      "id": "K4",
+      "name": "多模态 EPD 三分离架构、特征传输与外部路由器交接协议",
+      "summary": "理解视觉编码与语言预填充解耦的价值，掌握独立编码器与纯语言节点的部署模式（HTTP/gRPC）、三种编码特征传输后端以及外部路由主动选编码器的交接契约。"
+    },
+    {
+      "id": "K5",
+      "name": "Mooncake 全局多模态嵌入缓存的正交解耦机制",
+      "summary": "精准辨析全局多模态嵌入缓存与语言 KV 缓存、编码传输后端的正交区别，掌握命中预取跳 ViT 与未命中后台异步写入的跨实例视觉复用机制。"
+    },
+    {
+      "id": "K6",
+      "name": "PD 在线角色动态切换（role_switch）原子状态机与前缀防毒清理",
+      "summary": "掌握权重与物理 KV 池零重分配核心理念、表驱动预检与双阶段 prepare_only、PD_HELD 拦截、基数树/HiCache 清空防泄漏防毒化、无回滚原子拆建与切解码最佳努力捕图降级。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · PD 分离动机、双端握手状态机与三种预分配策略（K1, K2）",
+      "title": "为什么必须把预填充与解码拆到独立集群？一条请求如何跨越双端完成零丢包接力？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在传统的单引擎一体化推理架构中，计算密集型的<strong>预填充（Prefill）</strong>与显存带宽密集型的<strong>解码（Decode）</strong>被迫挤在同一组 GPU 和同一个调度循环中。即使采用分块预填充，也难以根除两大结构性顽疾：第一是<strong>预填充抢占中断</strong>，每当突发长提示涌入，原本平稳的解码步间延迟（ITL）便剧烈抖动；第二是<strong>数据并行注意力失衡</strong>，在多卡 DPA 集群里一旦某张卡在算长预填充、另一张卡在算短解码，全组集合通信会被慢卡严重拖死，而且预填充偏好小并发高算力拓扑、解码偏好大并发大显存拓扑，混部令双方都无法调至最优。</p><p><strong>预填充-解码分离架构（PD Disaggregation）</strong>将整个推理集群拆为物理独立的预填充池与解码池，前置高性能智能路由网关（自动探测各服务角色与预填充引导端口）。当用户请求抵达网关，网关生成一个全局唯一的<strong>引导房间号（Bootstrap Room）</strong>并同时把请求发往选定的预填充实例与解码实例，双端围绕五态传输协议<strong>（失败、引导握手中、等待输入、高速传输中、传输成功）</strong>展开异步流水接力：</p><ol><li><strong>预填充侧状态链</strong>：请求先入<strong>引导等待队列</strong>（等待与解码端完成握手并跨同组注意力 TP/CP 主机通信域统一轮询结果）；握手就绪后进入常规预填充批计算，算完最后一个分块时由预填充节点<strong>就地采样产出第 1 个输出词元</strong>并写入专用<strong>元数据缓冲</strong>；随后后台传输线程经高速互联将新算出的全部 KV 与首词元数据异步推送到解码端预分配的物理显存槽位，推送完毕后再安全回收预填充显存槽。需要强调一个极简快路径：如果用户请求最多只要 0 或 1 个输出词元（例如分类、打分、对数概率测算）且未携带引导地址，预填充节点直接独立应答并让提示自然进入自身前缀树，完全免去跨机 KV 传输（若未传引导地址却索要多于 1 个词元则直接返回 HTTP 400 拒载）。</li><li><strong>解码侧状态链</strong>：请求先入<strong>预分配队列</strong>，查本地基数树是否已有命中前缀（若有命中，则把命中前缀长度通知预填充端，仅传输未命中的增量后缀 KV！），分配目标物理槽位与元数据槽，再将目标显存地址注册回传给预填充端；随后转入<strong>传输轮询队列</strong>持续非阻塞轮询，一旦确认传输成功，即从元数据缓冲取出第 1 词元交给用户并把请求转入常规解码批，从第 2 个词元开始畅享零预填充干扰的极致低延迟流式生成！</li><li><strong>RDMA 中止防写穿双保险</strong>：如果客户端在 KV 传输半途发起取消请求，绝不能立刻释放槽位给新请求复用——因为远端 RDMA 网卡可能正在向那段物理显存地址异步写入，立刻复用会导致新请求的 KV 被旧请求的尾包彻底写花！因此，预填充端释放前必须先等待在途发送块排空；解码端在开启延迟释放后，将中止中的接收请求暂移至<strong>延迟释放队列</strong>，锁住目标槽位直到预填充端发回显式排空中止确认报文或达到安全超时后再真正归还分配器。</li></ol><p>默认情况下，解码端一收到请求就会提前预留目标 KV 槽位，但如果一条十万词元的超长请求还在预填充节点苦苦排队，解码端却提前锁死十万词元显存空等，会严重挤压活跃解码请求的并发空间。为此，SGLang 提供了<strong>三种解码侧 KV 预分配策略</strong>（硬性要求预填充与解码两端版本一致且同步开启相同策略，新版解码端会在目标注册前直接拒绝策略失配的对端）：</p><table class='tb-table'><thead><tr><th>预分配策略</th><th>解码端锁槽时机</th><th>计算与传输重叠性</th><th>核心利弊与超时起算规则</th></tr></thead><tbody><tr><td><strong>提前分配（默认策略）</strong></td><td>请求抵达解码端立刻预留目标 KV 槽位。</td><td>最高（每算完一个预填充块即可立刻向已就绪槽位推送 KV）。</td><td>延迟最优，但长预填充排队期空占解码显存；支持完整功能矩阵。</td></tr><tr><td><strong>预填充启动分配（折中策略）</strong></td><td>请求在预填充队列排队期<strong>不占解码槽</strong>；一旦预填充首次将该请求排入计算批次，立即发就绪信号，解码端再分槽握手。</td><td>高（握手、分槽与后续分块 KV 传输均可与剩余预填充计算并行重叠）。</td><td>预填充自动开启乐观预填充；预填充引导超时自<strong>发出就绪信号时起算</strong>，与并发计算共享该时长。</td></tr><tr><td><strong>预填充完成分配（极省显存）</strong></td><td>预填充全速算完全部块并接受终态结果后才发就绪信号，解码端收到后再分配目标槽启动传输。</td><td>无重叠（分块预填充与 KV 传输完全串行，预填充端须在途暂存已完成 KV 直至解码准入）。</td><td>对解码端显存零空占最友好；预填充引导超时自<strong>最终预填充结果落位后起算</strong>。</td></tr></tbody></table><p>需要注意的是，后两种延迟预分配策略当前限定配合 Mooncake 或 NIXL 传输引擎以及单阶段解码（流水线并行度为 1，预填充侧可用 Mooncake 配流水线；多头潜在注意力模型须满足解码注意力张量并行度不小于预填充注意力张量并行度），且<strong>不支持</strong>暂存环缓冲、在线角色动态切换、编码器分离、解耦投机解码、HiSparse 与解码侧 HiCache。</p>",
+      "svg": "<svg viewBox=\"0 0 860 325\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"PD 分离双端握手队列状态机与 early / prefill_start / prefill_complete 三种解码预分配策略时间轴对照图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"317\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">PD 分离双端握手队列状态机 &amp; 三种解码侧 KV 预分配策略时序对照</text>\n\n  <!-- Top: Router + Prefill + Decode flow -->\n  <rect x=\"20\" y=\"44\" width=\"150\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"95\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sgl-router 网关</text>\n  <text x=\"95\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分配唯一房间号</text>\n  <text x=\"95\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同时路由至 P 与 D</text>\n  <text x=\"95\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">0/1 词元直交 P 独立答</text>\n\n  <line x1=\"170\" y1=\"78\" x2=\"206\" y2=\"78\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"170\" y1=\"126\" x2=\"206\" y2=\"126\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Prefill pipeline -->\n  <rect x=\"210\" y=\"44\" width=\"630\" height=\"52\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"224\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">预填充节点（P）</text>\n  <rect x=\"330\" y=\"52\" width=\"136\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"398\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① Bootstrap 队列</text>\n  <line x1=\"466\" y1=\"70\" x2=\"486\" y2=\"70\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"490\" y=\"52\" width=\"166\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"573\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 计算 + 采首词元</text>\n  <line x1=\"656\" y1=\"70\" x2=\"676\" y2=\"70\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"680\" y=\"52\" width=\"148\" height=\"36\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"754\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ RDMA 推 KV+首词</text>\n\n  <!-- Transfer arrow P -> D -->\n  <line x1=\"754\" y1=\"88\" x2=\"754\" y2=\"108\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"646\" y=\"104\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">KVPoll: Bootstrapping → WaitingForInput → Transferring → Success</text>\n\n  <!-- Decode pipeline -->\n  <rect x=\"210\" y=\"108\" width=\"630\" height=\"52\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"224\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码节点（D）</text>\n  <rect x=\"330\" y=\"116\" width=\"154\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"407\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① Prealloc 预分槽位</text>\n  <line x1=\"484\" y1=\"134\" x2=\"504\" y2=\"134\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"508\" y=\"116\" width=\"154\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"585\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② Transfer 轮询校验</text>\n  <line x1=\"662\" y1=\"134\" x2=\"682\" y2=\"134\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"686\" y=\"116\" width=\"142\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"757\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 续解第 2..N 词</text>\n\n  <!-- Bottom: 3 allocation policies -->\n  <rect x=\"20\" y=\"174\" width=\"820\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"196\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">三种解码侧 KV 槽位预分配策略对比（两端须版本一致且同步开启相同策略）</text>\n\n  <rect x=\"34\" y=\"208\" width=\"254\" height=\"86\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"46\" y=\"228\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">策略 1：early（默认提前分配）</text>\n  <text x=\"46\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• 到达即在解码侧预留目标 KV 槽</text>\n  <text x=\"46\" y=\"266\" font-size=\"12\" fill=\"var(--success)\">• 优：分块预填充与传输高度重叠</text>\n  <text x=\"46\" y=\"284\" font-size=\"12\" fill=\"var(--error)\">• 劣：长预填充排队期空占解码显存</text>\n\n  <rect x=\"303\" y=\"208\" width=\"254\" height=\"86\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"315\" y=\"228\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">策略 2：prefill_start（折中优选）</text>\n  <text x=\"315\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• P 排队期 D 不占槽，首排入批即发信号</text>\n  <text x=\"315\" y=\"266\" font-size=\"12\" fill=\"var(--success)\">• 优：既省排队空占，又重叠后续分块传输</text>\n  <text x=\"315\" y=\"284\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 超时表自首排信号起与计算共享时长</text>\n\n  <rect x=\"572\" y=\"208\" width=\"254\" height=\"86\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"584\" y=\"228\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">策略 3：prefill_complete（极省解码槽）</text>\n  <text x=\"584\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• P 全算完才发就绪信号，D 再分槽收</text>\n  <text x=\"584\" y=\"266\" font-size=\"12\" fill=\"var(--success)\">• 优：零空占解码显存，保护高并发解码</text>\n  <text x=\"584\" y=\"284\" font-size=\"12\" fill=\"var(--error)\">• 劣：分块计算与传输串行无法重叠</text>\n</svg>",
+      "svg_caption": "图 11.4-1 PD 分离双端握手队列、KVPoll 五态演进及 early / prefill_start / prefill_complete 三策略对照"
+    },
+    {
+      "badge": "板块二 · 五大 KV 高速传输后端与暂存环缓冲架构（K3）",
+      "title": "百 GB 级键值缓存如何在毫秒间跨机飞渡？Mooncake、NIXL、Mori 与暂存池怎样选型？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>PD 分离能否跑出正收益，命门在于<strong>跨机 KV 传输耗时能否远小于单步解码时间</strong>。为了适配从 NVIDIA InfiniBand / RoCE / GB200 NVL72、AWS EFA、AMD ROCm 到华为昇腾 NPU 与 Intel XPU 的庞大异构硬件生态，SGLang 抽象出统一的<strong>键值传输管理器、发送器与接收器协议栈</strong>（通过统一参数描述符刻画主键值池、滑动窗口、线性状态、稀疏索引、块量化缩放与草稿环等十余类状态缓冲指针），并集成了五大高性能传输后端：</p><table class='tb-table'><thead><tr><th>传输后端</th><th>底层协议与硬件生态</th><th>核心配置技巧与避坑红线</th></tr></thead><tbody><tr><td><strong>Mooncake（默认）</strong></td><td>面向 RDMA（InfiniBand/RoCE）、TCP 变体、AWS EFA、机内/多机 NVLink（MNNVL）与 Intel XPU TENT 跨进程显存共享的统一零拷贝引擎。</td><td>① 多网卡支持按 GPU 编号以映射表精准绑定亲和网卡；② 走多机 NVLink 须启用 NVLink 自定义内存池并显式强制 MNNVL（辅助元数据暂走 TCP）；③ <strong>AWS EFA 致命红线</strong>：当前 libfabric EFA 驱动<strong>不支持 CUDA 虚拟显存（VMM）缓冲</strong>，故使用 EFA 时严禁开启 NVLink 或 Barex 自定义池、严禁开 PyTorch 可扩展显存段，且捕获后 KV 重调会自动关闭，否则必报底层读写失败！④ Intel XPU 上 TENT 依赖跨进程句柄映射显存，双方须可见双卡且容器须授予进程追踪权限防静默回退 TCP。</td></tr><tr><td><strong>NIXL</strong></td><td>NVIDIA 开源高性能推理传输框架，默认走 <strong>UCX</strong> 插件，也可切换为 <strong>LIBFABRIC</strong>（对接 AWS EFA）或其他插件。</td><td>① 在 GB200/GB300 NVL72 多机 NVLink 域上，只需两端启用 NVLink 自定义内存池（分配织物可导出显存）即自动走 MNNVL，<strong>无需</strong> Mooncake 专有开关；② 网卡选择优先级：若系统环境变量指定了 UCX 网卡列表且非空，则<strong>优先于</strong>命令行网卡映射（保护部分 RoCE 宿主所需的本地回环自端点），而显式后端参数里的设备列表优先级更高。</td></tr><tr><td><strong>Mori</strong></td><td>AMD ROCm GPU（如 MI300/gfx950）原生高性能 RDMA/互联 KV 传输引擎。</td><td>复用统一公共协议栈与异构张量并行切片机制，原生支持非等宽头切分与解码上下文并行（DCP）词元重排计划。</td></tr><tr><td><strong>昇腾 / Mooncake+TENT</strong></td><td>华为昇腾 NPU：A2 仅支持原生昇腾传输后端（基于 MemFabric 混合内存）；A3 与 950PR/DT（A5）支持 Mooncake 叠加 TENT 与 MemFabric（支持设备直连 SDMA 或 URMA）。</td><td>需配置集中存储地址或 TENT 节点路由表，并清理旧版强制 TCP 环境变量以免意外绕过高速设备直连通道。</td></tr></tbody></table><p>在实际跨拓扑部署中，经常出现一种典型场景：对于分组查询注意力（GQA/MHA）模型，预填充侧用大张量并行（如 TP=4）压首字延迟，解码侧用小张量并行配数据并行注意力（如有效注意力 TP=1）榨带宽。此时预填充的 4 张卡要把各自掌管的 1/4 键值头切碎拼接到解码端同一张卡的非连续内存条带中，极易产生海量细碎 RDMA 小包打爆网卡每秒操作数（IOPS）。为此 SGLang 提供了<strong>解码侧暂存环缓冲优化（Staging Buffer）</strong>：在解码侧开辟固定容量的环形暂存池，预填充在 GPU 前向期间提前预发暂存申请让解码端分配连续暂存段，大幅聚合并行小包提升有效带宽。但该优化有三条不可逾越的红线：① <strong>专为非 MLA 模型（GQA/MHA）设计，MLA 模型严禁开启</strong>（初始化直接报错拒载）；② 要求分块预填充大小为正整数且严格为物理分页大小的整数倍（以便构建定长分页切片网格）；③ 跨多阶段流水线（PP &gt; 1）时目前仅支持 Mooncake 后端，且与在线角色动态切换及延迟预分配策略互斥。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 多模态 EPD 三分离与全局视觉嵌入缓存（K4, K5）",
+      "title": "视觉编码为何要再从预填充里拆出来？EPD 三分离如何实现全局视觉特征复用？",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>走进多模态视觉-语言模型（VLM，如 Qwen3-VL 等）的大规模生产服务，仅做到 PD 二分离仍然不够彻底。一条图文或视频请求完整包含三大异构阶段：<strong>视觉编码（Encoder，ViT 图像/视频特征提取，纯高密度算力且每张图仅算一次）、语言预填充（Prefill，融合多模态特征初始化长文本 KV 缓存）与自回归解码（Decode，显存带宽受限）</strong>。在传统二分离架构中，视觉编码被迫绑死在预填充节点上——一旦迎来电商审核、文档解析等高清多图密集流量，哪怕语言预填充算力还很空，视觉编码器也早已打满并拖垮全线首字延迟；反之纯文本请求增多时，为视觉编码配的显存和算力又全部闲置。</p><p>SGLang 推出<strong>编码-预填充-解码三分离架构（EPD Disaggregation）</strong>，把视觉编码器彻底剥离为可独立水平扩缩的无状态服务池：启动<strong>纯编码器节点</strong>（仅加载视觉编码器）与<strong>纯语言预填充节点</strong>（配置编码器服务地址列表），再无缝对接标准解码池与智能路由网关，组成完全解耦的三层微服务推理集群。其底层通信与调度包含三大核心机制：</p><ol><li><strong>多模态特征传输与协议解耦</strong>：编码器与纯语言预填充节点之间通过独立的<strong>编码特征传输后端开关</strong>选择特征传输通道——支持直达调度器消息队列、经分词管理器消息队列与 Mooncake 高速互联（走 RDMA 或 Intel XPU TENT 跨卡零拷贝），默认按模型与张量并行宽度自动择优。控制面既支持常规 HTTP，也支持编码器运行于高性能 <strong>gRPC 模式</strong>（预填充侧切换为 gRPC 接收器即可无缝混搭）。另外需要注意一个细微的数值一致性细节：独立编码器默认在 CPU 上做图像预处理，而一体化服务在设备端预处理可能导致浮点微小差异，需要严格对齐精度时可在编码器开启 GPU 图像预处理开关。</li><li><strong>外部路由器自主选址交接（External Encoder Handoff）</strong>：默认由语言工作器自行挑选编码器；但当系统接入外部智能网关（如 Dynamo）希望由网关统一编排视觉负载均衡时，可在运行 Rust 服务端、单流水线阶段（PP=1）且单数据并行副本的语言工作器上开启外部交接协议（配直达调度器 ZMQ 传输）。路由器针对每条含媒体请求并行发起两路调用：一路按模态拆分向选定编码器发送原生编码接口请求（为每个模态分片赋予带全局唯一请求编号与分片序号的标识并标明模态总数，保活直至特征送达）；另一路向语言工作器发送已分词、<strong>只含媒体占位词元且绝不携带原始媒体</strong>（携带原始媒体直接报 HTTP 400 拒载！无交接元数据则当纯文本处理）并附带<strong>编码器交接元数据</strong>（指名目标编码器地址与各模态项数）的生成请求。语言工作器凭借全局唯一请求编号主动向指定编码器登记接收地址，通过 ZMQ 直收视觉嵌入。</li><li><strong>正交解耦的 Mooncake 全局多模态嵌入缓存</strong>：在多轮视觉问答、模板海报批量分析或热门商品图文查询中，同一张高分辨率图片会被不同用户、不同请求反复送入不同的编码器节点。在编码器开启全局多模态嵌入缓存后，编码器先向共享 Mooncake 存储查表：<strong>命中则直接预取历史 ViT 嵌入彻底跳过昂贵的视觉编码前向计算，未命中则正常编码并在后台异步写回全局缓存</strong>（同时支持 NVIDIA CUDA 与华为昇腾 NPU）。考试与工程中最常混淆的考点在于：<strong>它缓存的是多模态视觉嵌入，而不是语言模型的 KV 缓存；且该缓存开关与编码特征传输后端完全正交独立</strong>——哪怕特征传输走 ZMQ，也完全可以独立开启 Mooncake 全局视觉嵌入缓存！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 315\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"多模态 EPD 三分离架构配全局视觉嵌入缓存及 PD 在线角色动态切换全景图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"307\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">多模态 EPD 三分离架构（含全局视觉嵌入缓存） &amp; PD 在线角色动态切换（role_switch）</text>\n\n  <!-- Top: EPD Three-Tier -->\n  <rect x=\"20\" y=\"44\" width=\"820\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"65\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">架构一：EPD 三层完全解耦（视觉编码独立扩缩 + 语言预填充 + 带宽型解码）</text>\n\n  <rect x=\"34\" y=\"78\" width=\"176\" height=\"74\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"122\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">E：视觉编码集群</text>\n  <text x=\"122\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">--encoder-only (HTTP/gRPC)</text>\n  <text x=\"122\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">查/写 Mooncake 视觉缓存</text>\n\n  <line x1=\"210\" y1=\"115\" x2=\"270\" y2=\"115\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"240\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">特征传输</text>\n\n  <rect x=\"274\" y=\"78\" width=\"210\" height=\"74\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"379\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">P：纯语言预填充集群</text>\n  <text x=\"379\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">--language-only --mode prefill</text>\n  <text x=\"379\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">ZMQ / Mooncake 收视觉特征</text>\n\n  <line x1=\"484\" y1=\"115\" x2=\"544\" y2=\"115\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"514\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">RDMA KV</text>\n\n  <rect x=\"548\" y=\"78\" width=\"150\" height=\"74\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">D：解码集群</text>\n  <text x=\"623\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">--mode decode</text>\n  <text x=\"623\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">高并发低延迟生成</text>\n\n  <rect x=\"710\" y=\"78\" width=\"118\" height=\"74\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"769\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全局视觉缓存</text>\n  <text x=\"769\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">存 ViT 嵌入</text>\n  <text x=\"769\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">非语言 KV 池</text>\n\n  <!-- Bottom: Runtime Role Switch -->\n  <rect x=\"20\" y=\"180\" width=\"820\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"202\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">架构二：PD 在线角色动态切换（role_switch · 权重与物理 KV 池零重分配！）</text>\n\n  <rect x=\"34\" y=\"216\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"119\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 预检门禁 prepare_only</text>\n  <text x=\"119\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全 DP 空闲且 PD_HELD=0</text>\n  <text x=\"119\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">切 D 须核显存余量</text>\n\n  <line x1=\"204\" y1=\"251\" x2=\"226\" y2=\"251\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"230\" y=\"216\" width=\"194\" height=\"70\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"327\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">② 原子拆建（无回滚！）</text>\n  <text x=\"327\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">清基数树防旧前缀毒化</text>\n  <text x=\"327\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">失败标 unhealthy 须重启</text>\n\n  <line x1=\"424\" y1=\"251\" x2=\"446\" y2=\"251\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"450\" y=\"216\" width=\"186\" height=\"70\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"543\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 延迟解码图捕获</text>\n  <text x=\"543\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切 D 时幂等捕解码图</text>\n  <text x=\"543\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">失败仅降级即时执行</text>\n\n  <line x1=\"636\" y1=\"251\" x2=\"658\" y2=\"251\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"662\" y=\"216\" width=\"164\" height=\"70\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"744\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 异常跳出重派循环</text>\n  <text x=\"744\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">抛 PdRoleSwitchRestart</text>\n  <text x=\"744\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">由监管器切入新循环</text>\n</svg>",
+      "svg_caption": "图 11.4-2 多模态 EPD 三分离（配 Mooncake 全局视觉缓存）与 PD 在线角色动态切换（role_switch）架构全景"
+    },
+    {
+      "badge": "板块四 · PD 在线角色动态切换原子状态机（K6）",
+      "title": "白昼长文预填充爆满、深夜对话解码吃紧，如何秒级把 P 节点原地翻成 D 节点？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>PD 分离带来巨大性能红利的同时，也引入了一项新的运维痛点：<strong>静态 P:D 节点配比难以适应昼夜与业务潮汐变化</strong>。比如上午知识库批量文档分析需要 3:1 的预填充-解码配比，晚上长对话聊天却需要 1:3 的配比。如果为了调整配比而停掉旧预填充容器、重新拉起解码容器，重新加载数百 GB 权重并重新规划显存池动辄耗费数分钟！</p><p>SGLang 给出了极其优雅的破局方案——<strong>运行期在线角色动态切换（Runtime PD Role Switch）</strong>。其最核心的系统洞见在于：<strong>模型权重与底层物理键值显存池本身完全是角色无关的！预填充与解码的差异仅在于外围的分离调度队列、元数据缓冲、传输管理器以及是否捕获解码计算图。</strong>因此，切换角色时<strong>绝不重新加载权重、绝不重新分配物理 KV 显存池</strong>，只需把旧角色的分离外围结构拆除，翻转全局运行时模式，再原地重建新角色外围结构，最后抛出专用<strong>角色切换重启异常</strong>跳出旧事件循环，由外层事件循环监管器无缝切入新角色的事件循环！</p><p>为了确保千亿集群在在线翻角色时绝不丢请求、绝不泄漏显存、绝不毒化前缀缓存、绝不留下半残节点，角色切换主控制器构筑了四重密不透风的安全工程防线：</p><ol><li><strong>表驱动准入前置检查与两阶段全票预检</strong>：任何正式拆除动作之前，按严格顺序核验全部前提——须启动时显式开启角色动态切换能力、实例不处于历史切换失败的不健康态、无其他切换正在进行、目标角色合法、处于 PD 分离模式、当前 KV 传输后端显式声明支持角色切换且未开启暂存环缓冲（Staging Buffer）。在多数据并行工作器实例中，分词管理器首先以<strong>仅预检模式</strong>并发探查全部工作器，只有全员返回就绪才会下发正式翻转指令，彻底避免“一半工作器切成功、另一半拒载”的分裂僵局！</li><li><strong>双重空闲门禁与解码图显存余量预检</strong>：不仅要求常规运行与等待队列完全排空，还<strong>必须单独校验暂停重引导暂存队列为空</strong>——因为常规完全空闲检查为了允许在线权重更新在回退暂停期间顺利冲刷，刻意跳过了暂停暂存队列；若角色切换不单独拦住它，拆除旧队列会把暂停中的用户请求直接静默丢弃！此外，如果目标是解码角色且该实例此前从未捕获过解码计算图，请求必须显式声明所需解码图显存余量，引擎实时测量当前可用 GPU 显存，不足直接安全拒载（并标记<strong>允许安全恢复原角色</strong>，调用方可放心地恢复原角色路由流量）。</li><li><strong>基数树与 HiCache 前缀防毒防泄漏清理</strong>：如果在开启基数树（RadixCache）或 HiCache 的实例上执行角色翻转，哪怕实例当前已经完全空闲，树中仍驻留着大量已完成请求的历史前缀节点并<strong>锁住对应的 KV 显存槽位</strong>。如果不予清理直接翻到新角色，既会导致新角色错误命中旧角色语义失效的前缀引发隐蔽数据腐败，又会让这批被锁槽位在每次翻转时永久泄漏！因此拆除阶段必须执行彻底的树重置、尽最大努力清空 HiCache 存储后端，并清空请求映射池与 KV 分配器。同时，预填充翻走时必须向引导服务器反注册自身端点，解码翻走时必须关闭全部公共接收套接字。</li><li><strong>无原地回滚原子拆建 vs 切解码最佳努力捕图降级</strong>：这是排障考核的重中之重，必须泾渭分明地区分三类失败后果：</li></ol><table class='tb-table'><thead><tr><th>失败发生时机</th><th>系统状态与健康标记</th><th>返回属性与运维处置</th></tr></thead><tbody><tr><td><strong>准入/空闲/余量预检阶段失败</strong></td><td>尚未拆除任何旧角色组件，实例毫发无损。</td><td>返回失败且标记<strong>可安全恢复</strong>；路由层可直接恢复原角色流量，无需重启。</td></tr><tr><td><strong>拆除旧端 → 翻角色 → 重建新端原子段失败</strong></td><td>处于旧角色已释放、新角色未就绪的<strong>不可逆半残态（无原地回滚！）</strong>。</td><td>立刻永久标记实例为<strong>不健康态</strong>且不可安全恢复；后续所有切换均被拒载，<strong>必须重启该实例</strong>。</td></tr><tr><td><strong>拆建成功、切向解码后的延迟捕图阶段失败</strong></td><td>新解码角色已完整建立并健康就绪。</td><td>按最佳努力捕获，异常被记录并吸收，<strong>不标记不健康</strong>；优雅降级为即时执行模式并正常触发事件循环重派切入解码服务！</td></tr></tbody></table>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 分离式推理生产治理边界：校验和、无状态红线与异构演进（K1, K6）",
+      "title": "大规模上线 PD/EPD 集群前，哪些接口与一致性红线必须提前写进架构评审清单？",
+      "k_ids": [
+        "K1",
+        "K6"
+      ],
+      "body_html": "<p>当分离式推理集群从实验室基准测试迈向高可用生产环境时，还有三道容易被忽视、却在真实线上频频触发工单的<strong>生产治理红线</strong>需要牢记于心：</p><ul><li><strong>线上 KV 端到端校验和与异构布局签名豁免</strong>：在跨机多网卡 RDMA 网络中，偶发网卡静音比特翻转或驱动缺陷极难排查。开启 KV 校验和开关后，预填充端对发出的 KV 计算摘要并随元数据送达解码端核验。然而，当预填充与解码采用不同的张量并行宽度、流水线阶段或分页大小时，发送端与接收端各自覆盖的物理字节切片范围本就不相同，直接硬比对校验和必然场场误报！为此 SGLang 在初始化时为每端计算<strong>KV 布局签名</strong>：仅当两端布局签名完全一致时才执行严格校验；遇到签名不同的异构节点，解码端仅单次打印告警并安全放行该请求，绝不误杀正常线上流量。</li><li><strong>HTTP PD 下有状态响应接口与内置工具的进程隔离红线</strong>：HTTP 分离模式完整支持前台无状态响应生成及流式返回，但<strong>明确不支持所有依赖进程本地状态存储的响应接口特性</strong>——包括响应持久化存储、基于上一响应编号串联对话历史、后台异步任务生成、按编号查询或取消历史响应，以及需要多轮再生成的内置工具（如网络搜索与代码解释器）。根本原因在于：预填充与解码运行在完全分离的进程甚至不同物理机上，各自本地的状态存储无法跨端一致共享（两端都须重建完整提示历史，且路由器每次 HTTP 请求仅派发单对 P/D 交互，无法承载内置工具引发的多轮再生成）。生产客户端须在每次前台请求中显式传入完整对话历史，服务端开启响应存储守卫后会在准入前直接以 HTTP 400 拒绝有状态请求。</li><li><strong>分离式架构与前后章节的全栈协同定位</strong>：至此，第 11 章的四节拼图全部合龙——11.1 节用 TP/PP/DP/DPA 与 Ray/LWS 筑牢多卡多机基石；11.2 节用 Prefill CP 与 Decode DCP 沿序列维打破百万上下文算力与显存墙；11.3 节用 EP、SBO/TBO、EPLB 与 Elastic EP 让超大规模 MoE 集群既能吃满算力又能潮汐伸缩自愈；11.4 节用 PD/EPD 三分离与在线角色动态切换把计算、视觉编码与显存带宽彻底解耦并赋予秒级配比弹性。下一章我们将继续深入 Rust 高性能数据面与集群智能路由网关，揭开集群流量调度的最后一环！</li></ul>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：多模态 EPD 三分离请求全链路 &amp; 流量潮汐下 P→D 在线角色秒级翻转",
+    "subtitle": "五步追踪一条高清图文请求经由全局视觉缓存、prefill_start 握手、RDMA 推流与解码流式输出，直至低谷期触发零 KV 重分配角色切换的完整演进。",
+    "steps": [
+      {
+        "badge": "步骤 1 · EPD 视觉编码",
+        "title": "独立视觉编码器命中 Mooncake 全局视觉缓存并传输嵌入特征",
+        "desc": "图文请求进入纯编码集群：图 1 命中全局视觉嵌入缓存直接跳过 ViT，图 2 编码后异步回写，特征经 ZMQ/Mooncake 送往纯语言预填充。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 1：EPD 视觉编码层——全局多模态嵌入缓存查表与特征传输</text>\n\n  <rect x=\"20\" y=\"46\" width=\"286\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Encoder 节点（--encoder-only）</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 图 1 命中 Mooncake 全局视觉缓存 →</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--success)\">  直接预取嵌入，彻底跳过 ViT 前向！</text>\n  <text x=\"34\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 图 2 未命中 → 运行 ViT 并后台异步写回</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 与 --encoder-transfer-backend 正交解耦</text>\n\n  <line x1=\"306\" y1=\"105\" x2=\"332\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"336\" y=\"46\" width=\"284\" height=\"118\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"350\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">纯语言预填充节点（--language-only）</text>\n  <text x=\"350\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 通过 ZMQ 或 Mooncake 接收视觉嵌入</text>\n  <text x=\"350\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 支持外部路由 encoder_handoff 选址</text>\n  <text x=\"350\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 可选 gRPC 编码器接入与 GPU 预处理</text>\n  <text x=\"350\" y=\"150\" font-size=\"12\" fill=\"var(--success)\">• 视觉与语言集群彻底独立弹性扩缩</text>\n\n  <rect x=\"20\" y=\"178\" width=\"600\" height=\"54\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">易错辨析：全局多模态缓存存的是“ViT 视觉嵌入”而非语言 KV 缓存！</text>\n  <text x=\"320\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">外部路由交接时，语言侧仅接收媒体占位符与 handoff 元数据，夹带原始媒体会直接 400 拒载</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "图 1 / 图 2 视觉缓存",
+            "value": "命中跳算 / 未命中写回",
+            "tone": "success"
+          },
+          {
+            "label": "缓存内容性质",
+            "value": "ViT 视觉嵌入（非 KV）",
+            "tone": "primary"
+          },
+          {
+            "label": "编码与语言拓扑",
+            "value": "独立扩缩完全解耦",
+            "tone": "success"
+          },
+          {
+            "label": "传输与缓存耦合度",
+            "value": "完全正交独立可任配",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：Encoder 查全局视觉缓存 → 预取/编码 → 推送嵌入至纯语言预填充",
+        "points": [
+          "全局多模态嵌入缓存复用于跨请求、跨编码器实例的重复图片，彻底消除重复 ViT 算力浪费。",
+          "--enable-mm-global-cache 与 --encoder-transfer-backend 正交解耦，可同时搭配 ZMQ 或 Mooncake 传输。",
+          "若由外部路由做 encoder_handoff，语言侧仅接收占位词元与 handoff 元数据，夹带原始媒体会直接 400 拒载。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · PD 延迟握手",
+        "title": "sgl-router 分配房间号，prefill_start 策略实现首排即发信号重叠",
+        "desc": "请求带唯一房间号 Room#8821 双发 P/D；排队期解码端零空占显存，一旦 P 将其排入首个分块即通知 D 预分配槽位。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 2：PD 引导握手（prefill_start 策略）与分块预填充采首词</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"48\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sgl-router 为请求分配全局唯一房间号 Room#8821，双发至 Prefill 与 Decode</text>\n  <text x=\"320\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">prefill_start 策略：P 排队期 D 暂不占槽；P 首次将该请求排入计算批瞬间发送就绪信号</text>\n\n  <rect x=\"20\" y=\"108\" width=\"290\" height=\"122\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">预填充节点（P）动作流</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">1. 进 PrefillBootstrapQueue 轮询状态</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">2. 排入首个分块即发就绪信号给 D</text>\n  <text x=\"34\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">3. 算完尾块并本地采样产出第 1 词元</text>\n  <text x=\"34\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">4. 首词元写入 MetadataBuffers 随发</text>\n\n  <rect x=\"330\" y=\"108\" width=\"290\" height=\"122\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"344\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码节点（D）并发动作流</text>\n  <text x=\"344\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">1. 校验两端预分配策略与布局一致</text>\n  <text x=\"344\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">2. 收到就绪信号后在 Prealloc 分配槽</text>\n  <text x=\"344\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">3. 查解码前缀复用（跳过已命中前缀）</text>\n  <text x=\"344\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">4. 注册目标物理槽地址 → 触发推流！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "解码预分配策略",
+            "value": "prefill_start",
+            "tone": "success"
+          },
+          {
+            "label": "排队期解码槽空占",
+            "value": "0 槽位（零浪费）",
+            "tone": "success"
+          },
+          {
+            "label": "分块与传输重叠",
+            "value": "后续分块并行重叠",
+            "tone": "primary"
+          },
+          {
+            "label": "首词元产出位置",
+            "value": "P 端本地采样随发",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：Room#8821 匹配 → P 首排发就绪信号 → D 查前缀复用并预分槽位",
+        "points": [
+          "prefill_start 兼顾“排队期不占解码显存”与“计算期重叠后续分块 KV 传输”两大优势。",
+          "解码端在 Prealloc 阶段检查本地基数树前缀复用，仅需让预填充端传输未命中的后缀增量 KV。",
+          "预填充端算完最后一块时就地采样产出第 1 个输出词元并写入元数据缓冲一并发送给解码端。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · RDMA 推流与防护",
+        "title": "KVPoll 五态演进、布局签名校验和核验与中止延迟释放防写穿",
+        "desc": "Mooncake/NIXL 绕过主机 CPU 将新 KV 零拷贝推入解码显存；若中途取消则双向排空锁槽直至收到 ABORT_ACK 防写脏。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">步骤 3：RDMA/MNNVL 零拷贝 KV 推流、布局校验和与中止排空防护</text>\n\n  <rect x=\"20\" y=\"46\" width=\"600\" height=\"58\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"320\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">KVPoll 状态演进：Bootstrapping(1) → WaitingForInput(2) → Transferring(3) → Success(4)</text>\n  <text x=\"320\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Mooncake/NIXL/Mori 绕过 CPU 将新算出的 KV 分块直接 RDMA 写入解码端目标显存槽</text>\n\n  <rect x=\"20\" y=\"118\" width=\"290\" height=\"112\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">数据完整性保护：KV 校验和</text>\n  <text x=\"34\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• 同布局签名：逐请求核验 RDMA 摘要</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 跨 TP/PP 异构布局签名不同时：</text>\n  <text x=\"34\" y=\"202\" font-size=\"12\" fill=\"var(--muted-foreground)\">  仅单次告警并跳过校验防误杀正常请求</text>\n\n  <rect x=\"330\" y=\"118\" width=\"290\" height=\"112\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"344\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">中途取消防写穿：延迟释放机制</text>\n  <text x=\"344\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• P 端中止前先 _wait_sends_drained</text>\n  <text x=\"344\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• D 端移入 PD_RELEASING 暂不释放槽</text>\n  <text x=\"344\" y=\"202\" font-size=\"12\" fill=\"var(--error)\">• 等 P 端 ABORT_ACK 排空确认防 RDMA 写脏</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "KVPoll 状态流转",
+            "value": "1→2→3→4 (Success)",
+            "tone": "success"
+          },
+          {
+            "label": "校验和核验模式",
+            "value": "同布局签名严格核验",
+            "tone": "primary"
+          },
+          {
+            "label": "中止防写穿机制",
+            "value": "PD_RELEASING 等 ACK",
+            "tone": "warning"
+          },
+          {
+            "label": "单词元请求快路径",
+            "value": "P 独立应答免传 KV",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：RDMA 零拷贝写目标槽 → 校验和比对通过 → 通知传输成功",
+        "points": [
+          "KVPoll 五态在注意力 TP/CP 组内经 CPU 通信域同步归约，防止多卡对同一请求裁决分歧。",
+          "若预填充与解码 TP/PP 布局不同，布局签名不等时仅告警跳过校验和，避免误杀异构部署正常请求。",
+          "中途取消时 P 端先等在途块排空，D 端锁槽进 PD_RELEASING 直至收到 ABORT_ACK 彻底杜绝 RDMA 写穿。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 纯解码流式生成",
+        "title": "解码端释放元数据槽，转入无预填充抢占的纯解码 CUDA 图循环",
+        "desc": "DecodeTransferQueue 轮询成功并吐出第 1 词元，请求顺滑进入高并发纯解码批，自第 2 词元起保持极低平稳步间延迟。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 4：解码端准入（PD_RECEIVING → 解码运行批）与无干扰流式生成</text>\n\n  <rect x=\"20\" y=\"46\" width=\"184\" height=\"106\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"112\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">DecodeTransferQueue</text>\n  <text x=\"32\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 轮询得 KVPoll.Success</text>\n  <text x=\"32\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 读取随传第 1 输出词元</text>\n  <text x=\"32\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 释放元数据缓冲槽位</text>\n\n  <line x1=\"204\" y1=\"99\" x2=\"230\" y2=\"99\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"234\" y=\"46\" width=\"186\" height=\"106\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"327\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解码运行队列（全图重放）</text>\n  <text x=\"246\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 无长提示预填充抢占干扰</text>\n  <text x=\"246\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 纯解码批高并发吃满带宽</text>\n  <text x=\"246\" y=\"134\" font-size=\"12\" fill=\"var(--success)\">• 步间延迟（ITL）极稳！</text>\n\n  <line x1=\"420\" y1=\"99\" x2=\"446\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"450\" y=\"46\" width=\"170\" height=\"106\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"535\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">特殊快路径对照</text>\n  <text x=\"462\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">若 max_new_tokens ≤ 1</text>\n  <text x=\"462\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">且无 bootstrap_host：</text>\n  <text x=\"462\" y=\"134\" font-size=\"12\" fill=\"var(--primary)\">P 直接应答免传 KV！</text>\n\n  <rect x=\"20\" y=\"168\" width=\"600\" height=\"62\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">当解码流量持续暴涨而预填充节点闲置时，触发下一阶段：P → D 在线角色动态切换！</text>\n  <text x=\"320\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需重新加载百 GB 权重，也无需销毁重建核心物理键值显存池</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "预填充抢占抖动",
+            "value": "0 次（物理隔离）",
+            "tone": "success"
+          },
+          {
+            "label": "解码步间延迟（ITL）",
+            "value": "高度平稳低方差",
+            "tone": "success"
+          },
+          {
+            "label": "有状态 Responses 支持",
+            "value": "禁用（须显式传历史）",
+            "tone": "warning"
+          },
+          {
+            "label": "集群当前负载特征",
+            "value": "D 满载 / P 闲置",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：PD_RECEIVING → 释放元数据槽 → 解码运行队列全图高速重放",
+        "points": [
+          "解码节点不再受长提示预填充插入打断，可专注大并发批大小配全量 CUDA 计算图压榨显存带宽。",
+          "因 P/D 分处独立进程，所有依赖进程内状态存储的 Responses 特性与内置工具在 HTTP PD 下均不可用。",
+          "面对晚间解码流量激增、预填充节点闲置的配比失衡，集群准备在线动态翻转闲置 P 节点为 D 节点。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 在线角色翻转",
+        "title": "role_switch 双阶段预检 → 清基数树 → 原子拆建 → 最佳努力补解码图",
+        "desc": "原预填充实例经 prepare_only 全票预检通过后，保留权重与物理 KV 池零重分配，秒级反注册、清树重建并切入解码事件循环。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：在线角色动态切换（Prefill → Decode）无重分配原子翻转</text>\n\n  <rect x=\"20\" y=\"46\" width=\"186\" height=\"114\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"113\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① prepare_only 预检</text>\n  <text x=\"32\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 核验完全空闲 +</text>\n  <text x=\"32\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">  PD_HELD 队列为空</text>\n  <text x=\"32\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 核验可用显存 ≥</text>\n  <text x=\"32\" y=\"146\" font-size=\"12\" fill=\"var(--primary)\">  解码图预留需求 GB</text>\n\n  <line x1=\"206\" y1=\"103\" x2=\"226\" y2=\"103\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"230\" y=\"46\" width=\"190\" height=\"114\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"325\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">② 原子拆建（无回滚）</text>\n  <text x=\"242\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 拆 P 队列并反注册引导</text>\n  <text x=\"242\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 重置基数树/HiCache</text>\n  <text x=\"242\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 覆写模式并建 D 队列</text>\n  <text x=\"242\" y=\"148\" font-size=\"12\" fill=\"var(--error)\">• 失败标 unhealthy 须重启</text>\n\n  <line x1=\"420\" y1=\"103\" x2=\"440\" y2=\"103\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"46\" width=\"176\" height=\"114\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"532\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 补图 + 重派循环</text>\n  <text x=\"456\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 幂等捕获解码 CUDA 图</text>\n  <text x=\"456\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">  (失败仅降级即时执行)</text>\n  <text x=\"456\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 抛 PdRoleSwitchRestart</text>\n  <text x=\"456\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• 秒级变身解码节点！</text>\n\n  <rect x=\"20\" y=\"174\" width=\"600\" height=\"56\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心红利：权重与底层物理 KV 显存池原址保留零重分配，仅翻转分离队列与角色状态！</text>\n  <text x=\"320\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">注意：与 Staging Buffer 及延迟解码预分配策略（prefill_start/complete）互斥不可同开</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "权重与 KV 池重分配",
+            "value": "0 字节（原地复用）",
+            "tone": "success"
+          },
+          {
+            "label": "空闲双门禁校验",
+            "value": "idle 且 PD_HELD=0",
+            "tone": "primary"
+          },
+          {
+            "label": "拆建失败后果",
+            "value": "标 unhealthy 须重启",
+            "tone": "warning"
+          },
+          {
+            "label": "补解码图失败后果",
+            "value": "降级即时执行续服",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：prepare_only 通过 → 拆 P 清基数树 → 建 D + 补解码图 → PdRoleSwitchRestart",
+        "points": [
+          "必须同时检查常规空闲与 PD_HELD 为空，并核验可用显存满足解码图预留需求，防半途缺显存或丢暂存请求。",
+          "拆除阶段重置基数树并释放 HiCache 存储，杜绝残留前缀锁槽泄漏或让新角色误命中旧前缀导致腐败。",
+          "拆建段失败无原地回滚须重启，但随后的解码图延迟捕获失败仅优雅降级为即时执行，不影响新角色健康上线。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "从 PD 双端握手队列、中止排空防护到零 KV 重分配的在线角色动态切换，现在我们对照 SGLang 真实源码文件，逐行核实每一个状态枚举、中止防写穿调用与角色翻转原子门禁。",
+    "dictionary": [
+      {
+        "concept": "传输五态枚举与管理器抽象基类",
+        "symbol": "KVPoll / BaseKVManager / KVArgs / StateType",
+        "file": "python/sglang/srt/disaggregation/base/conn.py",
+        "note": "定义五态传输轮询协议、十余类混合状态描述参数、角色切换与延迟解码释放的能力声明开关以及布局校验和比对钩子。"
+      },
+      {
+        "concept": "预填充引导队列与在途排空释放混入",
+        "symbol": "PrefillBootstrapQueue / SchedulerDisaggregationPrefillMixin",
+        "file": "python/sglang/srt/disaggregation/prefill.py",
+        "note": "实现预填充侧引导轮询、Staging Buffer 非 MLA 硬校验、发送中止前的 _wait_sends_drained 排空等待与乐观预填充收口。"
+      },
+      {
+        "concept": "解码预分配队列与传输轮询延迟释放队列",
+        "symbol": "DecodePreallocQueue / DecodeTransferQueue",
+        "file": "python/sglang/srt/disaggregation/decode.py",
+        "note": "管理解码侧槽位预留、前缀命中复用、暂停暂存 PD_HELD、校验和签名豁免以及中止接收锁槽的 PD_RELEASING 队列。"
+      },
+      {
+        "concept": "PD 在线角色动态切换状态机与监管循环",
+        "symbol": "handle_pd_role_switch / teardown_disaggregation / PdRoleSwitchRestart",
+        "file": "python/sglang/srt/disaggregation/role_switch.py",
+        "note": "执行表驱动前置拦截、PD_HELD 校验、解码图余量核验、基数树防毒重置、无回滚原子拆建、最佳努力延迟捕图及事件循环重派。"
+      },
+      {
+        "concept": "AMD ROCm 原生高速 KV 传输引擎",
+        "symbol": "MoriKVManager / TPSliceConfig / GroupedIndexPlan",
+        "file": "python/sglang/srt/disaggregation/mori/conn.py",
+        "note": "基于 CommonKVManager 公共协议栈面向 AMD GPU 提供高速 KV 传输，内置异构 TP 切片配置与 Decode DCP 词元重排计划。"
+      },
+      {
+        "concept": "Mooncake / NIXL 高速 KV 传输实现",
+        "symbol": "MooncakeKVManager / NixlKVManager",
+        "file": "python/sglang/srt/disaggregation/mooncake/conn.py",
+        "note": "提供 RDMA/EFA/MNNVL/TENT 及 UCX/LIBFABRIC 零拷贝 KV 传输核心引擎，支撑单边直写、暂存环缓冲与角色切换拆除。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：KVPoll 五态与管理器契约",
+        "title": "KVPoll 与 BaseKVManager（五态协议、校验和比对与角色切换能力声明）",
+        "file": "python/sglang/srt/disaggregation/base/conn.py",
+        "lines": "L174-L226",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>统一传输五态</strong>：<code>KVPoll</code> 用 0~4 五个整数刻画跨机 KV 传输全生命周期（失败、引导握手中、等待数据输入、正在高速传输、成功完成），供预填充与解码调度循环跨同组多卡统一归约裁决。</li><li><strong>可插拔能力声明（Opt-In）</strong>：<code>BaseKVManager</code> 明确定义两项后端能力标志——<code>supports_role_switch</code>（后端须显式声明并实现 <code>teardown()</code> 才能开放运行时角色切换，且只拆传输资源不动调度器持有的物理 KV 池）与 <code>supports_deferred_decode_kv_release</code>（预填充端须支持在中止排空后回发携带发送卡号的 <code>ABORT_ACK</code>，否则解码锁槽只能靠超时释放）。</li><li><strong>校验和比对钩子</strong>：<code>should_verify_kv_checksum</code> 允许异构 TP 切片等摘要覆盖字节范围不等的对端声明跳过比对，防止跨布局误报。</li></ul>",
+        "code": "class KVPoll:\n    Failed = 0           # 握手超时、对端宕机或 RDMA 传输失败\n    Bootstrapping = 1    # 正在与对端通过引导服务建立端点元数据连接\n    WaitingForInput = 2  # 握手就绪，等待预填充产出 KV 或解码登记目标槽\n    Transferring = 3     # 后台 RDMA/MNNVL 引擎正在异步搬运 KV 分块\n    Success = 4          # 全部 KV 与首词元数据落位完毕，准许进入解码\n\nclass BaseKVManager(ABC):\n    \"\"\"全部传输后端（Mooncake/NIXL/Mori/Ascend）遵循的抽象管理器基类。\"\"\"\n    enable_deferred_decode_kv_release: bool = False\n    supports_host_destination: bool = False\n\n    def should_verify_kv_checksum(self, bootstrap_addr: str) -> bool:\n        # 若预填充端与解码端 TP 宽度不同导致摘要覆盖范围不一致，后端可返回 False 跳过比对\n        return True\n\n    # 能力声明 1：后端须显式置 True 并实现 teardown() 释放传输资源，方支持 PD 角色动态切换\n    supports_role_switch: bool = False\n\n    # 能力声明 2：后端须支持预填充在排空取消块后回发 ABORT_ACK，方支持解码侧无超时延迟释槽\n    supports_deferred_decode_kv_release: bool = False\n\n    def teardown(self) -> None:\n        raise NotImplementedError(f\"{type(self).__name__} does not support PD role switch teardown\")"
+      },
+      {
+        "tab_label": "卡片 2：预填充发送排空与引导收口",
+        "title": "SchedulerDisaggregationPrefillMixin.release_prefill_sender 与 _wait_sends_drained（防 RDMA 读已释显存）",
+        "file": "python/sglang/srt/disaggregation/prefill.py",
+        "lines": "L1204-L1262",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与释放顺序</strong>：当某条预填充请求被客户端取消或传输失败需要退场时，<code>release_prefill_sender</code> 先以尽最大努力方式通知发送器中止并清理房间状态（异常绝不阻断本地资源归还，否则后续空闲不变量校验会炸裂），随后<strong>先调用 <code>_wait_sends_drained</code> 等待后台传输线程把该房间已出队的在途发送块彻底处理完</strong>，最后才归还元数据缓冲槽位，供上层安全释放 KV 物理槽！</li><li><strong>共享超时防单轮雪崩</strong>：<code>_wait_sends_drained</code> 在单次调度轮询内累计共享同一个释放排空总超时预算（<code>disagg_prefill_release_waited</code>），并在轮询间隙持续喂看门狗（<code>feed_watchdog()</code>），既杜绝 RDMA 读已释放显存页，又防止一批坏房间连环拖死调度器触发看门狗误杀。</li></ul>",
+        "code": "def release_prefill_sender(self, req: Req, *, abort_sender: bool) -> None:\n    # 1. 若发送器仍存活，尽最大努力发出中止通知并清理本地房间索引\n    if abort_sender and req.disagg_kv_sender is not None:\n        try:\n            req.disagg_kv_sender.abort()\n        except Exception:\n            logger.exception(\"Failed to notify KV sender of abort for %s\", req.rid)\n        try:\n            req.disagg_kv_sender.clear()\n        except Exception:\n            logger.exception(\"Failed to clear KV sender for %s\", req.rid)\n    # 2. 关键防线：在调用方释放 KV 槽与元数据行之前，必须等待后台发送线程排空在途块！\n    if req.disagg_kv_sender is not None:\n        self._wait_sends_drained(req.disagg_kv_sender)\n    maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)\n    req.pending_bootstrap = False\n\ndef _wait_sends_drained(self, sender) -> None:\n    if not isinstance(sender, CommonKVSender):\n        return\n    manager, room = sender.kv_mgr, sender.bootstrap_room\n    if not manager.awaits_dequeued_chunk(room):\n        return  # 无已出队在途块，零等待直接放行\n    # 同一轮调度内共享总排空超时预算，防多条异常请求串联拖死事件循环\n    start = time.monotonic()\n    deadline = start + (envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.get()\n                        - self.disagg_prefill_release_waited)\n    while manager.awaits_dequeued_chunk(room):\n        if time.monotonic() >= deadline:\n            break\n        self.feed_watchdog()  # 轮询等待期间持续喂狗，避免看门狗误判卡死\n        time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)\n    self.disagg_prefill_release_waited += time.monotonic() - start"
+      },
+      {
+        "tab_label": "卡片 3：在线角色动态切换全闭环",
+        "title": "handle_pd_role_switch 与 _release_prefix_cache_for_role_switch（双空闲检查、无回滚原子拆建与防毒清树）",
+        "file": "python/sglang/srt/disaggregation/role_switch.py",
+        "lines": "L78-L176, L284-L313",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>双重空闲与解码图余量预检</strong>：依次核验 <code>is_fully_idle()</code> 与 <code>PD_HELD</code> 队列为空（拦截权重更新回退暂停中的挂起请求）；若翻向 <code>decode</code> 且尚未捕获解码图，强制要求调用方声明 <code>decode_cuda_graph_memory_gb</code> 并实时探测 GPU 可用显存；若仅处于 <code>prepare_only</code> 阶段，至此返回成功供外层汇总全 DP 工作器全票通过。</li><li><strong>无回滚原子拆建与前缀防毒</strong>：拆除旧角色时若开启基数树，调用 <code>_release_prefix_cache_for_role_switch</code> 清空树缓存、HiCache 存储、请求池与分配器（杜绝跨角色前缀毒化与槽位泄漏）。拆建段抛异常直接置 <code>_pd_role_switch_unhealthy = True</code> 且无回滚；而随后的 <code>ensure_decode_cuda_graphs</code> 失败仅记录日志降级为即时执行，最后设置重启标志触发 <code>PdRoleSwitchRestart</code> 切入新角色循环！</li></ul>",
+        "code": "def handle_pd_role_switch(scheduler: Scheduler, recv_req: PdRoleSwitchReqInput) -> PdRoleSwitchReqOutput:\n    # 1. 双重空闲门禁：常规队列为空，且权重更新回退暂停暂存队列 PD_HELD 也必须为空！\n    if not scheduler.is_fully_idle():\n        return _fail(\"instance is not idle; drain all requests\", safe_to_restore=True)\n    if scheduler.request_lists().get(ListKind.PD_HELD):\n        return _fail(\"retract pause holds requests; drain them first\", safe_to_restore=True)\n    # 2. 若翻向 decode 且尚未捕解码图，实时核验可用显存 ≥ 所需解码图余量\n    will_capture_graphs = new_role == \"decode\" and not scheduler.tp_worker.get_decode_cuda_graph_bs()\n    if will_capture_graphs and (required_graph_gb is None or available_graph_gb < required_graph_gb):\n        return _fail(\"insufficient decode CUDA graph headroom\", safe_to_restore=True)\n    if recv_req.prepare_only:\n        return PdRoleSwitchReqOutput(success=True, message=\"ready\", safe_to_restore=True)\n    # 3. 原子拆建段（无原地回滚！物理 KV 池保留零重分配，仅拆建分离队列与清树）\n    try:\n        teardown_disaggregation(scheduler)  # 内部清基数树/HiCache，P 端反注册引导，D 端关套接字\n        scheduler.gc_controller.on_cache_reset()\n        get_context().override(\"role_switch.flip\", disaggregation_mode=new_role)\n        scheduler.init_disaggregation()\n    except Exception as e:\n        scheduler._pd_role_switch_unhealthy = True  # 半残不可逆，永久标记不健康须重启\n        return _fail(f\"role switch failed; instance unhealthy, restart required: {e}\")\n    # 4. 切向解码后的最佳努力延迟捕图：失败不致不健康，仅降级为即时执行\n    if new_role == \"decode\":\n        try:\n            scheduler.tp_worker.ensure_decode_cuda_graphs(recv_req.decode_cuda_graph_bs)\n        except Exception:\n            logger.exception(\"Decode CUDA graph capture on role switch failed\")\n    scheduler._event_loop_should_restart = True  # 触发抛 PdRoleSwitchRestart 重派新循环\n    return PdRoleSwitchReqOutput(success=True, message=\"ok\", old_role=old_role, new_role=new_role)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在 PD 分离式推理架构中，当客户端发来仅要求生成 0 或 1 个词元（max_new_tokens 为 0 或 1）且未指定 bootstrap_host 的请求直达预填充节点时，预填充节点无需把 KV 传输给解码节点，而是直接就地采样应答并让提示自然进入自身前缀缓存。",
+        "ans": "T",
+        "ok": "判断正确！预填充节点本就负责采样产出第 1 个输出词元，对于 max_new_tokens ≤ 1 且无 bootstrap_host 的请求可直接独立应答免传输（若索要 >1 词元却无 bootstrap_host 则 HTTP 400 拒载）。",
+        "bad": "判断错误。此说法完全正确！这是 SGLang 的单词元直答优化（prefill_answers_alone: true），sgl-router 开启 --pd-one-token-on-prefill-only 即可路由利用。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "当解码侧 KV 预分配策略设为 prefill_complete 时，虽然解码端在预填充完成前不会提前占用目标 KV 槽位，但预填充端依然可以把分块预填充计算与跨机 KV 传输高度并行重叠。",
+        "ans": "F",
+        "ok": "判断正确！prefill_complete 直到全部预填充块算完并接受终态结果后才向解码端发就绪信号，因此分块预填充与 KV 传输完全无法重叠；能够既省排队空占又实现分块计算与传输重叠的策略是 prefill_start！",
+        "bad": "判断错误。prefill_complete 下分块预填充与 KV 传输不能重叠（完全串行）；只有 early 与 prefill_start 支持计算与传输重叠。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在 AWS 集群使用 Mooncake 的 EFA 协议（MOONCAKE_PROTOCOL=efa）传输 KV 缓存时，为了最大化显存利用率，运维应主动开启 SGLANG_CUSTOM_MEM_POOL=NVLINK 与 PyTorch 可扩展显存段（expandable_segments:True）。",
+        "ans": "F",
+        "ok": "判断正确！当前 libfabric 的 EFA 驱动无法传输基于 CUDA VMM 的缓冲区，因此使用 MOONCAKE_PROTOCOL=efa 时严禁设置 NVLINK/BAREX 自定义池、严禁开启 expandable_segments，且捕获后 KV 重调会自动禁用，否则必引发 fi_read/fi_write 失败！",
+        "bad": "判断错误。AWS EFA 与 CUDA VMM 缓冲不兼容，开启 NVLINK 自定义池或 expandable_segments 会被启动校验直接拦截或导致底层 libfabric 传输崩溃！"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在多模态 EPD 三分离架构中，采用外部路由器自主选编码器交接模式（External Encoder Handoff）时，路由器向纯语言工作器发送的 /generate 请求中可以同时附带原始图片字节和 encoder_handoff 字段作为双保险备份。",
+        "ans": "F",
+        "ok": "判断正确！外部交接契约明确规定：发往语言工作器的 /generate 只能携带每个媒体项对应的占位词元和 encoder_handoff 字段，凡携带原始媒体的请求都会直接被返回 HTTP 400 拒载！",
+        "bad": "判断错误。外部交接模式下语言工作器严禁接收原始媒体载荷（会直接以 400 拒载），原始媒体只能发给选定的独立编码器 /encode 接口。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 EPD 部署中，编码器节点开启的 --enable-mm-global-cache（基于 Mooncake 的全局多模态嵌入缓存）与 --encoder-transfer-backend 完全正交解耦：即使特征传输选用 ZMQ，依然可以独立开启全局视觉嵌入缓存以跨实例复用重复图片的 ViT 特征。",
+        "ans": "T",
+        "ok": "判断正确！--enable-mm-global-cache 管的是跨实例查找与存储多模态视觉嵌入（非语言 KV 缓存），--encoder-transfer-backend 仅管编码器向语言端的特征传输通道，两者完全解耦。",
+        "bad": "判断错误。此说法完全正确！全局多模态嵌入缓存可在任意 --encoder-transfer-backend（包括 ZMQ 与 Mooncake）下独立启用。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在 PD 在线角色动态切换（role_switch）过程中，为了确保新角色拥有干净的显存空间，引擎每次翻转角色都会销毁并重新申请整个大模型的权重显存和物理键值显存池。",
+        "ans": "F",
+        "ok": "判断正确！角色切换的核心优势就在于权重与物理 KV 显存池完全角色无关、全程原址保留零重分配！引擎仅拆建外围分离队列/元数据缓冲/传输管理器，并重置基数树（释放逻辑映射槽位而非重建物理显存池）。",
+        "bad": "判断错误。权重与物理 KV 显存池在角色切换期间绝不销毁重建，仅拆建角色专属分离结构与清空基数树索引映射。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": true,
+        "text": "【多选】在 PD 分离式推理集群的数据完整性与故障防护机制中，下列叙述正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 若客户端在 KV 传输中途取消请求，解码端开启延迟释放后会将槽位留在 PD_RELEASING 队列直至收到预填充端 ABORT_ACK 排空确认（或超时）再归还，防止远端 RDMA 写穿新请求显存"
+          },
+          {
+            "v": "B",
+            "t": "B. 开启 KV 校验和核验后，当预填充端与解码端的 TP 宽度或流水线阶段布局签名不一致时，解码端会单次记录告警并放行请求跳过比对，避免误杀异构部署正常流量"
+          },
+          {
+            "v": "C",
+            "t": "C. HTTP PD 支持前台流式 POST /v1/responses 生成，但不支持依赖进程本地状态存储的 store、previous_response_id、background=true 以及需要多轮往返的内置工具"
+          },
+          {
+            "v": "D",
+            "t": "D. 为降低延迟，预填充节点在收到中止请求后应立刻释放其 KV 显存槽位，无需等待后台发送线程排空已出队的在途传输块"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部真实精准；D 错误，预填充端释放槽位前必须先调用 _wait_sends_drained 等待后台传输线程处理完该房间已出队的在途发送块，避免 RDMA 网卡读取已释放并被复用的内存页。",
+        "bad": "答案应选 ABC。D 错误：预填充侧必须先等待在途发送块排空（_wait_sends_drained）再释放元数据与 KV 槽位，否则存在严重的 RDMA 读脏数据风险。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": false,
+        "text": "对比 PD 分离的三种解码侧 KV 预分配策略（early、prefill_start、prefill_complete），下列关于超时起算点与特性兼容性的说法哪一项完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. prefill_start 的预填充引导超时从请求进入等待队列瞬间起算；prefill_complete 从发送第一个分块起算"
+          },
+          {
+            "v": "B",
+            "t": "B. prefill_start 在预填充首次排入计算批并发送就绪信号时起算引导超时（与并发预填充计算共享该时长）；prefill_complete 在接受最终预填充结果后才起算引导超时；二者均不支持在线角色切换与暂存缓冲"
+          },
+          {
+            "v": "C",
+            "t": "C. 运维可以只在解码端单独开启 prefill_complete 而预填充端保持 early，两端会自动无感协商兼容"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启 prefill_start 或 prefill_complete 后，必须手动关闭乐观预填充（--optimistic-prefill-attempts 0）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！B 完整准确对应官方文档与实现；A 弄错了起算点；C 错误，两端必须版本一致且同时开启相同策略，新版解码端直接拒载策略失配的对端；D 错误，延迟分配会自动把乐观预填充尝试次数从 0 解析为 1，禁用会被拒载。",
+        "bad": "答案应选 B。prefill_start 引导超时自首次排入发信号起算，prefill_complete 自最终结果落位后起算；两端必须同步开启相同策略且自动启用乐观预填充。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": true,
+        "text": "【多选】关于 Mooncake、NIXL、Mori 及解码侧暂存环缓冲（Staging Buffer）的工程配置规则，下列说法正确的有哪些？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 GB200/GB300 NVL72 上使用 NIXL 走多机 NVLink（MNNVL）传输 KV 时，只需两端设置 SGLANG_CUSTOM_MEM_POOL=NVLINK，无需设置 Mooncake 专属的 MC_FORCE_MNNVL"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 CUDA/ROCm 上使用 NIXL UCX 后端时，若环境变量 UCX_NET_DEVICES 非空，其优先级高于命令行 --disaggregation-ib-device 网卡映射"
+          },
+          {
+            "v": "C",
+            "t": "C. 解码侧暂存环缓冲（SGLANG_DISAGG_STAGING_BUFFER=1）专为非 MLA 模型（GQA/MHA）优化小包聚合，严禁用于 MLA 模型，且要求分块预填充大小为正并整除物理分页大小"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 Intel XPU 容器中使用 Mooncake TENT Level Zero IPC 传输特征时，只需给编码器与语言容器各自暴露单独 1 张卡且无需 SYS_PTRACE 权限"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "选择正确！A、B、C 全部真实准确；D 错误，Intel XPU 上 TENT 依赖 pidfd_getfd 跨进程映射对端显存，要求双服务端均能看见两张卡（通过 --base-gpu-id 选卡）且容器须加 --cap-add SYS_PTRACE，否则静默回退 TCP。",
+        "bad": "答案应选 ABC。D 错误：XPU TENT 要求双端均可见双卡且容器须授予 SYS_PTRACE 权限，否则无法跨进程映射显存而静默回退慢速 TCP。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在多模态 EPD 三分离部署中，若希望外部智能路由器（如 Dynamo）自主选择编码器并与运行 Rust 服务端的纯语言工作器交接视觉特征，下列哪一组前置条件与交接协议完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 语言工作器需满足 PP=1、单 DP 副本且使用 zmq_to_scheduler 后端；路由器用全局唯一 rid 关联对编码器的按模态 /encode 与对语言侧附带 encoder_handoff 的已分词 /generate"
+          },
+          {
+            "v": "B",
+            "t": "B. 语言工作器必须开启 PP=4 与 DPA=8，且必须使用 mooncake 传输后端"
+          },
+          {
+            "v": "C",
+            "t": "C. 路由器可复用相同 rid 并发派发多条不同图片请求，编码器靠时间戳自行区分"
+          },
+          {
+            "v": "D",
+            "t": "D. 路由器须先向编码器发完 /encode 并等其释放内存彻底关闭连接后，再把原始图片发给语言工作器"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！外部编码器交接要求 Rust 服务端、PP=1、单 DP 副本与 zmq_to_scheduler 后端；路由器并行保持 /encode 连接直至嵌入交付，并向语言侧发含相同唯一 rid 与 encoder_handoff 的无原始媒体 /generate 请求！",
+        "bad": "答案应选 A。外部交接要求 PP=1、单 DP 与 zmq_to_scheduler，且必须使用每请求唯一 rid 匹配保活的 /encode 与仅含占位符及 handoff 字段的 /generate。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "text": "下列关于多模态 EPD 中 Mooncake 全局多模态嵌入缓存（--enable-mm-global-cache）的描述中，哪一项最准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 它替代了预填充与解码节点之间的语言 KV 缓存传输通道，开启后解码节点直接从 Mooncake 读取文本注意力 KV"
+          },
+          {
+            "v": "B",
+            "t": "B. 它部署在编码器侧，以 Mooncake 为共享存储缓存重复输入图片的 ViT 视觉嵌入（命中则预取跳过编码，未命中则编码并后台异步写入），支持 CUDA 与昇腾 NPU"
+          },
+          {
+            "v": "C",
+            "t": "C. 它仅在 --encoder-transfer-backend 也设为 mooncake 时才允许开启"
+          },
+          {
+            "v": "D",
+            "t": "D. 它仅支持 NVIDIA CUDA 显卡，无法在华为昇腾 NPU 上工作"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！--enable-mm-global-cache 在编码器侧利用共享 Mooncake 缓存跨实例复用的 ViT 视觉嵌入（非语言 KV 缓存），支持 CUDA 与昇腾 NPU，且独立于 --encoder-transfer-backend！",
+        "bad": "答案应选 B。A 混淆了视觉嵌入与语言 KV；C 忽略了其与传输后端的正交性；D 错误，该特性通过动态解析设备模块同时支持 CUDA 与昇腾 NPU。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 760 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"157\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某运行中的 Prefill 实例收到切换为 Decode 的角色翻转指令，当前内部快照如下：</text>\n\n  <rect x=\"18\" y=\"42\" width=\"232\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"30\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">常规空闲检查</text>\n  <text x=\"30\" y=\"84\" font-size=\"12\" fill=\"var(--foreground)\">is_fully_idle() == True</text>\n  <text x=\"30\" y=\"102\" font-size=\"12\" fill=\"var(--muted-foreground)\">运行与常规等待队列均为空</text>\n\n  <rect x=\"264\" y=\"42\" width=\"232\" height=\"72\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"276\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">暂停暂存队列（PD_HELD）</text>\n  <text x=\"276\" y=\"84\" font-size=\"12\" fill=\"var(--error)\">当前滞留请求数 = 3 条</text>\n  <text x=\"276\" y=\"102\" font-size=\"12\" fill=\"var(--muted-foreground)\">（权重更新回退暂停暂存）</text>\n\n  <rect x=\"510\" y=\"42\" width=\"232\" height=\"72\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"522\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">基数树前缀缓存</text>\n  <text x=\"522\" y=\"84\" font-size=\"12\" fill=\"var(--foreground)\">已开启 RadixCache</text>\n  <text x=\"522\" y=\"102\" font-size=\"12\" fill=\"var(--muted-foreground)\">树中仍有 20 万历史前缀槽</text>\n\n  <text x=\"18\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">请问：handle_pd_role_switch 面对当前快照会做出何种裁决？待条件满足正式翻转时，对那 20 万基数树槽位作何处理？</text>\n</svg>",
+        "text": "【看图裁决】观察上方 Prefill 实例请求翻转为 Decode 时的内部状态快照（is_fully_idle=True、PD_HELD 滞留 3 条、基数树存有 20 万槽），handle_pd_role_switch 的即时裁决以及后续满足条件正式翻转时对基数树的处置是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 立即放行翻转，并保留那 20 万基数树前缀槽供新解码角色直接复用"
+          },
+          {
+            "v": "B",
+            "t": "B. 立即拒绝本次切换（因为 PD_HELD 非空，标记 safe_to_restore=True 须先恢复生成并排空）；待排空正式翻转时，必须彻底重置基数树并清空请求池与分配器"
+          },
+          {
+            "v": "C",
+            "t": "C. 立即拒绝并将该实例永久标记为 _pd_role_switch_unhealthy 要求运维重启"
+          },
+          {
+            "v": "D",
+            "t": "D. 强行丢弃 PD_HELD 中的 3 条请求后立即翻转为解码节点"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！虽然 is_fully_idle() 为 True，但 PD_HELD 中滞留的 3 条暂停请求会被 handle_pd_role_switch 显式拦截拒绝（且因尚未拆旧端，safe_to_restore=True 不会标不健康）；待排空正式翻转时，_release_prefix_cache_for_role_switch 必须重置基数树与分配器，防止旧前缀锁槽泄漏与跨角色数据毒化！",
+        "bad": "答案应选 B。PD_HELD 非空在预检阶段即被安全拒绝（safe_to_restore=True）；正式翻转时严禁保留旧角色的基数树前缀槽，必须彻底重置清理。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "在 PD 分离式推理架构中，网关为同一请求生成全局唯一的【空1】下发至预填充与解码双端以配对握手；若传输中途客户端取消请求，解码端开启延迟释放后将槽位锁在 PD_RELEASING 队列直至收到预填充端发回的【空2】排空确认（或超时）后再释放。",
+        "blanks": [
+          {
+            "ph": "空1：配对 P/D 双端请求的唯一标识名",
+            "std": "引导房间号",
+            "accept": [
+              "引导房间号",
+              "房间号",
+              "bootstrap_room",
+              "bootstrap room",
+              "bootstraproom",
+              "引导室号"
+            ]
+          },
+          {
+            "ph": "空2：预填充排空中止块后发回的确认报文名",
+            "std": "ABORT_ACK",
+            "accept": [
+              "abort_ack",
+              "abortack",
+              "中止确认",
+              "排空确认",
+              "中断确认",
+              "abort确认"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "在三种解码侧 KV 预分配策略中，能在请求处于预填充排队期不占用解码显存、并在预填充首次将其排入计算批次时立即发信号以重叠后续分块传输的折中策略是【空1】；开启非 early 延迟预分配后，预填充端会自动将【空2】尝试次数从 0 解析为 1。",
+        "blanks": [
+          {
+            "ph": "空1：折中兼顾省显存与重叠的策略名",
+            "std": "prefill_start",
+            "accept": [
+              "prefill_start",
+              "prefillstart",
+              "预填充开始",
+              "预填充启动"
+            ]
+          },
+          {
+            "ph": "空2：延迟预分配自动启用的预填充机制名",
+            "std": "乐观预填充",
+            "accept": [
+              "乐观预填充",
+              "optimistic_prefill",
+              "optimistic prefill",
+              "optimistic-prefill",
+              "optimistic-prefill-attempts"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "在 SGLang 五大 KV 传输后端中，面向 AMD ROCm GPU 原生打造的高速传输引擎是【空1】；而专为非 MLA 模型（GQA/MHA）在预填充与解码异构 TP 宽度下聚合细碎小包传输的解码侧环形池优化名为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：AMD ROCm 原生 KV 传输后端名",
+            "std": "mori",
+            "accept": [
+              "mori",
+              "mori-ep",
+              "mori传输",
+              "mori后端"
+            ]
+          },
+          {
+            "ph": "空2：解码侧聚合小包传输的环形缓冲名称",
+            "std": "暂存缓冲",
+            "accept": [
+              "暂存缓冲",
+              "暂存环缓冲",
+              "staging buffer",
+              "staging_buffer",
+              "sglang_disagg_staging_buffer",
+              "暂存池",
+              "环形暂存缓冲"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "多模态 EPD 三分离部署中，独立视觉编码服务通过命令行参数【空1】启动，纯语言预填充服务通过【空2】启动并指定编码器地址列表，从而将视觉编码与语言预填充完全解耦并独立水平扩缩。",
+        "blanks": [
+          {
+            "ph": "空1：启动纯视觉编码器的参数名",
+            "std": "--encoder-only",
+            "accept": [
+              "--encoder-only",
+              "encoder-only",
+              "encoder_only",
+              "仅编码器"
+            ]
+          },
+          {
+            "ph": "空2：启动纯语言预填充节点的参数名",
+            "std": "--language-only",
+            "accept": [
+              "--language-only",
+              "language-only",
+              "language_only",
+              "仅语言"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在 EPD 集群的编码器节点上开启【空1】可借助共享 Mooncake 跨请求复用重复图片的【空2】，命中时直接预取跳过昂贵的视觉编码前向计算，未命中则在后台异步写入全局缓存。",
+        "blanks": [
+          {
+            "ph": "空1：开启全局视觉嵌入缓存的参数名或中文名",
+            "std": "--enable-mm-global-cache",
+            "accept": [
+              "--enable-mm-global-cache",
+              "enable-mm-global-cache",
+              "enable_mm_global_cache",
+              "全局多模态嵌入缓存",
+              "全局多模态缓存",
+              "全局视觉嵌入缓存"
+            ]
+          },
+          {
+            "ph": "空2：该全局缓存中存储的数据对象",
+            "std": "视觉嵌入",
+            "accept": [
+              "视觉嵌入",
+              "多模态嵌入",
+              "vit嵌入",
+              "图像嵌入",
+              "多模态编码特征",
+              "视觉特征",
+              "embeddings",
+              "vit embeddings"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "在 PD 在线角色动态切换中，多 DP 实例先通过将请求字段【空1】设为真对全部工作器做预检全票通过后再发起正式拆建；翻转成功完毕后，调度器通过抛出专用异常【空2】跳出旧角色事件循环，由外层监管器无缝重派进入新角色循环。",
+        "blanks": [
+          {
+            "ph": "空1：两阶段预检的布尔字段名",
+            "std": "prepare_only",
+            "accept": [
+              "prepare_only",
+              "prepareonly",
+              "仅准备",
+              "预检标志"
+            ]
+          },
+          {
+            "ph": "空2：触发事件循环重派的专用异常类名",
+            "std": "PdRoleSwitchRestart",
+            "accept": [
+              "pdroleswitchrestart",
+              "角色切换重启异常",
+              "事件循环重启异常"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "PD 分离双端接力状态机、三种预分配策略权衡与 RDMA 取消防写穿设计",
+        "prompt": "某大模型线上服务面对“混合长文摘要（32K 输入）与高并发短对话（1K 输入、2K 输出）”的混合负载，决定从一体化调度迁移至 SGLang PD 分离架构。\n（1）说明一体化调度在该混合负载下暴露的两大核心性能痛点，以及 PD 分离双端围绕唯一引导房间号与 KVPoll 五态完成请求接力的完整数据流（须指出第 1 个输出词元在何处产出并如何传递）；\n（2）针对解码端显存紧张且预填充偶发排队的场景，全面对比 early、prefill_start 与 prefill_complete 三种解码预分配策略的利弊，说明为何本场景最适合推荐 prefill_start？\n（3）若一条正在 RDMA 传输 KV 的请求被客户端突然中止，预填充端与解码端分别须执行哪道核心安全机制来防止 RDMA 读写已释放显存页？",
+        "demo": "（1）一体化痛点与 PD 双端接力数据流：\n• 两大痛点：① 预填充抢占中断（32K 长文预填充插入严重拉高正在生成的短对话步间延迟 ITL）；② 数据并行注意力负载失衡（同一时间步一卡算长预填充、另一卡算短解码造成集合通信木桶短板）。\n• 双端接力流：sgl-router 为请求分配全局唯一引导房间号（bootstrap_room）双发 P/D；预填充端在 PrefillBootstrapQueue 完成握手（KVPoll 经 Bootstrapping→WaitingForInput→Transferring→Success），计算完尾块后就地采样产出第 1 个输出词元并写入元数据缓冲；解码端在 DecodePreallocQueue 查前缀复用并分配目标物理槽位回传给 P 端，随后进入 DecodeTransferQueue 轮询接收 RDMA 推送的增量 KV 与第 1 词元，传输完毕释放元数据槽并将请求转入解码运行批，自第 2 词元起持续流式生成。\n（2）三种预分配策略权衡与选型：\n• early：到达解码即占槽，分块计算与传输重叠最佳，但在 32K 长文排队期间长期空占解码显存，挤压短对话并发；\n• prefill_complete：预填充全算完才通知解码分槽，对解码显存零空占，但分块预填充与 KV 传输完全串行无法重叠，拉高长文首字延迟且占用预填充暂存显存；\n• prefill_start（推荐）：请求在预填充排队期不占解码显存，一经排入首个计算分块立即发就绪信号，把解码握手、目标槽预留与后续分块 KV 传输全部重叠进剩余预填充计算中，兼得零排队空占与低首字延迟（两端须同步开启且自动启用乐观预填充）。\n（3）双向中止排空防 RDMA 读/写脏显存：\n• 预填充端：释放取消请求的元数据缓冲与 KV 槽位之前，必须先调用 _wait_sends_drained 等待后台传输线程处理完该房间已出队的在途发送块（共享总超时预算并持续喂狗），杜绝网卡异步读取已复用页；\n• 解码端：开启延迟释放后，将中止中的接收请求锁入 PD_RELEASING 队列暂不归还目标 KV 槽位，直至预填充端发回排空确认报文 ABORT_ACK（或达到安全超时）再释放，彻底杜绝远端 RDMA 尾包写穿新请求显存。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确剖析一体化两大痛点，完整勾勒引导房间号双发、KVPoll 五态、P 端采首词随元数据传 D 端及 D 端续解流程"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准对比 early/prefill_start/prefill_complete 在显存空占与计算传输重叠度上的权衡，合理论证推荐 prefill_start"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】双端并举讲清 P 端 _wait_sends_drained 排空等待与 D 端 PD_RELEASING 锁槽待 ABORT_ACK 防 RDMA 读/写穿机制"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "大规模多模态 EPD 三分离微服务架构与外部交接/全局视觉缓存设计",
+        "prompt": "某互联网平台运营海量高清商品图文问答与多轮视觉导购服务，同一批热门商品主图会在不同用户会话中高频重复出现。团队计划用 SGLang 建设多模态 EPD 三分离集群。\n（1）相比传统的 PD 二分离，为何必须进一步把视觉编码器拆成独立的第三层服务池？写出编码器池、纯语言预填充池与解码池三类服务的核心启动职责分工；\n（2）针对高频重复商品主图场景，团队计划开启 `--enable-mm-global-cache` 并同时纠结特征传输应选 ZMQ 还是 Mooncake：请辨析 `--enable-mm-global-cache` 与 `--encoder-transfer-backend` 的正交关系，并描述一张图片命中与未命中全局视觉缓存时的完整处理链路；\n（3）若平台希望由外部自研路由网关统一掌控编码器负载均衡（采用 External Encoder Handoff 模式），写出路由器发往编码器与语言工作器的两路契约要点，以及语言工作器必须满足的三项运行时限制。",
+        "demo": "（1）EPD 三分离动机与三层职责分工：\n• 拆层动机：视觉编码（ViT）是纯初始化高算力任务，在 PD 二分离中与语言预填充强耦合，高清多图密集场景会令视觉编码算力瓶颈拖垮纯文本预填充，且无法对视觉编码层单独做水平扩缩容与均衡；\n• 三层分工：① 视觉编码池（--encoder-only）：仅加载 ViT 执行图像预处理与视觉特征提取，支持 HTTP 或 gRPC 接入并可独立按图像 QPS 弹性扩缩；② 纯语言预填充池（--language-only --disaggregation-mode prefill --encoder-urls ...）：不运行 ViT，专注接收视觉嵌入并融合文本词元完成长上下文预填充与首词采样；③ 解码池（--disaggregation-mode decode）：通过 RDMA 接收语言 KV 缓存，专注高并发低延迟自回归生成。\n（2）全局视觉缓存与特征传输后端的正交关系及命中/未命中链路：\n• 正交辨析：--enable-mm-global-cache 控制的是编码器是否向共享 Mooncake 存储查询和缓存跨实例复用的“ViT 视觉特征嵌入”（绝不是语言模型的 KV 缓存）；--encoder-transfer-backend 仅控制编码器把特征交付给纯语言预填充节点的传输通道（zmq_to_scheduler / zmq_to_tokenizer / mooncake）。两者完全正交，即便特征传输走 ZMQ 也可独立启用 Mooncake 全局视觉嵌入缓存（CUDA 与昇腾 NPU 均支持）；\n• 命中/未命中链路：图片到达编码器后先查 Mooncake 全局缓存——若热门主图命中，直接预取历史视觉嵌入彻底跳过昂贵的 ViT 前向计算并立刻交付语言侧；若未命中，正常运行 ViT 计算视觉嵌入，在向语言侧交付的同时于后台异步写回全局缓存供后续请求跨实例复用。\n（3）外部路由器交接双路契约与三项限制：\n• 双路契约：① 路由器为每条请求分配全局唯一 rid，向选定编码器按模态发送原生 /encode（req_id={rid}_local_part_{index}，附带模态总数 num_parts）并保持连接打开直至特征交付完毕；② 并行向语言工作器发送已分词 /generate 请求，携带相同唯一 rid、每媒体项对应 1 个占位词元、绝不携带原始媒体（带原始媒体直接报 400 拒载）以及指名目标编码器与各模态项数的 encoder_handoff 字段，语言工作器凭 rid 向指定编码器注册接收地址经 ZMQ 收特征；\n• 三项运行时限制：语言工作器必须运行在 Rust 服务端（SGLANG_RUST_SERVER=1）+ 启用外部交接标志、使用 zmq_to_scheduler 特征传输后端，且严格满足 PP=1 与单 DP 副本。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】讲清 EPD 解除视觉编码与语言预填充耦合实现独立水平扩缩的动机，准确界定 E/P/D 三层职责"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准辨析全局多模态缓存（存 ViT 嵌入）与编码传输后端的正交独立性，并完整写出命中预取跳算与未命中异步写回链路"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】完整写出外部交接双路契约（唯一 rid、保活 /encode、占位词元+encoder_handoff 禁原始媒体）及 Rust 服务端/PP=1/单 DP/zmq_to_scheduler 限制"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "title": "【看图排障】AWS EFA 崩溃、MLA 暂存缓冲拒载与角色切换异常三连生产事故修复",
+        "prompt": "请结合上方故障情景图中的故障 1、故障 2 与故障 3，逐一剖析深层底层原因并给出完整、准确的修复与处置方案：\n（1）故障 1（AWS EFA + NVLINK 内存池 + expandable_segments 报错或传输失败）：剖析 libfabric EFA 驱动的底层限制，列出必须修改的四项配置；\n（2）故障 2（MLA 模型同时开启 Staging Buffer 与在线角色动态切换遭拒载）：分别说明 Staging Buffer 拒绝 MLA 模型的架构原因、对非 MLA 模型的分块与 PP 约束，以及为何在线角色切换也明确拒绝 Staging Buffer？\n（3）故障 3（对比角色切换中“场景 A：拆建原子段抛异常”与“场景 B：切解码后延迟捕图失败”）：分别说明两种场景下实例的健康状态标志、能否回滚/续服以及运维正确动作。",
+        "svg": "<svg viewBox=\"0 0 760 185\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"752\" height=\"177\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">故障情景图：某大型云上 PD/EPD 分离集群上线后接连爆出三起典型生产故障</text>\n\n  <rect x=\"18\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"30\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">故障 1：AWS EFA 传输崩溃</text>\n  <text x=\"30\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">采用 MOONCAKE_PROTOCOL=efa</text>\n  <text x=\"30\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">却同时配置了 NVLINK 内存池</text>\n  <text x=\"30\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">并开启 expandable_segments</text>\n  <text x=\"30\" y=\"148\" font-size=\"12\" fill=\"var(--error)\">→ 启动报错或 fi_write 失败！</text>\n\n  <rect x=\"264\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"276\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">故障 2：MLA 误开暂存缓冲</text>\n  <text x=\"276\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">部署 DeepSeek MLA 模型，</text>\n  <text x=\"276\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">开启 SGLANG_DISAGG_STAGING</text>\n  <text x=\"276\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">_BUFFER=1 且启用在线角色切换</text>\n  <text x=\"276\" y=\"148\" font-size=\"12\" fill=\"var(--warning)\">→ 均遭初始化与切换门禁拒载！</text>\n\n  <rect x=\"510\" y=\"44\" width=\"232\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"522\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">故障 3：角色切换中途异常</text>\n  <text x=\"522\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">场景 A：teardown 后 init 异常；</text>\n  <text x=\"522\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">场景 B：init 成功后切解码</text>\n  <text x=\"522\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">延迟捕获 CUDA 图失败；</text>\n  <text x=\"522\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">→ 两者健康状态与处置迥异！</text>\n</svg>",
+        "demo": "（1）故障 1（AWS EFA 与 VMM 冲突）根因与四项修复：\n• 根因：当前 libfabric 的 EFA 提供者无法对基于 CUDA 虚拟显存管理（VMM）分配的显存缓冲执行远程读写，而 NVLINK/BAREX 自定义内存池、PyTorch 可扩展段及捕获后 KV 重调底层均依赖 CUDA VMM，强行叠加必然触发启动拦截或运行期 fi_read/fi_write 失败；\n• 四项修复：① 禁用 SGLANG_CUSTOM_MEM_POOL=NVLINK / BAREX（单机内若需可用默认分配器支撑的 INTRA_NODE_NVLINK）；② 关闭 PYTORCH_CUDA_ALLOC_CONF 中的 expandable_segments:True；③ 取消设置 MC_FORCE_MNNVL 与 NCCL_MNNVL_ENABLE（EFA 并非 MNNVL 传输）；④ 确认捕获后 KV 重调保持自动关闭状态，同时正确映射 /dev/infiniband/uverbs* 设备并解除 memlock 限制。\n（2）故障 2（Staging Buffer 误配）根因与约束：\n• 拒绝 MLA 原因：暂存环缓冲专为 GQA/MHA 等非 MLA 模型在预填充与解码异构 TP 宽度下把零散头部切片聚合成连续大块传输而设计，MLA 仅共享单潜在键值头无此零散切片结构，故初始化直接报错拦截；\n• 非 MLA 约束：必须设置正整数的 chunked_prefill_size 且其严格为物理分页大小的整数倍（以便构建固定分页切片网格），且当 PP > 1 时仅支持 Mooncake 后端；\n• 排斥角色切换原因：暂存环缓冲额外维护复杂的解码端环形池状态与预取句柄，当前角色切换拆建器（_reject_reason）显式拒绝开启暂存缓冲的实例以保证拆建原子可靠。\n（3）故障 3（角色切换双场景精准处置）：\n• 场景 A（teardown/反注册/init_disaggregation 原子拆建段异常）：此时旧角色队列与传输管理器已被拆除，新角色尚未建成，系统处于不可逆的半残态且无原地回滚机制；引擎立刻将实例永久标记为 _pd_role_switch_unhealthy = True 且返回 safe_to_restore = False，拒绝后续一切切换与流量恢复，运维必须重启该实例；\n• 场景 B（原子拆建成功、切向 decode 后 ensure_decode_cuda_graphs 捕获失败）：此时新解码角色的队列、池与传输引擎已全部健康就绪，延迟捕图属于最佳努力优化；异常被捕获记录后不会标记不健康，系统优雅降级为即时执行模式并正常抛出 PdRoleSwitchRestart 切入解码循环继续对外服务（无需重启，待排查显存余量后再优化图捕获）。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准定位 libfabric EFA 不支持 CUDA VMM 缓冲的根因，答全禁用 NVLINK/BAREX 池、禁用 expandable_segments、禁 MNNVL 开关及关闭捕获后重调四项修复"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】讲清 Staging Buffer 专为非 MLA 异构头部聚合设计故拒 MLA、正分页整除分块与 PP>1 限 Mooncake，以及角色切换显式拒绝暂存缓冲"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】准确阐明场景 A 拆建失败处于半残无回滚态，永久标 unhealthy（safe_to_restore=False），必须重启实例"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】准确阐明场景 B 延迟捕图失败不标不健康，优雅降级为即时解码并正常抛出 PdRoleSwitchRestart 续服"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "title": "在线角色动态切换全流程工程设计：零重分配复用、防毒清树与双阶段分布式协同",
+        "prompt": "某大型在线推理平台拥有一套 8 卡 DPA 分离集群（初始 4 台 Prefill + 4 台 Decode，开启 RadixCache 与 HiCache，采用 Mooncake 后端）。运营希望在晚高峰实现全自动化秒级把 2 台闲置 Prefill 实例翻转为 Decode 实例。\n（1）为什么 SGLang 的 role_switch 能做到秒级完成翻转而无需等待数分钟重新加载权重和重建 KV 池？在从 Prefill 翻向 Decode 时，底层到底拆除了哪些结构、保留了哪些结构、又新建了哪些结构？\n（2）在一个包含多个 DP 工作器的实例上，为何外层控制器必须先发送 `prepare_only=True` 的预检请求再发正式翻转？假设某个 DP 工作器因为可用显存低于解码图需求拒绝了预检，外层应如何处置？\n（3）该实例开启了 RadixCache 与 HiCache，解释为什么在实例已经完全空闲的前提下，翻转拆除阶段仍必须强制调用 `_release_prefix_cache_for_role_switch` 清空树缓存与存储后端？如果不清空会发生哪两大严重后果？",
+        "demo": "（1）秒级零重分配机理与拆/留/建清单：\n• 秒级根因：大模型冷启动最耗时的两部分——百 GB 级模型权重加载与连续物理 KV 显存池分配——在 SGLang 中完全是角色无关的，角色翻转全程原址保留零重分配！\n• 拆除结构：拆除旧预填充引导队列（disagg_prefill_bootstrap_queue）、调用传输管理器 teardown() 并向引导服务器反注册端点（deregister_from_bootstrap），释放旧元数据缓冲与索引分配器，清空逻辑前缀树与槽位占用；\n• 保留结构：完整保留已驻留显存的模型权重、核心物理 KV 显存池存储（token_to_kv_pool）及张量/数据并行通信域；\n• 新建结构：覆写运行时角色为 decode 后重建解码预分配队列（DecodePreallocQueue）、解码传输轮询队列（DecodeTransferQueue）、新元数据缓冲与解码端 KV 管理器，幂等捕获解码 CUDA 图并经 PdRoleSwitchRestart 切入解码事件循环。\n（2）两阶段 prepare_only 全票预检与安全恢复：\n• 必要性：由于原子拆建段没有原地回滚能力，如果在多 DP 工作器实例上直接下发正式翻转，极可能出现 DP0 拆建成功切成了 Decode、而 DP3 因有在途请求或显存不足拒载仍停留在 Prefill，导致整台实例角色撕裂报废；因此先以 prepare_only=True 对全部工作器完成准入、双空闲（含 PD_HELD）与解码图显存余量检查，全员通过才发起正式翻转；\n• 预检拒载处置：预检阶段未动任何旧端状态，拒载响应带 safe_to_restore=True，外层只需取消本次翻转计划并直接恢复该实例作为 Prefill 节点继续承接路由流量即可，零服务受损。\n（3）空闲状态下仍须强制清空 RadixCache/HiCache 的两大原因：\n虽然实例此刻已无运行或等待请求，但在开启基数树或 HiCache 的系统中，过去已完成请求的前缀依然持久化挂在基数树里并锁住物理 KV 分配器槽位。若不经 _release_prefix_cache_for_role_switch 彻底清空树、释放 HiCache 后端并清零请求池与分配器，会立刻导致两大灾难：① 隐蔽数据腐败——翻转后的新角色会误匹配这批语义已失效的残留前缀缓存；② 显存槽位永久泄漏——被旧树节点锁住的 KV 槽位将在每次角色翻转时不断泄漏，反复切换数次后整个 KV 池将被彻底耗尽！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】点透权重与物理 KV 池角色无关零重分配机理，准确列出拆除（P 队列/反注册引导/元数据）、保留（权重/物理池/通信域）与新建（D 双队列/补解码图/重派循环）清单"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】结合无原地回滚特性讲清 prepare_only 全 DP 预检防角色撕裂的必要性，并指出拒载时 safe_to_restore=True 可无损恢复原角色导流"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】指出空闲实例的基数树仍持久化锁住历史前缀槽位，须清空树、HiCache 存储、请求池与分配器"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】精准答出不清空将引发“跨角色前缀误匹配数据腐败”与“被锁槽位随每次翻转永久泄漏”两大严重后果"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：PD 分离双端状态机、三种预分配策略与 RDMA 中止防写穿（精解 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">图文解析 1：PD 分离双端队列、三种预分配策略与中止防写穿闭环</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">三策略核心取舍（early / prefill_start / complete）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• early：到达即占 D 槽 → 传输重叠最好，排队空占高</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--success)\">• prefill_start：P 首排入批发信号 → 零排队空占且</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">  仍能与后续分块计算重叠，但超时期与计算共享时长</text>\n  <text x=\"34\" y=\"156\" font-size=\"12\" fill=\"var(--warning)\">• prefill_complete：P 全算完才发信号 → 最省 D 槽，</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">  但分块计算与传输完全不重叠（P 端暂存至 D 准入）</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">• 硬限制：两端须同版本同策略；均排斥 role_switch/EPD</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">RDMA 中止安全防线 &amp; 单词元/校验和细节</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">1. P 端中止释槽前：先 _wait_sends_drained 排空在途块</text>\n  <text x=\"432\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">2. D 端中止接收时：挂入 PD_RELEASING 等 P 发回</text>\n  <text x=\"432\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">   ABORT_ACK（或超时）再释槽，防 RDMA 写穿新请求！</text>\n  <text x=\"432\" y=\"156\" font-size=\"12\" fill=\"var(--success)\">3. max_new_tokens ≤ 1 且无 bootstrap_host：P 直接独立</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">   答复免传 KV；需 &gt;1 词元却无 bootstrap_host 报 400</text>\n  <text x=\"432\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">4. 异构 TP/PP 校验和签名不同时告警跳过，不误杀请求</text>\n</svg>",
+      "svg_caption": "解析图 11.4-A 三种解码预分配策略取舍矩阵与双端 RDMA 中止防写穿安全闭环",
+      "body_html": "<p><strong>核心对比总纲：</strong>牢记三种解码预分配策略的“两难三角”——<code>early</code> 重叠最好但排队空占显存；<code>prefill_complete</code> 最省解码槽但完全串行不重叠；<code>prefill_start</code> 在预填充首次排入计算批瞬间发信号，一举兼顾零排队空占与后续分块传输重叠！</p><ul><li><strong>Q1（✓）、Q7（ABC）与 Q13（引导房间号；ABORT_ACK）</strong>：单词元请求（<code>max_new_tokens ≤ 1</code> 且无 <code>bootstrap_host</code>）由 P 端直接独立应答免传 KV；中止传输时 P 端先 <code>_wait_sends_drained</code> 排空在途块，D 端把槽位锁在 <code>PD_RELEASING</code> 队列等 P 端回发 <code>ABORT_ACK</code> 防 RDMA 写穿；HTTP PD 禁用有状态 Responses 存储与多轮内置工具。</li><li><strong>Q2（✗）、Q8（B）与 Q14（prefill_start；乐观预填充）</strong>：延迟预分配要求两端同版本同步开启，自动把乐观预填充尝试次数设为 1，且 <code>prefill_start</code> 的引导超时与并发预填充计算共享时长，<code>prefill_complete</code> 在终态结果落位后才启表。</li><li><strong>Q19（10 分）采分要点</strong>：完整覆盖一体化两大痛点、房间号与 KVPoll 五态接力（别漏写第 1 词元在 P 端采样随元数据传 D 端）、三策略权衡论证及双端中止排空机制即可拿满。</li></ul>"
+    },
+    {
+      "title": "专题二：五大高速 KV 传输红线、EPD 三分离与全局视觉缓存解耦（精解 Q3、Q4、Q5、Q9、Q10、Q11、Q15、Q16、Q17、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">图文解析 2：四大 KV 传输引擎硬件禁区 &amp; EPD 全局视觉缓存解耦关系</text>\n\n  <rect x=\"20\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">跨平台 KV 传输关键配置红线</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--error)\">• AWS EFA (Mooncake)：libfabric 不支持 CUDA VMM！</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  禁 NVLINK/BAREX 池、禁 expandable_segments、自禁重调</text>\n  <text x=\"34\" y=\"134\" font-size=\"12\" fill=\"var(--primary)\">• NIXL MNNVL：只需 SGLANG_CUSTOM_MEM_POOL=NVLINK，</text>\n  <text x=\"34\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  无需 MC_FORCE_MNNVL；UCX_NET_DEVICES 优先于 CLI</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">• Mori：AMD ROCm 原生；Ascend A2 走 ascend、A3/A5 走 TENT</text>\n  <text x=\"34\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">• Staging Buffer：仅限非 MLA，chunk 须为页大小整数倍</text>\n\n  <rect x=\"418\" y=\"46\" width=\"382\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">EPD 三分离：两项正交开关与外部路由交接</text>\n  <text x=\"432\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• --encoder-transfer-backend：仅管 E→P 嵌入传输通道</text>\n  <text x=\"432\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">  （zmq_to_scheduler / zmq_to_tokenizer / mooncake）</text>\n  <text x=\"432\" y=\"134\" font-size=\"12\" fill=\"var(--success)\">• --enable-mm-global-cache：仅管 Mooncake 跨实例</text>\n  <text x=\"432\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">  视觉嵌入缓存（非语言 KV 缓存，支持 CUDA 与昇腾 NPU）</text>\n  <text x=\"432\" y=\"176\" font-size=\"12\" fill=\"var(--primary)\">• 外部路由交接：限 Rust 服务端 + PP=1 + 单 DP + ZMQ，</text>\n  <text x=\"432\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">  靠唯一 rid 配对 /encode 与带 encoder_handoff 的 /generate</text>\n</svg>",
+      "svg_caption": "解析图 11.4-B 跨平台 KV 传输硬件禁区（EFA/NIXL/Staging）与 EPD 两项正交开关解耦对照",
+      "body_html": "<p><strong>高频踩坑提醒：</strong>① AWS EFA 遇 CUDA VMM 必炸（禁 NVLINK/BAREX 池、禁 <code>expandable_segments</code>、禁 MNNVL）；② Staging Buffer 仅限非 MLA；③ <code>--enable-mm-global-cache</code> 存的是 <strong>ViT 视觉嵌入</strong>而非语言 KV，且与传输后端完全正交！</p><ul><li><strong>Q3（✗）、Q9（ABC）与 Q15（mori；暂存缓冲）</strong>：GB200/GB300 上 NIXL 走 MNNVL 仅需 <code>SGLANG_CUSTOM_MEM_POOL=NVLINK</code>；<code>UCX_NET_DEVICES</code> 优先于 CLI 网卡映射；Intel XPU TENT 须双端可见双卡加 <code>SYS_PTRACE</code>。</li><li><strong>Q4（✗）、Q5（✓）、Q10（A）、Q11（B）、Q16（--encoder-only；--language-only）与 Q17（--enable-mm-global-cache；视觉嵌入）</strong>：外部路由交接（External Encoder Handoff）严禁向语言工作器传原始媒体（400 拒载），且要求 Rust 服务端、PP=1、单 DP 与 <code>zmq_to_scheduler</code>；全局视觉缓存同时支持 CUDA 与昇腾 NPU。</li><li><strong>Q20（12 分）阅卷要点</strong>：把 EPD 三层分工、视觉嵌入缓存与传输通道的正交区别及命中/未命中链路、外部交接双路契约与三项运行时限制逐条写全即可拿满 12 分。</li></ul>"
+    },
+    {
+      "title": "专题三：PD 在线角色动态切换（role_switch）决策树与原子故障分级（精解 Q6、Q12、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">图文解析 3：role_switch 在线角色翻转生死决策树（安全拒载 vs 致命失活 vs 降级续服）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分支 A：预检阶段拒载</text>\n  <text x=\"34\" y=\"90\" font-size=\"12\" fill=\"var(--success)\">safe_to_restore = True</text>\n  <text x=\"34\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 实例非空闲 或 PD_HELD 非空</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 切 D 未捕图却缺 headroom</text>\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 后端不支持 / 开了暂存缓冲</text>\n  <text x=\"34\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">→ 尚未拆除旧端，实例完好</text>\n  <text x=\"34\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">  可安全恢复原角色继续接流</text>\n\n  <rect x=\"286\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"300\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">分支 B：拆建原子段抛异常</text>\n  <text x=\"300\" y=\"90\" font-size=\"12\" fill=\"var(--error)\">safe_to_restore = False</text>\n  <text x=\"300\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• teardown / 反注册 / reset</text>\n  <text x=\"300\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">  / init_disaggregation 中报错</text>\n  <text x=\"300\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">• 处于旧拆新未起的半残态！</text>\n  <text x=\"300\" y=\"176\" font-size=\"12\" fill=\"var(--error)\">→ 标 _pd_role_switch_unhealthy</text>\n  <text x=\"300\" y=\"196\" font-size=\"12\" fill=\"var(--error)\">  无原地回滚，必须重启进程</text>\n\n  <rect x=\"552\" y=\"46\" width=\"248\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"566\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分支 C：拆建后捕解码图失败</text>\n  <text x=\"566\" y=\"90\" font-size=\"12\" fill=\"var(--success)\">切换仍返回 success = True</text>\n  <text x=\"566\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">• 新角色基础设施已完整就绪</text>\n  <text x=\"566\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• ensure_decode_cuda_graphs</text>\n  <text x=\"566\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">  按最佳努力捕获，异常被吸收</text>\n  <text x=\"566\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">→ 仅降级为即时解码模式，</text>\n  <text x=\"566\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">  正常抛 Restart 切入解码循环</text>\n</svg>",
+      "svg_caption": "解析图 11.4-C role_switch 三类分支决策树（预检安全拒载 / 拆建无回滚失活 / 延迟捕图降级续服）",
+      "body_html": "<p><strong>核心生死分界线：</strong>判断 <code>role_switch</code> 故障处置题，只需一眼定位异常发生在哪个阶段——<strong>预检前失败 → 安全恢复（<code>safe_to_restore=True</code>）；原子拆建段失败 → 无回滚永久不健康须重启；拆建后延迟捕图失败 → 不伤健康、降级即时解码照常上线！</strong></p><ul><li><strong>Q6（✗）、Q12（B）与 Q18（prepare_only；PdRoleSwitchRestart）</strong>：权重与物理 KV 池零重分配；必须同时校验 <code>is_fully_idle()</code> 与 <code>PD_HELD</code> 为空（因权重更新暂停队列会被常规空闲检查跳过）；多 DP 先用 <code>prepare_only=True</code> 全票预检防角色撕裂；翻转完毕抛 <code>PdRoleSwitchRestart</code> 由外层监管器重派事件循环。</li><li><strong>Q21（12 分）与 Q22（12 分）采分核心</strong>：Q21 须完整拆解 EFA 禁 VMM 四项修正、Staging Buffer 拒 MLA/排斥角色切换的架构逻辑，以及场景 A（拆建失败标 unhealthy 须重启）与场景 B（捕图失败仅降级即时执行）的本质区别；Q22 须讲透闲置实例清空 RadixCache/HiCache 是为了根除“新角色误匹配旧前缀的数据腐败”与“旧树锁槽永久泄漏”两大隐患。</li></ul>"
+    }
+  ]
+}

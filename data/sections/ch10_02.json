@@ -1,0 +1,895 @@
+{
+  "id": "ch10_02",
+  "chapter": 10,
+  "section": "10.2",
+  "title": "流式语音转写（ASR）、视频抽音与实时全模态（Omni）接口",
+  "subtitle": "系统剖析能量感知无重叠音频分块、前缀回退流式转写、视频容器安全抽音、OpenAI Realtime WebSocket 会话状态机与全模态视音时间轴归并。",
+  "stars": "★★★☆☆",
+  "prerequisites": [
+    "1.4 进程间消息协议与多协议适配",
+    "10.1 M-RoPE 多维时空位置编码"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "能量感知无重叠音频分块算法",
+      "summary": "理解有界音频编码窗口的截断痛点，掌握尾部搜索窗口内基于 100ms 均方根能量定位最静音切点、无重叠连续切片与时间戳偏移计算。"
+    },
+    {
+      "id": "K2",
+      "name": "流式 ASR 前缀回退状态机与跨语言排版",
+      "summary": "掌握累积音频流式推理中的尾词回退缓冲、单调已发前缀注入、词级公共前缀防重发/防半词截断机制以及 CJK/标点空格边界规则。"
+    },
+    {
+      "id": "K3",
+      "name": "视频安全抽音、协议白名单与解压预算防线",
+      "summary": "理解容器魔数识别、基于 data 协议白名单阻断播放列表 SSRF、按重采样浮点字节扣除解压预算防范内存炸弹及损坏包跳过机制。"
+    },
+    {
+      "id": "K4",
+      "name": "OpenAI Realtime 准入控制与原子会话协商",
+      "summary": "掌握信号量前置拒绝避免无效连接占槽、配置就绪门控与“先全量校验、后原子修改”原则、PCM16 采样率限制及异步线程重采样卸载。"
+    },
+    {
+      "id": "K5",
+      "name": "实时会话背压保护、提交/清空语义与不对称容错",
+      "summary": "理解重采样前溢出预估与 1009 关闭码、由已发增量重建完成稿、清空换号不改前驱链，以及追加期（1011 关闭）与提交期报错路径不对称性。"
+    },
+    {
+      "id": "K6",
+      "name": "全模态 Omni 视音频时间轴统一与双指针交织",
+      "summary": "理解视频内含音频场景下的卷积降采样音频长度公式、秒级时间轴标尺统一以及按时间戳非递减双指针归并交织视频与音频词元的原理。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 长音频分块与流式回退",
+      "title": "能量感知静音分块与前缀回退流式转写状态机",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>现代语音识别与理解模型在工程部署中面临两类截然不同的长音频挑战：第一类是<strong>离线长音频转写</strong>——以 Whisper 为代表的经典音频编码器拥有固定长度的输入窗口上限（例如 30 秒音频对应 3000 帧梅尔频谱），特征提取器会静默截断超出窗口的尾部语音；如果服务端简单粗暴地每隔 30 秒硬切一刀，切点极易正好劈在一个单词或音节的正中央，导致切口两侧的识别双双错乱。第二类是<strong>在线低延迟流式转写</strong>——用户边说话边实时输出字幕，如果等整段话说完才推理则首字延迟难以忍受，但如果只把最新 1 秒孤立音频送进模型，语音编码器缺乏上下文声学边界，音频末端极易产生不稳定幻觉词或半词截断。</p><p>针对离线长音频，SGLang 实现了与主流语音推理对齐的<strong>能量感知无重叠音频分块算法</strong>：系统先将原始音频解码并重采样为 16 kHz 单声道波形，按最大窗口时长（如 30 秒）向前推进。当剩余音频长度超过单窗上限时，算法不会在窗尾硬切，而是回溯至当前窗口末尾的 <strong>1.0 秒搜索区</strong>，以 <strong>100 毫秒（16 kHz 下即 1600 个采样点）</strong>为步长逐段计算波形的<strong>均方根能量（RMS）</strong>，精准找到能量最低、最接近说话人停顿换气点的位置落刀。值得高度注意的是，这套算法产出的所有音频块是<strong>首尾相接、严格无重叠</strong>的——1.0 秒搜索区仅限定切点落位范围，绝不复制重叠波形，因此各段转写结果只需按原始起始时间戳顺序直接拼接即可复原完整文稿。</p><p>针对在线流式转写（HTTP 分块流式与 WebSocket 实时通道共用），SGLang 构建了一套精巧的<strong>前缀回退流式状态机</strong>，围绕四大核心规则运转：</p><ul><li><strong>累积波形推进与尾词回退扣留</strong>：客户端或切分器每次喂入从当前对话项开头累积至今的完整音频，防止孤立短片段丧失语境。拿到当前块的转写文本后，状态机并不把最后一个词立刻发给用户，而是刻意扣留末尾若干个<strong>未固定尾词</strong>（因为刚说完的边缘语音常随后续声学信息被模型改写），仅将扣留点之前趋于稳定的前段记为确认文本。</li><li><strong>单调已发前缀注入</strong>：度过前几个热身未固定分块后，后续每次推理都会把<strong>单调累积的已发送文本</strong>（注意：是已经推给用户的完整连续历史，而非被回退截断的局部文本）拼接在提示词模板之后，引导模型从自然的断点继续向后听写，极大提升长流式上下文一致性与 KV 前缀缓存复用率。</li><li><strong>词级公共前缀防重发</strong>：若新一块音频抵达后模型修订了较早的某个词（导致新确认文本不再严格以旧确认文本开头），状态机立即切换为<strong>词级公共前缀比对</strong>，跳过所有未变词元，仅推送公共前缀之后的整词增量，既避免向用户重复吐出旧句，又杜绝从字母中间生硬截断单词。待最后一块结束时，调用收尾方法同样按词级公共前缀将之前扣留的末尾词元一次性冲刷完毕。</li><li><strong>跨语言标点规范化与空格排版</strong>：系统在输出增量前先塌缩所有 ASCII 与全角中文标点前方的多余空白（消除批推理词元边界抖动），随后在拼接相邻增量时按严格语言学规则决定是否插入边界空格：前后任一侧已有空白、后侧为收拢标点（如句号、右括号）、前侧为开启标点（如左括号），或<strong>前后两侧同属中日汉字、假名及全角符号（CJK 语境字符）</strong>时绝不插空格；而面对拉丁字母以及韩文、天城文、阿拉伯文等虽非 ASCII 却天然以空格分词的文字，仍保留正常词间空格。同时，工程源码也坦诚指明当前回退逻辑按空格切词，对无空格的中文连续长句回退粒度有限，后续需演进为词元级回退。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 860 265\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"249\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">能量感知静音分块（上）与流式 ASR 前缀回退状态机（下）</text>\n\n  <!-- Top track: Energy-aware audio chunking -->\n  <rect x=\"24\" y=\"48\" width=\"812\" height=\"90\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"40\" y=\"70\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">离线长音频分块：30s 编码窗尾部 1.0s 搜索最静音切点（无重叠连续拼接）</text>\n\n  <!-- Waveform chunks -->\n  <rect x=\"40\" y=\"82\" width=\"248\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"140\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">音频块 1（0.0s → 29.4s）</text>\n  <text x=\"140\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">16kHz 单声道波形</text>\n\n  <!-- Search window highlight -->\n  <rect x=\"234\" y=\"82\" width=\"54\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\" stroke-dasharray=\"3 2\"/>\n  <text x=\"261\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">尾1s</text>\n  <text x=\"261\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">RMS</text>\n\n  <!-- Cut marker -->\n  <line x1=\"274\" y1=\"76\" x2=\"274\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"2.5\"/>\n  <text x=\"348\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">← 最低 RMS 静音切点（100ms 步长）</text>\n  <text x=\"348\" y=\"116\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免截断字词，块 2 紧接 29.4s 起步无重叠</text>\n\n  <rect x=\"610\" y=\"82\" width=\"210\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"715\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">音频块 2（29.4s → 58.9s）</text>\n  <text x=\"715\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">记录偏移 [0.0, 29.4, ...]</text>\n\n  <!-- Bottom track: Streaming ASR prefix rollback -->\n  <rect x=\"24\" y=\"150\" width=\"812\" height=\"94\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"40\" y=\"172\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">在线流式 ASR：累积波形 + 尾词回退缓冲 + 单调已发前缀注入</text>\n\n  <rect x=\"40\" y=\"184\" width=\"180\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"130\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">累积音频与前缀注入</text>\n  <text x=\"130\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">模板 + 单调已发前缀</text>\n\n  <line x1=\"220\" y1=\"208\" x2=\"248\" y2=\"208\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"254\" y=\"184\" width=\"196\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"352\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">尾词回退截断确认</text>\n  <text x=\"352\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">扣留末尾 K 个未稳词</text>\n\n  <line x1=\"450\" y1=\"208\" x2=\"478\" y2=\"208\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"484\" y=\"184\" width=\"170\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"569\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">词级公共前缀去重</text>\n  <text x=\"569\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">防修订重发与半词截断</text>\n\n  <line x1=\"654\" y1=\"208\" x2=\"682\" y2=\"208\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"688\" y=\"184\" width=\"132\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"754\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">增量下发与归档</text>\n  <text x=\"754\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">CJK 智能空格排版</text>\n</svg>",
+      "svg_caption": "图 10.2-1 上：离线长音频 30 秒窗口尾部 1.0 秒 RMS 静音切点分块；下：在线流式 ASR 尾词回退、单调前缀注入与词级去重状态机"
+    },
+    {
+      "badge": "板块二 · 视频抽音与纵深安全防线",
+      "title": "多媒体容器抽音解封装：魔数识别、协议白名单与解压炸弹预算护栏",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在全模态（Omni）与视频理解场景下，用户提交的往往并非纯 WAV 波形，而是 MP4、MOV、AVI、AMR 或浏览器实时录制的 WebM/Matroska 等封装容器。将任意外部上传的二进制多媒体容器交由底层 C 语言编解码库（FFmpeg / PyAV）直接解封装，在生产级高并发推理服务中暗藏三大高危安全与稳定性陷阱：一是恶意构造的伪装播放列表容器诱导解封装器发起内网远程抓取，形成<strong>服务端请求伪造（SSRF）</strong>攻击；二是体积仅几十 KB 的极高压缩比静音容器解压为 32 位浮点 PCM 后膨胀至数 GB，瞬间制造<strong>解压炸弹导致服务 OOM 崩溃</strong>；三是局部损坏数据包或内部错误日志直接原样透传给客户端，造成服务中断或敏感信息泄露。</p><p>SGLang 的视频抽音与容器解码模块围绕上述三大风险构筑了四重纵深防线：</p><ol><li><strong>容器魔数签名快速判别</strong>：解码前先扫描文件头偏移字节，精准识别五类主流媒体封装——偏移 4 字节为 <code>ftyp</code>（MP4/M4A/MOV）、头字节 <code>RIFF</code> 且偏移 8 为 <code>AVI </code>、AMR 窄带与宽带魔数，以及 4 字节 EBML 头（WebM/Matroska，适配浏览器端录音流），准确分流容器流与纯音频波形。</li><li><strong>解封装协议白名单阻断 SSRF</strong>：当输入源是客户端直接上传的原始字节流（内存缓冲）而非可信本地路径时，SGLang 在打开容器时强制注入底层解封装参数，将允许访问的协议白名单死死锁死为<strong>仅限纯数据流协议</strong>。如此一来，哪怕攻击者在上传字节中伪造了指向云厂商元数据接口或内网地址的 HLS 播放列表，解封装器也绝无可能向外发起任何网络请求。</li><li><strong>逐帧重采样字节预算防范解压炸弹</strong>：抽取首个音轨后，音频经浮点重采样器转为目标采样率（如单声道或保留原声道）。在逐包解码、逐帧重采样的热循环中，每产出一个音频帧，系统都会立刻按“采样点数 × 声道数 × 4 字节（32 位浮点）”向全局<strong>解码字节预算器</strong>扣费；一旦累计体积突破最大解码字节上限，立即抛出预算超限异常强行熔断，彻底杜绝恶意压缩文件撑爆主机内存。</li><li><strong>坏包容错、重采样冲刷与脱敏报错</strong>：若真实网络录制的视频中间混杂少量损坏音频包，解码器会捕获底层编解码错误、记录告警日志并跳过坏包继续提取后续有效音帧；全部数据包遍历完成后，额外向重采样器传入空信号执行<strong>冲刷（Flush）</strong>，排空内部滤波器残存的尾帧。对需要兼容无声视频的调用方，抽音封装函数捕获常规无音轨或解码失败后静默返回空值（表示静音视频），但唯独对<strong>预算超限异常坚持向上抛出绝不吞没</strong>，防止安全护栏被绕过；对外抛出的公共容器解码异常文案完全固定，绝不暴露任何内部编解码器堆栈或媒体原文片段。</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · OpenAI Realtime 实时协议与准入控制",
+      "title": "OpenAI Realtime WebSocket 入口准入控制与原子会话协商",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>为了支持实时语音助手与低延迟对话字幕，SGLang 实现了兼容 OpenAI Realtime WebSocket 规范的实时语音转写接口（<code>/v1/realtime</code>）。由于每一条持久 WebSocket 会话都需要常驻累积音频缓冲区、重采样上下文与流式回退状态机，若不严加准入治理，海量并发连接或畸形协议帧极易耗尽服务端内存与事件循环算力。</p><p>在连接入口处理层，SGLang 遵循一条极为关键的并发资源原则——<strong>信号量前置校验拒绝</strong>：每当新的 WebSocket 握手请求抵达时，入口函数先检查当前所服务的语音适配器是否支持分块流式转写，再探测全局并发会话信号量是否已达上限锁死。只要不满足任一条件，系统立刻走前置拒绝路径（短暂接受连接以发送标准错误 JSON 信封随后立即关闭），整个过程<strong>绝不申请或占用珍贵的会话信号量槽位</strong>。只有通过前置检验的合法请求才进入异步上下文管理器获取信号量，借由语言级资源守护保证无论会话正常断开还是抛出未捕获异常，退出时信号量槽位 100% 自动归还，杜绝连接泄漏。</p><p>握手成功后，连接管理器立即下发会话创建确认事件，并启动结构化事件接收循环。此时会话处于<strong>未配置门控锁定状态</strong>——在客户端发送合法的会话更新事件完成协商之前，服务端会拒绝处理一切音频追加帧与提交指令，避免在未知采样率与语言参数的前提下贸然推理。而在处理会话更新事件时，SGLang 严格遵守<strong>“先全量校验、后原子修改”</strong>事务原则：如果客户端请求了当前尚未实现的服务端语音活动检测（VAD）、降噪、转写提示词、不匹配的模型名，或是 G.711（PCMU/PCMA）等非 PCM 格式，亦或采样率不在受支持的 16 kHz / 24 kHz / 48 kHz（默认 24 kHz）清单中，系统直接返回精准的参数级错误事件并提前退出，绝不留下改了一半的脏配置状态。更有意思的是，如果当前音频缓冲区内<strong>已经累积了未提交的 PCM 音频数据</strong>，服务端会严格禁止客户端中途切换输入采样率，要求必须先提交或清空当前语音项，以防同一段缓冲中混杂两种采样率的音频波形造成音调畸变与转写崩坏。</p><p>此外，OpenAI Realtime 协议规定音频必须以 Base64 编码的 16 位线性 PCM（每个采样占 2 字节）封装在 JSON 文本帧中传输，服务端直接拒绝原始二进制 WebSocket 帧，校验解码后字节长度必须是 2 的整数倍；当客户端输入采样率与底层 ASR 模型原生采样率（通常为 16 kHz）不一致时，重采样运算会显式卸载到<strong>后台工作线程</strong>执行，防止计算密集型滤波器阻塞 FastAPI 主异步事件循环，保障同进程其他并发连接心跳与分发顺畅。</p>",
+      "svg": "<svg viewBox=\"0 0 860 270\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"254\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">OpenAI Realtime WebSocket 会话状态机（上）与全模态视音时间轴归并（下）</text>\n\n  <!-- Realtime WS pipeline -->\n  <rect x=\"22\" y=\"48\" width=\"142\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"93\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 前置准入与信号量</text>\n  <text x=\"93\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先验流式能力与容量</text>\n  <text x=\"93\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">满载拒绝不占槽</text>\n  <text x=\"93\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">下发 session.created</text>\n\n  <line x1=\"164\" y1=\"101\" x2=\"188\" y2=\"101\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"194\" y=\"48\" width=\"158\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"273\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2. 原子会话配置</text>\n  <text x=\"273\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅接受 audio/pcm</text>\n  <text x=\"273\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">16/24/48kHz 校验</text>\n  <text x=\"273\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">有缓冲禁改采样率</text>\n\n  <line x1=\"352\" y1=\"101\" x2=\"376\" y2=\"101\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"382\" y=\"48\" width=\"218\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"491\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. 追加帧、背压与预提交增量</text>\n  <text x=\"491\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Base64 + 2B 偶长 + 预估容量</text>\n  <text x=\"491\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">超限发 1009 关连接；错发 1011</text>\n  <text x=\"491\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">达块阈推理 → 带预留 ID 发增量</text>\n\n  <line x1=\"600\" y1=\"101\" x2=\"624\" y2=\"101\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"630\" y=\"48\" width=\"208\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"734\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. Commit / Clear 分流</text>\n  <text x=\"734\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Commit：冲尾词+拼已发稿+滚ID</text>\n  <text x=\"734\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Commit失败：发failed并滚项</text>\n  <text x=\"734\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Clear：换新ID但保前驱链不变</text>\n\n  <!-- Bottom: Omni Audio-in-Video Dual-pointer Time Merge -->\n  <rect x=\"22\" y=\"168\" width=\"816\" height=\"82\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"40\" y=\"190\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">全模态 Omni 视频内含音频双指针交织（同一秒级时间轴标尺）</text>\n\n  <rect x=\"40\" y=\"202\" width=\"110\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"95\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">视频块 t=0</text>\n  <rect x=\"158\" y=\"202\" width=\"110\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"213\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">音频词 t=0..1</text>\n  <rect x=\"276\" y=\"202\" width=\"110\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"331\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">视频块 t=2</text>\n  <rect x=\"394\" y=\"202\" width=\"110\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"449\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">音频词 t=2..3</text>\n\n  <text x=\"524\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">双指针按“视频时间 ≤ 音频时间”优先归并</text>\n  <text x=\"524\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">起始/结束边界标记各占 2 词元（视+音双嵌套）</text>\n</svg>",
+      "svg_caption": "图 10.2-2 上：OpenAI Realtime WebSocket 四阶段状态机与原子配置/背压控制；下：全模态 Omni 视音双指针时间轴归并"
+    },
+    {
+      "badge": "板块四 · 背压保护、提交清空语义与容错不对称",
+      "title": "Realtime 会话背压保护、Commit/Clear 状态演进与错误路径不对称设计",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>实时全双工音频流的最大工程隐患在于“发送速率快于推理消费速率”或“客户端长期只发不提交”，以及多轮对话项交替切换时的状态串扰。SGLang 在 Realtime 会话内核中将状态清晰隔离为三块——持久跨项的<strong>会话配置</strong>、单轮音频的<strong>缓冲与流式回退状态</strong>、以及单轮文本的<strong>对话项标识与已发增量列表</strong>，并打磨出四项极具实战价值的工程细节：</p><table class=\"tb-table\"><thead><tr><th>事件 / 异常场景</th><th>核心状态流转与工程动作</th><th>关键设计理由</th></tr></thead><tbody><tr><td><strong>重采样前容量预估与 1009 背压</strong></td><td>先按源采样数与采样率比值向上取整估算目标字节数；超最大缓冲秒数上限即报<strong>缓冲溢出错误</strong>并以 WebSocket <strong>1009</strong> 码关闭</td><td>在耗费算力重采样之前尽早熔断超标帧，1009（消息过大）让客户端精准区分资源过载与正常断连</td></tr><tr><td><strong>预提交增量下发与终稿拼接</strong></td><td>追加累积音频每达分块字节阈值即推理并带预留当前项编号推增量；提交时由<strong>已发增量列表</strong>拼接终稿，而非取末块完整输出</td><td>SGLang 主动打破仅提交后吐字的延迟限制；因启用前缀注入，末块输出仅含续写尾部，唯有已发增量列表保存全稿</td></tr><tr><td><strong>Commit 完整提交与整块对齐冲刷</strong></td><td>先发提交与建项事件、提前捕获音频时长；若有未推理余量则跑末块，若恰整块对齐则直接调用收尾冲刷尾词；发完成事件后滚动前驱编号并清空缓冲</td><td>清空缓冲前必须先记时长否则归零；整块对齐时最后扣留的未固定尾词仍滞留状态机，必须显式冲刷防丢尾字</td></tr><tr><td><strong>Clear 清空缓冲语义</strong></td><td>清空缓冲与增量、重置流式状态机，<strong>重新生成新的当前项编号</strong>，但<strong>绝不触碰前驱项编号</strong></td><td>换新编号避免后续预提交增量与废弃音频旧增量撞号；被清空项从未提交，故绝不可写入已提交对话前驱链</td></tr></tbody></table><p>尤为精妙的是 SGLang 在推理失败时采取的<strong>不对称错误处理策略</strong>：如果推理失败发生在<strong>提交阶段（Commit）</strong>，服务端在此之前已经向客户端广播了音频提交事件与对话项创建事件，客户端本地已正式建立了该项记录，因此服务端向该项发送规范的“转写失败”事件（报文硬编码脱敏为固定短语，绝不泄漏后端异常堆栈），随即滚动至下一个新项，<strong>整个 WebSocket 会话保持存活继续服务后续对话</strong>；反之，若推理失败发生在<strong>追加阶段（Append）</strong>，由于提交与建项事件尚未发出，客户端根本不知道这个预留项已正式落盘，此时若发转写失败事件就会指向一个“幽灵项编号”破坏协议契约，故服务端发送通用错误信封后直接以 WebSocket <strong>1011</strong>（服务端内部错误）关闭连接，以干净利落的断连触发客户端标准重连恢复。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 全模态 Omni 视音频统一建模",
+      "title": "全模态 Omni 运行时：视频伴随音频的卷积降采样换算与双指针时间轴归并",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>当大语言模型从单一的视觉语言模型（VLM）或语音转写模型（ASR）进化为<strong>全模态实时理解模型（Omni，如 Qwen3-Omni）</strong>时，系统面临的终极融合难题不再只是“文本里插一张图”或“文本里插一段录音”，而是<strong>视频画面与伴随音轨在同一物理时间轴上的精准同步</strong>。如果把整段视频的所有画面帧排在前面、把整段音频特征孤零零地堆在后面，当用户询问“画面中穿红衣服的人说出某句话时手里拿着什么”时，语言模型不得不在跨越数千个词元的超长距离上费力寻找音画对应关系，注意力极易失焦。</p><p>SGLang 为全模态 Omni 模型实现了高度精确的<strong>视音时间轴统一与双指针交织位置编码机制</strong>。当请求开启“视频内含音频”模式时，系统先借助前文剖析的视频抽音模块从视频容器中安全提取伴随单声道音轨，并分别计算音频与视频在统一秒级标尺下的时间坐标：</p><ul><li><strong>音频特征长度的卷积降采样换算</strong>：原始梅尔频谱帧进入音频编码器前通常会经过多层步长为 2 的卷积下采样（在 Qwen3-Omni 中每 100 帧梅尔频谱精确压缩为 13 个音频输出词元，不足 100 帧的余数部分依次经历三次步长 2 的下采样公式折算）。音频词元在三轴坐标上保持同步递增，每一格恰对应一个固定的时间刻度单位（由“每秒位置编码数”参数标定）。</li><li><strong>视频帧的物理秒级时间映射</strong>：对于同期画面帧，视频时间轴坐标不再是枯燥的 0, 1, 2 整数序号，而是按“时间步索引 × 每网格持续秒数 × 每秒位置编码数”精确换算为与音频完全同量纲的物理时间坐标，同时高度轴与宽度轴仍保留空间二维正交展开，确保画面的空间结构与时间节拍双双不丢失。</li><li><strong>双嵌套边界与双指针非递减归并</strong>：在词元序列结构上，视频内含音频的起始与结束处形成视觉标记紧邻音频标记的<strong>双层嵌套边界</strong>（起止边界各占 2 个特殊词元，而非单一模态的 1 个）。进入内容体后，系统维护视频指针与音频指针执行经典的<strong>双指针归并循环</strong>：每一步比较当前视频词元的时间轴坐标与当前音频词元的时间轴坐标，只要视频时间小于等于音频时间就先写入该视频词元（视频指针前进），否则写入该音频词元（音频指针前进），直至双侧全部耗尽并将剩余尾部顺次拼接。经过这次归并，原本割裂的画面流与声音流彻底编织成按真实物理时间严格同步交错的一体化全模态序列，再结合末尾统一计算的 Delta 偏移量，完美无缝融入 SGLang 原生的连续批处理与自回归解码管线。</li></ul>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "OpenAI Realtime 流式语音转写会话 5 步动态推演沙盘",
+    "subtitle": "完整推演一条 24 kHz WebSocket 实时语音连接从准入握手、重采样与 1009 背压护栏、前缀回退增量下发，到 Commit 冲刷尾词与项目滚动的全生命周期。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 准入与原子配置",
+        "title": "前置信号量校验、预留项目编号与会话配置激活",
+        "desc": "客户端连接 /v1/realtime。入口先验适配器支持流式且信号量未满，获取 1 个并发槽位，创建会话并预留 item_A，随后收到 session.update（24kHz PCM16、VAD=null），全量校验通过后原子激活会话配置。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步骤 1：WebSocket 准入信号量与原子会话配置协商</text>\n\n  <rect x=\"20\" y=\"50\" width=\"165\" height=\"140\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"102\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">入口前置准入</text>\n  <text x=\"102\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">流式能力校验：通过</text>\n  <text x=\"102\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">并发信号量：3 / 16</text>\n  <text x=\"102\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未满载 → 占用 1 槽</text>\n  <text x=\"102\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">预留 item_A</text>\n\n  <line x1=\"185\" y1=\"120\" x2=\"215\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"221\" y=\"50\" width=\"175\" height=\"140\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"308\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">全量原子校验</text>\n  <text x=\"308\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">格式：audio/pcm 24kHz</text>\n  <text x=\"308\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">VAD / 降噪：均为 null</text>\n  <text x=\"308\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">语言：en ｜ 模型合法</text>\n  <text x=\"308\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">校验全过才写入配置</text>\n\n  <line x1=\"396\" y1=\"120\" x2=\"426\" y2=\"120\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"432\" y=\"50\" width=\"148\" height=\"140\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"506\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">会话激活就绪</text>\n  <text x=\"506\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已配置门控 = 真</text>\n  <text x=\"506\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">目标采样率 16kHz</text>\n  <text x=\"506\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">重采样比 1.50×</text>\n  <text x=\"506\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">回发 session.updated</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "并发会话信号量",
+            "value": "3 / 16 槽（放行）",
+            "tone": "success"
+          },
+          {
+            "label": "音频重采样比",
+            "value": "24kHz → 16kHz (1.5×)",
+            "tone": "primary"
+          },
+          {
+            "label": "会话配置门控",
+            "value": "已激活（允许收帧）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：会话协商完成，已回发 session.updated，可以接收 Base64 PCM16 音频帧。",
+        "points": [
+          "若并发已满或模型不支持流式，入口在获取信号量前直接拒绝并断连，绝不让无效连接占据并发槽位。",
+          "采用“先全量校验、后原子修改”策略，任意不支持参数（如 server VAD 或 G.711）都会整体拒收，不留半残状态。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · 帧追加与背压预估",
+        "title": "Base64 校验、重采样前容量预估与后台线程重采样",
+        "desc": "客户端推送 2.0 秒 24kHz PCM16 音频（Base64 解码得 96,000 字节）。服务端先校验长度为 2 字节倍数，在重采样前预估折合 16kHz 为 64 KB 未超缓冲秒数上限，随后卸载至后台线程重采样并追加至缓冲。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步骤 2：音频帧追加、重采样前背压预估与线程池卸载</text>\n\n  <rect x=\"20\" y=\"48\" width=\"166\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"103\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Base64 帧校验</text>\n  <text x=\"103\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">收到 24kHz PCM16</text>\n  <text x=\"103\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解码得 96,000 字节</text>\n  <text x=\"103\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">偶字节对齐校验通过</text>\n\n  <line x1=\"186\" y1=\"105\" x2=\"212\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"218\" y=\"48\" width=\"180\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"308\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">重采样前背压预估</text>\n  <text x=\"308\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">48k 采样 × (16/24) = 32k</text>\n  <text x=\"308\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">折合 64 KB（2.0 秒）</text>\n  <text x=\"308\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">远低于上限 → 放行</text>\n\n  <line x1=\"398\" y1=\"105\" x2=\"424\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"430\" y=\"48\" width=\"150\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"505\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">后台线程重采样</text>\n  <text x=\"505\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">24kHz → 16kHz</text>\n  <text x=\"505\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不阻塞主事件循环</text>\n  <text x=\"505\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">追加至 16kHz 缓冲</text>\n\n  <rect x=\"20\" y=\"174\" width=\"560\" height=\"28\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">安全红线：若预估超出最大缓冲秒数，无需浪费算力重采样，立即下发溢出错误并以 1009 关闭连接</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "输入帧解码长度",
+            "value": "96,000 B (2B 对齐)",
+            "tone": "primary"
+          },
+          {
+            "label": "预估 16kHz 占用",
+            "value": "64 KB (2.0s)",
+            "tone": "success"
+          },
+          {
+            "label": "溢出熔断关闭码",
+            "value": "1009 (未触发)",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：后台线程完成 24kHz→16kHz 重采样并写入缓冲，主事件循环全程零阻塞。",
+        "points": [
+          "先按采样率比例向上取整预估目标字节，若超最大缓冲上限立即报溢出并以 1009 关闭，绝不先重采样再报错。",
+          "一旦缓冲非空，后续若客户端尝试中途更改输入采样率将被直接拒绝，必须先 commit 或 clear。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · 首块推理与尾词扣留",
+        "title": "触达分块阈值触发推理、回退扣留未稳尾词",
+        "desc": "缓冲新增 64 KB 恰好达到单块阈值（2.0 秒）。封装 WAV 触发首块推理，模型返回 \"Hello world how are\"。状态机扣留末尾 2 个未固定尾词 \"how are\"，仅将稳定的 \"Hello world\" 带预留 item_A 逐词推给客户端。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">步骤 3：触发首块推理、尾词回退扣留与预提交增量下发</text>\n\n  <rect x=\"20\" y=\"48\" width=\"560\" height=\"44\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">累积新音频 64 KB ≥ 分块阈值 64 KB（2.0s）→ 封装 WAV 触发第 1 次分块推理</text>\n  <text x=\"300\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">块序号 0 &lt; 未固定块数 2 → 不注入前缀，完整模型输出：\"Hello world how are\"</text>\n\n  <rect x=\"20\" y=\"106\" width=\"268\" height=\"94\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"154\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">确认文本（已固定前段）</text>\n  <text x=\"154\" y=\"154\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">\"Hello world\"</text>\n  <text x=\"154\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">带预留 item_A 推送 2 个增量事件</text>\n\n  <rect x=\"312\" y=\"106\" width=\"268\" height=\"94\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"446\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">回退扣留尾词（unfixed = 2 词）</text>\n  <text x=\"446\" y=\"154\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">\"how are\"</text>\n  <text x=\"446\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">处于当前音频末端，待下块再确认</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "已确认并推送",
+            "value": "\"Hello world\"",
+            "tone": "success"
+          },
+          {
+            "label": "回退扣留尾词",
+            "value": "\"how are\" (2 词)",
+            "tone": "warning"
+          },
+          {
+            "label": "增量归属标识",
+            "value": "预留 item_A",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：预提交增量已低延迟送达客户端，边界不稳定尾词安全留在缓冲等待后续语境。",
+        "points": [
+          "当前块序号未达未固定块阈值，故提示词暂不注入历史前缀，避免早期误识锁定。",
+          "若此追加阶段推理抛出内部故障，因 item_A 尚未正式向客户端宣告创建，服务端发通用错误并以 1011 关闭连接。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · 前缀注入与公共前缀去重",
+        "title": "注入单调已发前缀、化解前文修订与 CJK 边界排版",
+        "desc": "进入第 3 块推理，系统把单调已发前缀注入提示词引导续写。模型因获得更多声学上下文修订了前文一词，状态机立即启动词级公共前缀比对跳过已发词元，结合标点塌缩与语言空格规则安全输出增量。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步骤 4：单调前缀注入、模型前文修订与词级公共前缀去重</text>\n\n  <rect x=\"20\" y=\"46\" width=\"560\" height=\"46\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 3 块推理：块序号 ≥ 未固定块数 → 注入单调已发前缀 \"Hello world\"</text>\n  <text x=\"300\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">旧确认：\"Hello world how\" ｜ 新确认（模型微调第2词）：\"Hello earth how are you\"</text>\n\n  <rect x=\"20\" y=\"104\" width=\"272\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"156\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">词级公共前缀比对</text>\n  <text x=\"156\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">旧词：[Hello, world, how]</text>\n  <text x=\"156\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">新词：[Hello, earth, how, are, you]</text>\n  <text x=\"156\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">公共前缀长 = 1（仅 \"Hello\" 一致）</text>\n\n  <rect x=\"308\" y=\"104\" width=\"272\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"444\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">边界空格排版与防重发</text>\n  <text x=\"444\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按整词切分增量，绝不半词截断</text>\n  <text x=\"444\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">标点前塌缩空白，CJK 相邻不加空格</text>\n  <text x=\"444\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">增量逐词写入已发增量列表</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "提示词注入源",
+            "value": "单调已发前缀",
+            "tone": "primary"
+          },
+          {
+            "label": "修订去重策略",
+            "value": "词级公共前缀比对",
+            "tone": "warning"
+          },
+          {
+            "label": "增量排版规则",
+            "value": "标点塌缩 + CJK 无空",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：成功屏蔽模型前文修订导致的重发风险，增量列表逐词精确落账。",
+        "points": [
+          "前缀注入选用单调累加的已发送文本而非回退截断文本，确保模型看到最连贯的自然续写起点。",
+          "按词级公共前缀推进绝不劈断单词；若面对中英混排，相邻汉字间不插空格、英文词间自动补齐单空格。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · Commit 冲刷与状态滚动",
+        "title": "宣告提交建项、冲刷尾词、由已发增量重建终稿并滚动项目",
+        "desc": "客户端发来 input_audio_buffer.commit。服务端先后宣告 committed 与 item.created，在重置前记录音频总时长 6.0 秒；若恰整块对齐则调用收尾方法冲刷扣留尾词，最终从已发增量列表拼接完稿、下发 completed 并滚动至 item_B。",
+        "svg": "<svg viewBox=\"0 0 600 220\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：显式 Commit 提交、尾词冲刷、全稿重建与项目滚动</text>\n\n  <rect x=\"20\" y=\"48\" width=\"176\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 宣告提交与建项</text>\n  <text x=\"108\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发出 committed (item_A)</text>\n  <text x=\"108\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发出 item.created</text>\n  <text x=\"108\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">提前锁定音频时长 6.0s</text>\n\n  <line x1=\"196\" y1=\"102\" x2=\"218\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"48\" width=\"170\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"309\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. 末块推理 / 冲刷尾词</text>\n  <text x=\"309\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若有残余音频 → 末块推理</text>\n  <text x=\"309\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若恰整块对齐 → 冲刷尾词</text>\n  <text x=\"309\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">补发末尾扣留词增量</text>\n\n  <line x1=\"394\" y1=\"102\" x2=\"416\" y2=\"102\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"422\" y=\"48\" width=\"158\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"501\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 拼稿完成并滚动</text>\n  <text x=\"501\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">由已发增量列表拼接终稿</text>\n  <text x=\"501\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">发出 completed + 时长</text>\n  <text x=\"501\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">前驱←A，新项←item_B</text>\n\n  <rect x=\"20\" y=\"168\" width=\"560\" height=\"32\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键不变量：复用原缓冲内存清空、重置流式状态机与偏置，绝不把旧音频状态泄漏给 item_B</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "计费时长快照",
+            "value": "6.0s (重置前捕获)",
+            "tone": "primary"
+          },
+          {
+            "label": "完稿重建来源",
+            "value": "已发增量列表拼接",
+            "tone": "success"
+          },
+          {
+            "label": "项目标识链滚动",
+            "value": "前驱←A / 新项←B",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：item_A 完结归档，缓冲区原地清空复用，会话无缝切入 item_B 准备下一轮说话。",
+        "points": [
+          "不能直接用末块模型输出当作最终全稿，因为前缀注入模式下末块输出往往只含续写尾段，必须由已发增量列表还原完整文本。",
+          "若音频总长恰好是分块大小的整数倍，无新增未推理字节，必须显式调用收尾冲刷最后扣留的尾词，避免丢字。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握离线能量感知分块、流式前缀回退、视频安全抽音与 OpenAI Realtime WebSocket 状态机原理后，下面通过中英速查词典与三段 SGLang 真实工程源码实现精准落位。",
+    "dictionary": [
+      {
+        "concept": "能量感知静音切点分块器",
+        "symbol": "find_split_point / split_audio_energy_aware",
+        "file": "python/sglang/srt/entrypoints/openai/audio_chunking.py",
+        "note": "在单窗尾部 1.0 秒搜索区内以 100ms 步长寻最低 RMS 切点，生成无重叠连续音频块与起始时间偏移。"
+      },
+      {
+        "concept": "流式 ASR 前缀回退状态机",
+        "symbol": "StreamingASRState / needs_space",
+        "file": "python/sglang/srt/entrypoints/openai/streaming_asr.py",
+        "note": "维护未固定尾词扣留、单调已发前缀注入、词级公共前缀去重以及 CJK/标点边界空格判断。"
+      },
+      {
+        "concept": "视频安全抽音容器解码器",
+        "symbol": "decode_audio_container / extract_audio_from_video_bytes",
+        "file": "python/sglang/srt/multimodal/audio_from_video.py",
+        "note": "用 PyAV 解封装音轨，设 data 协议白名单防 SSRF、按 4B/采样扣字节预算防解压炸弹并脱敏报错。"
+      },
+      {
+        "concept": "Realtime 并发准入处理器",
+        "symbol": "handle_realtime_transcription / _reject_before_session",
+        "file": "python/sglang/srt/entrypoints/openai/realtime/handler.py",
+        "note": "在申请信号量前预先拒绝不支持或超并发连接，并用异步上下文保证会话退出时严格释放槽位。"
+      },
+      {
+        "concept": "Realtime 实时会话状态机",
+        "symbol": "RealtimeConnection",
+        "file": "python/sglang/srt/entrypoints/openai/realtime/session.py",
+        "note": "驱动 WebSocket 事件循环、原子配置协商、1009 背压熔断、后台重采样及 Commit/Clear 状态滚动。"
+      },
+      {
+        "concept": "全模态视音双指针位置编码",
+        "symbol": "get_rope_index_qwen3_omni / _get_feat_extract_output_lengths",
+        "file": "python/sglang/srt/multimodal/mrope_rope_index.py",
+        "note": "计算音频卷积降采样输出长度，并用双指针按时间戳非递减归并交织视频块与伴随音频词元。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 流式前缀回退",
+        "title": "StreamingASRState 尾词回退、词级公共前缀去重与收尾冲刷",
+        "file": "python/sglang/srt/entrypoints/openai/streaming_asr.py",
+        "lines": "L49-L97",
+        "explain_html": "<p><strong>设计意图与数据流：</strong><code>StreamingASRState</code> 是 HTTP SSE 与 WebSocket 两条流式转写通道共享的核心状态机。<code>get_prefix_text</code> 在跳过前若干热身未固定块后返回单调累加的 <code>emitted_text</code> 作为续写前缀；<code>update</code> 每次拿到新转写文本，先削去末尾 <code>unfixed_token_num</code> 个可能抖动的词得到 <code>confirmed_text</code>，若与旧确认文本前缀一致则直接切片增量，若模型改写了前文则退化为词级公共前缀比对，避免重复发送或从词中劈断；<code>finalize</code> 在尾块抵达时同样按词级公共前缀冲刷出先前扣留的尾词，消除标点微调引发的重复输出。</p>",
+        "code": "    def get_prefix_text(self) -> str:\n        # 尚未超过未固定热身块数或尚无已发文本时，不注入前缀\n        if self.chunk_index < self.unfixed_chunk_num or not self.emitted_text:\n            return \"\"\n        return self.emitted_text  # 返回单调已发前缀而非回退文本，保证自然续写\n\n    def update(self, new_transcript: str) -> str:\n        old_confirmed = self.confirmed_text\n        words = new_transcript.split()  # 按空格切词（已知局限：对无空格 CJK 回退粒度有限）\n        if len(words) > self.unfixed_token_num:\n            # 扣留末尾 unfixed_token_num 个不稳定尾词，仅确认前段\n            self.confirmed_text = \" \".join(words[: -self.unfixed_token_num])\n        else:\n            self.confirmed_text = \"\"\n        self.full_transcript = new_transcript\n        self.chunk_index += 1\n        if self.confirmed_text.startswith(old_confirmed):\n            # 常规单调扩展路径：直接切出新增尾部并记入单调已发文本\n            return self._record_emit(self.confirmed_text[len(old_confirmed) :].strip())\n        # 模型修订了早期文本：改用词级公共前缀对齐，防重发且不劈断单词\n        old_words, new_words = old_confirmed.split(), self.confirmed_text.split()\n        common_count = 0\n        for ow, nw in zip(old_words, new_words):\n            if ow != nw:\n                break\n            common_count += 1\n        return self._record_emit(\" \".join(new_words[common_count:]))\n\n    def finalize(self) -> str:\n        confirmed_words, all_words = self.confirmed_text.split(), self.full_transcript.split()\n        common_count = 0  # 收尾同样按词级公共前缀对齐，兼容中间块与终稿标点微差\n        for cw, aw in zip(confirmed_words, all_words):\n            if cw != aw:\n                break\n            common_count += 1\n        self.confirmed_text = self.full_transcript\n        if common_count == 0 and confirmed_words and all_words:\n            return self._record_emit(self.full_transcript)\n        return self._record_emit(\" \".join(all_words[common_count:]))"
+      },
+      {
+        "tab_label": "卡片 2 · 视频安全抽音",
+        "title": "decode_audio_container 协议白名单防 SSRF 与字节预算防解压炸弹",
+        "file": "python/sglang/srt/multimodal/audio_from_video.py",
+        "lines": "L89-L155",
+        "explain_html": "<p><strong>设计意图与数据流：</strong>该函数负责从 MP4/WebM/AVI/AMR 等任意媒体容器中抽取首个音轨并输出连续 32 位浮点波形。其纵深安全设计体现在四处：第一，客户端原始字节流打开容器时强制注入 <code>{\"protocol_whitelist\": \"data\"}</code>，彻底封杀恶意播放列表诱导 FFmpeg 抓取内网或外网地址的 SSRF 漏洞；第二，引入 <code>ByteBudget(MAX_DECODED_BYTES)</code>，每重采样出一个音帧即按浮点 4 字节扣费，超限立即熔断解压炸弹；第三，单包解码失败仅记告警跳过而不拖垮整段视频，并在循环结束后以 <code>resample(None)</code> 冲刷滤波器尾帧；第四，对外统一抛出脱敏的 <code>AudioContainerDecodeError</code>，绝不泄露底层编解码错误信息。</p>",
+        "code": "        input_source = io.BytesIO(source) if isinstance(source, bytes) else source\n        # 安全铁律：客户端原始字节流锁死仅允许 data 协议，严防恶意播放列表触发 SSRF\n        options = {} if isinstance(source, str) else {\"protocol_whitelist\": \"data\"}\n        with av.open(input_source, options=options) as container:\n            if not container.streams.audio:\n                raise AudioContainerDecodeError()  # 无音轨时抛出脱敏公开异常\n            audio_stream = container.streams.audio[0]\n            resampler = av.audio.resampler.AudioResampler(\n                format=\"fltp\", layout=\"mono\", rate=target_sr\n            ) if mono else av.audio.resampler.AudioResampler(format=\"fltp\", rate=target_sr)\n            budget = ByteBudget(MAX_DECODED_BYTES)  # 构造解码内存总字节预算护栏\n            chunks, skipped_packets, first_decode_error = [], 0, None\n            for packet in container.demux(audio_stream):\n                try:\n                    for frame in packet.decode():\n                        # 逐帧重采样并按 samples*channels*4 扣除预算，阻断解压炸弹 OOM\n                        _append_resampled_frames(chunks, resampler.resample(frame), budget, mono=mono)\n                except av.error.FFmpegError as error:\n                    skipped_packets += 1  # 损坏单包容错跳过，保留其余正常音频数据\n                    if first_decode_error is None:\n                        first_decode_error = error\n            # 传入 None 冲刷重采样滤波器残存尾帧，确保末尾语音不截断\n            _append_resampled_frames(chunks, resampler.resample(None), budget, mono=mono)\n    except (AudioContainerDecodeError, MediaBudgetExceeded):\n        raise  # 预算超限与标准解码异常原样上抛，绝不静默吞没\n    except Exception as error:\n        raise AudioContainerDecodeError() from error  # 其余内部异常统一脱敏封装\n    waveform = np.concatenate(chunks, axis=0)\n    return np.ascontiguousarray(waveform, dtype=np.float32)"
+      },
+      {
+        "tab_label": "卡片 3 · Realtime 背压与提交",
+        "title": "RealtimeConnection 1009 背压预估、线程重采样与 Commit 完稿重建",
+        "file": "python/sglang/srt/entrypoints/openai/realtime/session.py",
+        "lines": "L442-L562",
+        "explain_html": "<p><strong>设计意图与数据流：</strong>这段核心代码横跨音频帧追加与显式提交两条主干路径。在追加路径中，系统先校验 PCM16 双字节对齐，随后在重采样之前就按采样率比值向上取整预估目标字节数——一旦超出最大缓冲时长直接以 WebSocket <code>1009</code> 关闭连接，避免无谓消耗重采样算力；重采样通过 <code>asyncio.to_thread</code> 卸载以保护事件循环。在提交路径中，先发 <code>committed</code> 与 <code>item.created</code>，务必在重置前读取 <code>pcm_duration_seconds</code>；若音频恰好整数倍对齐分块大小，则额外走 <code>finalize()</code> 冲刷扣留尾词；最后用 <code>emitted_deltas</code> 而非 <code>full_transcript</code> 拼接完整转写稿，再滚动项目编号。</p>",
+        "code": "        if len(data) % _SAMPLE_WIDTH != 0:  # PCM16 每采样 2 字节，校验帧对齐\n            await self._send_error(\"invalid_audio_format\", \"PCM16 frame length must be a multiple of 2 bytes\")\n            return False\n        # 在重采样之前先预估目标采样率字节数，超标帧尽早熔断不浪费 CPU 算力\n        src_samples = len(data) // _SAMPLE_WIDTH\n        target_samples = math.ceil(src_samples * self.model_sample_rate / self.config.input_sample_rate)\n        if len(self.audio.pcm_buffer) + target_samples * _SAMPLE_WIDTH > self.audio.max_buffer_bytes:\n            # 关闭码 1009（消息过大）明确告知客户端触发了会话缓冲背压上限\n            await self._send_error_and_close(\"buffer_overflow\", \"Accumulated audio exceeded limit\", close_code=1009)\n            return True\n        if self.config.input_sample_rate != self.model_sample_rate:\n            # 重采样卸载至后台线程池，避免阻塞异步 WebSocket 主事件循环\n            data = await asyncio.to_thread(_resample_to_target_rate, data, self.config.input_sample_rate, self.model_sample_rate)\n        self.audio.pcm_buffer.extend(data)\n        if len(self.audio.pcm_buffer) - self.audio.last_inference_offset >= self.audio.chunk_size_bytes:\n            if not await self._run_inference(is_last=False):\n                return True  # 追加期推理失败已在内部以 1011 关闭连接\n        ...\n        # 提交阶段：必须在 _start_next_item() 清空缓冲前先捕获总音频时长\n        pcm_duration_seconds = len(self.audio.pcm_buffer) / self.bytes_per_second\n        if has_new_audio:\n            if not await self._run_inference(is_last=True):\n                return  # 提交期失败已发送 transcription.failed 并滚项，不再发 completed\n        elif self.audio.state.full_transcript:\n            # 音频总长恰好整除分块大小：无新增字节但必须冲刷先前扣留的未固定尾词\n            await self._emit_transcription_delta(self.audio.state.finalize())\n        # 必须从 emitted_deltas 拼接全稿（前缀注入下末块 full_transcript 仅含续写尾部）\n        transcript = normalize_whitespace(\"\".join(self.item.emitted_deltas))\n        await self._send(ConversationItemInputAudioTranscriptionCompletedEvent(..., transcript=transcript))\n        self._start_next_item()  # 滚动 previous_item_id 并原地清空缓冲与状态"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "SGLang 的能量感知音频分块算法会在相邻两个音频块之间保留 1.0 秒的重叠波形，并在转写后通过文本模糊对齐算法消除重叠段重复文字。",
+        "ans": "F",
+        "ok": "判断正确！1.0 秒仅仅是窗尾用于寻找最低 RMS 静音切点的搜索区，切出的音频块严格连续无重叠，拼接转写文本时直接按顺序连接即可。",
+        "bad": "判断错误。能量感知分块生成的切片严格首尾相接、毫无重叠；1.0 秒仅是限定落刀范围的静音搜索区，而非重叠拷贝区。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在流式 ASR 状态机中，当音频块推进超过未固定块数后，系统将单调累加的“已发送文本”而非“被回退截断的确认文本”作为提示词前缀注入模型，以提供自然的续写起点。",
+        "ans": "T",
+        "ok": "判断正确！使用单调累加的已发文本作为前缀，能保证模型总是从已实际下发给用户的最新连贯位置自然续写，避免回退造成上下文断层。",
+        "bad": "判断错误。该说法正确：状态机明确用单调累加的已发文本作为提示词前缀注入，而非不断回退截断的局部确认文本。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在面向可接受无声视频的抽音接口中，为了避免影响视觉推理流程，无论底层抽音抛出何种异常（包括解码字节预算超限异常），函数都应统一捕获并静默返回空值。",
+        "ans": "F",
+        "ok": "判断正确！无声视频或常规损坏可静默返回空值，但解码字节预算超限异常代表遭遇恶意解压炸弹攻击，必须坚持向上抛出绝不吞没，守住内存安全底线。",
+        "bad": "判断错误。抽音接口对常规无音轨失败返回空值，但唯独对解码内存预算超限异常（解压炸弹护栏）坚持原样上抛，绝不静默吞没。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "在 OpenAI Realtime WebSocket 会话中，如果音频缓冲区内已经累积了尚未提交的 PCM 数据，客户端仍可随时发送会话更新事件无缝切换输入采样率，新旧音频会自动混合重采样。",
+        "ans": "F",
+        "ok": "判断正确！缓冲非空时禁止中途变更采样率，否则同一段缓冲会混杂两种采样率的 PCM 字节，系统直接返回状态错误并要求先 commit 或 clear。",
+        "bad": "判断错误。一旦 PCM 缓冲非空，服务端严格禁止修改输入采样率，客户端必须先提交或清空当前语音项才能切换采样率。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 Realtime 会话收到清空缓冲指令（clear）时，服务端不仅会清空音频缓冲和重置流式状态机，还会重新分配新的当前项编号，但不会修改已提交对话链中的前驱项编号。",
+        "ans": "T",
+        "ok": "判断正确！换新编号是为了防止后续音频的预提交增量与被抛弃音频已发出的增量撞号；不改前驱编号是因为被清空项从未提交，不属于有效对话链。",
+        "bad": "判断错误。该说法完全正确：clear 必须刷新当前项编号防增量撞号，同时保持前驱项编号不变，因为废弃音频从未被提交。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "全模态 Omni 模型在视频内含音频模式下，会将整段视频的所有视觉帧词元全部排在前面，把伴随音频的所有词元集中追加在视频末尾，以减少位置编码构造复杂度。",
+        "ans": "F",
+        "ok": "判断正确！Omni 模型会将视频帧和伴随音频映射到同一秒级时间轴标尺，并通过双指针按时间戳非递减规则交织排布，实现精细音画同步对齐。",
+        "bad": "判断错误。如果音画分离堆放会严重削弱细粒度音画对齐能力；SGLang 针对视频内含音频采用双指针按秒级时间轴交织归并视频与音频词元。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "能量感知音频分块算法处理一段 16 kHz 采样率、最大窗口 30 秒的长音频时，其搜索最静音切点的核心参数与度量指标分别是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在每段开头 5 秒内按 FFT 频谱峰值寻找最高能量切点"
+          },
+          {
+            "v": "B",
+            "t": "B. 在每段末尾 1.0 秒搜索区内按 100 毫秒（1600 采样）步长寻找最低均方根能量（RMS）切点"
+          },
+          {
+            "v": "C",
+            "t": "C. 在全段 30 秒内任意位置寻找绝对零振幅采样点切分"
+          },
+          {
+            "v": "D",
+            "t": "D. 在每段末尾 1.0 秒内随机切分并额外复制前后 0.5 秒重叠波形"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！算法在窗尾 1.0 秒搜索区内以 100ms（16 kHz 下 1600 采样）步长计算 RMS 能量，切在最静音处且各块严格连续无重叠。",
+        "bad": "答案应选 B。核心参数为窗尾 1.0s 搜索区、100ms（1600 采样）滑动步长与最低 RMS 能量判据，且切片无重叠。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "关于流式 ASR 边界空格排版规则与前缀回退局限性，以下哪些说法正确？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 连续两个汉字或日文假名之间拼接增量时不插入空格"
+          },
+          {
+            "v": "B",
+            "t": "B. 标点符号（含中英文逗号、句号等）前方的多余空白会被正则塌缩消除"
+          },
+          {
+            "v": "C",
+            "t": "C. 韩文、阿拉伯文等虽非 ASCII 但以空格分词的语言，在相邻词拼接时仍保留正常词间空格"
+          },
+          {
+            "v": "D",
+            "t": "D. 当前流式状态机已实现词元级回退，能完美对无空格连续中文句子逐字精准回退"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 精准反映 SGLang 跨语言边界排版逻辑；D 错误，当前回退仍基于空格切词，源码已明确注明对无空格 CJK 存在局限、未来需改为词元级回退。",
+        "bad": "正确答案为 A、B、C。D 项错误：目前状态机的回退切分依赖空格拆分，对中文连续无空格文本尚不生效，属于已知待改进项。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": true,
+        "text": "在 SGLang 从用户上传的原始视频字节流中抽取伴随音轨时，以下哪些安全与稳定性机制会被同时激活？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 向容器解封装器注入仅允许 data 协议的白名单，阻断恶意播放列表发起 SSRF"
+          },
+          {
+            "v": "B",
+            "t": "B. 按每重采样帧的采样点数 × 声道数 × 4 字节累计扣除解码预算，拦截解压炸弹"
+          },
+          {
+            "v": "C",
+            "t": "C. 遇到损坏音频包时跳过坏包并记录告警，全部结束后向重采样器传入空值冲刷尾帧"
+          },
+          {
+            "v": "D",
+            "t": "D. 捕获异常后将 FFmpeg 原始错误详情与二进制头部原样返回给客户端便于排查"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A（防 SSRF）、B（防解压炸弹）、C（坏包容错与尾帧冲刷）构成纵深防线；D 错误，公开异常文案严格脱敏，绝不回传编解码内部详情或媒体数据。",
+        "bad": "正确答案为 A、B、C。D 项错误：AudioContainerDecodeError 明确禁止携带编解码器输出或媒体原文，防止信息泄露。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 660 175\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"648\" height=\"163\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"330\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">Realtime WebSocket 会话中三类异常路径行为对比图</text>\n\n  <rect x=\"20\" y=\"46\" width=\"194\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"117\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">场景甲：音频缓冲溢出</text>\n  <text x=\"117\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">追加帧后预估超最大秒数</text>\n  <text x=\"117\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">行为：下发错误并关闭</text>\n  <text x=\"117\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">关闭码 = [ ?甲 ]</text>\n\n  <rect x=\"233\" y=\"46\" width=\"194\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"330\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">场景乙：追加期推理异常</text>\n  <text x=\"330\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">尚未 commit（客户端无项）</text>\n  <text x=\"330\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">行为：发通用错误并关闭</text>\n  <text x=\"330\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">关闭码 = [ ?乙 ]</text>\n\n  <rect x=\"446\" y=\"46\" width=\"194\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"543\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">场景丙：提交期推理异常</text>\n  <text x=\"543\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已发 committed &amp; created</text>\n  <text x=\"543\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">行为：[ ?丙 ]</text>\n  <text x=\"543\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">会话是否保持存活？</text>\n</svg>",
+        "text": "结合上图所示 Realtime WebSocket 三类异常路径，图中 [ ?甲 ]、[ ?乙 ] 与 [ ?丙 ] 依次对应的正确行为是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1009；1011；发送 transcription.failed 并滚动至新项（会话保持存活）"
+          },
+          {
+            "v": "B",
+            "t": "B. 1000；1009；直接以 1011 关闭整条 WebSocket 连接"
+          },
+          {
+            "v": "C",
+            "t": "C. 1011；1009；发送 completed 事件并返回空字符串"
+          },
+          {
+            "v": "D",
+            "t": "D. 1009；1000；静默忽略异常且保留原音频缓冲不变"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "选择正确！缓冲溢出对应 1009（消息过大），追加期推理异常因客户端尚无对应项记录只能报通用错并以 1011 关闭；提交期客户端已建项，发送转写失败事件并滚项即可保持连接存活。",
+        "bad": "答案应选 A。务必牢记：缓冲溢出=1009；追加期推理失败=1011 关闭；提交期推理失败=发送 transcription.failed 并滚动新项、不断开连接。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在 OpenAI Realtime 入口处理器与会话协商阶段，下列关于并发信号量与格式校验的描述哪一项完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 入口必须先获取并发信号量槽位，再检查模型是否支持流式转写，以保证统计精确"
+          },
+          {
+            "v": "B",
+            "t": "B. 客户端可通过原始二进制 WebSocket 帧直接发送 PCM16 字节流以省去 Base64 开销"
+          },
+          {
+            "v": "C",
+            "t": "C. 入口在申请信号量前先拒绝不支持流式或已满载的连接，且协商阶段仅接受 audio/pcm（16/24/48kHz）"
+          },
+          {
+            "v": "D",
+            "t": "D. 客户端连上 WebSocket 收到 session.created 后，无需发送 session.update 即可直接追加音频触发推理"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "选择正确！信号量前置拒绝避免无效连接占槽，协商门控要求先发 session.update 校验激活，且协议层仅接受 JSON Base64 封装的 PCM16（16/24/48kHz）。",
+        "bad": "答案应选 C。A 错在先验后占槽；B 错在 Realtime 协议明确拒绝原始二进制帧；D 错在必须先经 session.update 激活配置门控才允许音频推流。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在全模态 Omni 模型的视频内含音频模式下，若一段伴随音频经特征提取前输入 200 帧梅尔频谱（每 100 帧降采样为 13 个输出词元），且起止处采用视觉与音频双嵌套边界标记，则该段音频输出词元数以及起始边界占用的特殊词元数分别是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 音频输出 200 词元，起始边界占 1 词元"
+          },
+          {
+            "v": "B",
+            "t": "B. 音频输出 26 词元，起始边界占 2 词元"
+          },
+          {
+            "v": "C",
+            "t": "C. 音频输出 26 词元，起始边界占 1 词元"
+          },
+          {
+            "v": "D",
+            "t": "D. 音频输出 13 词元，起始边界占 4 词元"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！输入 200 帧余数为 0，商为 2，卷积降采样输出 2 × 13 = 26 个音频词元；视频内含音频时视觉起止标记紧邻音频起止标记，故起始与结束边界各占 2 个特殊词元。",
+        "bad": "答案应选 B。按卷积降采样公式，200 // 100 × 13 = 26 词元（余数 0 项归零）；同时视觉起始紧挨音频起始，bos_len = eos_len = 2。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "能量感知音频分块在每个最大长度窗口末尾【空1】秒的搜索区内，按 100 毫秒步长计算【空2】能量并选取最静音点切分，生成的各音频块连续无重叠。",
+        "blanks": [
+          {
+            "ph": "空1：尾部搜索区秒数",
+            "std": "1.0",
+            "accept": [
+              "1.0",
+              "1",
+              "1秒",
+              "1.0秒",
+              "1s"
+            ]
+          },
+          {
+            "ph": "空2：能量度量名称",
+            "std": "均方根",
+            "accept": [
+              "均方根",
+              "rms",
+              "均方根能量",
+              "rms能量"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "流式 ASR 状态机为避免语音边缘抖动会扣留末尾若干未固定词元，并在模型修订早期文本时改用【空1】前缀比对防止重发；其默认续写提示词注入的是单调累加的【空2】文本。",
+        "blanks": [
+          {
+            "ph": "空1：去重比对粒度",
+            "std": "词级公共",
+            "accept": [
+              "词级公共",
+              "词级公共前缀",
+              "单词级公共",
+              "词级"
+            ]
+          },
+          {
+            "ph": "空2：注入的前缀来源",
+            "std": "已发送",
+            "accept": [
+              "已发送",
+              "已发",
+              "已发送文本",
+              "emitted_text",
+              "emitted"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "从客户端上传的原始视频字节中抽音时，SGLang 将解封装协议白名单锁定为仅允许【空1】协议以防范 SSRF，并按每重采样帧浮点采样数乘以【空2】字节累计扣减内存预算以防范解压炸弹。",
+        "blanks": [
+          {
+            "ph": "空1：允许的唯一协议名",
+            "std": "data",
+            "accept": [
+              "data",
+              "数据",
+              "数据流",
+              "纯数据流"
+            ]
+          },
+          {
+            "ph": "空2：单浮点采样字节数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4字节",
+              "4b",
+              "四"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "OpenAI Realtime 接口要求客户端采用 Base64 编码的 16 位线性 PCM 格式，每采样占【空1】字节；当客户端输入采样率与模型原生采样率不一致时，重采样计算会卸载至【空2】执行以防阻塞事件循环。",
+        "blanks": [
+          {
+            "ph": "空1：PCM16 单采样字节宽",
+            "std": "2",
+            "accept": [
+              "2",
+              "2字节",
+              "2b",
+              "两"
+            ]
+          },
+          {
+            "ph": "空2：重采样卸载执行位置",
+            "std": "后台线程",
+            "accept": [
+              "后台线程",
+              "线程池",
+              "工作线程",
+              "异步线程",
+              "asyncio.to_thread",
+              "to_thread"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "当 Realtime 会话累积音频在重采样前预估超过最大缓冲时长时，服务端以关闭码【空1】断开连接；正常提交（Commit）生成最终转写完稿时，服务端必须从【空2】列表而非末块完整输出拼接还原。",
+        "blanks": [
+          {
+            "ph": "空1：缓冲区溢出关闭码",
+            "std": "1009",
+            "accept": [
+              "1009"
+            ]
+          },
+          {
+            "ph": "空2：终稿拼接的数据源",
+            "std": "已发增量",
+            "accept": [
+              "已发增量",
+              "已发送增量",
+              "emitted_deltas",
+              "增量"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "全模态 Omni 模型在视频内含音频模式下，将视频与伴随音频统一映射到同一【空1】时间轴标尺，并通过【空2】归并循环按时间戳非递减顺序交织排布视频与音频词元。",
+        "blanks": [
+          {
+            "ph": "空1：统一时间轴单位",
+            "std": "秒级",
+            "accept": [
+              "秒级",
+              "物理秒级",
+              "物理时间",
+              "秒"
+            ]
+          },
+          {
+            "ph": "空2：交织算法名称",
+            "std": "双指针",
+            "accept": [
+              "双指针",
+              "双指针归并"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "离线长音频分块与在线流式 ASR 回退机制双场景架构对比",
+        "prompt": "请从系统目标、切分方式、边界稳定性保障与中文适配四方面，对比 SGLang 的离线能量感知分块（audio_chunking）与在线流式前缀回退（streaming_asr）两套机制；并重点解释在线流式状态下，若模型在第 4 块突然修订了第 2 块的某个单词，系统如何防止重复吐字或半词截断？",
+        "demo": "（1）离线能量感知分块与在线流式回退的核心对比：\n① 系统目标与切分方式：离线分块面向超过 30 秒固定编码窗的完整录音，将波形切分为连续无重叠的独立切片并行或顺次转写后直接拼接；在线流式面向低延迟实时字幕，每次送入从头累积增长的音频波形逐步吐出增量。\n② 边界稳定性保障：离线分块在每个 30 秒窗口末尾 1.0 秒搜索区内以 100ms 步长寻最低均方根（RMS）静音切点，从声学源头避开词中落刀；在线流式则靠扣留末尾若干未固定尾词避免边缘声学幻觉，并注入单调已发前缀引导后续块平滑续写。\n③ 中文适配：离线能量感知纯基于声学振幅，天然语种无关；在线流式在增量排版上已针对中/日文字符实现相邻不插空格与全角标点前去空白，但其尾词回退依赖空格拆分单词，对无空格连续中文句子尚无法有效回退，需演进为词元级回退。\n（2）模型前文修订时的防重发与防半词截断机制：当新一块产出的确认文本不再以旧确认文本为严格前缀时，状态机立即切换为词级公共前缀比对——将新旧确认文本各自按词切分，从头逐词比对直至首个不同词处停止，记下公共词数，随后仅提取新确认词列表中该位置之后的整词片段作为新增量发送。这样既不会重新吐出公共前缀中的旧词，又以整词为最小切分粒度彻底杜绝从字母中间截断半个单词。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确阐明离线分块在窗尾 1.0s 搜索区用 100ms 步长寻最低 RMS 静音切点且切片无重叠"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】完整说明在线流式的累积音频输入、尾词回退扣留与单调已发前缀注入机制"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】精准描述修订前文时通过词级公共前缀比对跳过已发词元，防重发且不劈断单词"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】点出离线声学分块语种无关、在线排版支持 CJK 但空格回退在中文上存在局限的边界"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 12,
+        "ks": [
+          "K3"
+        ],
+        "title": "视频容器安全抽音纵深防御设计与线上攻防排障",
+        "prompt": "某多模态推理平台上线视频理解服务后，安全审计团队提出三项高危攻防演练场景：① 攻击者上传一个伪装成视频字节流、内嵌指向内网 169.254.169.254 元数据接口的 HLS 播放列表文件；② 攻击者上传一个仅 40 KB 但编码了长达 10 小时高采样率静音的恶意压缩容器；③ 正常用户上传一段无音轨的监控录像或含 2 个损坏音频包的手机视频。请结合 SGLang 视频抽音模块设计，逐一说明系统如何精准防御或优雅兜底上述三种场景。",
+        "demo": "（1）防御场景①（伪装播放列表触发 SSRF）：SGLang 在解码客户端直接上传的原始二进制字节流时，通过魔数识别与内存缓冲接入解封装器，并强制传入容器打开选项，将协议白名单死死限制为仅允许纯数据流协议（data）。因此底层 FFmpeg 解封装器在解析到内网 HTTP 播放列表链接时会被协议白名单直接拦截拒绝，彻底阻断 SSRF 渗透。\n（2）防御场景②（40 KB 静音解压炸弹引发 OOM）：系统为每次容器抽音实例化独立的字节预算计数器（上限为最大允许解码字节数）。在逐包解码、逐帧重采样为 32 位浮点 PCM 的循环内，每产出重采样音帧即立刻按“采样点数 × 声道数 × 4 字节”扣除预算；10 小时高采样浮点音频在解出几秒后便触达预算红线，系统立即抛出预算超限异常强行终止解码。且即使调用方处于容忍静音视频的宽容抽音路径，该预算超限异常也坚持向上抛出绝不吞没，严防内存打爆。\n（3）兜底场景③（无音轨或局部损坏音频包）：针对含 2 个损坏音频包的手机视频，逐包解码循环捕获底层编解码错误并记录告警后跳过坏包，继续提取其余全部正常音频帧，并在末尾向重采样器送入空值冲刷滤波器尾帧，最大限度保全可用音频；针对无音轨监控录像，底层抽音检测到音频流为空后抛出固定脱敏的公开容器解码异常（不泄漏任何内部编解码细节），外层宽容抽音接口捕获该非预算类异常后记录警告并返回空值，使后续视频视觉帧理解照常平滑完成。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准说明解码客户端原始字节流时强制限定协议白名单为 data，彻底阻断播放列表 SSRF"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】讲清逐帧按采样数×声道数×4字节扣除解码内存预算，超限立刻熔断且宽容抽音路径绝不吞没预算异常"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】说明损坏音频包通过逐包捕获跳过并记录告警，且末尾向重采样器传空值冲刷残存尾帧"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】阐明无音轨视频走脱敏异常与宽容接口返回空值兜底，不泄露内部编解码信息且不阻断视觉推理"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "title": "OpenAI Realtime 会话并发准入、Commit/Clear 语义与故障分级设计",
+        "prompt": "请结合 SGLang OpenAI Realtime WebSocket 实时语音转写架构，系统回答以下四个生产级工程问题：（1）为何入口必须“先校验能力与信号量满载状态，再申请信号量”？（2）为什么提交（Commit）阶段必须用已发增量列表拼接最终完稿，且需额外处理“音频总长恰为分块大小整数倍”的边界？（3）Clear 指令为何既要刷新当前项编号、又要保持前驱项编号不变？（4）为什么追加期推理失败直接以 1011 关闭连接，而提交期推理失败却只发转写失败事件并保持连接存活？",
+        "demo": "（1）信号量前置校验的意义：若不支持流式的模型或超并发上限的客户端先排队抢占信号量再被拒，会导致大量无效握手占据或阻塞宝贵的有限会话槽位；先校验并通过独立前置拒绝路径发错即关，再由异步上下文管理合法会话信号量，既保护槽位不被滥用，又确保异常退出 100% 释放槽位。\n（2）Commit 终稿重建与整块对齐边界：① 启用单调前缀注入后，最后一个音频块的模型推理结果往往只是紧接已发前缀之后的续写尾部片段，绝非整段话全文，因此必须把整轮所有带格式空格的已发增量列表无缝拼接才能得到准确完整的最终转写稿；② 若客户发来的音频长度恰好是分块阈值的整数倍，最后一次追加时已触发完块推理、提交瞬间没有任何新增未推理字节，但状态机里仍扣留着最后那几个未固定尾词尚未发出，因此必须显式调用收尾方法（finalize）把残存尾词冲刷补发后再封稿。\n（3）Clear 刷当前号、保前驱号的语义：因为 SGLang 在提交前就会携带预留的当前项编号推送实时增量，若清空后仍沿用旧编号，下一段新说话的预提交增量会与刚刚被抛弃音频的旧增量混在同一个项编号下引发客户端文本错乱，故必须生成新编号；同时被清空的那段音频从未提交生效，不属于已落盘的对话历史链，故绝不能覆盖前驱项编号。\n（4）追加期与提交期错误路径不对称的原因：提交期在跑末块推理之前，服务端已经发出提交确认和对话项创建事件，该项在客户端状态机中已合法存在，因此下发绑定该项编号的转写失败事件（报文脱敏）并滚动至新项，即可隔离单轮故障并让连接继续复用；而追加期尚未发出提交与建项事件，客户端尚不存在对应项记录，若强行发送转写失败事件会引用一个客户端未知的“幽灵项编号”违背协议，故只能发送通用错误并以 1011（服务端内部错误）关闭连接，促使客户端干净重连。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】讲清信号量前置拒绝避免无效/满载连接占槽，以及异步上下文确保异常释放槽位"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】说透前缀注入下末块仅含续写尾部故需由已发增量拼终稿，且整块对齐需显式冲刷扣留尾词"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准阐释 Clear 换新当前编号防废弃预提交增量撞号、保留前驱编号维护已提交链完整性"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】透彻分析提交期已建项可发失败事件保连接存活、追加期无客户端项防幽灵号故以 1011 断连"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "svg": "<svg viewBox=\"0 0 680 165\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"668\" height=\"153\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"340\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">全模态 Omni 视频内含音频双指针归并示意（起点基准 st = 10）</text>\n\n  <rect x=\"20\" y=\"46\" width=\"305\" height=\"50\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"172\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">视频时间轴坐标（2 个时间步 × 每步 2 词）</text>\n  <text x=\"172\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T_video = [10.0, 10.0, 12.0, 12.0]</text>\n\n  <rect x=\"355\" y=\"46\" width=\"305\" height=\"50\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"507\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">伴随音频时间轴坐标（4 个音频词元）</text>\n  <text x=\"507\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T_audio = [10.0, 11.0, 12.0, 13.0]</text>\n\n  <rect x=\"20\" y=\"108\" width=\"640\" height=\"38\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"340\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">请按 SGLang 双指针归并规则（video_t ≤ audio_t 优先视频）写出归并后的 8 词元顺序，并解释音频长度换算与双嵌套边界长度。</text>\n</svg>",
+        "title": "全模态 Omni 视音时间轴统一与双指针交织归并推演",
+        "prompt": "结合上图所示的全模态 Omni（视频内含音频）时间轴示意（起点基准 st = 10，视频 2 个时间步共 4 个词元、时间戳序列为 [10.0, 10.0, 12.0, 12.0]，伴随音频 4 个词元、时间戳序列为 [10.0, 11.0, 12.0, 13.0]），请回答：（1）按 SGLang 双指针归并规则（video_t ≤ audio_t 时优先写入视频词元），逐步写出最终交织后的 8 个多模态词元排列顺序（用 V0~V3 与 A0~A3 表示）以及它们各自的时间轴坐标；（2）说明音频编码器如何从原始梅尔频谱帧数换算音频输出词元数，以及视频时间轴如何与音频统一量纲；（3）解释为何视频内含音频时的起止特殊边界长度是 2 而非 1，以及这种时间轴交织对大语言模型注意力机制的根本价值。",
+        "demo": "（1）双指针逐歩归并推演（初始 vp=0, ap=0）：\n① 比对 V0(10.0) 与 A0(10.0)：10.0 ≤ 10.0 → 输出 V0(10.0)，vp=1；\n② 比对 V1(10.0) 与 A0(10.0)：10.0 ≤ 10.0 → 输出 V1(10.0)，vp=2；\n③ 比对 V2(12.0) 与 A0(10.0)：12.0 > 10.0 → 输出 A0(10.0)，ap=1；\n④ 比对 V2(12.0) 与 A1(11.0)：12.0 > 11.0 → 输出 A1(11.0)，ap=2；\n⑤ 比对 V2(12.0) 与 A2(12.0)：12.0 ≤ 12.0 → 输出 V2(12.0)，vp=3；\n⑥ 比对 V3(12.0) 与 A2(12.0)：12.0 ≤ 12.0 → 输出 V3(12.0)，vp=4（视频耗尽）；\n⑦ 将剩余音频尾部 A2(12.0)、A3(13.0) 顺次追加。\n最终 8 词元交织序列为：[V0(10.0), V1(10.0), A0(10.0), A1(11.0), V2(12.0), V3(12.0), A2(12.0), A3(13.0)]。\n（2）音频长度换算与视音量纲统一：① 音频侧按多层步长 2 卷积下采样规则，每 100 帧梅尔频谱精确产出 13 个输出词元，不足 100 帧的余数经三次整数步长 2 下采样叠加得出总音频词元数，并沿三轴按单位刻度递增；② 视频侧将离散时间步索引乘以“每网格持续秒数”再乘以“每秒位置编码数”，把画面帧映射到与音频完全一致的物理秒级时间刻度上，同时保留 H/W 二维空间正交坐标。\n（3）双嵌套边界与注意力价值：① 视频内含音频在词元序列中表现为视觉起始标记紧贴音频起始标记（末尾对称闭合），故起止特殊边界各占 2 个词元（bos_len = eos_len = 2）；② 按真实物理时间将画帧与同期语音词元交织相邻排布，大幅缩短了同一时刻音画特征间的相对位置距离，使自注意力机制能在局部感受野内直接完成口型、动作与语音语义的细粒度联合对齐。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】双指针归并顺序完全正确：[V0, V1, A0, A1, V2, V3, A2, A3] 且各时间戳无误"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】准确说明每 100 梅尔帧对应 13 输出词元的卷积换算及视频按秒级标尺统一量纲"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 2,
+            "label": "【2分】指出视觉与音频标记双嵌套导致起止边界各占 2 个特殊词元"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】阐明时间轴交织缩短同期音画相对位置距离、显著提升跨模态细粒度对齐质量的核心价值"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一解析：离线静音分块与在线流式前缀回退（覆盖 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 190\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"174\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">【图解一】离线能量感知分块 vs 在线流式前缀回退对比图</text>\n\n  <rect x=\"24\" y=\"48\" width=\"376\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"212\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">离线长音频分块（audio_chunking）</text>\n  <text x=\"212\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 应对 Whisper 类 30s 固定编码窗口上限</text>\n  <text x=\"212\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 尾部 1.0s 窗口按 100ms 步长寻最低 RMS 静音切点</text>\n  <text x=\"212\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• 切块连续无重叠，结果直接顺序拼接</text>\n\n  <rect x=\"420\" y=\"48\" width=\"376\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"608\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">在线流式分块（streaming_asr）</text>\n  <text x=\"608\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 每次输入持续增长的累积音频波形</text>\n  <text x=\"608\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 扣留末尾 K 词防抖 + 注入单调已发前缀保续写</text>\n  <text x=\"608\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 词级公共前缀去重（注意空格分词对 CJK 局限）</text>\n</svg>",
+      "svg_caption": "解析图 10.2-A 离线能量感知无重叠分块与在线累积流式前缀回退机制系统对比",
+      "body_html": "<p><strong>核心对比口诀：</strong><strong>离线无重叠，尾一秒百毫秒寻最低 RMS 切静音；在线累积喂，扣尾词注已发，词级公共前缀防重发</strong>。</p><ul><li><strong>Q1（✗）、Q7（B）与 Q13（1.0；均方根）</strong>：最常见误区是以为 1.0 秒搜索区代表音频块间重叠 1.0 秒——大错特错！搜索区只用来在窗尾 1.0 秒内以 100ms（1600 采样）步长找最安静的落刀点，相邻切片首尾相接零重叠。</li><li><strong>Q2（✓）、Q8（A、B、C）与 Q14（词级公共；已发送）</strong>：流式状态机用单调已发前缀而非回退文本引导续写；边界空格规则精准区分 CJK（相邻无空）与韩文/阿拉伯文等空格分词文字（保留空格）；切记当前空格拆分回退在无空格中文上尚有局限，排除 Q8 的 D 项。</li><li><strong>Q19 阅卷点拨</strong>：对比两套机制时切忌泛泛而谈，务必写出 1.0s/100ms/RMS 无重叠参数、扣留尾词与单调前缀注入，以及修订前文时的“词级公共前缀防重发与防半词截断”过程，方可稳拿满分。</li></ul>"
+    },
+    {
+      "title": "专题二解析：视频容器抽音的四重纵深防御（覆盖 Q3、Q9、Q15、Q20）",
+      "svg": "<svg viewBox=\"0 0 820 195\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"179\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">【图解二】视频抽音容器纵深防御架构（防 SSRF + 防解压炸弹 + 脱敏兜底）</text>\n\n  <rect x=\"24\" y=\"52\" width=\"180\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"114\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">防线 1：魔数识别</text>\n  <text x=\"114\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">ftyp / RIFF+AVI</text>\n  <text x=\"114\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AMR / EBML(WebM)</text>\n  <text x=\"114\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">快速识别媒体容器</text>\n\n  <line x1=\"204\" y1=\"109\" x2=\"224\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"230\" y=\"52\" width=\"182\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"321\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">防线 2：协议白名单</text>\n  <text x=\"321\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解码客户端字节时</text>\n  <text x=\"321\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">仅限 data 协议</text>\n  <text x=\"321\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">阻断播放列表 SSRF</text>\n\n  <line x1=\"412\" y1=\"109\" x2=\"432\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"438\" y=\"52\" width=\"176\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"526\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">防线 3：字节预算</text>\n  <text x=\"526\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐帧按 4B/采样扣费</text>\n  <text x=\"526\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">超上限立刻中断抛错</text>\n  <text x=\"526\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">阻断解压炸弹 OOM</text>\n\n  <line x1=\"614\" y1=\"109\" x2=\"634\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"640\" y=\"52\" width=\"156\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"718\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">防线 4：容错与脱敏</text>\n  <text x=\"718\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跳过损坏单包+冲刷</text>\n  <text x=\"718\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无音轨静音返回空</text>\n  <text x=\"718\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">报错不泄露编解码详情</text>\n</svg>",
+      "svg_caption": "解析图 10.2-B 视频抽音魔数识别、data 协议白名单防 SSRF、字节预算防解压炸弹与容错脱敏四重防线",
+      "body_html": "<p><strong>安全设计精髓：</strong>客户端传来的任意二进制多媒体容器都必须视为不可信输入。SGLang 通过“<strong>data 白名单封死外连 + 逐帧 4B 扣费熔断炸弹 + 坏包跳过冲刷尾帧 + 异常脱敏但不吞预算错</strong>”实现攻防闭环。</p><ul><li><strong>Q3（✗）、Q9（A、B、C）与 Q15（data；4）</strong>：宽容抽音接口虽然对无声视频或常规无音轨返回空值，但唯独对解码字节预算超限异常（解压炸弹护栏）坚决原样上抛；且对外错误报文严禁泄露 FFmpeg 内部堆栈或媒体内容，排除 Q9 的 D 项。</li><li><strong>Q20 阅卷点拨</strong>：三类攻防场景一一对应：场景①答出客户端原始字节流限定协议白名单 <code>data</code> 封杀 SSRF；场景②答出逐帧按 <code>采样数 × 声道数 × 4 字节</code> 扣费熔断且外层不吞预算异常；场景③答出坏包跳过 + 重采样器传空值冲刷尾帧 + 无音轨静音返回空值。</li></ul>"
+    },
+    {
+      "title": "专题三解析：Realtime 会话准入、背压保护与 Commit/Clear 分流（覆盖 Q4、Q5、Q10、Q11、Q16、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 820 195\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"804\" height=\"179\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">【图解三】Realtime 会话 Commit 与 Clear 状态迁移及异常分支对照</text>\n\n  <rect x=\"24\" y=\"50\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"212\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Commit 完整提交与滚项</text>\n  <text x=\"212\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 广播 committed + created（客户端正式建项）</text>\n  <text x=\"212\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 末块推理或整块对齐冲刷尾词 → 由已发增量拼终稿</text>\n  <text x=\"212\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">• 滚项：previous ← current，新分配 current</text>\n  <text x=\"212\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 若提交期推理失败：发 transcription.failed 并滚项（不断连）</text>\n\n  <rect x=\"420\" y=\"50\" width=\"376\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"608\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Clear 清空与追加期致命异常</text>\n  <text x=\"608\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• Clear：清空缓冲与状态，刷新 current 防与废弃增量撞号</text>\n  <text x=\"608\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">• Clear 绝不修改 previous（废弃项从未提交入链）</text>\n  <text x=\"608\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">• 缓冲超秒数上限：发 buffer_overflow 并以 1009 关闭</text>\n  <text x=\"608\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">• 追加期推理异常：无客户端项可挂靠 → 通用报错并 1011 关闭</text>\n</svg>",
+      "svg_caption": "解析图 10.2-C Realtime WebSocket 的 Commit 与 Clear 状态迁移及 1009 / 1011 / failed 三路异常对照",
+      "body_html": "<p><strong>核心状态守则：</strong>牢记三组黄金配对——<strong>准入先验后占槽</strong>；<strong>缓冲非空禁改率</strong>；<strong>溢出 1009、追加错 1011、提交错发 failed 保长连</strong>。</p><ul><li><strong>Q4（✗）、Q11（C）与 Q16（2；后台线程）</strong>：PCM16 固定 2 字节/采样，且仅支持 JSON Base64 传输（拒二进制帧）；收到 session.created 后必须先发 session.update 过原子校验才开放推流，且有缓冲时严禁中途切换采样率；重采样则通过后台线程卸载避免卡顿事件循环。</li><li><strong>Q5（✓）、Q10（A）与 Q17（1009；已发增量）</strong>：Q10 核对上图，缓冲超限以 1009 断开，追加期因尚无客户端项记录以 1011 断开，提交期已宣告建项则发 <code>transcription.failed</code> 并滚项保持会话存活。</li><li><strong>Q21 阅卷点拨</strong>：第（2）问两个采分点缺一不可——为什么不能用末块输出（因前缀注入导致末块仅含续写尾段，必须拼已发增量），以及整块对齐时为何还要冲刷（扣留的未固定尾词仍滞在状态机）。第（3）问必须把 Clear“换当前号防撞号”和“保前驱号维护已提交链”成对讲清。</li></ul>"
+    },
+    {
+      "title": "专题四解析：全模态 Omni 视音时间轴双指针交织（覆盖 Q6、Q12、Q18、Q22）",
+      "svg": null,
+      "body_html": "<p><strong>核心归并律：</strong>视频内含音频模式把视觉网格的时间维乘以物理持续秒数与每秒编码刻度，与经卷积降采样（每 100 帧 → 13 词元）的音频词元拉齐到同一条物理时间轴上，再用双指针按“<code>video_t ≤ audio_t</code> 优先视频”归并交织。</p><ul><li><strong>Q6（✗）、Q12（B）与 Q18（秒级；双指针）</strong>：Q12 中 200 帧梅尔频谱正好 2 组百帧、无余数，输出 2 × 13 = 26 个音频词元；视频内含音频时视觉起止标记紧贴音频起止标记，形成双嵌套边界（起止各 2 词元）。</li><li><strong>Q22 阅卷点拨</strong>：双指针逐步演算极易在相等条件处出错——注意条件是“小于等于优先视频”，所以 t=10.0 时先吐出 V0、V1 再吐 A0，接着 A1(11.0) 小于 V2(12.0) 先吐 A1，然后 t=12.0 再先吐 V2、V3，最后顺次追加残余的 A2、A3，得到完整序列 <code>[V0, V1, A0, A1, V2, V3, A2, A3]</code>。</li></ul>"
+    }
+  ]
+}

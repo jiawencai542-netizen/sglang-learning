@@ -1,0 +1,893 @@
+{
+  "id": "ch13_01",
+  "chapter": 13,
+  "section": "13.1",
+  "title": "强化学习训推协同与毫秒级在线权重热同步机制",
+  "subtitle": "打通大规模强化学习后训练（RLHF/GRPO）与高性能推理引擎的工程断层：系统掌握精细化显存睡眠唤醒、长尾部分采样、权重更新会话与张量分桶广播、Checkpoint Engine 参数服务器、R-Fork 零拷贝权重派生以及运行期代码原地热替换框架。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "5.3 CUDA 计算图捕获、重放与显存池约束",
+    "9.1 CUDA 统一虚拟显存（VMM）虚拟地址与物理页解耦思想",
+    "11.1 张量并行（TP）与流水线并行（PP）通信组基础"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "RL 训推闭环、精细睡眠唤醒与生成暂停控制",
+      "summary": "掌握基于虚拟地址保持的按标签显存休眠/唤醒、三种生成暂停模式（中止/回退/原地）的 KV 语义，以及半开区间逐词元权重版本归属追踪。"
+    },
+    {
+      "id": "K2",
+      "name": "权重更新会话与三大在线权重热同步路径",
+      "summary": "理解权重更新会话的一次性量化重排、形变还原与融合半片校验，对比磁盘更新、同卡内存张量直传与分布式通信组广播的适用拓扑与安全约束。"
+    },
+    {
+      "id": "K3",
+      "name": "多精度张量分桶扁平化与零拷贝重建机制",
+      "summary": "掌握将数百异构精度小张量合并为单一连续字节大桶、接收端字节对齐校验预分配与切片视图零拷贝重建的原理，以及分布式张量汇聚排布。"
+    },
+    {
+      "id": "K4",
+      "name": "Checkpoint Engine 参数服务器与进程间 IPC 推送",
+      "summary": "理解虚拟占位启动与图捕获重叠、多进程并发分片读盘、广播/点对点/混合三种同步模式，以及基于物理设备唯一标识的 IPC 拉取与缩放因子安全回滚。"
+    },
+    {
+      "id": "K5",
+      "name": "R-Fork 远程实例 GPU 零拷贝权重派生体系",
+      "summary": "对比 NCCL（同拓扑摘要校验）、TransferEngine（连续权重块合并注册 RDMA 区域）与 ModelExpress（中心化元数据发现）三大后端的工作机制。"
+    },
+    {
+      "id": "K6",
+      "name": "运行期原地代码热替换与四阶段锁步防死锁架构",
+      "summary": "掌握零稳态开销的启动阶段录制、六级影响评估阶梯、四阶段跨卡法定人数栅栏、原地函数字节码替换及模型权重指针签名守护机制。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 问题本源与训推协同控制面",
+      "title": "强化学习后训练为何卡在“推理-训练交接”？精细睡眠唤醒与部分采样治理",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在基于人类反馈的强化学习（RLHF）与组相对策略优化（GRPO）等大模型后训练流程中，系统并不是单向执行一次推理就结束了，而是反复在<strong>“在线轨迹采样（Rollout）→ 奖励打分 → 策略梯度训练 → 最新权重同步回推理引擎”</strong>四个阶段之间高频循环。在这一严苛的闭环里，传统推理引擎会瞬间暴露出三大致命工程瓶颈：第一，<strong>同卡混部显存争抢</strong>——如果训练集群与推理引擎共享同一批 GPU，每次切换阶段都彻底杀死并冷重启推理进程，重新读取数百吉字节模型文件并重新捕获 CUDA 计算图动辄耗费数分钟，绝大部分算力在启停间隙白白空转；第二，<strong>长尾样本拖垮整批利用率</strong>——多轮工具调用或长思考链采样中，极少数超长请求会长时间霸占 GPU，导致其余已完成的卡只能干等；第三，<strong>参数高频切换引发的显存与版本失真</strong>——每次梯度更新后必须以毫秒至秒级将新权重写入推理引擎，同时还要精确知道每条生成轨迹里的每一个词元究竟是由哪一版权重产出的。</p><p>针对同卡混部的显存切换痛点，SGLang 秉持“做灵活的工具库而非僵化框架”的工程理念，构建了<strong>精细化引擎睡眠与唤醒机制</strong>。开启显存节省模式后，系统借助底层基于 CUDA 虚拟内存管理的显存拦截器，在释放物理显存的同时<strong>完整保留原有虚拟地址区间映射</strong>。当一轮采样结束后，外部编排器无需终止推理服务进程，只需调用显存释放管理端点，按需传入区域标签（支持精细指定仅释放“键值缓存”区域、仅释放“模型权重”区域，或省略标签一次性全部释放），即可把几乎全部物理显存瞬间交还给同卡上的训练进程使用。待本步反向传播结束，再调用显存恢复端点重新挂载物理页框，因为虚拟基址纹丝不动，先前录制好的所有 CUDA 计算图无需重新捕获即可直接重放！需要特别恪守两条操作铁律：一是显存释放、权重更新与生成暂停均属于高危管理接口，生产环境必须配置独立的管理员密钥并通过标准认证头鉴权（普通推理访问密钥无法解锁，未配置管理员密钥时直接返回拒绝访问）；二是调用显存释放前，必须确保引擎内<strong>没有任何正在进行的推理请求</strong>，且释放键值缓存区域会自动清空前缀缓存，唤醒后再按需重建。</p><p>针对长尾轨迹拖慢批次与部分采样（Partial Rollout）需求，SGLang 暴露了显式的<strong>生成暂停与继续控制原语</strong>。当编排器采集到足够数量的完整响应，决定先冻结剩余未完成的慢请求去跑训练、下一轮再接着生成时，必须遵循<strong>“暂停生成 → 权重热更新 → 继续生成”</strong>的标准时序——因为在线权重写入只能在引擎不处于活跃推理计算时安全进行。生成暂停提供三种语义截然不同的模式，工程选型务必精准区分：</p><table class=\"tb-table\"><thead><tr><th>暂停模式</th><th>对等待与运行队列的影响</th><th>键值缓存（KV Cache）状态</th><th>能否随后清空缓存换新权重</th><th>典型适用场景</th></tr></thead><tbody><tr><td><strong>中止模式（Abort，默认）</strong></td><td>立即中止所有等待与运行请求并退回调用方</td><td>立即释放对应请求占用</td><td>可以</td><td>硬截断超长尾样本，直接丢弃未完成部分</td></tr><tr><td><strong>回退模式（Retract）</strong></td><td>引擎进入暂停态，将运行中的请求退回等待队列</td><td>允许被清空，恢复后用新权重重新预填充</td><td><strong>可以（RL 热更核心模式）</strong></td><td>部分采样回收：保留已生成词元，换新权重后无缝续写</td></tr><tr><td><strong>原地模式（In-Place）</strong></td><td>引擎进入暂停态，完全不改变请求当前状态</td><td>请求强依赖原有 KV 驻留</td><td><strong>不可（清空缓存会失败）</strong></td><td>短时让出算力但不更换权重的临时冻结</td></tr></tbody></table><p>当一条长轨迹在回退模式下暂停、经权重热更新升级至新版本后再继续生成时，整条回答的前半段来自旧策略权重，后半段来自新策略权重。如果训练端把整条轨迹当成同一版本产出直接计算梯度，就会严重破坏策略一致性。为此，SGLang 内置了<strong>逐词元权重版本归属追踪</strong>：响应元信息不仅汇报当前最新版本号，还会以左闭右开的半开区间列表（例如版本 41 覆盖输出词元第 0 至 57 位，版本 42 覆盖第 57 至 128 位，不含提示词）清晰标出每一段输出词元的来源版本；若进一步开启预填充权重版本追踪，连提示词阶段从前缀缓存复用的旧版本键值范围也能一目了然，为强化学习算法的离策略重要性采样修正提供了精确依据。</p>",
+      "svg": "<svg viewBox=\"0 0 860 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"324\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">强化学习训推协同全闭环：精细睡眠唤醒、部分采样与三大权重热同步路径</text>\n\n  <!-- Left: RL Iteration Loop -->\n  <rect x=\"24\" y=\"52\" width=\"388\" height=\"264\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">左侧 · 训推交替闭环与精细化显存/调度控制</text>\n\n  <rect x=\"42\" y=\"88\" width=\"156\" height=\"60\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"120\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 在线采样 Rollout</text>\n  <text x=\"120\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">连续批处理生成轨迹</text>\n  <text x=\"120\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">记录逐词元权重版本</text>\n\n  <rect x=\"238\" y=\"88\" width=\"156\" height=\"60\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"316\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 暂停与长尾回收</text>\n  <text x=\"316\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">abort / retract / in_place</text>\n  <text x=\"316\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">确保引擎静默无在途请求</text>\n\n  <rect x=\"238\" y=\"182\" width=\"156\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"316\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ 睡眠释放 &amp; 训练</text>\n  <text x=\"316\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按标签释放 KV 与权重</text>\n  <text x=\"316\" y=\"237\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保留虚拟地址免重捕图</text>\n\n  <rect x=\"42\" y=\"182\" width=\"156\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"120\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 唤醒 &amp; 权重会话</text>\n  <text x=\"120\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">开启会话 → 分批灌入</text>\n  <text x=\"120\" y=\"237\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">结束会话一次性量化重排</text>\n\n  <line x1=\"198\" y1=\"118\" x2=\"234\" y2=\"118\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"316\" y1=\"148\" x2=\"316\" y2=\"178\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"238\" y1=\"213\" x2=\"202\" y2=\"213\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"120\" y1=\"182\" x2=\"120\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"42\" y=\"260\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"218\" y=\"279\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">安全前提：写更新与休眠均为管理端点，需校验管理员密钥</text>\n  <text x=\"218\" y=\"296\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">恢复推理后半开区间 [start, end) 精确标注跨版本生成词元</text>\n\n  <!-- Right: Three Refit Paths -->\n  <rect x=\"428\" y=\"52\" width=\"408\" height=\"264\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"632\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">右侧 · 三大在线权重热同步路径与适用拓扑</text>\n\n  <rect x=\"444\" y=\"88\" width=\"376\" height=\"66\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"458\" y=\"108\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">路径 A · 磁盘加载热更新（弹性扩缩容 / 高可用兜底）</text>\n  <text x=\"458\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 以持久化检查点为唯一事实源，新旧推理节点随时一致拉齐</text>\n  <text x=\"458\" y=\"143\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 支持加载异常时自动回滚至原始权重，可选重捕 CUDA 计算图</text>\n\n  <rect x=\"444\" y=\"164\" width=\"376\" height=\"68\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"458\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">路径 B · 内存张量直传（同卡混部 Co-located 零磁盘开销）</text>\n  <text x=\"458\" y=\"202\" font-size=\"12\" fill=\"var(--foreground)\">• 经跨进程指针序列化，按“阶段 × 张量并行卡”世界秩顺序直达</text>\n  <text x=\"458\" y=\"219\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 必须在权重更新会话内执行，支持扁平张量分桶与直接覆盖模式</text>\n\n  <rect x=\"444\" y=\"242\" width=\"376\" height=\"66\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"458\" y=\"262\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径 C · 分布式通信组广播（训推分离 Disaggregated 毫秒级）</text>\n  <text x=\"458\" y=\"280\" font-size=\"12\" fill=\"var(--foreground)\">• 训练主卡汇聚参数，借专用 NCCL / IB 通信组向推理集群高速广播</text>\n  <text x=\"458\" y=\"297\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 配合扁平分桶合并通信，MXFP8 专家仅传量化值与块缩放因子</text>\n</svg>",
+      "svg_caption": "图 13.1-1 强化学习训推协同闭环、精细化睡眠唤醒与三大在线权重热同步路径全景架构"
+    },
+    {
+      "badge": "板块二 · 权重更新会话与三大热同步路径",
+      "title": "权重更新会话铁律与磁盘 / 内存张量 / 分布式广播三大路径深度剖析",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>在早期版本中，每推送一小批权重张量就对量化模型执行一次重打包，会导致整个热更新流程出现数十次冗余的布局转换开销。为了将大参数量模型的在线热更新压进毫秒至亚秒级，SGLang 确立了严密的<strong>权重更新会话（Weight Update Session）</strong>协议：无论是同卡内存张量更新还是跨机分布式通信组广播，都<strong>必须严格包裹在“开启权重更新会话”与“结束权重更新会话”之间</strong>。这一三段式事务协议解决了三大底层难题：</p><ol><li><strong>开启会话阶段的形变还原与残片清理</strong>：部分高性能低比特或融合专家内核（如采用 Marlin 布局的 4 比特量化混合专家层，以及采用特定融合推理后端的 16 比特专家层）在加载后会改变参数张量的物理形状，如果直接往里写原始检查点格式的张量必然触发形状不匹配异常。开启会话的第一件事，就是将这类变形参数还原回标准检查点形状，并清扫先前异常加载可能遗留的未配对融合权重半片（例如门控与上投影融合张量只收到一半的残余状态）。同时，开启会话支持通过选择器参数指定更新对象为“目标模型”“草稿模型”或“全部”，从而在开启投机解码的强化学习集群中实现精准的分模型热同步。</li><li><strong>会话内多次流式写入</strong>：在会话打开期间，所有分批传来的张量更新调用仅负责把原始检查点格式的数据高速写入对应参数槽位，不做重复的后处理重排。</li><li><strong>结束会话阶段的一次性终结与完整性核验</strong>：整个热同步只需在结束会话时统一执行一次所有量化层的加载后重排（例如 Marlin 重打包、MXFP8 权重混洗等）；若整个会话期间数据是通过外部点对点或远程内存直接写入而未经过引擎内置加载器，还会自动补跑模型级的加载后钩子。最后系统核查是否存在“只发了融合权重一半却缺另一半”的孤立半片——一旦发现立即报错警告，避免模型静默保留陈旧参数。任何在会话外发起的更新、重复开启会话，或在未开启时调用结束会话，都会被状态机立即拒绝并返回错误，确保原有权重毫发无损。</li></ol><p>除了会话约束，SGLang 还在真正写入前设置了两道<strong>只读前置拦截防线</strong>：若当前实例启用了跨进程权重缓存共享机制，或模型开启了某些在启动时派生出拆分权重且被 CUDA 图引用的特殊优化（例如补偿超连接拆分权重或特定混合精度矩阵加速优化），原地写入无法刷新那些派生副本，系统会在动第一个字节之前由所有卡一致拒绝更新，彻底杜绝“表面换了新权重、计算图里仍在跑旧权重”的幽灵故障。</p><p>围绕不同的基础设施形态，SGLang 提供了三条互补的在线热同步路径，架构师应依据部署拓扑合理选型：</p><ul><li><strong>路径一：磁盘加载热更新</strong>。最简单且高可用，以持久化检查点目录作为唯一事实源，天然契合弹性扩缩容（随时拉起的新推理节点指向同一目录即可对齐版本）。SGLang 为其实现了完善的<strong>异常自动回滚</strong>——一旦加载中途失败，会自动按原加载器重新恢复旧权重，并支持按需在更新后重捕 CUDA 计算图；对于扩散生成引擎，还进一步实现了全有或全无回滚、层卸载感知（直接改写主机锁页缓冲区与已预取的 GPU 层，避开占位张量形状冲突）以及分布式张量网格感知。</li><li><strong>路径二：同卡内存张量直传</strong>。专为训练与推理混部在同一组 GPU 的场景打造。借助跨进程对象序列化器（底层传递 GPU 显存句柄指针而非整块数据拷贝），由调用方将每个参数的指针按<strong>“流水线阶段优先、张量并行卡次之”的世界秩顺序</strong>打包成列表发给对应工作进程，实现零磁盘 I/O 的原地覆盖。需要注意的是，同卡混部时待传入张量必须留在 GPU 显存中，若误移至 CPU 主机内存将破坏高效直传路径；同时直传模式若选择跳过模型内置加载器的“直接覆盖”格式，系统还会校验模块是否声明了依赖内置钩子重建内部缓冲的限制。</li><li><strong>路径三：分布式通信组广播</strong>。专为训推物理分离的大规模集群设计。先通过建组接口让训练主卡（秩 0）与所有推理工作卡组成独立的专用集合通信组（默认基于 NCCL，底层可走高速 InfiniBand 网络），再由训练端收集完整参数向推理组广播，各推理张量并行卡各自切取所需分片。在工程细节上有三处极其关键的避坑点：第一，非分桶模式下接收端必须先一次性把本轮所有参数接收缓冲分配完毕，再统一发起异步广播，防止中途某个张量形状或类型出错把已经发出的异步广播永久挂死；第二，面对开启 MXFP8 细粒度量化的混合专家模型，路由专家在冷加载时已原地量化，后续在线热同步必须直接发送量化后的 8 比特浮点权重以及沿输入维度每 32 个元素一份的 8 比特无符号块缩放因子，直接将网络传输字节量砍半，高精度的原始专家权重会被直接拒收；第三，在新版框架与外部训练器协同建立跨进程通信组时，两端必须保持完全一致的底层通信组实现配置，否则握手阶段可能直接挂起。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 张量分桶扁平化与分布式对齐",
+      "title": "把数千次零碎通信压成一次连续大包：多精度张量分桶与零拷贝重构",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>一个拥有数百亿乃至数千亿参数的大语言模型，往往包含数千个独立的权重张量与缩放因子张量，既有 16 比特脑浮点、32 比特单精度浮点，也有 8 比特浮点与单字节无符号整型。如果沿着传统思路逐个张量发起集合通信广播或跨进程句柄序列化，不仅每一次调用都会触发昂贵的框架调度与网络握手延迟，更会在海量中小张量（如归一化权重、偏置向量、块缩放因子）上让高速互联带宽严重空转，热同步耗时从百毫秒级恶化到十余秒。</p><p>SGLang 在权重同步子系统中设计的<strong>扁平张量分桶（Flattened Tensor Bucket）</strong>机制，用极为简洁优雅的底层内存视图技术一举消除了小张量碎片开销，并且原生支持<strong>多数据类型混装于同一大桶</strong>：</p><ul><li><strong>发送端打包（零逻辑失真的字节视图拼接）</strong>：选定一批待同步的命名张量后，分桶器依次把每个张量展平为一维向量，再以<strong>无符号单字节（uint8）原始字节视图</strong>重新解释，记录下每个张量的完整元信息——参数名称、原始多维形状、原始数据类型、在连续大桶中的起始字节偏移、结束字节偏移以及字节长度——随后通过一次拼接操作将所有字节视图合并为单一的连续一维字节大张量。如此一来，数百个不同精度、不同维度的参数就变成了一块规整的大内存，只需发起<strong>单次集合广播或单次序列化传递</strong>即可吃满万兆乃至数百吉比特互联带宽。</li><li><strong>接收端零拷贝预分配与字节对齐防线</strong>：在分布式通信组接收端，推理工作进程无需先逐个创建小张量再拼接，而是直接依据元数据列表调用空桶工厂方法，一次性在目标 GPU 上分配一整块总字节长度的未初始化连续字节缓冲区。在这一步，源码埋设了两条极其关键的安全校验防线：第一，严查任何维度不得为负数，防止恶意或损坏的元数据引发越界分配；第二，<strong>严格校验当前累积字节偏移必须能被该张量数据类型的单个元素字节宽度整除</strong>！为什么这条规则生死攸关？因为现代 GPU 硬件对多字节数据类型（例如 2 字节的半精度、4 字节的单精度浮点）的视图解释与访存有严格的字节对齐要求。如果在一个 3 字节长的单字节缩放张量后面直接紧贴一个 2 字节宽的脑浮点张量，后者落在了奇数偏移 3 处，后续做数据类型视图转换时就会直接触发未对齐异常或硬件访存故障。因此发送端在装桶排序时，通常需要按元素字节宽度从大到小排列（如先放 4 字节，再放 2 字节，最后放 1 字节），或确保前序张量总字节满足后续类型的对齐倍距。</li><li><strong>接收端零拷贝切片重构</strong>：当单次大广播完成后，接收端遍历元数据表，对整块连续字节缓冲区按起止偏移做切片、重新附加原始数据类型视图并重塑为原始多维形状。这一整套操作全部属于<strong>纯元信息视图变换，不产生额外显存分配与数据拷贝</strong>，还原出的命名张量列表直接送入模型加载器完成原地覆盖。</li></ul><p>在面向全分片数据并行（FSDP）或大规模分布式训练框架的协同工具层中，SGLang 还进一步封装了无状态的张量预处理与跨卡汇聚编排：遇到分布式切分张量时自动先还原为完整张量，在每个张量并行组内将各卡的跨进程序列化句柄收集到组内首卡，再经由列表转置操作，精准重组为符合推理引擎“流水线阶段在外、张量并行卡在内”的世界秩排布，最后统一触发内存张量热更新。这种无状态工具封装让训练框架可以保持自身状态独立，大幅降低了 RL 基础设施的胶水代码复杂度。</p>",
+      "svg": "<svg viewBox=\"0 0 860 350\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"334\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">张量分桶字节对齐重建、R-Fork 零拷贝派生与 live_update 四阶段锁步热替换</text>\n\n  <!-- Top Left: Tensor Bucket -->\n  <rect x=\"24\" y=\"50\" width=\"400\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"224\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 扁平张量分桶（多精度 uint8 单次广播）</text>\n\n  <rect x=\"38\" y=\"82\" width=\"114\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"95\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">张量 A (BF16)</text>\n  <text x=\"95\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[0, 4096) B</text>\n\n  <rect x=\"152\" y=\"82\" width=\"124\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">张量 B (FP8)</text>\n  <text x=\"214\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[4096, 6144) B</text>\n\n  <rect x=\"276\" y=\"82\" width=\"134\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"343\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">缩放因子 (U8)</text>\n  <text x=\"343\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[6144, 6208) B</text>\n\n  <text x=\"224\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">接收端预分配单一连续 uint8 缓冲 → 校验偏移对齐 itemsize</text>\n  <text x=\"224\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">单次大广播后按偏移切片 + 视图变换 + 重塑，零拷贝还原</text>\n\n  <!-- Top Right: R-Fork -->\n  <rect x=\"438\" y=\"50\" width=\"398\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"637\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② R-Fork 远程实例 GPU-to-GPU 零拷贝权重派生</text>\n\n  <rect x=\"454\" y=\"84\" width=\"126\" height=\"50\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"517\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">种子实例 GPU</text>\n  <text x=\"517\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">合并连续权重块</text>\n\n  <line x1=\"580\" y1=\"109\" x2=\"672\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"626\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零拷贝直传</text>\n  <text x=\"626\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">秒级拉起</text>\n\n  <rect x=\"676\" y=\"84\" width=\"146\" height=\"50\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"749\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">新扩容实例 GPU</text>\n  <text x=\"749\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">免漫长磁盘冷读</text>\n\n  <text x=\"637\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">三大后端：NCCL（SHA-256 摘要校验）｜TransferEngine RDMA｜ModelExpress</text>\n  <text x=\"637\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Checkpoint Engine 另支持独立参数服务器并发读盘 + ZMQ IPC 推送</text>\n\n  <!-- Bottom Full Width: live_update 4-step quorum barrier -->\n  <rect x=\"24\" y=\"196\" width=\"812\" height=\"134\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"217\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 运行期代码原地热替换（live_update）：六级影响评估 与 四阶段跨卡锁步栅栏</text>\n\n  <rect x=\"38\" y=\"232\" width=\"166\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"121\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 静默排空</text>\n  <text x=\"121\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">QUIESCE · 停接新流</text>\n\n  <line x1=\"204\" y1=\"258\" x2=\"232\" y2=\"258\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"232\" width=\"176\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"324\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. 替换与清缓存</text>\n  <text x=\"324\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">采签名→释图→换字节码</text>\n\n  <line x1=\"412\" y1=\"258\" x2=\"440\" y2=\"258\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"444\" y=\"232\" width=\"186\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"537\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 集体重建与验签</text>\n  <text x=\"537\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全卡成功后重建图+验权重</text>\n\n  <line x1=\"630\" y1=\"258\" x2=\"658\" y2=\"258\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"662\" y=\"232\" width=\"160\" height=\"52\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"742\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4. 提交放流</text>\n  <text x=\"742\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">FINALIZE · 晋升源码树</text>\n\n  <text x=\"430\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">六级阶梯：仅换代码 → 运行时 → 模型前向 → 温重启（复用权重缓存）→ 权重重载 → 全量重启</text>\n  <text x=\"430\" y=\"321\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">故障防线：释图后任意卡失败或权重指针签名漂移，自动温重启恢复至上一个健康版本树</text>\n</svg>",
+      "svg_caption": "图 13.1-2 多精度扁平张量分桶字节对齐原理（左上）、R-Fork 零拷贝派生（右上）与 live_update 四阶段锁步热替换（下）"
+    },
+    {
+      "badge": "板块四 · Checkpoint Engine 与 R-Fork 极速拉起",
+      "title": "百亿参数秒级加载双剑合璧：Checkpoint Engine 参数服务器与 R-Fork 远程派生",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>在大规模强化学习集群和弹性推理服务中，除了给已在运行的引擎原地刷入新权重，还有两类极高频的重量级场景：一是<strong>多机多卡冷启动加载或全集群批量重刷检查点</strong>，二是<strong>流量突增或弹性扩缩容时把新拉起的推理副本迅速对齐到线上最新权重</strong>。如果让每台机器独自从共享网络存储重复读取几百吉字节权重，存储带宽瞬间打满、冷启动动辄数分钟。SGLang 分别通过 <strong>Checkpoint Engine 分布式参数服务器</strong>与 <strong>R-Fork 远程实例权重派生</strong>给出了工程级解法。</p><p><strong>一、Checkpoint Engine：并发聚合读盘 + 初始化重叠 + 本地 IPC 推送</strong>。这套机制把“读盘与分发”从推理引擎主进程中解耦出来，交由一组独立的分布式参数服务器工作进程执行。其提速秘密体现在两重维度：第一，<strong>启动时间重叠</strong>——SGLang 推理服务端启动时配置虚拟占位加载格式并开启“等待权重就绪”标志，此时服务端无需傻等漫长的磁盘读取，而是立即用虚拟张量占位完成显存池构建、后端初始化与 CUDA 计算图捕获，同时外部参数服务器进程已在后台并发读取磁盘；第二，<strong>多节点磁盘带宽聚合</strong>——若检查点带有标准索引清单文件，各加载进程按权重键均分张量，否则按权重文件均分读取，节点越多、聚合有效读盘带宽越大（实测双节点加载超大规模推理模型即可节省约 20 秒）。元数据汇聚完毕后，参数服务器支持三种分发模式：<strong>广播模式（Broadcast）</strong>适合全集群同时更新；<strong>点对点模式（P2P）</strong>支持后续新加入的节点直接加载已保存的元数据文件动态拉取（无需全组重来）；<strong>混合模式（All）</strong>则组合两者。在最后一步向本机推理卡投递数据时，SGLang 推理侧的扩展组件会为每张物理加速卡生成与参数服务器完全一致的物理唯一标识——标准 GPU 使用“GPU 加硬件唯一编号”，昇腾 NPU 则因驱动接口差异走专属分支生成“NPU 加唯一编号”——以此作为字典键从通信句柄映射表中精准找到本卡对应的本地进程间通信（ZMQ IPC）套接字，经管理端点完成权重拉取。拉取完毕后立即执行加载后处理钩子；尤其对于需要暂存特殊块缩放因子（如 DeepGEMM UE8M0 缩放）的量化模块，SGLang 还专门实现了安全事务包装：写入前先还原缩放状态，全部收齐后统一重排，一旦中途任何步骤出错则逆序回滚缩放状态并给模型打上“权重已不一致”的故障闭锁标记，严防残缺权重继续对外服务。</p><p><strong>二、R-Fork（Tensor Remote Fork）：跨节点 GPU-to-GPU 零拷贝权重派生</strong>。当集群里已经有一台运行正常的推理实例（称为<strong>种子实例</strong>），新扩容的副本其实根本没必要再去碰缓慢的磁盘或对象存储！只需将新实例的加载格式设为远程实例模式，即可直接通过高速网络把权重从种子实例的 GPU 显存零拷贝搬运到新实例 GPU 显存，把启动加载时间从数分钟压缩到几秒钟。SGLang 为 R-Fork 提供了三大递进式传输后端：</p><table class=\"tb-table\"><thead><tr><th>R-Fork 传输后端</th><th>拓扑与元数据发现机制</th><th>底层零拷贝传输核心与安全校验</th><th>适用场景与限制</th></tr></thead><tbody><tr><td><strong>NCCL 后端（默认）</strong></td><td>新实例手动指定种子 IP、服务端口与通信组端口列表</td><td>种子与新实例对应张量并行卡两两建组（每组规模恒为 2）；建组前强制调用校验接口比对有序参数名表的 <strong>SHA-256 摘要</strong></td><td>要求种子与目标完全相同的张量并行拓扑；<strong>不支持流水线并行大于 1 或数据并行大于 1</strong>；需共享一致管理员密钥</td></tr><tr><td><strong>TransferEngine 后端（Mooncake）</strong></td><td>种子开启传输引擎服务并向首节点引导服务上报各卡会话与权重地址</td><td>遍历设备显存快照，<strong>自动合并物理地址连续的活跃权重块</strong>一次性注册为 RDMA 内存区域，新实例远程直接拉取</td><td>突破 NCCL 通信组与并行拓扑刚性耦合，充分利用高速 RDMA 网卡单边直读</td></tr><tr><td><strong>ModelExpress 后端</strong></td><td>接入中心化元信息协调服务，所有实例使用<strong>完全相同的启动命令</strong></td><td>无就绪源则本地加载并发布元数据；有兼容源则自动发现，经默认 <strong>NIXL</strong> 或可选 Mooncake 传输引擎执行 P2P 拉取</td><td>大规模云原生自动扩缩容集群，彻底消除手工维护种子节点 IP/端口清单的运维负担</td></tr></tbody></table><p>值得一提的是 NCCL 后端那道精巧的<strong>参数布局摘要校验</strong>：因为 NCCL 广播只认原始字节流顺序而不携带参数名，一旦种子与目标的量化配置、融合投影命名或模型结构稍有差异，就会把甲层的权重默默写进乙层导致彻底乱码。SGLang 在真正发送前，让双方各自按确定顺序遍历模型参数名（自动剥离低秩适配器包装前缀，并规范化特定融合投影名称）计算出 SHA-256 哈希，逐张并行卡严格比对，只要有一个字符不符就立刻报错中断并建议对齐配置或改用基于名称寻址的传输引擎后端。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 运行期代码原地热替换框架",
+      "title": "不重启进程、不重载千亿权重：运行期代码与算子原地热替换机制",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>理解了毫秒级“权重热同步”后，还有一个经常被初学者混淆、但属于 SGLang 最新一代系统工程黑科技的机制必须讲透：<strong>运行期代码与算子原地热替换框架（Live Update）</strong>。在强化学习算法快速实验、在线采样逻辑迭代或线上紧急修复前向算子缺陷时，我们常常希望只修改几行调度逻辑、模型前向代码或底层定制核函数，而不必杀掉整个推理集群、白白浪费数分钟重新加载几百吉字节的模型权重。如果说前面四个板块解决的是“<strong>代码不变、高速换权重</strong>”，那么运行期原地热替换解决的则是“<strong>权重不动、安全换代码与算子</strong>”！</p><p>这项技术之所以难度极高，是因为现代推理引擎的启动与运行交织着海量状态依赖：一个辅助函数可能早在模型构造期就决定了权重张量布局，也可能在图捕获期被固化进了不可变的 CUDA 计算图，还可能只运行在主循环的请求分发里。如果不分青红皂白直接替换函数体，轻则新代码被旧计算图架空完全不生效，重则破坏共享权重内存布局引发静默精度崩坏。SGLang 为此打造了由<strong>“启动阶段录制 → 六级影响规划 → 四阶段跨卡锁步栅栏 → 原地字节码替换与权重签名校验”</strong>组成的严谨体系：</p><ul><li><strong>零稳态开销的启动阶段录制</strong>：系统在引擎导入前即通过早期引导垫片启用 Python 3.12+ 原生低开销监控钩子，将推理进程从冷启动到稳定服务划分为 11 个有序阶段（引导、加载其他组件、模型构造、权重加载、显存池初始化、注意力后端构建、计算图捕获、捕获后定容、调度器初始化、服务主循环与模型前向）。只要某函数在某阶段处于打开状态时被调用，不管中间隔了多少层调用栈，都会被精准记入该进程的阶段记录档案，同时单独登记已注册到路由分发表的函数以及被当作数据检查过的元信息函数（如反射签名或即时编译核函数）。待预热完成进入稳态服务后，监控器立刻解除常规回调，实现 <strong>0% 的稳态推理性能损耗</strong>，仅在显式触发重建时再局部打开捕获作用域。</li><li><strong>全进程联合规划与六级影响升级阶梯</strong>：收到代码修改集后，父进程协调器先搜集 HTTP 网关父进程、词元解码进程、全部张量并行工作进程以及权重缓存守护进程的阶段记录，对所有改动函数的最重影响级别取最大值，给出从最轻到最重的六级执行方案：① <strong>仅替换代码（Swap Only）</strong>——改动函数未参与任何已构建状态，纯替换即可；② <strong>运行时热更（Runtime）</strong>——仅影响服务主循环，替换代码、清空缓存并安全重入事件循环；③ <strong>模型前向热更（Model Forward）</strong>——波及注意力后端、计算图或前向计算，必须先释放全部 CUDA 计算图、替换代码与算子、清空缓存并重置缓存分发器，再按集合顺序重跑后端与图捕获；④ <strong>温重启（Warm Restart）</strong>——波及显存池、构造期或词元解码进程，保持 HTTP 父进程不断线，仅重启工作进程组并直接复用常驻权重缓存守护进程中已载入的权重；⑤ <strong>权重重载温重启（Weight）</strong>——改动触及权重加载阶段或权重守护进程，触发温重启并强制重新生成新代权重；⑥ <strong>全量重启（Full Restart）</strong>——改动波及存活的 HTTP 控制父进程本身，必须整机重启。此外，系统还独立追踪“是否重载权重”“是否作废持久化图归档”“是否重入事件循环”三项正交标志，确保联合改动无一遗漏。</li><li><strong>原地字节码原子替换与四阶段跨卡锁步栅栏</strong>：代码替换器保持模块对象、类对象与函数对象的内存身份恒定不变，仅原子更新函数的字节码对象与兼容的尾部字面量默认参数（使早已缓存在派发表中的绑定方法、闭包及跨文件调用者在下一次调用时自动步入新逻辑；而此刻正在执行中的旧栈帧则平稳跑完旧代码），同时将旧状态记入撤销记录以支持干净回滚；遇到结构无法安全一对一配对或正在永不返回栈帧中运行的改动则直接拒换并安全升格为温重启。在多卡协同上，父进程协调器严格驱动所有张量并行卡锁步跨越四道法定人数栅栏：<strong>① 静默排空（Quiesce）→ ② 替换与清缓存（Swap &amp; Flush）→ ③ 集体重建与校验（Rebuild &amp; Verify）→ ④ 提交放流（Finalize）</strong>。这里藏着两条决定成败的防死锁与防污红线：第一，工作进程的所有异常都封装为结构化回复报文传回父进程，绝不直接发出强杀信号炸毁调度器，且<strong>必须等待全部并行卡在第②阶段全部成功完成代码替换、算子激活、状态重置与缓存清空后，父进程才统一下令进入第③阶段的集体后端/图重建</strong>——防止某张卡替换失败而其他卡已经冲进集体通信导致全组永久死锁；第二，在释放计算图与替换代码之前，每张卡都会先采集一份包含全部模型参数与缓冲区底层显存指针的<strong>模型树签名</strong>，待第③阶段重建完成后再次严格核验签名及跨层派生值。只要发现任意一个共享权重张量的显存指针发生移动或遭到篡改，立即判定权重已受损，并在释图后的任何故障路径上由父进程自动触发温重启（必要时强制重载权重）回退到上一个健康版本树，保证线上服务的冷启动等价性与高可靠性。</li></ul>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "GRPO 训推协同、毫秒级权重热同步与在线热修补全链路推演沙盘",
+    "subtitle": "追踪一个 8 卡张量并行强化学习推理节点，从长尾采样回退休眠、多精度张量分桶热同步、跨版本轨迹续写，到 R-Fork 弹性扩容与运行期代码热修补的 5 步完整演化。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 长尾回退与按标签休眠",
+        "title": "回退模式暂停长尾轨迹并释放物理显存供训练器复用",
+        "desc": "一轮 GRPO 采样收集到 92% 完整样本后，编排器对剩余长尾请求发起“回退模式（Retract）”暂停，待引擎彻底静默后按标签释放键值缓存与模型权重物理显存，同时借虚拟地址保留锁死 CUDA 计算图指针。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤一 · GRPO 采样结束触发部分截断（Retract）与按标签睡眠</text>\n  <rect x=\"24\" y=\"52\" width=\"180\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"114\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">长尾采样请求截断</text>\n  <text x=\"114\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">回退模式（Retract）</text>\n  <text x=\"114\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">运行请求退回等待队列</text>\n  <line x1=\"204\" y1=\"94\" x2=\"228\" y2=\"94\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"52\" width=\"180\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"322\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">按标签释放物理显存</text>\n  <text x=\"322\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">释放 KV 缓存与模型权重</text>\n  <text x=\"322\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">虚拟地址保留免重捕图</text>\n  <line x1=\"412\" y1=\"94\" x2=\"436\" y2=\"94\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"52\" width=\"176\" height=\"84\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"528\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">训练器接管全卡显存</text>\n  <text x=\"528\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行梯度计算与参数更新</text>\n  <text x=\"528\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">推理进程驻留零重启成本</text>\n  <rect x=\"24\" y=\"160\" width=\"592\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">状态机确认：无在途活跃推理请求后方可调用显存释放，避免撕裂进行中的算子</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已退回的半成品轨迹记录版本 v41 [0, 57)，等待新权重到位后继续生成</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "暂停模式",
+            "value": "回退 (Retract)",
+            "tone": "primary"
+          },
+          {
+            "label": "物理显存归还率",
+            "value": "96% (交训练器)",
+            "tone": "success"
+          },
+          {
+            "label": "CUDA 图基址状态",
+            "value": "虚拟地址恒定",
+            "tone": "success"
+          },
+          {
+            "label": "在途请求断言",
+            "value": "0 (必须静默)",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：推理进程存活挂起，同卡训练器全速执行策略梯度更新，零进程冷重启损耗。",
+        "points": [
+          "回退模式把未完请求移回等待队列，既保住已生成的 57 个前缀词元，又允许后续清空旧 KV 缓存。",
+          "切勿在需要换权重前使用原地冻结模式（in_place），否则后续清空缓存调用会被拒绝导致旧 KV 污染新权重。"
+        ]
+      },
+      {
+        "badge": "第 2 步 · 权重会话与张量分桶广播",
+        "title": "唤醒显存映射、开启权重会话并经单次扁平分桶高速灌入 v42",
+        "desc": "训练步结束后先恢复权重显存映射并开启权重更新会话（还原变形量化层布局、清扫孤立半片），训练主卡将数百个多精度张量拼接为连续字节大桶，经专用通信组高速广播，接收端校验字节对齐后零拷贝还原并写入，结束会话一次性完成量化重排。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤二 · 唤醒显存、开启权重更新会话与张量分桶单次广播</text>\n  <rect x=\"24\" y=\"52\" width=\"178\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"113\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 恢复映射 &amp; 开启会话</text>\n  <text x=\"113\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">恢复权重物理显存映射</text>\n  <text x=\"113\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">还原变形量化层 + 清残片</text>\n  <line x1=\"202\" y1=\"95\" x2=\"226\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"230\" y=\"52\" width=\"184\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"322\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. 多精度张量分桶广播</text>\n  <text x=\"322\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">数百小张量拼入连续字节桶</text>\n  <text x=\"322\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐项校验偏移整除元素字节</text>\n  <line x1=\"414\" y1=\"95\" x2=\"438\" y2=\"95\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"442\" y=\"52\" width=\"174\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"529\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 零拷贝重建 &amp; 收尾</text>\n  <text x=\"529\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切片视图还原直接写入参数</text>\n  <text x=\"529\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">结束会话一次性量化重排</text>\n  <rect x=\"24\" y=\"160\" width=\"592\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">吞吐飞跃：分桶将数千次小通信压为数十次大广播，全会话仅付一次量化重排代价</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">收尾同步核查是否存在未配对融合权重半片，全部校验通过后版本升至 v42</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "热更新事务状态",
+            "value": "Session 开启→结束",
+            "tone": "primary"
+          },
+          {
+            "label": "分桶偏移校验",
+            "value": "全部整除对齐 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "量化重排次数",
+            "value": "仅 1 次 (会话尾)",
+            "tone": "success"
+          },
+          {
+            "label": "权重同步延迟",
+            "value": "毫秒~亚秒级",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：全模型权重已原地升级至 v42，未发现孤立融合权重半片，量化核布局已就绪。",
+        "points": [
+          "所有跨卡张量与分布式更新均须包裹在开启/结束权重会话内，避免每桶重复付出重打包代价。",
+          "若模型为 MXFP8 量化 MoE，专家层直接传输 FP8 权重与 UE8M0 块缩放因子，跨机流量直降 50%。"
+        ]
+      },
+      {
+        "badge": "第 3 步 · 恢复续算与版本归属标记",
+        "title": "零重捕唤醒推理，为跨版本长轨迹精确输出半开区间版本清单",
+        "desc": "恢复键值缓存物理页并调用继续生成接口。先前被回退的长尾轨迹立即使用 v42 权重重新预填充已生成前缀并续写至结束，响应元数据准确记录 v41 与 v42 各自对应的半开输出词元区间。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤三 · 恢复推理与跨版本逐词元归属追踪</text>\n  <rect x=\"24\" y=\"52\" width=\"286\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"167\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">恢复 KV 缓存并放行续算</text>\n  <text x=\"167\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">旧 KV 缓存已清空防陈旧污染</text>\n  <text x=\"167\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">退回的半成品轨迹用 v42 重建 KV 续写</text>\n  <line x1=\"310\" y1=\"95\" x2=\"334\" y2=\"95\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"338\" y=\"52\" width=\"278\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"477\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">输出轨迹版本分段标尺</text>\n  <rect x=\"356\" y=\"86\" width=\"108\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">v41: [0, 57)</text>\n  <rect x=\"468\" y=\"86\" width=\"130\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"533\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">v42: [57, 128)</text>\n  <text x=\"477\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">半开区间覆盖全部生成词元</text>\n  <rect x=\"24\" y=\"160\" width=\"592\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">离线策略修正依据：训练器据此精确识别离策略词元并施加重要性采样裁剪</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已捕获的 CUDA 图因虚拟基址恒定直接重放，零重捕停顿</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "CUDA 图重捕耗时",
+            "value": "0 ms (直接重放)",
+            "tone": "success"
+          },
+          {
+            "label": "旧前缀版本区",
+            "value": "v41: [0, 57)",
+            "tone": "warning"
+          },
+          {
+            "label": "新续写版本区",
+            "value": "v42: [57, 128)",
+            "tone": "primary"
+          },
+          {
+            "label": "旧 KV 污染风险",
+            "value": "0 (已彻底清空)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：长尾轨迹完整回收并带精确逐词元版本归属，直接喂入下一轮离策略修正训练。",
+        "points": [
+          "版本区间严格采用左闭右开的半开索引且仅覆盖输出词元；开启预填充版本追踪后还可观测前缀缓存中的旧权重 KV。",
+          "虚拟地址不变使唤醒与热更后无需重捕 CUDA 图，彻底消除训推交接期长达数十秒的图捕获气泡。"
+        ]
+      },
+      {
+        "badge": "第 4 步 · R-Fork 秒级弹性扩容",
+        "title": "采样高峰来袭：新实例经 R-Fork 从种子 GPU 显存零拷贝秒级派生",
+        "desc": "集群触发扩容，新推理节点以远程实例模式启动，跳过漫长的共享存储磁盘读取，直接与在线种子实例建立点对点零拷贝通道（NCCL 摘要核验直传或 TransferEngine RDMA 连续块直读），数秒内同步完 v42 权重并接入路由网关。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤四 · 突发采样高峰：R-Fork 秒级弹性派生新推理副本</text>\n  <rect x=\"24\" y=\"52\" width=\"176\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"112\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">种子实例（v42 在线）</text>\n  <text x=\"112\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">合并连续活跃权重显存块</text>\n  <text x=\"112\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">注册 RDMA 区域或摘要</text>\n  <line x1=\"200\" y1=\"95\" x2=\"226\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"230\" y=\"52\" width=\"184\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"322\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">一致性握手与高速直传</text>\n  <text x=\"322\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NCCL 先比对 SHA-256 摘要</text>\n  <text x=\"322\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">或经 TransferEngine 直读</text>\n  <line x1=\"414\" y1=\"95\" x2=\"440\" y2=\"95\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"444\" y=\"52\" width=\"172\" height=\"86\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"530\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">新扩容实例秒级就绪</text>\n  <text x=\"530\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跳过数百 GiB 磁盘读取</text>\n  <text x=\"530\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">立即并入智能路由网关</text>\n  <rect x=\"24\" y=\"160\" width=\"592\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">冷启动提速：卡间直传零拷贝替代共享存储读盘，加载由分钟级骤降至秒级</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若接入 ModelExpress 注册中心，全集群实例自动发现源节点，免配固定种子 IP</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "权重来源介质",
+            "value": "种子实例 GPU 显存",
+            "tone": "primary"
+          },
+          {
+            "label": "加载耗时量级",
+            "value": "秒级 (替代分钟级)",
+            "tone": "success"
+          },
+          {
+            "label": "NCCL 安全门禁",
+            "value": "SHA-256 逐卡一致",
+            "tone": "warning"
+          },
+          {
+            "label": "集群路由衔接",
+            "value": "自动汇入网关",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：新副本秒级承载采样洪峰，大规模弹性扩容不再受限于磁盘与对象存储带宽瓶颈。",
+        "points": [
+          "TransferEngine 后端会自动扫描设备显存快照并合并物理连续权重块，大幅减少 RDMA 内存区域注册条目。",
+          "ModelExpress 后端提供中心化注册发现，令集群全部节点启动命令一致，默认以 NIXL 传输自动拉取。"
+        ]
+      },
+      {
+        "badge": "第 5 步 · live_update 运行期原地代码热替换",
+        "title": "线上热修前向逻辑：四阶段跨卡锁步栅栏与权重指针签名守护",
+        "desc": "算法工程师需热修一处模型前向逻辑而不想重载权重。父进程先在服务期间于秩外编译受影响核函数并判定级别为“模型前向热更”，随后锁步驱动 8 张卡跨越静默排空、采权重签名并原地替换字节码、全卡确认后再集体图重建验签，最后提交放流。",
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤五 · 线上热修补前向逻辑：live_update 四阶段锁步更新与验签</text>\n  <rect x=\"20\" y=\"52\" width=\"136\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"88\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 规划与预备</text>\n  <text x=\"88\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">定级 MODEL_FWD</text>\n  <text x=\"88\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">秩外编译新算子</text>\n  <line x1=\"156\" y1=\"93\" x2=\"174\" y2=\"93\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"178\" y=\"52\" width=\"136\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"246\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 静默与替换</text>\n  <text x=\"246\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">采权重指针签名</text>\n  <text x=\"246\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">释图并原地换字节码</text>\n  <line x1=\"314\" y1=\"93\" x2=\"332\" y2=\"93\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"336\" y=\"52\" width=\"142\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"407\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 集体图重建</text>\n  <text x=\"407\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全卡无误才重捕图</text>\n  <text x=\"407\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">核验权重签名零漂移</text>\n  <line x1=\"478\" y1=\"93\" x2=\"496\" y2=\"93\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"500\" y=\"52\" width=\"120\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"560\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ 提交放流</text>\n  <text x=\"560\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">晋升活动源码树</text>\n  <text x=\"560\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">免重载千亿权重</text>\n  <rect x=\"20\" y=\"158\" width=\"600\" height=\"56\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">零死锁铁律：必须全部并行卡完成替换与清缓存后，才共同进入集体通信重建阶段</text>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若任一卡校验发现权重存储地址改变，即刻回退并触发重载权重的温重启恢复</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "影响定级结果",
+            "value": "MODEL_FORWARD",
+            "tone": "primary"
+          },
+          {
+            "label": "稳态监控开销",
+            "value": "0% (预热后解除)",
+            "tone": "success"
+          },
+          {
+            "label": "全卡锁步防线",
+            "value": "先全换再集体建图",
+            "tone": "warning"
+          },
+          {
+            "label": "权重指针验签",
+            "value": "零漂移通过 ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：代码热替换安全生效且与冷启动完全等价，千亿参数全程常驻显存零重载。",
+        "points": [
+          "仅当所有 TP 卡都汇报字节码替换与清缓存成功，父进程才下达集体图重建指令，彻底根除单卡异常引发的集体通信死锁。",
+          "若重建后检测到共享权重底层存储地址发生移动，立即判定权重受损并触发重载权重的温重启自愈。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "完全吃透强化学习训推协同、张量分桶、Checkpoint Engine、R-Fork 与运行期原地热替换的纯中文原理之后，下面我们将其精准映射回 SGLang 仓库中的真实源码文件。先通览概念词典，再逐张精读附带中文设计说明与逐行注释的核心代码卡片。",
+    "dictionary": [
+      {
+        "concept": "多精度扁平张量分桶与零拷贝重建",
+        "symbol": "FlattenedTensorBucket / FlattenedTensorMetadata",
+        "file": "python/sglang/srt/weight_sync/tensor_bucket.py",
+        "note": "将异构精度小张量按 uint8 字节视图拼接成单一大桶，接收端校验对齐预分配并切片零拷贝重构。"
+      },
+      {
+        "concept": "权重更新会话与多路径热更新执行器",
+        "symbol": "WeightUpdater (begin/end_weight_update, update_weights_from_*)",
+        "file": "python/sglang/srt/model_executor/model_runner_components/weight_updater.py",
+        "note": "统一编排磁盘/张量/分布式/IPC 四类热更新、形变恢复、一次性量化后处理、派生权重拦截与异常回滚。"
+      },
+      {
+        "concept": "Checkpoint Engine 推理侧 IPC 扩展",
+        "symbol": "SGLangCheckpointEngineWorkerExtensionImpl",
+        "file": "python/sglang/srt/checkpoint_engine/checkpoint_engine_worker.py",
+        "note": "生成 GPU-/NPU- 物理设备 UUID 匹配 ZMQ IPC 套接字，调用加载器拉取权重并执行量化后处理钩子。"
+      },
+      {
+        "concept": "Checkpoint Engine 分布式并发加载脚本",
+        "symbol": "split_tensors / update_weights / join",
+        "file": "python/sglang/srt/checkpoint_engine/update.py",
+        "note": "基于 torchrun 多进程分片读盘、汇聚元数据并支持 Broadcast、P2P 及动态新节点 join 推送权重。"
+      },
+      {
+        "concept": "R-Fork 摘要校验与连续权重块 RDMA 注册",
+        "symbol": "compute_nccl_param_names_digest / register_memory_region",
+        "file": "python/sglang/srt/model_loader/remote_instance_weight_loader_utils.py",
+        "note": "为 NCCL 远程派生计算有序参数名 SHA-256 摘要，或合并设备显存快照中的连续活跃权重块注册 RDMA 区域。"
+      },
+      {
+        "concept": "运行期代码原地热替换协调器与字节码替换",
+        "symbol": "LiveUpdateManager / RankUpdater / swap.apply",
+        "file": "python/sglang/srt/live_update/manager.py",
+        "note": "驱动 TP 全卡跨越四阶段锁步栅栏，结合 plan.py 六级定级与 swap.py 原地替换 __code__ 实现免重载权重热修补。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片一：FlattenedTensorBucket 多精度分桶与对齐校验",
+        "title": "FlattenedTensorBucket 发送打包、接收预分配对齐检查与零拷贝重构",
+        "file": "python/sglang/srt/weight_sync/tensor_bucket.py",
+        "lines": "L19-L136",
+        "explain_html": "<p><strong>设计逻辑（输入 → 处理 → 输出）：</strong>发送端输入一组不同形状、不同数据类型的 <code>(name, tensor)</code> 列表，先将每个张量展平并转为 <code>torch.uint8</code> 单字节视图，记录起始/结束字节偏移等元数据后经一次 <code>torch.cat</code> 合并为单一连续字节桶；接收端不构造任何小张量，而是通过类方法 <code>empty()</code> 依据元数据列表逐项校验维度非负与<strong>字节偏移必须整除元素字节宽度（<code>offset % dtype.itemsize</code>）</strong>，再一次分配完整连续 <code>uint8</code> 缓冲承接单次大广播；广播完毕后 <code>reconstruct_tensors()</code> 仅通过字节切片、<code>.view(meta.dtype)</code> 与 <code>.reshape(meta.shape)</code> 零拷贝还原所有原始张量。</p>",
+        "code": "class FlattenedTensorBucket:\n    # 明确声明支持在同一个桶内混装多种不同数据类型（如 BF16、FP8、UINT8）\n    supports_multi_dtypes = True\n\n    def __init__(self, named_tensors=None, flattened_tensor=None, metadata=None):\n        if named_tensors is not None:\n            self.metadata = [None] * len(named_tensors)\n            if not named_tensors:\n                raise ValueError(\"Cannot create empty tensor bucket\")\n            current_idx = 0  # 记录当前大桶已写入的累积字节偏移量\n            flattened_tensors = [None] * len(named_tensors)\n            for i, (name, tensor) in enumerate(named_tensors):\n                # 关键：展平并转为 uint8 字节视图，使不同精度张量可统一拼接\n                flattened = tensor.flatten().view(torch.uint8)\n                flattened_tensors[i] = flattened\n                numel = flattened.numel()  # 即该张量占据的总字节数\n                self.metadata[i] = FlattenedTensorMetadata(\n                    name=name, shape=tensor.shape, dtype=tensor.dtype,\n                    start_idx=current_idx, end_idx=current_idx + numel, numel=numel,\n                )\n                current_idx += numel\n            # 将全部字节视图合并为单一连续大张量，供单次广播或序列化\n            self.flattened_tensor = torch.cat(flattened_tensors, dim=0)\n        else:\n            # 接收端直接从预分配的大缓冲与元数据构造桶对象\n            self.flattened_tensor = flattened_tensor\n            self.metadata = metadata\n\n    @classmethod\n    def empty(cls, names, dtypes, shapes, device):\n        \"\"\"接收端仅按元数据一次性预分配连续 uint8 接收桶，避免逐张量分配开销。\"\"\"\n        metadata, offset = [], 0\n        for name, dtype, shape in zip(names, dtypes, shapes, strict=True):\n            dtype = dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)\n            shape = torch.Size(shape)\n            if any(dim < 0 for dim in shape):  # 拦截非法负维度\n                raise ValueError(f\"Negative dimension in received tensor {name}: {shape}\")\n            if offset % dtype.itemsize:  # 核心防线：必须满足目标类型的字节对齐要求\n                raise ValueError(\n                    f\"Unaligned received tensor {name}: byte offset {offset}, dtype {dtype}\"\n                )\n            size = shape.numel() * dtype.itemsize\n            metadata.append(FlattenedTensorMetadata(name, shape, dtype, offset, offset + size, size))\n            offset += size\n        if not metadata:\n            raise ValueError(\"Cannot create empty tensor bucket\")\n        # 在目标 GPU 上分配一整块未初始化连续字节缓冲区\n        return cls(flattened_tensor=torch.empty(offset, dtype=torch.uint8, device=device), metadata=metadata)\n\n    def reconstruct_tensors(self):\n        \"\"\"广播结束后，纯元信息视图变换零拷贝还原全部原始命名张量。\"\"\"\n        reconstructed = [None] * len(self.metadata)\n        for i, meta in enumerate(self.metadata):\n            # 切片 -> 恢复目标 dtype 视图 -> 恢复原始多维形状（零额外数据拷贝）\n            tensor = self.flattened_tensor[meta.start_idx : meta.end_idx].view(meta.dtype).reshape(meta.shape)\n            reconstructed[i] = (meta.name, tensor)\n        return reconstructed"
+      },
+      {
+        "tab_label": "卡片二：WeightUpdater 权重会话与分布式分桶广播",
+        "title": "WeightUpdater 的权重更新会话事务与分布式接收防挂死逻辑",
+        "file": "python/sglang/srt/model_executor/model_runner_components/weight_updater.py",
+        "lines": "L371-L474",
+        "explain_html": "<p><strong>设计逻辑（输入 → 处理 → 输出）：</strong>在训推分离架构下，<code>WeightUpdater</code> 将一次完整热同步严格封装为“<code>begin_weight_update</code> → 多次接收与写入 → <code>end_weight_update</code>”。开启会话时先恢复因量化核布局而改变形状的参数并清理历史孤立融合半片；接收分布式广播时，若启用 <code>flattened_bucket</code> 则直接构造空接收桶发起单次 <code>broadcast</code> 后零拷贝重构，若走非分桶路径则<strong>先一次性分配完所有参数缓冲再统一发射异步广播</strong>，避免中途出错悬挂已启动通信；加载写入期间打开局部上下文标志 <code>_partial_weight_update_scope()</code>；最后在结束会话时一次性执行全部量化层后处理并校验是否有未配对融合半片。</p>",
+        "code": "def receive_weights_from_distributed(\n    self, *, names, dtypes, shapes, group_name, load_format=None\n):\n    # 校验专用权重更新通信组已通过 init_weights_update_group 完成初始化\n    assert group_name in self._model_update_group\n    if not len(names) == len(dtypes) == len(shapes):\n        raise ValueError(\"Weight update metadata must have equal lengths\")\n\n    # 优先走扁平张量分桶路径：单次大广播大幅压低通信延迟\n    if load_format == \"flattened_bucket\":\n        return self._receive_bucketed_weights_from_distributed(\n            names=names, dtypes=dtypes, shapes=shapes, group_name=group_name\n        )\n\n    weights = []\n    # 工程防坑：先分配完本轮全部接收缓冲，再发起任何异步广播\n    # 防止后半段出现非法 dtype/shape 或 OOM 时把已发出的异步通信永久挂死\n    for name, dtype, shape in zip(names, dtypes, shapes):\n        target_dtype = dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)\n        weights.append((name, torch.empty(shape, dtype=target_dtype, device=self.device)))\n    # 训练侧 rank 0 为源，并行异步广播全部张量后统一等待完成\n    handles = [\n        torch.distributed.broadcast(w, src=0, group=self._model_update_group[group_name], async_op=True)\n        for _, w in weights\n    ]\n    for handle in handles:\n        handle.wait()\n    return weights\n\ndef _receive_bucketed_weights_from_distributed(self, *, names, dtypes, shapes, group_name):\n    # 按元数据构造对齐的连续 uint8 接收大桶，单次同步广播后零拷贝还原\n    bucket = FlattenedTensorBucket.empty(names, dtypes, shapes, self.device)\n    torch.distributed.broadcast(\n        bucket.get_flattened_tensor(), src=0, group=self._model_update_group[group_name]\n    )\n    return bucket.reconstruct_tensors()\n\n@_in_weight_scope\ndef begin_weight_update(self) -> None:\n    model = self.get_model()\n    # 1. 将改变参数形状的量化核布局（如 Marlin W4A16 MoE）还原回检查点形状\n    DefaultModelLoader.restore_weights_before_loading(model, torch.device(self.device))\n    # 2. 清理此前失败更新残留的融合权重半片，避免错配到本次会话\n    _discard_pending_weight_halves(model)\n\n@_in_weight_scope\ndef end_weight_update(self, *, run_post_load: bool) -> Optional[str]:\n    model = self.get_model()\n    # 若期间经 P2P/RDMA 外部写入未走引擎加载器，补跑模型级 post_load_weights\n    if run_post_load:\n        post_load_weights(model)\n    # 整个会话仅在此处执行一次全模型量化层重排（Marlin/MXFP8 等）\n    DefaultModelLoader.postprocess_weights(model, torch.device(self.device))\n    # 核查是否残留只发了一半的融合权重，无错误则清除权重失效标记\n    err = _unpaired_weight_halves_error(model)\n    if err is None:\n        model._weights_invalid_error = None\n    return err"
+      },
+      {
+        "tab_label": "卡片三：Checkpoint Engine IPC 扩展与物理设备键匹配",
+        "title": "SGLangCheckpointEngineWorkerExtensionImpl 设备 UUID 握手与后处理钩子",
+        "file": "python/sglang/srt/checkpoint_engine/checkpoint_engine_worker.py",
+        "lines": "L72-L155",
+        "explain_html": "<p><strong>设计逻辑（输入 → 处理 → 输出）：</strong>当外部参数服务器（ParameterServer）把多节点并发读盘的权重准备好后，会向 SGLang 管理端点传入一个字典 <code>zmq_handles</code>，键为物理加速卡唯一标识、值为本地 ZMQ IPC 套接字路径。推理侧 <code>SGLangCheckpointEngineWorkerExtensionImpl</code> 根据当前硬件平台生成严格一致的设备键（昇腾 NPU 走 <code>NPU-&lt;uuid&gt;</code>，其余 GPU 走 <code>GPU-&lt;uuid&gt;</code>），按此键精准取出本卡句柄调用底层 IPC 接收函数写入 <code>model.load_weights</code>，并在全部桶接收完成后通过 <code>post_hook</code> 统一对所有带量化方法的子模块执行加载后重排及模型级 <code>post_load_weights</code>。</p>",
+        "code": "class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExtension):\n    def __init__(self, model_runner):\n        super().__init__()\n        self.model_runner = model_runner  # 绑定当前 TP 卡的模型执行器\n\n    def get_device_uuid(self) -> str:\n        # 必须与 checkpoint-engine 参数服务器的物理卡 ID 生成规则严格一致\n        if is_npu():\n            # 昇腾 NPU 走 npu-smi 派生路径，键前缀为 NPU-\n            from checkpoint_engine.device_utils import npu_generate_uuid\n            return f\"NPU-{npu_generate_uuid()}\"\n        device_id = get_device_module().current_device()\n        # CUDA/ROCm 等加速器经平台抽象层查询物理 UUID，键前缀为 GPU-\n        return f\"GPU-{current_platform.get_device_uuid(device_id)}\"\n\n    def update_weights_from_ipc(self, zmq_handles: Dict[str, str]):\n        if self._zmq_ctx is None:\n            self._zmq_ctx = zmq.Context()  # 懒初始化本工作进程的 ZMQ 上下文\n        device_uuid = self.get_device_uuid()\n        device_id = self.get_device_id()\n        if device_uuid not in zmq_handles:\n            raise ValueError(f\"Device UUID {device_uuid} not found in zmq_handles\")\n        # 通过本卡专属 IPC 套接字高速接收权重，写入 load_weights 并在结束后跑 post_hook\n        update_weights_from_ipc(\n            self._zmq_ctx, zmq_handles[device_uuid],\n            device_id=device_id, run=self.get_model_loader(), post_hook=self.get_post_hook(),\n        )\n\n    def get_post_hook(self) -> Optional[Callable]:\n        def post_hook():\n            from sglang.srt.model_loader.loader import device_loading_context\n            # 遍历所有挂载了 quant_method 的模块，统一将检查点权重转为高性能核布局\n            for _, module in self.model_runner.model.named_modules():\n                quant_method = getattr(module, \"quant_method\", None)\n                if quant_method is not None:\n                    target_device = torch.device(get_device(), get_device_module().current_device())\n                    with device_loading_context(module, target_device):\n                        quant_method.process_weights_after_loading(module)\n            # 若模型定义了专属后处理（如权重合并/缓存刷新），一并执行收尾\n            if hasattr(self.model_runner.model, \"post_load_weights\"):\n                self.model_runner.model.post_load_weights()\n        return post_hook"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在强化学习同卡混部场景中，调用生成暂停接口的原地模式（in_place）暂停正在运行的请求后，可以直接调用清空缓存接口释放旧键值缓存并写入新权重，随后无缝继续生成。",
+        "ans": "F",
+        "ok": "判断正确！原地模式（in_place）冻结请求且强依赖原有 KV 缓存驻留，后续清空缓存调用会失败；换新权重必须使用回退模式（retract）将运行请求退回等待队列。",
+        "bad": "判断错误。原地模式（in_place）保留运行中请求的 KV 依赖，任何清空缓存操作都会失败；要在暂停后清 KV 并换新权重，必须选用回退模式（retract）。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "在 SGLang 中，通过内存张量直传或分布式通信组广播在线更新权重时，必须先开启权重更新会话、完成全部批次写入后再结束会话；在会话外直接发起更新或重复开启会话都会被拒绝且不会修改原有权重。",
+        "ans": "T",
+        "ok": "判断正确！权重更新会话保证了形变层还原与一次性量化后处理，会话外调用、重复开启或无会话结束都会返回 HTTP 400 并保持原权重完好。",
+        "bad": "判断错误。该表述完全正确：张量与分布式热更新必须在权重更新会话事务内完成，违规调用直接拒绝并维持原权重不受影响。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "SGLang 的扁平张量分桶（FlattenedTensorBucket）只允许把数据类型完全相同的张量装入同一个大桶，如果既有 16 比特脑浮点权重又有 8 比特浮点权重或单字节缩放因子，必须拆成多个桶分别广播。",
+        "ans": "F",
+        "ok": "判断正确！分桶器内部将所有张量展平并转为单字节无符号视图（uint8）拼接，原生支持多精度混装同一桶，只需满足各张量起始字节偏移对齐其元素字节宽度即可。",
+        "bad": "判断错误。扁平张量分桶原生支持多数据类型混装（先统一转为 uint8 字节视图拼接，重建时按元数据切片并转换回各自原始类型）。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "结合 Checkpoint Engine 启动大参数量推理服务时，服务端先使用虚拟占位格式（dummy）并等待权重就绪，可以让后台多节点并发读盘与服务端的 CUDA 计算图捕获等初始化工作充分重叠，显著缩短冷启动耗时。",
+        "ans": "T",
+        "ok": "判断正确！虚拟占位启动免去了服务端阻塞等待读盘，使磁盘加载与计算图捕获并行推进，再经本地 IPC 高速灌入真实权重。",
+        "bad": "判断错误。该表述完全正确：虚拟占位加载叠加等待权重就绪标志正是 Checkpoint Engine 实现“读盘与图捕获重叠”的核心技巧。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "使用 R-Fork 的 NCCL 后端从种子实例派生新推理副本时，只要新旧实例加载同一个模型检查点，即使种子实例采用流水线并行（PP=2）或数据并行（DP=2），NCCL 后端也依然可以自动跨拓扑直接拉取权重。",
+        "ans": "F",
+        "ok": "判断正确！R-Fork 的 NCCL 后端明确要求种子与目标实例具备相同的张量并行拓扑，并且不支持流水线并行大于 1 或数据并行大于 1，否则在校验阶段即被拒绝。",
+        "bad": "判断错误。R-Fork 的 NCCL 后端仅支持相同张量并行策略且逐卡两两建组，源码明确拒绝种子实例存在 PP > 1 或 DP > 1 的场景。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在 SGLang 的运行期原地代码热替换框架（live_update）中，为避免监控开销，工作进程在启动阶段记录函数运行轨迹后，于预热完成时即解除常规监控回调，使稳态推理开销降至 0%。",
+        "ans": "T",
+        "ok": "判断正确！基于 Python 原生监控接口录制启动与预热轨迹，预热完毕即解除常规监控回调，既保留了完整阶段档案又保证 0% 稳态服务开销。",
+        "bad": "判断错误。该表述完全正确：阶段录制器在预热结束时调用解除监控逻辑，仅在显式重建时局部开启捕获作用域，确保稳态零开销。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "在强化学习同卡混部场景下，某长请求已用版本 41 权重生成了 57 个输出词元，随后被回退模式暂停、经热更新升级至版本 42 并清空 KV 后继续生成了 71 个词元（总输出 128 词元）。关于该推理引擎的睡眠/唤醒与版本归属机制，下列哪项描述是完全正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 引擎睡眠释放权重与 KV 后，唤醒时必须重新捕获所有 CUDA 计算图，否则图内地址必定越界"
+          },
+          {
+            "v": "B",
+            "t": "B. 调用释放显存或暂停生成管理端点时，使用普通的推理 API 密钥即可完成鉴权放行"
+          },
+          {
+            "v": "C",
+            "t": "C. 唤醒后因虚拟地址保持恒定可直接重放旧 CUDA 图；响应元信息以半开区间标出版本 41 覆盖 [0, 57)、版本 42 覆盖 [57, 128)"
+          },
+          {
+            "v": "D",
+            "t": "D. 版本归属区间包含输入提示词词元，因此版本 41 的起始索引应等于提示词长度而非 0"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "完全正确！精细化睡眠保留虚拟地址故免重捕 CUDA 图；输出权重版本归属以半开区间 [start, end) 仅索引输出词元（提示词另外由预填充版本开关追踪）。",
+        "bad": "选择有误。正确答案是 C：睡眠基于虚拟内存保留地址免重捕图；管理端点必须用独立管理员密钥；输出版本区间 [0, 57) 与 [57, 128) 不包含提示词。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "（多选）关于 SGLang 的权重更新会话及 MXFP8 / 分布式 / 磁盘热同步机制，以下哪些说法是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 开启权重更新会话会先还原形变参数层（如 Marlin W4A16 MoE）并清扫历史遗留的未配对融合权重半片，结束会话时再一次性执行全模型量化后处理重排"
+          },
+          {
+            "v": "B",
+            "t": "B. 对于开启 MXFP8 细粒度量化的路由专家，在线热同步必须直接传入 FP8 权重及每 32 个元素一份的 UE8M0 块缩放因子（_scale_inv），高精度的原始专家权重会被拒绝"
+          },
+          {
+            "v": "C",
+            "t": "C. 在非分桶分布式广播接收时，应先一次性分配完本轮所有参数缓冲再统一发起异步广播，防止中途出错导致已发射的异步广播永久挂死"
+          },
+          {
+            "v": "D",
+            "t": "D. 当模型启用了在启动时派生权重拆分并被 CUDA 图引用的特殊优化时，原地热更新会自动同步刷新所有派生副本，无需任何前置拦截"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选全对！A、B、C 均精确对应权重更新会话与 MXFP8/分布式源码实现；D 错误，存在派生权重缓存时原地写入无法刷新副本，系统会在写入前直接拒绝更新。",
+        "bad": "多选漏选或错选。正确答案为 A、B、C：存在不可刷新派生权重缓存（如补偿 mHC 拆分或 HPC-Ops bf16×fp32 缓存）时，系统会前置拒绝在线热更新。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "观察下图所示分布式权重分桶接收端收到的 3 个待接收张量元数据声明序列。当接收端构造空接收桶时，系统会发生什么行为？根本原因是什么？",
+        "svg": "<svg viewBox=\"0 0 760 185\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"173\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"380\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图排障：某分布式权重接收桶按以下顺序声明 3 个待接收张量</text>\n\n  <rect x=\"26\" y=\"46\" width=\"218\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"135\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">张量 1：gate_scale_inv</text>\n  <text x=\"135\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">类型：uint8（1 字节）</text>\n  <text x=\"135\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">形状：(3,) → 占用 3 字节</text>\n\n  <line x1=\"244\" y1=\"80\" x2=\"268\" y2=\"80\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"272\" y=\"46\" width=\"218\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"381\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">张量 2：q_proj.weight</text>\n  <text x=\"381\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">类型：bfloat16（2 字节）</text>\n  <text x=\"381\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">起始字节偏移 = 3</text>\n\n  <line x1=\"490\" y1=\"80\" x2=\"514\" y2=\"80\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"518\" y=\"46\" width=\"216\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"626\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">张量 3：norm.weight</text>\n  <text x=\"626\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">类型：float32（4 字节）</text>\n  <text x=\"626\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">形状：(1024,)</text>\n\n  <rect x=\"26\" y=\"128\" width=\"708\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <text x=\"380\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">问：当接收端基于上述元数据构造空接收桶时，系统会如何处理？根本原因是什么？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 正常分配总长 4105 字节的连续缓冲区，接收完成后自动跳过未对齐字节"
+          },
+          {
+            "v": "B",
+            "t": "B. 在处理张量 2 时立即抛出字节未对齐异常（ValueError），因为其起始字节偏移 3 不能被 bfloat16 的元素字节宽 2 整除"
+          },
+          {
+            "v": "C",
+            "t": "C. 自动在张量 1 与张量 2 之间悄悄插入 1 字节零填充，但发送端无需知情"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅在张量 3（float32）处才报错，因为 bfloat16 不要求字节对齐"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图排障满分！张量 1 占 3 字节，使张量 2（bfloat16，itemsize=2）落在偏移 3 处，触发 offset % dtype.itemsize != 0 的严格校验报错！",
+        "bad": "判断有误。正确答案是 B：空接收桶工厂不自动插入隐式填充（否则会与发送端字节流错位），而是在偏移 3 对 bfloat16（2 字节）取余不为 0 时立即报错拒绝。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": false,
+        "text": "在 Checkpoint Engine 与 SGLang 集成部署中，关于物理设备键映射、动态节点加入与量化缩放层故障保护，下列哪项叙述最准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 无论是 NVIDIA GPU 还是华为昇腾 NPU，推理侧扩展组件都统一调用平台接口生成 GPU-<uuid> 作为 ZMQ 句柄查找键"
+          },
+          {
+            "v": "B",
+            "t": "B. 新节点若需通过 P2P 模式动态加入拉取权重，必须把全部旧节点也一并停止并重新从磁盘全量读取"
+          },
+          {
+            "v": "C",
+            "t": "C. 推理侧扩展对 GPU 使用 GPU-<uuid>、对昇腾 NPU 走专属分支生成 NPU-<uuid> 匹配 IPC 句柄；针对需暂存 DeepGEMM UE8M0 缩放因子的模块，更新失败会逆序回滚缩放并置模型权重失效闭锁标记"
+          },
+          {
+            "v": "D",
+            "t": "D. 通过 IPC 更新权重无需鉴权，任何同机进程只要知道端口即可免密钥改写模型权重"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准无误！设备物理键区分 NPU 与其他加速器，且对暂存缩放因子的量化层做了失败逆序回滚与故障闭锁保护。",
+        "bad": "选择有误。正确答案是 C：昇腾 NPU 走 NPU-<uuid> 分支；P2P 支持新节点载入元数据文件动态 join；IPC 端点严格校验管理员密钥。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": true,
+        "text": "（多选）关于 R-Fork 远程实例零拷贝权重派生的三大传输后端（NCCL / TransferEngine / ModelExpress），以下哪些陈述符合 SGLang 真实源码机制？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. NCCL 后端在发送权重前会先对有序参数名列表（剥离 LoRA 包装前缀并规范特定融合投影名）计算 SHA-256 摘要，并逐张并行卡校验种子与目标一致"
+          },
+          {
+            "v": "B",
+            "t": "B. TransferEngine 后端会扫描设备显存快照，将物理地址连续的活跃权重分配块合并后再统一向传输引擎注册 RDMA 内存区域"
+          },
+          {
+            "v": "C",
+            "t": "C. ModelExpress 后端通过中心化协调服务管理元信息，所有 SGLang 实例使用相同的启动命令：无源则本地加载并发布，有源则默认经 NIXL 执行 P2P 拉取"
+          },
+          {
+            "v": "D",
+            "t": "D. 当使用 ModelExpress 后端时，SGLang 自身的远程传输器仍必须再次调用显存注册函数重复注册同一批权重缓冲区"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选全对！A、B、C 完整对应三大后端精髓；D 错误，源码中明确跳过 ModelExpress 的重复注册，因为 ModelExpress 独自拥有 TransferEngine 内存注册权，重复注册会导致区域重叠冲突。",
+        "bad": "多选有误。正确答案为 A、B、C：当后端为 ModelExpress 时，SGLang 会刻意跳过自带的显存注册发布，避免与 ModelExpress 自身注册产生缓冲区重叠。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在 SGLang 的运行期代码原地热替换框架（live_update）中，某次代码提交同时修改了两个函数：函数 X 仅在服务主循环（SERVE）运行，函数 Y 曾在注意力后端构建（BACKENDS）与计算图捕获（GRAPHS）阶段运行；此外未触及权重加载与 HTTP 父进程。按规划器规则，此次更新应评定为何等级别？且为什么必须等全部 TP 卡完成替换后再进入重建阶段？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 评定为 RUNTIME 级别；可让各卡各自替换完立刻独立重捕图以提高速度"
+          },
+          {
+            "v": "B",
+            "t": "B. 评定为 MODEL_FORWARD 级别（并置重入事件循环标志）；必须等全部 TP 卡替换成功后再共同进入集体重建，防止单卡替换失败导致其余已进入集体通信的卡永久死锁"
+          },
+          {
+            "v": "C",
+            "t": "C. 评定为 SWAP_ONLY 级别；无需释放现有 CUDA 计算图即可令新前向代码自动生效"
+          },
+          {
+            "v": "D",
+            "t": "D. 评定为 FULL_RESTART 级别；无论改动哪一层都必须杀死 HTTP 父进程并重读权重"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全掌握！规划器取最重级别 MODEL_FORWARD 并并集保留正交标志（重入事件循环）；跨卡锁步栅栏先确保全卡替换无误再进入集体通信重建，是防集体死锁的铁律。",
+        "bad": "选择有误。正确答案是 B：涉及 BACKENDS/GRAPHS 取最重级别 MODEL_FORWARD（同时保留 SERVE 带来的重入事件循环标志），且必须所有卡通过替换栅栏后再统一进入集体图重建以防死锁。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "强化学习同卡混部开启显存节省模式后，显存休眠依赖底层基于 CUDA 虚拟内存管理的机制，在释放物理显存的同时保住 ____ 不变，从而唤醒后免去重捕 CUDA 图；若要暂停长尾请求并允许随后清空 KV 缓存以换入新权重，生成暂停应选用 ____ 模式。",
+        "blanks": [
+          {
+            "ph": "填入保持不变的内存概念",
+            "std": "虚拟地址（虚拟内存地址）",
+            "accept": [
+              "虚拟地址",
+              "虚拟内存地址",
+              "虚拟基址",
+              "虚拟地址空间",
+              "virtual memory address",
+              "virtual address",
+              "VA"
+            ]
+          },
+          {
+            "ph": "填入暂停模式名称",
+            "std": "回退（retract）",
+            "accept": [
+              "retract",
+              "回退",
+              "回退模式",
+              "回退（retract）",
+              "退回"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "通过内存张量直传或分布式通信组热更新权重时，所有分批写入必须包裹在开启与结束 ____ 之间，使全模型量化层重排仅在结束时统一支付一次代价；对于采用 MXFP8 细粒度量化的路由专家，除 FP8 权重外还须按输入维度每 ____ 个元素传一份 UE8M0 块缩放因子。",
+        "blanks": [
+          {
+            "ph": "填入事务会话名称",
+            "std": "权重更新会话（Weight Update Session）",
+            "accept": [
+              "权重更新会话",
+              "weight update session",
+              "weight-update session",
+              "更新会话",
+              "begin_weight_update/end_weight_update"
+            ]
+          },
+          {
+            "ph": "填入块大小数字",
+            "std": "32",
+            "accept": [
+              "32",
+              "三十二"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "扁平张量分桶在打包多精度异构张量时，先将各张量展平并转换为 ____ 类型的原始字节视图再拼接成单一连续缓冲；接收端预分配空桶时，会逐项严格校验每个张量的起始字节偏移必须能被该张量数据类型的 ____ 整除。",
+        "blanks": [
+          {
+            "ph": "填入字节视图数据类型",
+            "std": "uint8（无符号单字节）",
+            "accept": [
+              "uint8",
+              "torch.uint8",
+              "无符号单字节",
+              "无符号8位整型",
+              "单字节",
+              "u8"
+            ]
+          },
+          {
+            "ph": "填入对齐除数概念",
+            "std": "元素字节宽度（itemsize）",
+            "accept": [
+              "itemsize",
+              "dtype.itemsize",
+              "元素字节宽度",
+              "元素字节数",
+              "元素大小",
+              "字节宽度",
+              "单个元素字节宽度"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "使用 Checkpoint Engine 加速大模型拉起时，SGLang 服务端常搭配 ____ 加载格式启动以实现读盘与 CUDA 图捕获重叠；在通过本地 IPC 拉取权重时，普通 GPU 工作进程使用以 GPU 为前缀的物理唯一标识查找句柄，而昇腾加速卡则走专属分支使用以 ____ 为前缀的标识。",
+        "blanks": [
+          {
+            "ph": "填入占位加载格式",
+            "std": "dummy（虚拟占位）",
+            "accept": [
+              "dummy",
+              "虚拟占位",
+              "哑权重",
+              "空权重",
+              "dummy格式"
+            ]
+          },
+          {
+            "ph": "填入昇腾卡键前缀",
+            "std": "NPU-（NPU）",
+            "accept": [
+              "NPU-",
+              "NPU",
+              "npu",
+              "npu-"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "R-Fork 的 NCCL 后端在种子实例与目标实例对应张量并行卡之间两两建立规模恒为 2 的通信组，并在传输前强制比对有序参数名表的 ____ 摘要以防布局错位；而 ModelExpress 后端通过中心化注册中心自动发现兼容源，默认底层使用 ____ 传输协议执行 P2P 拉取。",
+        "blanks": [
+          {
+            "ph": "填入哈希算法名",
+            "std": "SHA-256",
+            "accept": [
+              "SHA-256",
+              "sha256",
+              "SHA256",
+              "sha-256"
+            ]
+          },
+          {
+            "ph": "填入默认传输协议名",
+            "std": "NIXL",
+            "accept": [
+              "NIXL",
+              "nixl"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "在运行期代码原地热替换框架中，父进程驱动全部张量并行卡锁步跨越的四道法定人数栅栏依次为：静默排空、____、集体重建与校验、提交放流；为防止代码重建意外破坏常驻显存中的共享权重，释放计算图前会先抓取包含全部参数存储指针的 ____ 并在重建后严格核验。",
+        "blanks": [
+          {
+            "ph": "填入第二道栅栏名称",
+            "std": "替换与清缓存（SWAP_AND_FLUSH）",
+            "accept": [
+              "SWAP_AND_FLUSH",
+              "swap_and_flush",
+              "替换与清缓存",
+              "替换和清缓存",
+              "代码替换与缓存刷新",
+              "原地替换与清缓存"
+            ]
+          },
+          {
+            "ph": "填入权重校验凭据名称",
+            "std": "模型树签名（模块树基线签名）",
+            "accept": [
+              "模型树签名",
+              "模块树签名",
+              "基线签名",
+              "模型签名",
+              "权重指针签名",
+              "module_tree_signature",
+              "baseline_signature"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "title": "故障排障：同卡混部 GRPO 训推循环中的“清缓存失败”与“更新后精度异常”",
+        "prompt": "某团队基于 SGLang 搭建同卡混部 GRPO 训推系统，上线后接连遇到两起事故：（1）采样结束时他们用原地模式（in_place）暂停长尾请求，随后试图清空 KV 缓存并写入新权重，结果接口报错失败；（2）在改用回退模式并开启 MXFP8 路由专家量化后，他们未经权重更新会话直接逐桶推送 BF16 格式的专家权重，结果要么返回 HTTP 400、要么专家层报错拒收。请逐一剖析故障根因并给出完整正确的工程执行序列。",
+        "demo": "（1）第一起事故根因与修复：\n- 根因：原地暂停模式（in_place）虽把引擎置为暂停态，但完全保留运行中请求的上下文状态，这些请求强依赖既有 KV 缓存驻留，因此系统必然拒绝任何后续清空缓存请求。\n- 修复：在“暂停 → 换权重 → 续算”的 RL 部分采样流程中，必须选用回退模式（retract）暂停生成，将未完成请求退回等待队列，此时即可安全释放显存或清空旧 KV 缓存，待新权重就绪、恢复推理后再用新权重重新预填充已生成前缀并继续生成，且响应元数据会自动以半开区间记录前后两版权重各自生成的词元归属。\n\n（2）第二起事故根因与修复：\n- 会话违规根因：内存张量直传与分布式热更新必须在“开启权重更新会话 → 分批写入 → 结束权重更新会话”的事务边界内执行；会话外直接发起更新会被状态机返回 HTTP 400 拒绝。开启会话负责还原形变量化层并清扫历史残余融合半片，结束会话才一次性执行全模型量化后处理重排，避免重复开销。\n- MXFP8 专家格式违规根因：当服务以 MXFP8 量化启动时，路由专家在加载时已原地量化为低比特格式，在线热更新必须直接交付量化后的 float8_e4m3fn 权重以及沿输入维度每 32 个元素一份的 uint8 块缩放因子（后缀 _scale_inv），体积仅为 BF16 的一半；直接送入高精度的 BF16 专家权重会被直接拒收。\n- 正确完整序列：回退模式暂停生成 →（可选：引擎静默后按标签释放显存供训练，训练完恢复映射）→ 开启权重更新会话 → 推送符合 MXFP8 格式与缩放因子的张量分桶 → 结束权重更新会话并清空旧 KV 缓存 → 调用继续生成恢复采样。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【K1 · 4分】精准区分原地模式（in_place 锁死 KV 致清缓存失败）与回退模式（retract 退回等待队列允许清 KV 重算），并说明续算时的逐词元版本归属。"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 6,
+            "label": "【K2 · 6分】阐明权重更新会话的强制性及“开启还原形变/清残片、结束一次性重排”价值（3分），并指出 MXFP8 路由专家须传 FP8 权重与每 32 元素一份的 UE8M0 块缩放因子（3分）。"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "title": "机制设计：多精度张量分桶对齐原理与 Checkpoint Engine 加速冷启动剖析",
+        "prompt": "（1）请从字节视图、偏移校验与零拷贝还原三个环节，阐述 SGLang 的扁平张量分桶（FlattenedTensorBucket）如何在单次广播中同时兼容 BF16、FP8 与 UINT8 三种精度的张量，并给出发送端避免触发未对齐异常的装桶排布建议。（2）请说明 Checkpoint Engine 如何通过“虚拟占位启动 + 多节点并发读盘 + IPC 推送”将千亿模型冷启动大幅提速，以及它如何保护带暂存缩放因子的量化模块不致因中途异常陷入损坏状态。",
+        "demo": "（1）多精度扁平张量分桶原理：\n- 字节视图拼接：发送端将每个待传张量展平为一维后转为 torch.uint8 原始字节视图，记录名称、原始形状、原始类型、起止字节偏移与字节数等元数据，再一次性拼接为单一连续字节大张量，消除海量小张量的通信启动与序列化开销。\n- 接收端预分配与对齐校验：接收端调用空桶工厂按元数据一次分配整块连续 uint8 缓冲，期间严格校验所有维度非负，且每个张量的起始字节偏移必须整除该类型的元素字节宽度（offset % dtype.itemsize == 0），否则直接抛错。\n- 零拷贝重构与装桶建议：单次广播结束后，接收端仅通过字节切片、类型视图转换与重塑零拷贝还原全部原始张量。为避免出现奇数偏移破坏多字节类型对齐，发送端装桶时应按数据类型元素字节宽度从大到小排序（如 FP32 → BF16/FP16 → FP8/UINT8），保证所有多字节张量始终落在自然对齐边界。\n\n（2）Checkpoint Engine 提速与故障安全机制：\n- 两重提速：一是服务端以 dummy 虚拟占位格式叠加等待权重就绪标志启动，使后台读盘与服务端的显存分配、CUDA 计算图捕获充分重叠；二是外部参数服务器多进程/多节点按索引权重表或文件均分读盘任务，聚合多机磁盘总带宽，再通过物理卡唯一标识（GPU-<uuid> 或昇腾 NPU-<uuid>）匹配对应 ZMQ IPC 套接字高速灌入真实权重。\n- 量化模块故障保护：对需要暂存 DeepGEMM UE8M0 缩放因子的量化模块，IPC 更新在写入前先还原缩放状态，接收完成后统一执行后处理重排；一旦加载或后处理任何一步抛出异常，立即逆序回滚所有已暂存模块的缩放因子，并在已有权重字节被覆写的情况下为模型打上权重失效闭锁错误，强制重载前禁止对外提供服务。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 5,
+            "label": "【K3 · 5分】完整答出 uint8 视图拼接、接收端 offset % itemsize 校验、切片视图零拷贝重构，以及按元素字节宽降序装桶的防未对齐策略。"
+          },
+          {
+            "id": "r2_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【K4 · 5分】讲清 dummy 占位重叠图捕获、多节点并发分片读盘、GPU/NPU 物理 UUID 匹配 IPC 句柄，以及暂存缩放层异常时的逆序回滚与故障闭锁保护。"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "title": "架构选型与原理推演：大规模弹性集群中 R-Fork 三大后端深度对比",
+        "prompt": "某线上推理平台在高峰期需要将一个 8 卡张量并行（TP=8）大模型实例在 15 秒内横向扩容出 4 个新副本，同时未来规划引入自动弹缩与流水线并行（PP=2）。请系统对比 R-Fork 的 NCCL、TransferEngine（Mooncake）与 ModelExpress 三大后端的底层工作机理、安全校验或内存注册优化手段，并分别为当前 TP=8 固定扩容场景与未来云原生自动扩缩容/跨拓扑场景给出架构选型及理由。",
+        "demo": "1. 三大后端核心机理与工程特征对比：\n- NCCL 后端：利用种子实例与新实例对应张量并行秩之间一对一建立规模为 2 的独立 NCCL 通信组（Seed TP i ↔ Dst TP i）进行 GPU-to-GPU 零拷贝直传。其核心安全防线是在传输前经管理接口获取种子各卡的有序参数名 SHA-256 摘要（规范剥离 LoRA 包装前缀并统一融合投影名）并逐卡严格比对，杜绝无名裸字节流错位覆盖。硬性局限在于要求两端拓扑严格一致，且源码明确不支持 PP > 1 或 DP > 1，并需手工配置种子 IP 与通信组端口列表。\n- TransferEngine（Mooncake）后端：种子实例初始化传输引擎后，会遍历设备显存快照，将物理地址连续的已分配活跃权重块自动合并，再统一向底层 RDMA 传输引擎注册内存区域（减少海量零散 MR 注册条目开销），并将各卡会话地址与权重指针字典上报给首节点引导服务，新实例经 RDMA 单边零拷贝直读权重。它解耦了 NCCL 通信组强绑定，适合具备高速 RDMA 网络的环境，但仍需配置种子实例地址。\n- ModelExpress 后端：引入中心化元信息协调注册中心，所有实例采用完全相同的启动命令。若注册中心尚无兼容源，实例自动本地加载并发布权重元数据；若已有兼容源，则自动发现并默认经 NIXL（或可选 Mooncake TransferEngine）执行 P2P 拉取，且 SGLang 会自动跳过重复的本地内存注册避免区域重叠冲突。\n\n2. 分场景架构选型建议：\n- 当前静态 TP=8、已知固定种子节点且集群已部署成熟 NVLink/IB NCCL 网络：可直接选用 NCCL 后端（确保双方配置相同管理员密钥与一致量化配置，并借 SHA-256 摘要守卫安全）或 TransferEngine 后端。\n- 未来引入云原生自动弹缩（节点动态上下线、无法硬编码种子 IP）以及规划启用 PP=2 流水线并行时：NCCL 后端因不支持 PP > 1 且强依赖固定种子地址应立即淘汰；首选 ModelExpress 后端（配合 NIXL 或 TransferEngine 底层传输），实现全集群无差异启动命令、自动源发现与秒级 P2P 派生。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】准确阐述 NCCL 后端两两建组（world_size=2）、有序参数名 SHA-256 摘要校验以及不支持 PP>1 / DP>1 的硬约束。"
+          },
+          {
+            "id": "r3_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】讲清 TransferEngine 扫描显存快照合并连续活跃权重块注册 RDMA MR，以及 ModelExpress 中心化发现、同构命令与默认 NIXL 传输（且避免重复注册）。"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【K5 · 4分】针对当前 TP=8 与未来自动弹缩 + PP=2 两阶段给出逻辑严密的架构选型与淘汰依据。"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "pts": 14,
+        "ks": [
+          "K2",
+          "K6"
+        ],
+        "title": "系统综合：区分“在线权重热同步”与“运行期代码热替换（live_update）”，并剖析防死锁与权重守护全链路",
+        "prompt": "在高速演进的 RL 后训练平台中，团队既需要每隔几分钟给推理引擎刷入新权重，又希望在不重启千亿模型的前提下线上热修补推理前向或调度代码。（1）请对比“权重热同步体系”与“运行期原地代码热替换（live_update）”在核心目标、受影响内存实体与计算图处理上的本质差异；（2）完整阐述 live_update 如何通过启动阶段录制与六级影响评估做到“既精准定级又零稳态开销”；（3）深入剖析父进程四阶段锁步栅栏如何避免跨卡集体通信死锁，以及系统如何守卫常驻显存中的共享权重免遭前向代码重建破坏。",
+        "demo": "（1）两大热更新体系本质对比：\n- 在线权重热同步（Weight Sync / Checkpoint Engine / R-Fork）：目标是“代码逻辑不变、高速刷新参数数值”。它保持参数张量首地址与虚拟地址不变（配合权重更新会话原地写入与一次性重排），通常无需重新捕获 CUDA 计算图，但必须清空旧权重对应的 KV 缓存（或标记跨版本归属）。\n- 运行期原地代码热替换（live_update）：目标是“千亿参数权重常驻不动、安全替换 Python 函数字节码与定制核函数”。对于仅改动服务逻辑的更新仅需原地替换字节码并重入事件循环；但只要波及注意力后端、前向计算或图捕获阶段，旧 CUDA 图里录制的是旧核函数调用，必须先释放全部 CUDA 图、替换代码与算子后重新捕获，且全程确保权重存储指针纹丝不动。\n\n（2）零稳态开销的阶段录制与六级影响规划：\n- 录制机制：进程启动前由早期垫片激活 Python 原生低开销监控钩子，将每个进程执行过的函数自动归档至 11 个有序启动与服务阶段（含外部已注册分发函数与被当作数据反射的函数）；一旦预热结束立刻解除常规监控回调，使稳态推理开销严格为 0%，仅在显式重建时再局部启用捕获作用域。\n- 六级评估阶梯：规划器汇总 HTTP、Detokenizer、全部 TP 卡及权重守护进程的档案，按受影响函数的最重级别取最大值并计算正交标志（是否重载权重、作废图归档、重入事件循环）：SWAP_ONLY（仅换代码）→ RUNTIME（清缓存重入主循环）→ MODEL_FORWARD（释图替换后重建后端与图）→ WARM_RESTART（重启工作组复用常驻权重缓存）→ WEIGHT（重载权重温重启）→ FULL_RESTART（触及 HTTP 父进程整机重启）。\n\n（3）四阶段锁步防死锁与权重指针签名守护：\n- 防集体通信死锁：父进程协调器将所有 TP 卡锁步推进至四道法定人数栅栏：QUIESCE（静默排空）→ SWAP_AND_FLUSH（释图、原地原子替换 __code__/__defaults__/__kwdefaults__、激活新算子、重置缓存派发表并清 KV）→ REBUILD_AND_VERIFY（集体顺序重建后端与计算图）→ FINALIZE（晋升活动源码树并放流）。工作进程的异常一律结构化回报而不直接强杀调度器；最关键的是，父进程必须等到全部 TP 卡在第二阶段都回报成功之后，才统一下达第三阶段的集体重建命令——彻底消除“部分卡替换失败退出，其余卡冲进 All-Reduce 集体通信永久死锁”的灾难。\n- 共享权重签名守护与故障自愈：在释图与替换之前，每张卡预先采集模型全部参数与缓冲区的存储地址基线签名（module tree signature）；集体图重建完毕后立刻重验签名与跨层派生不变量。只要检测到任何共享权重显存指针发生移动，即刻抛出权重损坏异常；凡在释放计算图之后任何一张卡发生失败，父进程都会自动触发温重启回退至上一个健康版本树（若标记权重受损则强制重载权重），实现严格的冷启动等价性与高可用闭环。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【K2/K6 对比 · 4分】清晰对比权重热同步（换数值、保图基址、清 KV）与 live_update（保权重、换字节码/算子、前向级须释图重捕）的本质区别。"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【K6 · 4分】阐明预热后解除监控回调实现 0% 稳态开销，并准确列出六级影响评估阶梯与最重定级原则。"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 6,
+            "label": "【K6 · 6分】讲透四阶段锁步栅栏（须全卡 SWAP_AND_FLUSH 成功才进入集体 REBUILD_AND_VERIFY 防集体死锁）、原地字节码替换细节，以及模型树指针签名验签与失败温重启自愈机制。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · 训推协同控制面、睡眠唤醒与权重更新会话（对应 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 820 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 13.1-A 暂停三模式对比 与 权重更新会话状态边界</text>\n\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"210\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">生成暂停（Pause Generation）三模式核心差异</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--error)\">• 中止（abort）：立即掐断等待与运行队列并退回调用方</text>\n  <text x=\"34\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">• 回退（retract）：运行请求退回等待队列，可清空 KV 后重算</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--muted-foreground)\">  → 适配“暂停 → 换新权重 → 清 KV → 续算”标准 RL 流程</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">• 原地（in_place）：冻结请求并死保 KV，清空缓存调用会失败</text>\n  <text x=\"34\" y=\"188\" font-size=\"12\" fill=\"var(--muted-foreground)\">  → 仅适合不改变权重或严禁丢失 KV 状态的短时暂停</text>\n\n  <rect x=\"416\" y=\"46\" width=\"384\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"608\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">权重更新会话（Session）一次收尾铁律</text>\n  <rect x=\"432\" y=\"80\" width=\"104\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"484\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">开启会话</text>\n  <text x=\"484\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">还原变形层</text>\n  <line x1=\"536\" y1=\"102\" x2=\"554\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"558\" y=\"80\" width=\"104\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"610\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">多桶写入</text>\n  <text x=\"610\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">只写原格式</text>\n  <line x1=\"662\" y1=\"102\" x2=\"680\" y2=\"102\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"684\" y=\"80\" width=\"102\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"735\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结束会话</text>\n  <text x=\"735\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">一次性重排</text>\n  <text x=\"432\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">✗ 会话外直接调张量/分布式更新 → HTTP 400 拒绝</text>\n  <text x=\"432\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">✗ 仅送融合权重一半 → 结束会话报未配对半片错误</text>\n  <text x=\"432\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">✓ 投机解码支持 selector=target / draft / all 独立更新</text>\n</svg>",
+      "svg_caption": "解析图 13.1-A 生成暂停三模式（abort / retract / in_place）对比与权重更新会话三段式事务铁律",
+      "body_html": "<p><strong>核心口诀：</strong>同卡休眠<strong>保虚拟地址免重捕图</strong>；部分采样换权重必用<strong>回退（retract）</strong>切忌原地冻结；内存与分布式热更严守<strong>会话开关一次重排</strong>；MXFP8 专家直传量化值加每 32 元素块缩放因子。</p><ul><li><strong>Q1（错）&amp; Q7（C）&amp; Q13（虚拟地址 / 回退 retract）</strong>：牢记三种暂停模式语义界线——仅 <code>retract</code> 把运行请求退回等待队列并允许清空旧 KV 后用新权重重算；<code>in_place</code> 保留运行状态会导致清空缓存报错；输出权重版本归属是左闭右开区间且仅索引输出词元（从 0 起算），提示词缓存版本需另行开启预填充版本追踪。</li><li><strong>Q2（对）&amp; Q8（ABC）&amp; Q14（权重更新会话 / 32）</strong>：权重更新会话在开启时恢复变形参数并清理残片、在结束时一次性完成全模型量化重排并校验孤立半片；非分桶分布式接收先一次性分配完全部缓冲防悬挂异步广播；若模型启用了不可刷新的派生权重缓存，系统会前置拒绝热更新而非悄悄留旧副本。</li><li><strong>Q19 阅卷点拨（10 分）</strong>：本题串联生产中最常踩的两个连环坑。准确指出 <code>in_place</code> 与 <code>retract</code> 的 KV 约束差异拿 4 分；答全权重更新会话强制约束（HTTP 400）及 MXFP8 专家须传 FP8 + 每 32 元素一份 UE8M0 块缩放因子拿 6 分。</li></ul>"
+    },
+    {
+      "title": "专题二 · 多精度张量分桶对齐、Checkpoint Engine 与 R-Fork 三后端（对应 Q3、Q4、Q5、Q9、Q10、Q11、Q15、Q16、Q17、Q20、Q21）",
+      "svg": "<svg viewBox=\"0 0 820 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 13.1-B 张量分桶对齐修复、Checkpoint Engine 与 R-Fork 三后端决策图</text>\n\n  <rect x=\"20\" y=\"46\" width=\"380\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"210\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分桶偏移对齐陷阱 &amp; Checkpoint Engine IPC 机制</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--error)\">✗ 错排：[3B uint8] 后接 bfloat16 → 偏移 3 % 2 ≠ 0 报错</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--success)\">✓ 正确：按元素字节降序排桶（FP32 → BF16 → FP8/U8）</text>\n  <text x=\"34\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• Checkpoint Engine：--load-format dummy 重叠图捕获</text>\n  <text x=\"34\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">• 物理设备键：GPU-&lt;uuid&gt; / NPU-&lt;uuid&gt; 匹配 ZMQ 句柄</text>\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">• DeepGEMM 缩放层失败时逆序回滚并置权重失效标记</text>\n\n  <rect x=\"416\" y=\"46\" width=\"384\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"608\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">R-Fork 三大远程权重派生后端适用条件</text>\n  <rect x=\"430\" y=\"78\" width=\"356\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"442\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">1. NCCL：同 TP 组对(WS=2)，禁 PP/DP&gt;1，先验 SHA-256</text>\n  <rect x=\"430\" y=\"120\" width=\"356\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"442\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">2. TransferEngine：合并连续权重块注册 RDMA MR 直读</text>\n  <rect x=\"430\" y=\"162\" width=\"356\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"442\" y=\"184\" font-size=\"12\" fill=\"var(--foreground)\">3. ModelExpress：中心注册发现，默认 NIXL 传输零手配 IP</text>\n</svg>",
+      "svg_caption": "解析图 13.1-B 张量分桶字节对齐陷阱修复、Checkpoint Engine IPC 设备键与 R-Fork 三大后端决策矩阵",
+      "body_html": "<p><strong>核心规律：</strong>大吞吐权重搬运有两大铁律——<strong>化零为整</strong>（张量分桶变单次大广播、TransferEngine 合并连续活跃块注册 RDMA MR）与<strong>先验后写</strong>（空桶工厂校验字节对齐、NCCL 先比对有序参数名 SHA-256 摘要）。</p><ul><li><strong>Q3（错）&amp; Q9（B）&amp; Q15（uint8 / 元素字节宽度 itemsize）</strong>：张量分桶借 <code>uint8</code> 视图实现多精度混装，但绝不静默插入隐式填充字节！图题中张量 1 占 3 字节使 2 字节的 bfloat16 落在奇数偏移 3 处，立即触发 <code>offset % dtype.itemsize != 0</code> 异常；工程实践应按元素字节宽降序排桶（4B → 2B → 1B）。</li><li><strong>Q4（对）&amp; Q10（C）&amp; Q16（dummy / NPU-）</strong>：Checkpoint Engine 用 <code>dummy</code> 占位让后台并发读盘与图捕获重叠；物理卡 UUID 映射注意昇腾走 <code>NPU-</code> 分支；含 DeepGEMM 暂存缩放因子的量化层在异常时逆序回滚并置闭锁失效标志。</li><li><strong>Q5（错）&amp; Q11（ABC）&amp; Q17（SHA-256 / NIXL）</strong>：R-Fork 三大后端界限清晰——NCCL 强制同 TP 拓扑、禁 PP/DP&gt;1 且先核对 SHA-256；TransferEngine 合并显存快照连续权重块做 RDMA；ModelExpress 中心化发现且默认 NIXL 传输，同时跳过 SGLang 自带的重复显存注册。</li><li><strong>Q20（10 分）&amp; Q21（12 分）阅卷点拨</strong>：Q20 务必写清 uint8 视图、偏移整除校验、零拷贝切片及降序装桶策略（5 分），以及 Checkpoint Engine 的重叠机制、设备键与缩放回滚（5 分）；Q21 需覆盖三后端核心机理与针对静态 TP=8 vs 未来自动弹缩+PP=2 的分场景选型依据。</li></ul>"
+    },
+    {
+      "title": "专题三 · 运行期原地代码热替换（live_update）六级定级与四阶段锁步防线（对应 Q6、Q12、Q18、Q22）",
+      "svg": "<svg viewBox=\"0 0 820 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"808\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"410\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 13.1-C live_update 进程级影响判定与“先全卡替换、再集体图重建”防死锁原理</text>\n\n  <rect x=\"20\" y=\"46\" width=\"366\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"203\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">进程角色与阶段定级矩阵（取最重级别）</text>\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--error)\">• HTTP 存活父进程函数变更 → FULL_RESTART（全量重启）</text>\n  <text x=\"34\" y=\"114\" font-size=\"12\" fill=\"var(--warning)\">• 权重加载阶段 / 权重守护变更 → WEIGHT（重载权重温重启）</text>\n  <text x=\"34\" y=\"136\" font-size=\"12\" fill=\"var(--warning)\">• Detokenizer 或初始化阶段变更 → WARM_RESTART（保权重）</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" fill=\"var(--primary)\">• BACKENDS / GRAPHS / FWD 变更 → MODEL_FORWARD</text>\n  <text x=\"34\" y=\"180\" font-size=\"12\" fill=\"var(--success)\">• 仅 SERVE 变更 → RUNTIME；未触及任何阶段 → SWAP_ONLY</text>\n\n  <rect x=\"402\" y=\"46\" width=\"398\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"601\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">为什么禁止边替换边重建？防跨卡集体通信死锁！</text>\n  <text x=\"416\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">✗ 错误时序：卡 0 替换成功立即进入图重捕（发 All-Reduce），</text>\n  <text x=\"416\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">  卡 1 字节码替换失败返回异常 → 卡 0 永久卡死在集体通信！</text>\n  <text x=\"416\" y=\"140\" font-size=\"12\" fill=\"var(--success)\">✓ 正确设计：父进程强制锁步栅栏，等全部 TP 卡回报</text>\n  <text x=\"416\" y=\"160\" font-size=\"12\" fill=\"var(--success)\">  SWAP_AND_FLUSH 全部成功，才放行 REBUILD_AND_VERIFY；</text>\n  <text x=\"416\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">  重建后校验模型树存储指针签名，漂移则判定权重受损触发温重启。</text>\n</svg>",
+      "svg_caption": "解析图 13.1-C live_update 进程级定级矩阵与“全卡先替换、再集体图重建”防集体死锁原理",
+      "body_html": "<p><strong>核心思想：</strong>在线权重热同步是“<strong>代码不变换数值</strong>”，而 <code>live_update</code> 是“<strong>权重不动换代码</strong>”。它靠<strong>零稳态开销的阶段档案</strong>确定最小安全重启半径，靠<strong>四阶段锁步栅栏</strong>守住多卡不死锁，靠<strong>模型树指针签名</strong>守住共享权重不被误伤。</p><ul><li><strong>Q6（对）&amp; Q12（B）&amp; Q18（替换与清缓存 SWAP_AND_FLUSH / 模型树签名）</strong>：修改同时触及 SERVE 与 BACKENDS/GRAPHS 时，取最重级别 <code>MODEL_FORWARD</code> 并保留 <code>reenter_event_loop</code> 正交标志；只有当全部 TP 卡都安全跨过第二阶段 <code>SWAP_AND_FLUSH</code> 后，父进程才允许共同进入第三阶段 <code>REBUILD_AND_VERIFY</code> 执行集体图重建。</li><li><strong>Q22 压轴题阅卷点拨（14 分）</strong>：本题是全节综合压轴大题，需清晰作答三段完整逻辑链：① 权重热同步与代码热替换在目标、内存实体与 CUDA 图处置上的本质差异（4 分）；② 预热后解除监控实现 0% 稳态开销 + 六级阶梯最重定级与正交标志（4 分）；③ 四阶段锁步栅栏防集体通信死锁 + 原子替换字节码/默认参数 + 释图前采指针签名、重建后验签、失败自动温重启恢复（6 分）。</li></ul>"
+    }
+  ]
+}

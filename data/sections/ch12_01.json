@@ -1,0 +1,878 @@
+{
+  "id": "ch12_01",
+  "chapter": 12,
+  "section": "12.1",
+  "title": "跨语言系统构建基础：GIL 瓶颈、Rust 并发模型与扩展桥接",
+  "subtitle": "面向零基础系统读者的 Rust 跨语言先修课：剖析 Python 全局解释器锁在高并发推理数据面的根本局限，建立 Rust 所有权、借用与无畏并发直觉，并彻底掌握 SGLang rust/ 七大组件箱架构与内容寻址 PyO3 扩展桥接体系。",
+  "stars": "★★★☆☆",
+  "prerequisites": [
+    "0.4 SGLang 核心系统编程基础（Struct、协程、多进程与 ZMQ）",
+    "1.3 三进程协同架构与子进程生命周期监管",
+    "3.3 基数树缓存核心算法：查找、分裂与插入"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Python GIL 高并发数据面瓶颈与多进程拷贝代价",
+      "summary": "理解 CPython 引用计数与全局解释器锁（GIL）的成因，辨析异步协程对网络 I/O 有效却无法绕开 CPU 密集型数据面热点的本质，以及传统多进程 ZMQ 架构在高吞吐低延迟下的序列化开销。"
+    },
+    {
+      "id": "K2",
+      "name": "Rust 所有权、借用规则与确定性资源释放",
+      "summary": "零基础建立所有权三大核心法则、移动语义、不可变共享借用与独占可变借用的静态排斥规则，以及基于作用域的确定性资源回收（RAII/Drop）如何兼得零垃圾回收停顿与内存安全。"
+    },
+    {
+      "id": "K3",
+      "name": "Rust 无畏并发原语与异步/计算线程池分层",
+      "summary": "掌握跨线程所有权转移标记（Send）与共享只读标记（Sync）的直觉含义，辨析原子引用计数、分片读写锁、无锁快照切换与有界通道背压的适用场景，理解异步 I/O 执行器与 CPU 计算池隔离的必要性。"
+    },
+    {
+      "id": "K4",
+      "name": "SGLang rust/ 七大组件箱（Crate）架构与工作空间划分",
+      "summary": "掌握主工作空间六大组件箱与独立工作空间 sglang-radix-tree（链接 libtorch）的职责与隔离原因，理解双编译形态（cdylib/rlib）、防 Cargo 特性合并污染的非默认特性设计及三套编译配置档。"
+    },
+    {
+      "id": "K5",
+      "name": "PyO3 跨语言桥接、自适应 GIL 释放与边界零拷贝",
+      "summary": "掌握进程内 PyO3 边界设计：内联向量所有权零拷贝转交 NumPy、POSIX 共享内存三态生命周期托管防泄漏，以及依据载荷大小（1 MiB 阈值）与阻塞特征精确决策是否释放 GIL 的性能法则。"
+    },
+    {
+      "id": "K6",
+      "name": "内容寻址 Rust 扩展加载器与 PyTorch ABI 链接对齐",
+      "summary": "透彻理解零注册元信息自发现、auto/never/force 三模式行为差异、六维指纹缓存、排他锁与源码复检原子落盘机制，以及 libtorch 链接场景下的版本门禁、C++ ABI 对齐、C++20 兼容头注入与相对动态库路径。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 问题本源：Python GIL 瓶颈与多进程拷贝墙（K1）",
+      "title": "既然大模型主要在 GPU 上跑矩阵乘法，为什么还要大费周章用 Rust 重写 CPU 数据面？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>很多初学者在学习完前十一章后都会产生一个极其自然的疑问：大语言模型推理的绝大部分浮点运算都在 GPU 显卡上通过 CUDA 算子执行，Python 不过是负责接接 HTTP 请求、调调调度器、收发一下结果，为什么现代推理系统（包括 SGLang 的服务端数据面、基数树缓存内核以及集群智能路由网关）却纷纷转向系统级编程语言 <strong>Rust</strong>？答案隐藏在<strong>吞吐量放大后的主机 CPU 数据面瓶颈</strong>与 CPython 解释器的底层基因之中。</p><p>在标准 Python 解释器（CPython）内部，几乎每一个对象（整数、字符串、列表、字典）都依赖<strong>引用计数（Reference Counting）</strong>来决定何时回收内存：每多一处引用计数器加一，引用消失计数器减一，归零即刻释放。如果允许多个操作系统线程在同一时刻并发读写同一套对象引用计数，就会引发灾难性的竞态条件——计数器漏加或漏减，轻则内存泄漏，重则提前释放正在使用的对象导致进程崩溃。为了用最低的实现复杂度保护解释器内部数据结构，CPython 引入了一把覆盖整个进程的互斥大锁，这就是大名鼎鼎的<strong>全局解释器锁（Global Interpreter Lock，简称 GIL）</strong>。它的铁律极其简单：<strong>同一个 Python 进程内，任意时刻最多只能有一条线程持有 GIL 并执行 Python 字节码</strong>。</p><p>在单机并发较低、或者 GPU 单步计算耗时动辄几十毫秒的早期时代，GIL 的存在并不显眼。但随着 FP8/FP4 低比特量化、CUDA 计算图捕获、投机解码与超大规模数据并行把单步解码耗时压榨到毫秒级，而线上网关又同时涌入数千路流式长连接时，主机 CPU 数据面的五大高频热路径彻底撞上了 GIL 的天花板：</p><ol><li><strong>高频协议解析与流式封装</strong>：每秒数万次 HTTP/gRPC 请求体 JSON 反序列化、参数校验、模板渲染以及逐词元生成的服务端推送事件（SSE）拼接，全是纯 CPU 密集型字符串与对象操作。许多人误以为使用异步协程（asyncio）就能突破 GIL——错！异步协程只擅长在等待网络收发等 I/O 期间让出控制权，一旦进入 CPU 密集型的 JSON 解析与字符串拼接，单线程事件循环依然会被彻底卡死，多核 CPU 爱莫能助。</li><li><strong>分词、反分词与多模态预处理</strong>：每秒数万词元的子词切分、增量 UTF-8 反分词、以及视觉大模型的图像解码、缩放、归一化与内容哈希计算，会疯狂争抢 GIL。只要预处理线程稍一抢占锁，调度器主线程就无法准时向 GPU 发射下一批算子，导致昂贵的 H100/B200 显卡出现成片空泡！</li><li><strong>大规模前缀基数树遍历与淘汰</strong>：在高并发多租户集群中，前缀树可能挂载数十万个节点与多级存储槽位，每次匹配、分裂、引用计数加减和最近最少使用（LRU）链表更新在 Python 中都伴随着沉重的对象装箱、哈希字典查找与垃圾回收扫描停顿。</li><li><strong>传统多进程架构的跨进程拷贝代价</strong>：为了绕开单进程 GIL，传统 SGLang 架构不得不把服务拆分为 HTTP 服务进程、分词管理器进程、调度器进程与反分词进程，进程之间通过零拷贝消息队列（ZMQ）通信。然而，跨进程传递本身就意味着必须对海量词元数组、对数概率矩阵和多模态特征做反复序列化与反序列化，并伴随操作系统内核态/用户态上下文切换。在极致低延迟场景下，仅跨进程中继就能吃掉宝贵的毫秒级延迟预算。</li></ol><p>这就引出了 SGLang 跨语言演进的核心架构思想：<strong>让 Python 继续掌控模型定义、PyTorch 张量调度与快速算法迭代的“控制面与生态优势”，而将高并发网络接入、分词/反分词、多模态预处理、前缀树核心与集群路由网关这些延迟敏感、纯 CPU 密集的“数据面热路径”用 Rust 编译为本地机器码</strong>，直接嵌入调度器进程或作为独立高速网关运行，彻底摆脱 GIL 串行枷锁与跨进程序列化损耗。</p>",
+      "svg": "<svg viewBox=\"0 0 860 320\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Python GIL 串行瓶颈与 Rust 无锁所有权并发模型对比图\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"312\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">高并发数据面瓶颈对比：Python 全局解释器锁（GIL）争抢 vs Rust 零 GIL 所有权并发</text>\n  <text x=\"20\" y=\"47\" font-size=\"12\" fill=\"var(--muted-foreground)\">在推理控制面与预处理热路径中，纯 Python 即使开启多线程或跨进程中继，仍受制于单核串行解释执行与反复序列化拷贝</text>\n\n  <!-- Left Panel: Python GIL Bottleneck -->\n  <rect x=\"20\" y=\"62\" width=\"400\" height=\"238\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"34\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">传统纯 Python 服务端栈（受 GIL 与跨进程拷贝掣肘）</text>\n\n  <rect x=\"36\" y=\"96\" width=\"114\" height=\"36\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"93\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HTTP/JSON 解析</text>\n\n  <rect x=\"162\" y=\"96\" width=\"114\" height=\"36\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"219\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">高频分词/图像解码</text>\n\n  <rect x=\"288\" y=\"96\" width=\"118\" height=\"36\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"347\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">反分词与流式 SSE</text>\n\n  <line x1=\"93\" y1=\"132\" x2=\"210\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"219\" y1=\"132\" x2=\"219\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"347\" y1=\"132\" x2=\"228\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"78\" y=\"160\" width=\"284\" height=\"44\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.22\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"220\" y=\"179\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">全局解释器锁（GIL）单通道门闸</text>\n  <text x=\"220\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同一时刻仅 1 条线程执行字节码，其余核空等</text>\n\n  <line x1=\"220\" y1=\"204\" x2=\"220\" y2=\"230\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"36\" y=\"234\" width=\"370\" height=\"52\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"221\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">多进程绕行代价：ZMQ 跨进程通信 + 序列化拷贝</text>\n  <text x=\"221\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">海量词元数组与多模态特征反复编解码，拖慢尾部延迟</text>\n\n  <!-- Right Panel: Rust Zero-GIL + PyO3 -->\n  <rect x=\"440\" y=\"62\" width=\"400\" height=\"238\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"454\" y=\"84\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Rust 数据面重构（所有权编译期护航 + 进程内零 GIL）</text>\n\n  <rect x=\"456\" y=\"96\" width=\"114\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"513\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">异步网络池</text>\n  <text x=\"513\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多核并发收发</text>\n\n  <rect x=\"582\" y=\"96\" width=\"114\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"639\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分词/多模态池</text>\n  <text x=\"639\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">真多核零 GIL</text>\n\n  <rect x=\"708\" y=\"96\" width=\"118\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"767\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">基数树/路由核</text>\n  <text x=\"767\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无 GC 零停顿</text>\n\n  <line x1=\"513\" y1=\"140\" x2=\"513\" y2=\"164\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"639\" y1=\"140\" x2=\"639\" y2=\"164\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"767\" y1=\"140\" x2=\"767\" y2=\"164\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"456\" y=\"168\" width=\"370\" height=\"48\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"641\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">PyO3 轻量进程内边界（所有权移交 + 共享内存托管）</text>\n  <text x=\"641\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">小帧就地交付防争锁；大帧/阻塞操作主动释放 GIL</text>\n\n  <line x1=\"641\" y1=\"216\" x2=\"641\" y2=\"232\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"456\" y=\"236\" width=\"370\" height=\"50\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"641\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Python 调度器与 PyTorch GPU 执行主循环</text>\n  <text x=\"641\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专心发射 CUDA 算子，保留模型生态灵活性与极致吞吐</text>\n</svg>",
+      "svg_caption": "图 12.1-1 高并发数据面架构对比：传统 Python GIL 串行争抢与跨进程拷贝 vs Rust 零 GIL 所有权并发与进程内 PyO3 桥接"
+    },
+    {
+      "badge": "板块二 · 零基础入门：Rust 所有权、借用与确定性内存管理（K2）",
+      "title": "没有垃圾回收器也没有 GIL，Rust 凭什么既像 C++ 一样快又杜绝内存崩溃？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>对于习惯了 Python 自动内存管理、此前从未接触过 Rust 的读者来说，初看 Rust 源码最容易困惑的不是语法本身，而是它独特的<strong>所有权（Ownership）与借用（Borrowing）</strong>思维模型。事实上，只要抓住“内存谁负责清理、谁有权读写”这两个本质问题，Rust 的核心直觉比想象中要清晰得多。</p><p>传统系统语言长期在两种内存管理模式间做痛苦取舍：以 C/C++ 为代表的<strong>手动管理</strong>运行极快、无停顿，但程序员稍有疏忽就会写出悬垂指针（释放后继续使用）、双重释放或内存泄漏；以 Java/Go/Python 为代表的<strong>运行时垃圾回收（GC）或引用计数</strong>安全省心，却需要消耗额外内存并在运行期付出停顿延迟（或引入 GIL 保护计数）。Rust 另辟蹊径，开创了第三条道路——<strong>将内存生命周期管理前移到编译期静态验证</strong>，由编译器在生成机器码之前强制执行三条简单却严苛的<strong>所有权法则</strong>：</p><ul><li><strong>法则一（唯一所有者）</strong>：Rust 中的每一块堆内存数据（例如一条请求的词元数组、一张解码后的图像像素缓冲）在任意时刻都有且仅有一个明确的所有者变量。</li><li><strong>法则二（所有权转移，即 Move 语义）</strong>：当把一个堆数据赋值给另一个变量，或将其作为参数塞进跨线程消息队列发送给下游阶段时，默认发生的不是耗时的数据深拷贝，而是<strong>所有权转移</strong>——只复制轻量的指针与长度元信息，同时编译器立刻宣告原变量失效！这意味着上游线程把一块特征缓冲区移交给下游线程后，编译器从语法上彻底杜绝了上游继续偷改这块内存的可能。</li><li><strong>法则三（确定性作用域释放，即 RAII 与 Drop）</strong>：当唯一所有者变量离开它所在的代码作用域时，编译器会自动在编译期精准插入释放逻辑（称为 <strong>Drop 析构</strong>），立刻归还内存、关闭文件描述符、释放互斥锁或解除操作系统共享内存链接。整个过程无需垃圾回收线程扫描，延迟完全可预测且零抖动。</li></ul><p>如果每次读取数据都要移交所有权，写程序岂不是很麻烦？为此，Rust 引入了配套的<strong>借用（Borrowing）规则</strong>：允许在不转移所有权的前提下临时出借数据的引用，但编译器严格执行<strong>“多读”或“唯一写”的静态读写排斥铁律</strong>——在同一段有效生命周期内，针对同一份数据，你要么同时拥有<strong>任意多个不可变共享借用（只读）</strong>，要么只拥有<strong>恰好一个独占可变借用（可写）</strong>，绝不允许“一边有人在写、另一边还有人在读或同时写”！一旦违反，程序根本无法通过编译。</p><p>更精妙的是，在多阶段协同或跨语言边界中，这套所有权与确定性析构规则不仅保护普通内存，还能保护一切系统资源。在 SGLang 的 Rust 源码中随处可见这种工程范式（常称作<strong>守卫模式</strong>）：例如代表一份在途计数器的句柄，只要它伴随请求对象一路流转，一旦请求中途因参数非法、客户端断连或超时而被提前丢弃，该句柄离开作用域自动触发析构回调，精准扣减未推送计数，<strong>从机制上杜绝任何异常分支遗漏状态回滚的可能</strong>；又如代表跨进程共享内存段的句柄，在 Python 侧尚未正式接管之前，任何异常退出都会借由确定性析构自动解除内核共享内存段链接，彻底消灭资源泄漏。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块三 · 无畏并发：Send/Sync、无锁协同与计算 I/O 分层（K3）",
+      "title": "多线程同时读写缓存和请求队列时，Rust 如何把数据竞争消灭在编译阶段？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>理解了单线程内的所有权与借用排斥规则后，Rust 所谓的<strong>“无畏并发（Fearless Concurrency）”</strong>便水到渠成。传统多线程编程最令工程师头疼的是隐蔽的数据竞争（Data Race）：两条线程无同步地并发访问同一块内存且至少有一条在写入，这类缺陷往往在压测时偶发崩溃，极难复现定位。Rust 编译器直接把并发安全性编码进了类型系统，核心依赖两个由编译器自动推导的标记特质（Trait）：</p><table class='tb-table'><thead><tr><th>核心并发概念</th><th>通俗中文直觉</th><th>在 SGLang Rust 数据面中的典型运用</th></tr></thead><tbody><tr><td><strong>可转移标记（Send）</strong></td><td>允许将某数据的<strong>所有权安全地从线程 A 移交给线程 B</strong>。移交后线程 A 无法再访问，天然无竞争。</td><td>将解析完毕的请求对象、已编码词元向量装入有界通道，从分词线程池零拷贝移交给入队状态机线程。</td></tr><tr><td><strong>可共享标记（Sync）</strong></td><td>允许多个线程<strong>同时持有该数据的不可变共享引用</strong>并安全并发读取（或经由内部原子/锁同步机制安全访问）。</td><td>全局只读模型词表、配置快照被多条分词与 HTTP 线程并发共享；带读写锁的分片前缀树供多核路由线程并行查询。</td></tr><tr><td><strong>原子引用计数（Arc）</strong></td><td>跨线程共享所有权的智能指针，底层采用硬件原子指令增减计数（无 GIL、无全局锁），最后一份引用消失时自动释放。</td><td>各工作线程共享词表实例、运行时指标收集器与全局路由上下文句柄。</td></tr><tr><td><strong>读写锁 / 分片锁 / 原子指针切换</strong></td><td>读多写少用读写锁；高并发再按哈希拆分为独立分片锁消除锁争抢；极少更新的热配置用原子指针热替换（ArcSwap）实现读路径完全无锁。</td><td>集群路由网关本地前缀树按根块哈希分片加读写锁；服务端证书热重载通过原子指针无锁替换，握手中零磁盘 I/O。</td></tr><tr><td><strong>有界通道背压（flume）</strong></td><td>替代共享内存加锁的“通过通信共享内存”范式，设定容量上限，队列满时立即反馈背压，防内存无限膨胀。</td><td>Rust 服务端各流水线阶段与入站/出站环形通道采用有界多生产者多消费者通道，另辟高优先级通道护航取消指令。</td></tr></tbody></table><p>除了内存与锁模型，构建高并发 Rust 推理服务的另一条黄金工程法则在于<strong>“异步网络执行器与 CPU 密集计算池严格隔离”</strong>。现代 Rust 网络服务端普遍建立在 <strong>Tokio 多线程异步运行时</strong>之上：少量异步工作线程通过操作系统多路复用机制（如 Linux epoll）驱动成千上万条并发 HTTP/1.1、HTTP/2 与 gRPC 协程，当某条连接等待网络收发时协程自动挂起让出线程。然而，这种协作式异步调度有一个致命软肋——<strong>绝对不能在异步执行器线程上直接跑耗时的 CPU 密集型计算或同步阻塞调用</strong>！一旦某条异步协程在原地做几毫秒的大图缩放或超长文本分词，就会把整条异步执行器线程钉死，导致挂载在同一线程上的数百个其他用户连接心跳超时、流式首字延迟集体飙升。因此，SGLang 的 Rust 架构始终把网络协议收发留在 Tokio 异步运行时，而把分词、反分词、图像解码与基数树检索分别卸载到专用的操作系统线程池或短时无阻塞通道中，二者通过轻量通道无缝衔接，真正做到高吞吐与低尾延迟兼得。</p>",
+      "svg": null
+    },
+    {
+      "badge": "板块四 · 工程全景：SGLang rust/ 七大组件箱（Crate）与工作空间划分（K4）",
+      "title": "打开 SGLang 的 rust/ 目录，七个 Crate 各自扮演什么角色？为何要拆成两个工作空间？",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>掌握了语言基础后，我们正式俯瞰 SGLang 代码库根目录下的 <code>rust/</code> 工程全景。整个 Rust 源码目录采用 Cargo 工作空间（Workspace，锁定 Rust 2024 版次与统一工具链版本）组织，共包含 <strong>7 个核心组件箱（Crate）</strong>，但它们并非全部塞在同一个工作空间里，而是依据构建依赖与运行形态做了极为克制的<strong>“6 + 1”工作空间分层</strong>：</p><table class='tb-table'><thead><tr><th>组件箱（Crate）</th><th>所属工作空间</th><th>编译产物形态</th><th>核心职责与工程定位</th></tr></thead><tbody><tr><td><strong>协议代码生成器</strong><br/>（sglang-api-codegen）</td><td>主工作空间</td><td>独立可执行工具（bin）</td><td>离线读取 Protobuf 接口定义，统一生成 Rust 结构体、gRPC 服务端/客户端桩代码、保序 JSON 序列化及对应 Python 类型，<strong>非 Python 扩展</strong>，打包轮子时跳过。</td></tr><tr><td><strong>公共协议类型库</strong><br/>（sglang-api-types）</td><td>主工作空间</td><td>Rust 静态库（rlib）</td><td>承载 SGLang 第一版公共接口的 Protobuf 消息、gRPC 契约与严格保持字段键序的 JSON 编解码，供服务端与压测客户端共享单一事实来源，<strong>非 Python 扩展</strong>。</td></tr><tr><td><strong>前端文本处理器库</strong><br/>（sglang-processor）</td><td>主工作空间</td><td>Rust 静态库（rlib）</td><td>封装对话模板渲染（支持 Jinja 模板与 DeepSeek 专属配方）、深度思考链与工具调用流式解析、分词与多模态音视频解码等共享前端逻辑，供服务端直接链接复用。</td></tr><tr><td><strong>嵌入式原生服务端</strong><br/>（sglang-server）</td><td>主工作空间</td><td>双形态（cdylib + rlib）</td><td>替代传统 Python 前端三件套的零 GIL 多线程 HTTP/gRPC/TLS 服务端与请求流水线；编译为共享动态库供调度器进程通过 PyO3 导入为服务端扩展模块。</td></tr><tr><td><strong>多模态加速预处理</strong><br/>（sglang-mm）</td><td>主工作空间</td><td>双形态（cdylib + rlib）</td><td>纯 Rust 高速图像解码、几何缩放归一化与内容摘要计算；同时作为独立多模态 PyO3 扩展与服务端内联静态库双向复用。</td></tr><tr><td><strong>高并发压测客户端</strong><br/>（sglang-bench）</td><td>主工作空间</td><td>双形态（cdylib + rlib）</td><td>将原先 Python 压测工具移植到 Rust，避免压测客户端自身撞上 GIL 而测不出高并发服务端极限；编译为压测扩展供 Python 基准测试调用。</td></tr><tr><td><strong>统一基数树内核</strong><br/>（sglang-radix-tree）</td><td><strong>独立工作空间</strong>（被主空间显式排除）</td><td>双形态（cdylib + rlib）</td><td>实现支持全注意力、滑动窗口与混合线性注意力（Mamba）的高速前缀树、Arena 节点池与 LRU 淘汰核心，编译为显存缓存原生扩展供前缀缓存控制器调用。</td></tr></tbody></table><p>这份架构清单背后隐藏着三项极具教学价值的系统工程决策，堪称大型多语言仓库治理的教科书范例：</p><ol><li><strong>为什么第 7 个组件箱 <code>sglang-radix-tree</code> 必须被主工作空间显式排除、自立门户？</strong>因为前六个组件箱完全是纯 Rust 依赖，在任何普通开发机上无需安装 PyTorch 或 C++ 深度学习库即可秒级编译与跑完单元测试；而基数树内核需要直接持有和切片 PyTorch 设备索引张量，它通过底层绑定库在<strong>编译链接阶段就强依赖本地安装的 libtorch 动态库与 C++ 头文件</strong>。如果把它放进主工作空间，就会强迫所有只改网络服务端或压测工具的开发者也去配置沉重的 libtorch 编译环境！因此主工作空间清单刻意将其排除，仅在自定义扩展元数据中登记其独立清单路径，同时保留各自独立的锁文件，做到依赖图彻底解耦。</li><li><strong>为什么多模态预处理箱 <code>sglang-mm</code> 刻意将默认特性集设为空？</strong>Cargo 工作空间在联合编译多个成员时，会自动执行<strong>特性合并（Feature Unification）</strong>——只要工作空间里任一处启用了某个包的默认特性，该特性就会泄漏给所有依赖它的包。如果 <code>sglang-mm</code> 把“Python 绑定”和“内部并行线程池（rayon）”设为默认特性，那么当整个工作空间一起编译时，即便 <code>sglang-server</code> 声明关闭默认特性，依然会被意外塞进额外的全局 rayon 线程池，从而破坏服务端精心规划的 CPU 核预算！把默认特性集置空后，服务端链接其静态库时保持纯内联零额外线程，而打包 Python 扩展时再由清单元数据显式开启双特性，一举两得。</li><li><strong>三套编译配置档与独立产物命名约束</strong>：工作空间根目录统一定义了三套编译档——生产发布档（<code>release</code>）开启全量链接时优化（LTO）、单代码生成单元、最高三级优化与剥离调试符号，榨干分词与路由极限性能；持续集成档（<code>ci</code>）继承发布档但改为轻量薄 LTO 与 16 个并行代码生成单元，换取数倍编译提速，仅损失数个百分点的分词速度；开发档（<code>dev</code>）关闭优化加快迭代。同时，所有编译为动态库的 PyO3 扩展必须赋予彼此唯一的底层库名（防止在共享编译输出目录中互相覆盖），最终加载时再映射为规范的 Python 子模块名。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 860 350\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"SGLang rust 七大 Crate 架构拓扑与内容寻址加载流水线\">\n  <rect x=\"4\" y=\"4\" width=\"852\" height=\"342\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">SGLang rust/ 七大组件箱（Crate）架构划分与内容寻址扩展加载链路</text>\n\n  <!-- Main Workspace Box (6 Crates) -->\n  <rect x=\"20\" y=\"42\" width=\"596\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"34\" y=\"63\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">主工作空间（rust/Cargo.toml · 6 大成员 · 零 libtorch 构建依赖 · 2024 版次）</text>\n\n  <!-- Row 1: Pure Rust Infra / Libs -->\n  <rect x=\"34\" y=\"74\" width=\"176\" height=\"58\" rx=\"6\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.12\" stroke=\"var(--border)\"/>\n  <text x=\"122\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">sglang-api-codegen</text>\n  <text x=\"122\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">协议代码生成器 (bin)</text>\n  <text x=\"122\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">非 Python 扩展</text>\n\n  <rect x=\"226\" y=\"74\" width=\"176\" height=\"58\" rx=\"6\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.12\" stroke=\"var(--border)\"/>\n  <text x=\"314\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">sglang-api-types</text>\n  <text x=\"314\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">gRPC/JSON 协议类型 (rlib)</text>\n  <text x=\"314\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保序透传 · 非扩展</text>\n\n  <rect x=\"418\" y=\"74\" width=\"184\" height=\"58\" rx=\"6\" fill=\"var(--muted-foreground)\" fill-opacity=\"0.12\" stroke=\"var(--border)\"/>\n  <text x=\"510\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">sglang-processor</text>\n  <text x=\"510\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">模板/思考链/工具/分词库</text>\n  <text x=\"510\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">供服务端复用的核心库</text>\n\n  <!-- Row 2: PyO3 Extensions (cdylib + rlib) -->\n  <rect x=\"34\" y=\"144\" width=\"176\" height=\"62\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.15\" stroke=\"var(--primary)\"/>\n  <text x=\"122\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sglang-server</text>\n  <text x=\"122\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">零 GIL 嵌入式服务端</text>\n  <text x=\"122\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">cdylib+rlib → _server</text>\n\n  <rect x=\"226\" y=\"144\" width=\"176\" height=\"62\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.15\" stroke=\"var(--primary)\"/>\n  <text x=\"314\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sglang-mm</text>\n  <text x=\"314\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多模态预处理 (特性隔离)</text>\n  <text x=\"314\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">cdylib+rlib → _multimodal</text>\n\n  <rect x=\"418\" y=\"144\" width=\"184\" height=\"62\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.15\" stroke=\"var(--primary)\"/>\n  <text x=\"510\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sglang-bench</text>\n  <text x=\"510\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">高并发服务压测客户端</text>\n  <text x=\"510\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">cdylib+rlib → _bench</text>\n\n  <!-- Excluded 7th Crate Box -->\n  <rect x=\"630\" y=\"42\" width=\"210\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\" stroke-dasharray=\"6,3\"/>\n  <text x=\"735\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">独立工作空间（第 7 箱）</text>\n  <rect x=\"644\" y=\"76\" width=\"182\" height=\"128\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"735\" y=\"98\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">sglang-radix-tree</text>\n  <text x=\"735\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">统一基数树核心</text>\n  <text x=\"735\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">依赖 tch → 链接 libtorch</text>\n  <text x=\"735\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">刻意从主工作空间排除</text>\n  <text x=\"735\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">独立 Cargo.lock 防污染</text>\n  <text x=\"735\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">→ rust_tree_core.mem_cache</text>\n\n  <!-- Bottom Pipeline: Loader -->\n  <rect x=\"20\" y=\"232\" width=\"820\" height=\"100\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"254\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Python 原生扩展统一加载流水线（loader.py + torch_build.py）</text>\n\n  <rect x=\"34\" y=\"266\" width=\"142\" height=\"52\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"105\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 模式判别</text>\n  <text x=\"105\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">auto / never / force</text>\n\n  <line x1=\"176\" y1=\"292\" x2=\"196\" y2=\"292\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"198\" y=\"266\" width=\"148\" height=\"52\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"272\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2. 元信息自发现</text>\n  <text x=\"272\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扫清单配模块名</text>\n\n  <line x1=\"346\" y1=\"292\" x2=\"366\" y2=\"292\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"368\" y=\"266\" width=\"150\" height=\"52\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"443\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. 六维内容指纹</text>\n  <text x=\"443\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">源码+ABI+工具链</text>\n\n  <line x1=\"518\" y1=\"292\" x2=\"538\" y2=\"292\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"540\" y=\"266\" width=\"140\" height=\"52\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"610\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. 排他锁构建</text>\n  <text x=\"610\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁构建+复检源码</text>\n\n  <line x1=\"680\" y1=\"292\" x2=\"700\" y2=\"292\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"702\" y=\"266\" width=\"124\" height=\"52\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"764\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">5. 原子落盘</text>\n  <text x=\"764\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">落盘替换后加载</text>\n</svg>",
+      "svg_caption": "图 12.1-2 SGLang rust/ 目录 6+1 工作空间架构、双形态编译产物及内容寻址扩展加载全链路"
+    },
+    {
+      "badge": "板块五 · 跨语言边界：PyO3 零拷贝交接与自适应 GIL 释放（K5）",
+      "title": "Python 与 Rust 住在同一个进程里，数据怎么传才不拷贝？什么时候该放开 GIL？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>将 Rust 编译成原生扩展嵌入 Python 进程后，决定系统端到端性能上限的下一个关键战役发生在<strong>跨语言边界（FFI / PyO3 边界）</strong>。PyO3 是 Rust 生态中最成熟的 Python 绑定框架，它让 Rust 结构体直接以原生 Python 类的形态暴露出来，自动完成类型校验、方法分派与异常转换（例如将 Rust 内部错误精准映射为 Python <code>ValueError</code>、<code>OSError</code> 或 <code>RuntimeError</code>）。但如果跨边界代码写得粗糙——比如每传一个数组就逐元素转成 Python 列表、或者在持有 GIL 时做漫长等待——Rust 节省出来的微秒就会在边界上挥霍一空。</p><p>SGLang 在 PyO3 边界上提炼出三条黄金准则，贯穿了服务端扩展与基数树扩展的每一处调用：</p><ul><li><strong>准则一：大块数值剥离序列化，走内联所有权零拷贝移交</strong>。在传统跨进程设计中，一整条请求（含标量参数和长达数万词元的编号序列）会被整体打包进一条序列化消息。但在进程内 PyO3 边界上，SGLang 将其拆分为“轻量标量消息头”与“具名数据缓冲区列表”：所有标量字段走紧凑二进制封装，而庞大的词元编号向量与特征张量完全绕开序列化！对于内联数据，Rust 直接把自己堆上分配好的连续向量<strong>连同所有权一起移交给 NumPy 数组对象包装器</strong>，零字节内存拷贝即可被 Python 直接按维度视图读取，直至 Python 垃圾回收该数组时再回调 Rust 释放器回收内存；同时将跨边界快照对象声明为不可变冻结类（frozen），读取属性时无需争用内部借用锁。</li><li><strong>准则二：跨进程多模态大特征走 POSIX 共享内存 + RAII 三态所有权交接</strong>。对于视觉/视频预处理产出的巨型特征张量，后续还需要广播给同机其他张量并行调度进程，因此 Rust 侧直接将其写入操作系统 POSIX 共享内存段，仅把极轻量的具名句柄传过 PyO3 边界。为彻底防止异常分支造成共享内存段残留在 <code>/dev/shm</code> 中撑爆内存，Rust 句柄在设计上采用严密的<strong>三态清理责任制</strong>：① 初始创建时，清理责任（即调用系统解除链接的义务）归 Rust 句柄独占持有；② 当 Python 调度器完整解码并正式准入该请求后，主动调用“放行移交（release）”将清理权转交给下游共享内存存根对象（幂等操作）；③ 若请求因参数越界或校验失败被拒收，立即调用“主动销毁（discard）”立刻清理；④ 哪怕请求在最外层头部解码就意外抛出异常、压根没来得及调用放行或销毁，Rust 句柄在离开作用域时也会由确定性析构（Drop）自动兜底清理！三条路径严丝合缝，任何异常场景都不可能泄漏一字节共享内存。</li><li><strong>准则三：精准拿捏 GIL 释放（Detach）与保持的临界点</strong>。PyO3 提供脱离 GIL 执行闭包的能力，但<strong>释放与重新获取 GIL 本身存在锁争抢与上下文切换开销，绝非“凡调用必放锁”</strong>！SGLang 的真实工程实践展示了极具洞察力的分级策略：对于所有可能长时间阻塞的操作（例如调度器空闲休眠等待请求到达、等待致命故障通知、落盘请求转储文件、刷新日志或等待优雅停机线程汇聚），<strong>必须无条件释放 GIL</strong>，防止把同进程内的辅助线程或 Python 多模态回退线程彻底饿死；而对于高频执行的解码批次出站回传，系统专门设定了 <strong>1 MiB 载荷阈值</strong>——常规解码步产出的小帧（通常仅几千字节）直接在持有 GIL 时原地微秒级拼装，避免每步解码都去重新排队等 GIL 引入延迟抖动；唯有遇到携带全量提示词对数概率、动辄数百 MiB 的巨型出站帧，或者出站队列满需要阻塞等待背压时，才主动释放 GIL，让大拷贝与等待彻底脱离解释器锁的掣肘！</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块六 · 工程落地：内容寻址扩展加载器与 PyTorch ABI 对齐（K6）",
+      "title": "用户在源码目录修改了一行 Rust 代码，Python 如何在多进程并发启动时安全、自动地编译加载它？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>跨语言项目在真实开源生态中最容易“翻车”的环节，往往不是核心算法，而是<strong>构建分发与本地开发体验</strong>：预装二进制轮子包（Wheel）的线上用户机器里压根没有安装 Rust 编译器，必须开箱即用；而在源码目录里修改了 Rust 代码的开发者，如果 Python 偷偷加载了上次遗留在包目录里的旧动态库，就会陷入改了代码却不生效的排查噩梦；更棘手的是，SGLang 启动多卡张量并行时，8 个调度器子进程往往在毫秒之内同时导入同一个 Rust 扩展，若不加并发防护，8 个进程同时触发编译会瞬间互相踩踏损坏产物！</p><p>为此，SGLang 编写了高度工程化的统一加载器与 PyTorch 链接桥接层，构筑了五道环环相扣的可靠性防线：</p><ol><li><strong>零注册元信息自发现</strong>：任何需要暴露给 Python 的 Rust 组件箱，只需在自身清单的自定义元数据节中声明目标 Python 模块路径、附加特性及外部源码依赖清单即可。加载器按需扫描目录即可自动发现对应组件箱，与打包脚本共享同一套声明，新增扩展无需在加载器中硬编码注册表；且强制检查锁文件存在，以锁定依赖版本模式编译确保构建严格可复现。</li><li><strong>三种构建模式（auto / never / force）的精细边界</strong>：通过环境变量或参数可切换三种模式。默认 <strong>auto 模式</strong>对“已安装轮子包”与“本地源码检出目录”采用截然不同的信任策略——在没有工作空间清单的已安装环境中，直接信任并导入打包好的预编译扩展（零编译器依赖）；一旦处于源码检出目录，则主动忽略包内未经指纹核验的遗留二进制文件，强制转向内容寻址指纹缓存，未命中时才唤起本地编译器！<strong>never 模式</strong>则依次尝试预装包与指纹缓存，绝不唤起编译器，若均缺失直接报错；<strong>force 模式</strong>强制从源码重编，且为了避免破坏进程内已加载模块状态，若目标模块已在解释器模块缓存中存在，会直接拒绝并要求重启新 Python 进程。</li><li><strong>六维内容寻址指纹与双层并发锁</strong>：为了杜绝“换了 Python 版本、改了一行源码、换了编译器或编译参数却错误复用旧二进制”的灾难，加载器将<strong>源码目录及声明的外部输入内容哈希、Python ABI 特征（缓存标签、扩展后缀、平台、指针位宽、次版本）、Rust 工具链版本信息、编译环境变量、特性集合以及自定义扩展指纹</strong>六大维度打包计算 SHA-256 指纹作为缓存目录键。在探测工具链版本时还采用精妙的<strong>先无锁、失败再加锁</strong>两段策略：已安装工具链的进程关闭自动下载直接查询，完全无需排队；仅当缺失工具链需要自动拉取时才获取全局工具链文件锁，避免多进程并发写入同一工具链目录导致损坏。进入编译阶段则按“组件箱名 + 目标指纹”获取操作系统排他文件锁（flock），并在锁内执行二次缓存检查，确保 8 卡并发启动时仅有 1 个进程编译、其余 7 个进程瞬间命中复用。</li><li><strong>编译后源码复检与原子落盘发布</strong>：如果在漫长编译过程中开发者又顺手修改了源码，产物已不再对应最初计算的指纹！加载器在编译完成后会重新计算一次源码内容摘要，一旦发现中途变动，立刻报错拒绝将其写入缓存，绝不污染缓存库。校验通过后，将生成的动态库先拷入目标缓存目录的隐藏临时文件，依次执行数据落盘同步（fsync）、赋予可执行权限、原子重命名替换（os.replace）及父目录元数据同步，确保其他并发进程永远只看到完整可用的最终文件，绝不会加载到写了一半的残缺动态库。</li><li><strong>链接 PyTorch 的特殊 ABI 桥接</strong>：对于依赖 libtorch 的 <code>sglang-radix-tree</code>，桥接层会在构建前执行一套严格的运行时探针：首先校验运行平台为 Linux 且当前解释器安装的 PyTorch 位于受支持的显式版本窗口（2.11 至 2.15）；接着定位当前解释器自带的 PyTorch 库目录并探测其 C++11 ABI 开关，精准注入编译环境变量；针对 PyTorch 2.12 及以上版本声明 C++20 特性、以及 2.13/2.14 移除部分旧兼容接口的问题，动态追加 C++20 编译标准并强制前置包含专属兼容头文件（同时设置 shell 转义标志保护含空格路径），并把相对路径动态库查找标记（<code>$ORIGIN</code> 指向 <code>torch/lib</code>）写入链接参数，最后把 PyTorch 版本、ABI 标志、CUDA/HIP 版本与兼容头文件哈希全部纳入构建指纹——只要环境里切换了任何一项，缓存自动隔离重编，彻底消除跨版本动态链接崩溃。</li></ol>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：从 GIL 阻塞到 Rust 扩展指纹加载与 PyO3 零拷贝全链路演进",
+    "subtitle": "通过 5 个连续状态帧，直观推演高并发推理请求如何借助内容寻址扩展加载、Rust 所有权多核并行、共享内存 RAII 交接及 1 MiB 阈值自适应 GIL 释放突破主机数据面瓶颈。",
+    "steps": [
+      {
+        "badge": "步骤 1 · GIL 瓶颈爆发",
+        "title": "千并发混合请求涌入纯 Python 前端，单一 GIL 引发多核闲置与尾延迟飙升",
+        "desc": "16 核服务器上大量 JSON 请求解析、视觉图像预处理与前缀树查找同时涌入传统 Python 栈，尽管开启多线程与异步协程，CPU 密集热点仍被迫在单一 GIL 门闸前排队。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">步骤 1：千并发风暴下纯 Python 前端遭遇 GIL 排队阻塞</text>\n\n  <rect x=\"20\" y=\"48\" width=\"170\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"105\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">并发请求涌入（CPU 热点）</text>\n  <rect x=\"34\" y=\"84\" width=\"142\" height=\"30\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"105\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求 A：JSON 反序列化</text>\n  <rect x=\"34\" y=\"124\" width=\"142\" height=\"30\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"105\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求 B：图像缩放归一化</text>\n  <rect x=\"34\" y=\"164\" width=\"142\" height=\"30\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"105\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求 C：基数树节点查找</text>\n\n  <line x1=\"190\" y1=\"99\" x2=\"246\" y2=\"128\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"190\" y1=\"139\" x2=\"246\" y2=\"139\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"190\" y1=\"179\" x2=\"246\" y2=\"150\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"250\" y=\"94\" width=\"144\" height=\"90\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.22\" stroke=\"var(--error)\" stroke-width=\"2\"/>\n  <text x=\"322\" y=\"122\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">单一 GIL 锁</text>\n  <text x=\"322\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">串行执行字节码</text>\n  <text x=\"322\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">仅 1 核满载</text>\n\n  <line x1=\"394\" y1=\"139\" x2=\"430\" y2=\"139\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"434\" y=\"64\" width=\"186\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"527\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">系统级恶果</text>\n  <text x=\"448\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 其余 15 个 CPU 核干等</text>\n  <text x=\"448\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• GPU 算子发射被延迟</text>\n  <text x=\"448\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• 拆多进程又增 ZMQ 拷贝</text>\n  <text x=\"448\" y=\"192\" font-size=\"12\" fill=\"var(--error)\">• 尾部 P99 延迟陡增</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "有效并发 CPU 核数",
+            "value": "1 / 16 核",
+            "tone": "warning"
+          },
+          {
+            "label": "跨进程中继开销",
+            "value": "ZMQ + 反复序列化",
+            "tone": "warning"
+          },
+          {
+            "label": "GIL 锁竞争状态",
+            "value": "严重排队阻塞",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：纯 Python 热点争抢 GIL → GPU 算子发射受拖累 → 亟需零 GIL 原生数据面",
+        "points": [
+          "异步协程只能在网络 I/O 挂起时切换，面对 JSON 解析、分词与图像缩放等纯 CPU 热点依然串行卡死。",
+          "若拆为多进程绕开 GIL，海量词元与多模态张量需经由 ZMQ 反复序列化拷贝，侵蚀毫秒级延迟预算。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 指纹加载扩展",
+        "title": "8 卡并发启动加载 Rust 扩展：六维指纹查缓存 + 排他锁编译 + 原子落盘",
+        "desc": "调度器进程在源码检出目录下以 auto 模式请求加载 Rust 扩展；加载器忽略未验包内文件，计算六维内容指纹并借助文件排他锁完成单次编译、源码复检与原子发布。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 2：Python 启动加载 Rust 扩展——元信息发现、指纹校验与原子落盘</text>\n\n  <rect x=\"20\" y=\"48\" width=\"180\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"110\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">源码树检测与元信息扫描</text>\n  <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">发现 rust/Cargo.toml</text>\n  <text x=\"32\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">auto 模式忽略未验包内库</text>\n  <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--primary)\">定位目标 Crate 与锁定清单</text>\n\n  <line x1=\"200\" y1=\"105\" x2=\"226\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"230\" y=\"48\" width=\"184\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"322\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">六维哈希指纹 + 文件锁</text>\n  <text x=\"242\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">源码 + Python ABI + 编译器</text>\n  <text x=\"242\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">+ 编译标志 + Torch ABI</text>\n  <text x=\"242\" y=\"138\" font-size=\"12\" fill=\"var(--warning)\">获取排他文件锁防多进程竞态</text>\n\n  <line x1=\"414\" y1=\"105\" x2=\"440\" y2=\"105\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"48\" width=\"176\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"532\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">源码复检与原子发布</text>\n  <text x=\"456\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">复核源码构建期间未改</text>\n  <text x=\"456\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">临时文件刷盘后原子替换</text>\n  <text x=\"456\" y=\"138\" font-size=\"12\" fill=\"var(--success)\">加载动态库注册至进程</text>\n\n  <rect x=\"20\" y=\"178\" width=\"600\" height=\"52\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">结果：Rust 机器码模块与 Python 调度器共生于同一进程地址空间，彻底免除进程间 IPC 序列化</text>\n  <text x=\"320\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若下次启动指纹完全命中，直接零编译秒级复用缓存动态库</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "当前构建模式",
+            "value": "auto（源码检出）",
+            "tone": "primary"
+          },
+          {
+            "label": "8 进程实际编译次数",
+            "value": "仅 1 次（7 进程复用）",
+            "tone": "success"
+          },
+          {
+            "label": "发布一致性保障",
+            "value": "源码复检 + 原子替换",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态机：元信息自发现 → 计算六维指纹 → 排他锁单次编译 → 刷盘原子落盘加载",
+        "points": [
+          "六维指纹涵盖源码摘要、Python ABI、Rust 工具链、编译环境变量、启用特性与 PyTorch ABI 信息，任何变更自动隔离缓存。",
+          "编译结束前二次核验源码摘要，若开发者编译期间改了文件则拒不入库；临时文件 fsync 后原子替换杜绝半成品加载。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 无畏并发并行",
+        "title": "Rust 数据面全速多核并发：只读共享词表零锁并发 + 所有权移交入队",
+        "desc": "扩展就绪后，网络异步运行时与独立 CPU 工作线程池彻底脱离 GIL；只读词表以原子引用计数共享并发读取，每条请求的张量缓冲以独占所有权零拷贝移交通道。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 3：Rust 数据面全速并行——所有权隔离确保零 GIL、零数据竞争</text>\n\n  <rect x=\"20\" y=\"48\" width=\"184\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">只读共享配置（多读不互斥）</text>\n  <rect x=\"34\" y=\"86\" width=\"156\" height=\"54\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原子引用计数共享词表</text>\n  <text x=\"112\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Sync 保证多线程并发只读</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">编译器静态验证：</text>\n  <text x=\"34\" y=\"184\" font-size=\"12\" fill=\"var(--foreground)\">共享不可变借用零锁竞争</text>\n  <text x=\"34\" y=\"204\" font-size=\"12\" fill=\"var(--success)\">绝无脏读与悬垂指针</text>\n\n  <line x1=\"204\" y1=\"114\" x2=\"232\" y2=\"86\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"204\" y1=\"114\" x2=\"232\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"204\" y1=\"114\" x2=\"232\" y2=\"186\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"48\" width=\"188\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"330\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">多核工作线程池（完全无 GIL）</text>\n  <rect x=\"250\" y=\"80\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"330\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核 2：请求 A 独占所有权分词</text>\n  <rect x=\"250\" y=\"124\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"330\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核 3：请求 B 独占图像解码</text>\n  <rect x=\"250\" y=\"168\" width=\"160\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"330\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核 4：请求 C 异步协议解析</text>\n\n  <line x1=\"424\" y1=\"136\" x2=\"450\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"454\" y=\"64\" width=\"166\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"537\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">有界通道所有权移交</text>\n  <text x=\"466\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 产出张量直接 Move 入队</text>\n  <text x=\"466\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 仅转移指针，零字节拷贝</text>\n  <text x=\"466\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• 通道满立即背压拒收</text>\n  <text x=\"466\" y=\"186\" font-size=\"12\" fill=\"var(--success)\">• Send 标记保跨线程安全</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "GIL 持有状态",
+            "value": "零接触（纯机器码）",
+            "tone": "success"
+          },
+          {
+            "label": "并行处理核利用率",
+            "value": "多核线性扩展",
+            "tone": "success"
+          },
+          {
+            "label": "数据竞争防护",
+            "value": "编译期 Send/Sync 静态验证",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：异步网络接入 → 卸载至独立 CPU 池 → 所有权 Move 零拷贝压入有界通道",
+        "points": [
+          "只读共享借用天然允许任意多线程并发读取，无需任何锁或引用计数停顿。",
+          "CPU 密集型分词与图像解码运行在独立线程池，绝不阻塞异步网络执行器上的数千条流式长连接。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 边界零拷贝交接",
+        "title": "PyO3 入站边界：内联词元直接转交 NumPy，多模态共享内存三态托管",
+        "desc": "调度器从进程内环形通道拉取就绪请求：标量头走紧凑解码，词元向量直接把堆内存所有权转交 NumPy；多模态大特征经 POSIX 共享内存句柄严格执行准入移交/拒收即删/异常析构三态防漏。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">步骤 4：PyO3 跨语言入站边界——零拷贝内联接管与共享内存 RAII 生命周期交接</text>\n\n  <!-- Path A: Inline Vector -->\n  <rect x=\"20\" y=\"48\" width=\"290\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">路径 A：内联词元向量（零拷贝移交）</text>\n  <rect x=\"34\" y=\"84\" width=\"262\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"165\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Rust 堆上向量 → NumPy 数组直接接管</text>\n  <text x=\"165\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同一块物理内存，释放回调归 Rust 分配器</text>\n  <text x=\"34\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 标量头部用紧凑二进制封装，张量拆出直传</text>\n  <text x=\"34\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">• 不可变冻结对象，读取字段零借用争用</text>\n  <text x=\"34\" y=\"194\" font-size=\"12\" fill=\"var(--success)\">• 彻底避免大数组二次编解码</text>\n\n  <!-- Path B: POSIX Shm RAII -->\n  <rect x=\"330\" y=\"48\" width=\"290\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"344\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">路径 B：多模态特征 POSIX 共享内存托管</text>\n  <rect x=\"344\" y=\"84\" width=\"262\" height=\"36\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"475\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">初始态：Rust 句柄持有清理权</text>\n\n  <line x1=\"410\" y1=\"120\" x2=\"410\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"540\" y1=\"120\" x2=\"540\" y2=\"146\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"344\" y=\"150\" width=\"124\" height=\"60\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"406\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">准入成功</text>\n  <text x=\"406\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">移交清理权</text>\n\n  <rect x=\"482\" y=\"150\" width=\"124\" height=\"60\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"544\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">拒绝 / 异常</text>\n  <text x=\"544\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">立即销毁零泄漏</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "内联词元拷贝次数",
+            "value": "0 次（所有权移交）",
+            "tone": "success"
+          },
+          {
+            "label": "共享内存泄漏风险",
+            "value": "零（RAII Drop 兜底）",
+            "tone": "success"
+          },
+          {
+            "label": "边界对象锁争用",
+            "value": "零（frozen 不可变快照）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态机：标量头/张量分离 → 内联转 NumPy 视图 → 共享内存按准入结果移交或销毁",
+        "points": [
+          "大块张量完全不经过 MessagePack 序列化，既消除了 CPU 编解码耗时也省去翻倍内存峰值。",
+          "共享内存清理责任在准入瞬间才移交 Python 存根，任何前期解码崩溃都由 Rust 析构自动兜底清理。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 自适应 GIL 回传",
+        "title": "出站回传按 1 MiB 阈值分流：小帧就地拼装防抖动，大帧与阻塞主动放锁",
+        "desc": "GPU 解码产出批量结果后回推 Rust 出站队列：常规小帧在 GIL 内微秒级就地拼装直推，避免频繁争锁抖动；超 1 MiB 大帧或队列背压等待则主动释放 GIL，守护全进程并发响应性。",
+        "svg": "<svg viewBox=\"0 0 640 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"632\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">步骤 5：出站回传的自适应 GIL 策略——1 MiB 阈值分流兼顾吞吐与微秒延迟</text>\n\n  <rect x=\"20\" y=\"54\" width=\"160\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"100\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 产出批次帧</text>\n  <text x=\"100\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">计算列式字节总大小</text>\n  <text x=\"100\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">对比 1 MiB 阈值</text>\n\n  <line x1=\"180\" y1=\"84\" x2=\"236\" y2=\"84\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"180\" y1=\"118\" x2=\"236\" y2=\"162\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"240\" y=\"48\" width=\"380\" height=\"76\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"254\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分支 1：常规解码小帧（≤ 1 MiB）→ 持有 GIL 就地拼帧</text>\n  <text x=\"254\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">微秒级拷贝直接完成，避免频繁释放再重新排队争抢 GIL</text>\n  <text x=\"254\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">非阻塞推入出站队列成功立即返回，零调度抖动</text>\n\n  <rect x=\"240\" y=\"138\" width=\"380\" height=\"86\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"254\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分支 2：大帧（&gt; 1 MiB，如全提示对数概率）或队列满阻塞</text>\n  <text x=\"254\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">主动释放 GIL，在脱离解释器锁状态下拼装数百 MiB 帧或等待背压</text>\n  <text x=\"254\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">保障其他后台 Python 辅助线程与监控线程不被长时饿死</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "小帧（≤ 1 MiB）策略",
+            "value": "就地拼帧（免放锁重抢）",
+            "tone": "success"
+          },
+          {
+            "label": "大帧（> 1 MiB）策略",
+            "value": "主动释放 GIL 拼帧",
+            "tone": "primary"
+          },
+          {
+            "label": "背压满队等待",
+            "value": "释放 GIL 阻塞等待",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态机：判定列字节总量 → 阈值自适应 GIL 分流 → 推入出站队列 → 多线程流式回传",
+        "points": [
+          "放锁与重获 GIL 本身有调度延迟，对每步仅数千字节的常规解码步刻意就地执行可压平步间抖动。",
+          "数百 MiB 的全提示对数概率帧、休眠等待与日志转储落盘则坚决释放 GIL，彻底消除长时阻塞。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底打通 GIL 瓶颈、Rust 所有权并发模型、七大组件箱布局与跨语言桥接原理后，现在我们直入 SGLang 真实源码库，逐行验证工作空间隔离配置、内容寻址扩展加载器以及 PyO3 共享内存托管与自适应 GIL 释放的工程实现。",
+    "dictionary": [
+      {
+        "concept": "Rust 6+1 工作空间清单与编译档",
+        "symbol": "[workspace] / [profile.release] / [profile.ci]",
+        "file": "rust/Cargo.toml",
+        "note": "统筹 6 个零 libtorch 依赖的主工作空间 Crate，显式排除 sglang-radix-tree 并通过 extension-manifests 登记；统一定义全量/薄 LTO 编译配置档。"
+      },
+      {
+        "concept": "多模态特性隔离配置",
+        "symbol": "default = [] / python / parallel",
+        "file": "rust/sglang-mm/Cargo.toml",
+        "note": "声明双产物形态 cdylib+rlib，并故意将 python 与 parallel 特性设为非默认，防止 Cargo 特性合并向 sglang-server 泄漏 rayon 线程池。"
+      },
+      {
+        "concept": "统一 Rust 原生扩展加载器",
+        "symbol": "load_rust_extension / _discover_crate / _build_context / _stage_atomically",
+        "file": "python/sglang/srt/rust_extensions/loader.py",
+        "note": "实现元信息零注册发现、auto/never/force 三模式、六维内容寻址指纹、两段式工具链探测、flock 排他锁、编译后源码复检与原子落盘。"
+      },
+      {
+        "concept": "PyTorch ABI 链接与兼容桥接",
+        "symbol": "torch_build_configuration / TorchBuildConfiguration",
+        "file": "python/sglang/srt/rust_extensions/torch_build.py",
+        "note": "为链接 libtorch 的 Rust 扩展校验 PyTorch 2.11~2.15 窗口、探测 CXX11 ABI、注入 -std=c++20 与 torch_compat.h 并配置 $ORIGIN RPATH。"
+      },
+      {
+        "concept": "共享内存 RAII 跨语言托管句柄",
+        "symbol": "ShmBuffer (release / discard / Drop)",
+        "file": "rust/sglang-server/src/lib.rs",
+        "note": "在 PyO3 边界封装 POSIX 共享内存段，通过准入移交 release、拒收销毁 discard 与异常自动 Drop 彻底消除共享内存泄漏。"
+      },
+      {
+        "concept": "1 MiB 阈值自适应 GIL 释放出站接口",
+        "symbol": "DETACHED_FRAME_BYTES / Server::push_decode_result_batch / push_frame",
+        "file": "rust/sglang-server/src/lib.rs",
+        "note": "小帧就地拼装避免反复争抢 GIL；载荷超 1 MiB 或遇到通道满背压时调用 py.detach 释放 GIL 保护其他 Python 线程。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：6+1 工作空间与编译配置档",
+        "title": "rust/Cargo.toml（排除 libtorch 扩展箱、统一依赖源与发布/CI 编译优化档）",
+        "file": "rust/Cargo.toml",
+        "lines": "L1-L71",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>6+1 工作空间隔离设计</strong>：主工作空间仅纳入 6 个纯 Rust 构建的组件箱，同时通过 <code>exclude</code> 显式将 <code>sglang-radix-tree</code> 排除在外，并在 <code>[workspace.metadata.sglang]</code> 的 <code>extension-manifests</code> 中登记其独立清单路径——这让普通开发者无需配置 libtorch 即可编译和测试服务端、处理器及压测工具。</li><li><strong>单一依赖真相与三档编译权衡</strong>：通过 <code>[workspace.dependencies]</code> 锁定跨包共享的 <code>pyo3</code>、<code>tokio</code>、<code>prost</code>、<code>tonic</code> 等关键版本，防止协议类型漂移；<code>[profile.release]</code> 开启全量 LTO 与单代码生成单元（<code>codegen-units = 1</code>）榨干分词与网络吞吐，而 <code>[profile.ci]</code> 改为薄 LTO 与 16 个并行单元换取 CI 编译提速。</li></ul>",
+        "code": "[workspace]\nresolver = \"3\"  # 启用新版依赖特性解析器，避免构建期与运行期特性互相污染\nmembers = [\n    \"sglang-api-codegen\",  # Protobuf → Rust/gRPC/Python 协议代码生成器\n    \"sglang-api-types\",    # 公共 v1 API 协议结构体与保序 JSON 编解码库\n    \"sglang-bench\",        # Rust 高并发压测客户端扩展 (_bench)\n    \"sglang-mm\",           # Rust 加速多模态预处理库与扩展 (_multimodal)\n    \"sglang-processor\",    # 模板渲染、思考链、工具调用与分词共享核心库\n    \"sglang-server\"        # 零 GIL 嵌入式原生服务端扩展 (_server)\n]\n# 刻意排除 sglang-radix-tree：该扩展经由 tch 强依赖 libtorch，独立成工作空间防污染主图\nexclude = [\"sglang-radix-tree\"]\n\n[workspace.metadata.sglang]\n# 在自定义元数据中登记独立扩展清单，供统一打包脚本与加载器发现\nextension-manifests = [\"sglang-radix-tree/Cargo.toml\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"           # 统一采用 Rust 2024 版次\nlicense = \"Apache-2.0\"\n\n[profile.release]\nlto = true                 # 生产包与压测开启全量跨箱链接时优化\nstrip = true               # 剥离调试符号，大幅缩小二进制轮子体积\nopt-level = 3              # 最高级别机器码优化\ncodegen-units = 1          # 单代码生成单元，最大化跨函数内联机会\n\n[profile.ci]\ninherits = \"release\"       # CI 测试档继承发布优化等级\nlto = \"thin\"               # 改用并行薄 LTO，显著提速编译（分词仅慢数个百分点）\ncodegen-units = 16         # 16 路并行代码生成，大幅缩短 CI 流水线等待时间"
+      },
+      {
+        "tab_label": "卡片 2：内容寻址加载与原子落盘",
+        "title": "load_rust_extension 与 _stage_atomically（三模式策略、排他锁、源码复检与防半成品发布）",
+        "file": "python/sglang/srt/rust_extensions/loader.py",
+        "lines": "L99-L172, L539-L561",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>输入与安全门禁</strong>：接收目标 Python 模块路径、构建模式（默认读环境变量 <code>SGLANG_RUST_BUILD_MODE</code>）、附加特性与可选自定义指纹（如 PyTorch ABI 信息）。若模块已在 <code>sys.modules</code> 中且要求 <code>force</code> 重编，直接抛错拒绝污染当前进程；若处于非源码目录或 <code>never</code> 模式（且非同名特性变体），优先信任并导入预装轮子包中的扩展。</li><li><strong>并发防竞态与源码一致性复核</strong>：在源码检出目录下，先按清单元信息自发现目标组件箱并计算六维指纹，随后加 <code>flock</code> 排他文件锁；锁内二次检查缓存是否已被兄弟进程编好，未命中才调用 <code>cargo build --release --locked</code>。编译完毕后立即二次重算源码摘要，若构建期间文件被改动则报错拒入缓存；确认无误后通过“临时文件写入 → 刷盘同步 → 赋予执行权限 → 原子重命名替换 → 目录刷盘”发布产物。</li></ul>",
+        "code": "# 1. 检查进程模块缓存：已导入后禁止 force 原地覆盖，避免二进制符号状态撕裂\nif loaded := sys.modules.get(load_module):\n    if mode != \"force\":\n        return loaded\n    raise RuntimeError(f\"cannot force-build {load_module} after it has been imported\")\n\n# 2. 源码树与预装包差异策略：源码树下 auto 模式不盲信包内未验旧动态库\nsource_checkout = (Path(workspace) / \"Cargo.toml\").is_file()\ntrust_bundled = mode == \"never\" or not source_checkout\nif mode != \"force\" and trust_bundled and not same_name_feature_variant:\n    if (module := _import_bundled_extension(load_module)) is not None:\n        return module\n\n# 3. 零注册发现组件箱、计算六维指纹并构造缓存产物与排他锁路径\ncrate = _discover_crate(workspace, python_module)\ncontext = _build_context(crate, features=features, build_fingerprint=build_fingerprint, ...)\nextension_path = _cached_extension_path(cache_root, crate, context.fingerprint, load_module)\nlock_path = cache_root / \"locks\" / f\"{crate.package}-{context.target_fingerprint}.lock\"\n\n# 4. 持有操作系统文件排他锁，防止多卡并发启动互相踩踏编译目录\nwith _filesystem_lock(lock_path):\n    if mode != \"force\" and extension_path.is_file():\n        return _load_extension_from_path(load_module, extension_path)  # 锁内二次命中直接复用\n    if mode == \"never\":\n        raise ModuleNotFoundError(f\"{crate.python_module} is not bundled or cached\")\n    artifact = _cargo_build(crate, cache_root / \"targets\" / context.target_fingerprint, ...)\n    # 5. 编译后复检源码摘要：若构建途中有人改了源码，拒绝把失配产物写入缓存\n    if _source_digest(crate.workspace, crate.source_inputs) != context.source_digest:\n        raise RuntimeError(f\"Rust extension sources for {crate.package} changed during the build\")\n    _stage_atomically(artifact, extension_path)  # 临时文件 fsync + os.replace 原子发布\n    return _load_extension_from_path(load_module, extension_path)"
+      },
+      {
+        "tab_label": "卡片 3：PyO3 共享内存 RAII 与自适应放锁",
+        "title": "ShmBuffer 与 Server::push_decode_result_batch（三态防漏与 1 MiB 阈值 GIL 释放）",
+        "file": "rust/sglang-server/src/lib.rs",
+        "lines": "L85-L86, L116-L160, L412-L430, L697-L705",
+        "explain_html": "<p><strong>中文逻辑设计说明：</strong></p><ul><li><strong>共享内存三态所有权设计</strong>：<code>ShmBuffer</code> 内部用 <code>Option&lt;ShmSegment&gt;</code> 表达清理责任归属。<code>release()</code> 通过 <code>take()</code> 取出段并调 <code>into_name()</code> 放弃析构清理，把段生命周期移交给 Python 存根；<code>discard()</code> 仅调用 <code>take()</code> 丢弃返回值，当场触发 <code>ShmSegment</code> 的 <code>Drop</code> 解除内核共享内存链接；若两端均未调，句柄随异常退出自动 <code>Drop</code>，实现滴水不漏的资源安全。</li><li><strong>1 MiB 阈值自适应 GIL 策略</strong>：解码批次出站时，先统计所有列式缓冲区的总字节数。低于 1 MiB（<code>DETACHED_FRAME_BYTES</code>）的常规解码小帧直接在当前 GIL 下微秒级拼装，省去放锁重抢的调度开销；超过 1 MiB 的大帧（如全量提示词对数概率）则调用 <code>py.detach(frame)</code> 在无 GIL 状态下拼装。推入出站环形通道时先走无阻塞 <code>try_push</code>，仅当队列满需阻塞背压时才 <code>py.detach</code> 放锁等待。</li></ul>",
+        "code": "// 超过 1 MiB（1 << 20 字节）的大帧拼装时主动释放 GIL，避免长拷贝卡死调度进程其他线程\nconst DETACHED_FRAME_BYTES: usize = 1 << 20;\n\n#[pyclass]\npub struct ShmBuffer {\n    segment: Option<ShmSegment>,  // Some 表示仍由 Rust 侧承担共享内存解除链接职责\n    #[pyo3(get)] name: String,    // 供 Python SharedMemory(name=...) 打开的段名\n    #[pyo3(get)] dtype: &'static str,\n    #[pyo3(get)] shape: Vec<usize>,\n}\n\n#[pymethods]\nimpl ShmBuffer {\n    // 准入成功：取出所有权并解除析构清理，将共享内存生命周期移交 Python 广播存根（幂等）\n    fn release(&mut self) {\n        if let Some(segment) = self.segment.take() {\n            let _ = segment.into_name();\n        }\n    }\n    // 请求拒收：take() 后临时值当场 Drop，立即调用系统 unlink 清理共享内存（幂等）\n    fn discard(&mut self) {\n        self.segment.take();\n    }\n}\n\n// 出站解码批次推帧：小帧就地拼装防 GIL 争抢抖动，大帧与队列满背压则主动 py.detach 释放 GIL\npub fn push_decode_result_batch(&self, py: Python<'_>, header: &[u8], data_cols: Vec<PyBackedBytes>) -> bool {\n    let cols: Vec<&[u8]> = data_cols.iter().map(|d| d.as_ref()).collect();\n    let frame = || crate::message::response::frame_decode_batch_cols(header, &cols);\n    let frame = if cols.iter().map(|c| c.len()).sum::<usize>() > DETACHED_FRAME_BYTES {\n        py.detach(frame)  // 大帧（如百 MiB 提示对数概率）脱离 GIL 拷贝\n    } else {\n        frame()           // 常规小帧持有 GIL 就地拼装，免去每步重抢锁抖动\n    };\n    match self.rt.from_scheduler_tx.try_push(frame) {\n        Ok(()) => true,\n        Err(None) => false,                                       // 停机通道已关闭\n        Err(Some(frame)) => py.detach(|| self.rt.from_scheduler_tx.push(frame)), // 满队背压放锁等\n    }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "pts": 2,
+        "k": "K1",
+        "text": "在 CPython 中，只要把传统同步服务端改写成异步协程（asyncio）事件循环，就可以在单进程内利用多核 CPU 并行执行 JSON 反序列化、分词和图像缩放，从而彻底绕开全局解释器锁（GIL）的限制。",
+        "ans": "F",
+        "ok": "判断正确！异步协程本质仍是单线程协作调度，只擅长在等待网络/磁盘 I/O 时切换；一旦遇到 JSON 反序列化、分词、图像缩放等纯 CPU 密集型任务，依然会在单核 GIL 内串行阻塞。",
+        "bad": "判断错误。异步协程无法突破 GIL 实现多核 CPU 并行，纯 CPU 密集型数据面热点仍会卡死事件循环。"
+      },
+      {
+        "id": "tf2",
+        "pts": 2,
+        "k": "K2",
+        "text": "Rust 之所以能够既不依赖运行时垃圾回收器（GC）又杜绝悬垂指针和双重释放，核心在于将唯一所有权转移与“多只读或唯一写”的借用排斥规则交由编译器在编译期静态检查，并在所有者离开作用域时确定性触发资源释放。",
+        "ans": "T",
+        "ok": "判断正确！这正是 Rust 零开销内存安全的本质：编译期静态验证所有权与借用生命周期，配合作用域末尾确定性 Drop 析构，无 GC 停顿且无悬垂指针。",
+        "bad": "判断错误。该表述完全正确，编译期所有权/借用排斥检查与确定性作用域析构是 Rust 兼顾高性能与内存安全的基石。"
+      },
+      {
+        "id": "tf3",
+        "pts": 2,
+        "k": "K3",
+        "text": "在基于 Tokio 异步运行时构建的高并发 Rust 推理服务端中，为了减少线程切换，应当把耗时的分词和图像解码直接放到异步网络执行器线程中同步运行，不要拆出独立的操作系统线程池。",
+        "ans": "F",
+        "ok": "判断正确！将 CPU 密集型的分词与图像解码塞进异步网络执行器线程，会钉死该线程并拖垮挂载其上的数百条流式 HTTP/gRPC 连接；必须隔离到独立 CPU 线程池并通过通道衔接。",
+        "bad": "判断错误。绝对不能在 Tokio 异步 I/O 线程中直接执行重 CPU 计算，必须将其卸载到专用 CPU 工作线程池以防阻塞网络事件循环。"
+      },
+      {
+        "id": "tf4",
+        "pts": 2,
+        "k": "K4",
+        "text": "SGLang 的 `rust/Cargo.toml` 主工作空间刻意将 `sglang-radix-tree` 排除在外并使其维护独立工作空间和锁文件，主要原因在于该基数树扩展在构建期强依赖 libtorch，而其余 6 个组件箱均不需要 libtorch 即可独立编译测试。",
+        "ans": "T",
+        "ok": "判断正确！将依赖 `tch`/libtorch 的 `sglang-radix-tree` 隔离出主工作空间，避免污染其余 6 个纯 Rust 组件箱的依赖图与开发测试环境。",
+        "bad": "判断错误。该表述完全正确，解耦 libtorch 构建依赖正是 6+1 工作空间划分的核心工程动因。"
+      },
+      {
+        "id": "tf5",
+        "pts": 2,
+        "k": "K5",
+        "text": "在 PyO3 跨语言调用优化中，出于最高并发考量，每一次 Python 调用 Rust 的接口（即便是拷贝几千字节的常规解码步出站小帧）都应当无条件调用释放 GIL 的操作，绝不可以在持有 GIL 时完成拼帧。",
+        "ans": "F",
+        "ok": "判断正确！释放并重新获取 GIL 存在锁争抢开销。SGLang 专门设定了 1 MiB（`DETACHED_FRAME_BYTES`）阈值：小帧就地拼装避免步间抖动，仅超 1 MiB 大帧或队列满阻塞等待时才释放 GIL。",
+        "bad": "判断错误。小帧无条件释放 GIL 会导致每步解码额外争抢解释器锁反而拉高尾延迟，SGLang 以 1 MiB 为界采取自适应策略。"
+      },
+      {
+        "id": "tf6",
+        "pts": 2,
+        "k": "K6",
+        "text": "在源码检出目录下以默认的 `auto` 模式加载 Rust 原生扩展时，加载器不会盲目信任包目录内可能残留的旧动态库，而是计算包含源码摘要、Python ABI 与工具链在内的内容寻址指纹，优先查指纹缓存并在未命中时加锁编译。",
+        "ans": "T",
+        "ok": "判断正确！这正是 `loader.py` 中 `trust_bundled = mode == 'never' or not source_checkout` 的精妙设计：已安装轮子包开箱即用，源码目录则严防遗留脏二进制导致改码不生效。",
+        "bad": "判断错误。该表述完全正确：源码检出目录下 `auto` 模式主动忽略未验包内产物，转而使用内容寻址指纹缓存保障所改即所跑。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "pts": 3,
+        "k": "K1",
+        "multi": false,
+        "text": "某团队发现部署在大规模多卡节点上的纯 Python SGLang 前端在千并发短文本场景下，GPU 利用率只有 55% 且首字延迟抖动剧烈，排查发现调度器进程本身并非 GPU 算力受限。下列哪项最准确解释了根本原因与 Rust 数据面重构的核心收益？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Python 无法调用 CUDA 算子，必须用 Rust 重写全部 Transformer 注意力与矩阵乘法核函数"
+          },
+          {
+            "v": "B",
+            "t": "B. CPython 的 GIL 使高频 JSON 解析、分词、反分词与多模态预处理在单核串行争抢，且多进程 ZMQ 带来序列化拷贝；用 Rust 将这些 CPU 热点迁入进程内无 GIL 多线程可彻底释放多核并消除跨进程拷贝"
+          },
+          {
+            "v": "C",
+            "t": "C. Python 进程无法打开超过 100 个 TCP 套接字，改用 Rust 只是为了突破操作系统文件描述符上限"
+          },
+          {
+            "v": "D",
+            "t": "D. Python 的垃圾回收器会直接清空 GPU 显存上的键值缓存，改用 Rust 可以保护显存不被回收"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！SGLang 的 Rust 重构聚焦于“高频 CPU 数据面”（网络、分词/反分词、多模态预处理、前缀树与路由网关），而 GPU 算子调度与模型定义仍留在 Python 生态，各取所长。",
+        "bad": "正确答案为 B。Rust 解决的是主机侧高并发 CPU 热点受 GIL 串行化与多进程序列化拖累的问题，并非替代 CUDA 算子或解决套接字上限。"
+      },
+      {
+        "id": "mc2",
+        "pts": 3,
+        "k": "K2",
+        "multi": true,
+        "text": "（多选）关于 Rust 所有权、借用检查与确定性释放（Drop/RAII）机制，以下哪些说法完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 默认将堆分配的词元向量发送进跨线程通道时会发生所有权转移（Move），仅移交指针元信息而无深拷贝，且原发送线程在编译期即失去访问权"
+          },
+          {
+            "v": "B",
+            "t": "B. 在同一有效作用域内，Rust 允许对同一份数据同时存在多个不可变共享借用，也允许同时存在一个独占可变借用与若干只读借用"
+          },
+          {
+            "v": "C",
+            "t": "C. 当某个持有资源（如未推送请求守卫或共享内存句柄）的对象离开作用域时，编译器自动插入的析构逻辑会确定性回收资源，无需等待垃圾回收扫描"
+          },
+          {
+            "v": "D",
+            "t": "D. 任何违反借用排斥规则的并发写冲突都会在编译阶段被直接拒绝，从而以零运行时检查开销换取内存与线程安全"
+          }
+        ],
+        "ans": [
+          "A",
+          "C",
+          "D"
+        ],
+        "ok": "全选正确！A、C、D 精准概括了移动语义、确定性 Drop 与编译期零开销安全；B 项错误：独占可变借用与任何其他借用（哪怕是只读借用）都绝对互斥，不能同时存在！",
+        "bad": "正确答案为 A、C、D。B 项违背了 Rust 借用铁律：同一时刻“多个不可变借用”与“唯一可变借用”只能二选一，不可共存。"
+      },
+      {
+        "id": "mc3",
+        "pts": 3,
+        "k": "K3",
+        "multi": false,
+        "text": "在 SGLang 的 Rust 高并发组件中，下列哪组并发原语与典型工程场景的匹配最为恰当？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 用单把全局互斥锁保护整棵路由前缀树 → 避免分片；用无界通道串联全部请求阶段 → 永不丢包"
+          },
+          {
+            "v": "B",
+            "t": "B. 用原子引用计数（Arc）共享只读词表（Sync）；用按根块哈希拆分的分片读写锁承载高并发前缀查询；用有界通道施加背压并另设高优先级通道保护取消消息"
+          },
+          {
+            "v": "C",
+            "t": "C. 用非原子普通引用计数在多线程间传递配置，并用自旋死循环在异步协程内等待分词完成"
+          },
+          {
+            "v": "D",
+            "t": "D. 为保证绝对线程安全，在 Rust 进程内重新引入一把全局解释器锁串行化全部线程池"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "选择正确！Arc 共享只读数据、分片读写锁消除读多写少锁争抢、有界通道实施背压加独立高优取消通道，正是 SGLang Rust 数据面的经典组合。",
+        "bad": "正确答案为 B。全局单锁会阻塞并发读，无界请求通道易在过载时打爆内存，非原子计数不满足跨线程安全标记，异步内自旋会饿死执行器。"
+      },
+      {
+        "id": "mc4",
+        "pts": 3,
+        "k": "K4",
+        "multi": true,
+        "text": "（多选）关于 SGLang `rust/` 目录下 7 大组件箱的工程配置与构建治理，以下哪些描述与真实源码完全相符？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. `sglang-mm` 刻意将 `default` 特性设为空，把 `python` 与 `parallel` 设为显式可选特性，以防全工作空间构建时 Cargo 特性合并向 `sglang-server` 泄漏额外 rayon 线程池"
+          },
+          {
+            "v": "B",
+            "t": "B. `sglang-api-codegen` 与 `sglang-api-types` 均不声明 `[package.metadata.sglang]` 的 `python-module`，打包 Python 轮子时不会把它们当作 PyO3 扩展编译"
+          },
+          {
+            "v": "C",
+            "t": "C. `rust/Cargo.toml` 中的 `[profile.release]` 开启全量 LTO 与 `codegen-units = 1` 追求极限性能，而 `[profile.ci]` 改用 `lto = \"thin\"` 与 `codegen-units = 16` 换取更快的 CI 构建速度"
+          },
+          {
+            "v": "D",
+            "t": "D. 主工作空间内的 4 个 PyO3 动态库扩展可以全部命名为相同的底层库名 `lib_core.so`，Cargo 会在共享输出目录中自动按包名隔离"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 全部 100% 对齐 `rust/Cargo.toml` 与各子包清单；D 项错误：共享 `target/` 目录下不能存在两个同名的 `cdylib` 产物，因此每个扩展包（`sglang_server`、`sglang_mm_core`、`sglang_bench`）必须配置唯一的底层库名！",
+        "bad": "正确答案为 A、B、C。D 项错误：共享工作空间输出目录无法存放同名动态库，各 Crate 必须设置唯一的 `[lib] name`。"
+      },
+      {
+        "id": "mc5",
+        "pts": 3,
+        "k": "K5",
+        "multi": false,
+        "svg": "<svg viewBox=\"0 0 720 190\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"712\" height=\"182\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.4\"/>\n  <text x=\"18\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图辨析：Rust 多模态扩展入站传递 POSIX 共享内存（ShmBuffer）的三条生命周期分支</text>\n\n  <rect x=\"20\" y=\"46\" width=\"160\" height=\"60\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"100\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Rust 创建共享内存段</text>\n  <text x=\"100\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">segment = Some(句柄)</text>\n\n  <line x1=\"180\" y1=\"60\" x2=\"236\" y2=\"60\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"180\" y1=\"76\" x2=\"236\" y2=\"110\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"180\" y1=\"92\" x2=\"236\" y2=\"152\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"240\" y=\"42\" width=\"460\" height=\"36\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"254\" y=\"64\" font-size=\"12\" fill=\"var(--foreground)\">分支 ① 正常准入完成 → 调用【操作 X】→ 移交清理责任给后续广播存根</text>\n\n  <rect x=\"240\" y=\"90\" width=\"460\" height=\"36\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"254\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">分支 ② 参数校验拒收 → 调用【操作 Y】→ 立即主动解除共享内存链接</text>\n\n  <rect x=\"240\" y=\"138\" width=\"460\" height=\"36\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"254\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">分支 ③ 头部解码崩溃未调 X/Y → 对象离开作用域触发【机制 Z】自动清理</text>\n</svg>",
+        "text": "观察上方 POSIX 共享内存跨语言句柄（ShmBuffer）的三条生命周期分支图，图中【操作 X】、【操作 Y】与【机制 Z】分别对应哪一组真实语义与职责？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 操作 X = 立即销毁内存段；操作 Y = 移交 Python 广播存根；机制 Z = 等待操作系统重启后回收"
+          },
+          {
+            "v": "B",
+            "t": "B. 操作 X = release（放弃析构清理，移交清理权给 Python 存根）；操作 Y = discard（当场主动解除共享内存链接）；机制 Z = Rust 确定性 Drop 析构自动兜底清理"
+          },
+          {
+            "v": "C",
+            "t": "C. 操作 X = 深拷贝到 Python 列表；操作 Y = 忽略不管；机制 Z = 依赖 Python 定时垃圾回收器清理内核段"
+          },
+          {
+            "v": "D",
+            "t": "D. 操作 X = 加全局 GIL 锁；操作 Y = 重试解码；机制 Z = 抛出段错误终止整个集群"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图辨析准确！`release()` 移交清理权、`discard()` 拒收即删、未及调用则靠 `Drop` 自动清理，三条路径构成严密闭环，彻底杜绝 `/dev/shm` 泄漏。",
+        "bad": "正确答案为 B。请结合 RAII 所有权移交原则理解：只有准入成功才 `release` 移交责任，拒收用 `discard` 立刻删，异常崩溃靠 `Drop` 兜底。"
+      },
+      {
+        "id": "mc6",
+        "pts": 3,
+        "k": "K6",
+        "multi": false,
+        "text": "在通过 `torch_build.py` 为依赖 libtorch 的 `sglang-radix-tree` 构建原生扩展时，下列哪一项配置细节与真实源码不符？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 显式校验运行平台为 Linux 且当前解释器安装的 PyTorch 版本落于 2.11 至 2.15 受支持区间内"
+          },
+          {
+            "v": "B",
+            "t": "B. 针对 PyTorch 2.12 及以上版本在编译参数中追加 `-std=c++20` 覆盖底层绑定脚本默认的 C++17，并强制包含 `torch_compat.h` 兼容头文件"
+          },
+          {
+            "v": "C",
+            "t": "C. 在链接参数中注入基于 `$ORIGIN` 的相对路径 RPATH 指向 `torch/lib`，并将 PyTorch 版本、C++11 ABI 标志与兼容头文件哈希纳入缓存指纹"
+          },
+          {
+            "v": "D",
+            "t": "D. 为加快下载速度，构建脚本会忽略当前 Python 环境的 PyTorch，总是从公网重新下载一份固定版本号的独立 libtorch 压缩包"
+          }
+        ],
+        "ans": [
+          "D"
+        ],
+        "ok": "火眼金睛！D 项与事实正好相反：`torch_build.py` 刻意从当前解释器已加载的 `torch` 包定位本地 `torch_root` 与 `torch/lib`（并探测其真实 CXX11 ABI），确保二进制 ABI 与运行期 PyTorch 100% 严丝合缝，绝不另下独立版本引发符号冲突！",
+        "bad": "正确答案为 D。`torch_build.py` 总是直接链接当前 Python 解释器所加载的本地 PyTorch 库目录以保证 ABI 严格一致，绝不另行下载。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fill1",
+        "pts": 4,
+        "k": "K1",
+        "prompt": "CPython 为了保护内部基于【空1】的自动内存管理不被多线程竞态破坏，引入了【空2】（英文缩写），导致单个 Python 进程在同一时刻仅能有一条线程执行字节码。",
+        "blanks": [
+          {
+            "ph": "空1：对象内存回收机制",
+            "std": "引用计数",
+            "accept": [
+              "引用计数",
+              "Reference Counting",
+              "refcount",
+              "引用计数机制"
+            ]
+          },
+          {
+            "ph": "空2：全局锁名称或缩写",
+            "std": "全局解释器锁（GIL）",
+            "accept": [
+              "GIL",
+              "全局解释器锁",
+              "全局解释器锁（GIL）",
+              "Global Interpreter Lock"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill2",
+        "pts": 4,
+        "k": "K2",
+        "prompt": "Rust 的借用检查器在编译期强制执行静态排斥规则：同一时间对同一份数据，要么存在多个【空1】借用，要么仅存在唯一的【空2】借用，从而以零运行开销根除数据竞争。",
+        "blanks": [
+          {
+            "ph": "空1：只读借用类型",
+            "std": "不可变共享",
+            "accept": [
+              "不可变",
+              "不可变共享",
+              "共享",
+              "只读",
+              "&T",
+              "不可变引用"
+            ]
+          },
+          {
+            "ph": "空2：可写借用类型",
+            "std": "独占可变",
+            "accept": [
+              "可变",
+              "独占可变",
+              "独占",
+              "可写",
+              "&mut T",
+              "可变引用"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill3",
+        "pts": 4,
+        "k": "K3",
+        "prompt": "Rust 类型系统用两个核心标记守护无畏并发：【空1】表示类型可以安全地跨线程转移所有权；【空2】表示类型可以安全地跨线程共享不可变引用。",
+        "blanks": [
+          {
+            "ph": "空1：跨线程转移标记",
+            "std": "Send",
+            "accept": [
+              "Send",
+              "send",
+              "可转移标记"
+            ]
+          },
+          {
+            "ph": "空2：跨线程共享标记",
+            "std": "Sync",
+            "accept": [
+              "Sync",
+              "sync",
+              "可共享标记"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill4",
+        "pts": 4,
+        "k": "K4",
+        "prompt": "在 SGLang 的 `rust/` 目录中，需要同时作为 Python 扩展模块加载和供其他 Rust 包内部链接的组件箱，其库产物类型同时声明为【空1】与【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：供 Python 动态加载的库类型",
+            "std": "cdylib",
+            "accept": [
+              "cdylib",
+              "动态库"
+            ]
+          },
+          {
+            "ph": "空2：供 Rust 内部静态链接的库类型",
+            "std": "rlib",
+            "accept": [
+              "rlib",
+              "Rust静态库",
+              "静态库"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill5",
+        "pts": 4,
+        "k": "K5",
+        "prompt": "在 `sglang-server` 的出站解码回传接口中，当单帧列数据总字节数超过【空1】（即 `1 << 20` 字节）时，系统会调用 PyO3 的【空2】方法脱离 GIL 拼装大帧。",
+        "blanks": [
+          {
+            "ph": "空1：载荷字节阈值",
+            "std": "1 MiB",
+            "accept": [
+              "1MiB",
+              "1MB",
+              "1M",
+              "1048576",
+              "1048576字节",
+              "1<<20"
+            ]
+          },
+          {
+            "ph": "空2：释放 GIL 的方法名",
+            "std": "py.detach",
+            "accept": [
+              "py.detach",
+              "detach",
+              "allow_threads",
+              "py.allow_threads"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill6",
+        "pts": 4,
+        "k": "K6",
+        "prompt": "在 `loader.py` 的三种扩展加载模式中，【空1】模式允许使用预装包或命中指纹缓存但绝不调用 Cargo 编译；编译产物写入缓存目录前采用临时文件同步加【空2】实现原子替换，杜绝并发进程读到半成品。",
+        "blanks": [
+          {
+            "ph": "空1：禁止触发编译的模式名",
+            "std": "never",
+            "accept": [
+              "never",
+              "'never'",
+              "\"never\""
+            ]
+          },
+          {
+            "ph": "空2：原子替换系统调用/操作",
+            "std": "os.replace",
+            "accept": [
+              "os.replace",
+              "原子重命名",
+              "rename",
+              "replace",
+              "原子替换"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "essay1",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "title": "跨语言并发直觉辨析：为什么异步协程救不了高并发推理数据面，而 Rust 却可以？",
+        "prompt": "一位熟悉 Python 异步编程（asyncio）但不了解 Rust 的后端工程师质疑：“我们的 HTTP 服务已经全异步非阻塞了，为什么还要引入 Rust 重构服务端和预处理层？而且 Rust 没有垃圾回收器，多线程并发访问词表和请求缓冲区岂不是很容易写出野指针和数据竞争？”请用通俗且严谨的系统原理逐一回应他的两个疑问。",
+        "demo": "一、异步协程无法突破 CPU 密集热点与 GIL 限制（4分）：\n1. CPython 为保护引用计数内存管理引入全局解释器锁（GIL），同一进程内任意时刻只有一条线程能执行字节码。\n2. asyncio 异步协程只在网络/磁盘 I/O 等待时让出控制权，但千并发推理数据面存在大量纯 CPU 密集型热点（JSON 解析、模板渲染、高频分词/反分词、图像解码缩放与前缀树查找），一旦进入 CPU 计算，单线程事件循环即被阻塞，多核闲置；若拆多进程绕过 GIL，又会付出沉重的 ZMQ 跨进程序列化拷贝与上下文切换代价。\n\n二、Rust 如何以零 GC、零 GIL 实现内存与线程安全（6分）：\n1. 编译期所有权与确定性释放（Drop/RAII）：每块堆数据（如请求词元向量）有唯一所有者，离开作用域自动确定性释放，无 GC 扫描停顿、无悬垂指针和双重释放。\n2. 静态借用排斥与 Send/Sync 线程安全护航：同一时刻“多只读借用”与“唯一可变借用”严格互斥；全局只读词表通过原子引用计数（Arc）结合 Sync 标记供多核线程无锁并发只读，而请求缓冲区通过 Send 标记沿有界通道转移所有权（Move）给下游线程，原线程在编译期即失去访问权，从根源上消灭数据竞争。\n3. 异步 I/O 与计算池分层：将网络收发留在 Tokio 异步执行器，把分词/图像预处理卸载到独立 CPU 线程池，彻底释放多核算力并避免阻塞长连接。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "讲清 GIL 源于保护引用计数、asyncio 仅解 I/O 阻塞而救不了 CPU 密集热点，并点出多进程 ZMQ 的序列化拷贝代价（4分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确阐明 Rust 唯一所有权、Move 语义、编译期借用排斥与作用域确定性 Drop 释放如何在无 GC 下杜绝内存错误（3分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K3",
+            "pts": 3,
+            "label": "说明 Send/Sync、Arc 只读共享、有界通道移交与异步/CPU 线程池隔离如何保障无锁并发与高吞吐（3分）"
+          }
+        ]
+      },
+      {
+        "id": "essay2",
+        "pts": 10,
+        "ks": [
+          "K4"
+        ],
+        "title": "大型多语言仓库治理：剖析 SGLang rust/ 目录的“6+1”工作空间与特性隔离设计",
+        "prompt": "结合 SGLang `rust/` 目录的真实架构，回答以下三个工程设计问题：（1）为什么 7 个组件箱中的 `sglang-radix-tree` 必须被主工作空间显式排除并维护独立锁文件？（2）为什么 `sglang-mm` 必须把 `python` 与 `parallel` 设为非默认特性（`default = []`）？（3）生产发布配置档（`release`）与持续集成配置档（`ci`）在 LTO 与代码生成单元上是如何权衡取舍的？",
+        "demo": "（1）`sglang-radix-tree` 独立工作空间原因（4分）：\n- 主工作空间的 6 个组件箱（api-codegen、api-types、processor、server、mm、bench）均为纯 Rust 依赖，无需任何深度学习 C++ 运行时即可独立编译与测试。\n- `sglang-radix-tree` 需直接操作 PyTorch 设备索引张量，通过 `tch` 在构建期强依赖本地安装的 libtorch 与 C++ 头文件。将其排除出主工作空间并独立维护 `Cargo.lock`（通过 `extension-manifests` 登记），可避免迫使只开发服务端或压测工具的贡献者安装配置沉重的 libtorch 环境，防止依赖图污染。\n\n（2）`sglang-mm` 置空默认特性的原因（3分）：\n- Cargo 在统一编译工作空间时会自动执行特性合并（Feature Unification）。若 `python` 或 `parallel` 为默认特性，即便 `sglang-server` 声明关闭默认特性依赖 `sglang-mm`，在全工作空间构建时仍会被意外合并进来，导致服务端无故链接 `rayon` 线程池并破坏其精心规划的 CPU 核预算。\n- 设 `default = []` 后，服务端链接 `rlib` 保持纯内联零 rayon，而 Python 轮子构建则通过清单元信息显式开启 `[\"python\", \"parallel\"]`。\n\n（3）release 与 ci 编译档权衡（3分）：\n- `release` 档面向生产轮子与性能压测，开启全量 `lto = true`、`codegen-units = 1`、`opt-level = 3`、`strip = true`，最大化跨箱内联与分词/网络极限性能。\n- `ci` 档继承 `release`，但改为 `lto = \"thin\"` 与 `codegen-units = 16`，以分词速度仅慢数个百分点的微小代价换取 CI 编译耗时大幅缩短。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确指出前 6 个 Crate 零 libtorch 依赖，而 sglang-radix-tree 通过 tch 强依赖 libtorch，独立工作空间可隔离依赖图与编译环境（4分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K4",
+            "pts": 3,
+            "label": "点出 Cargo 特性合并（Feature Unification）风险，说明 default=[] 可防 rayon 泄漏污染 sglang-server 线程预算，同时兼顾轮子包按需启用（3分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确对比 release（全量 LTO + codegen-units=1 + strip）与 ci（thin LTO + codegen-units=16）的编译速度与运行性能权衡（3分）"
+          }
+        ]
+      },
+      {
+        "id": "essay3",
+        "pts": 14,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "线上故障诊断：8 卡多进程启动编译踩踏与 `/dev/shm` 共享内存缓慢泄漏",
+        "prompt": "某团队自研了一套简易 Python↔Rust 推理桥接原型，上线 8 卡机器后接连遭遇两个严重故障：\n故障一：每次修改 Rust 代码后重启 8 卡服务，经常随机报错 `ELF file truncated` 或加载到修改前的旧动态库；若开发者在服务启动编译中途再次保存代码，缓存目录甚至会永久卡死在错误版本。\n故障二：服务持续运行数小时遇到大量非法多模态请求拒收后，宿主机 `/dev/shm` 分区被彻底写满导致整个节点宕机。\n请结合 SGLang `loader.py` 的内容寻址加载体系与 `sglang-server` 的 `ShmBuffer` 边界设计，分别给出根因剖析与完整的系统级修复方案。",
+        "demo": "一、故障一（编译踩踏、脏缓存与半成品加载）根因与修复方案（8分）：\n1. 根因分析：8 个调度进程并发启动时无同步地向同一目录编译输出动态库，造成互相覆盖截断（ELF truncated）；且未基于源码与环境构建内容指纹，导致直接加载了包内遗留旧库或缓存错配；编译中途源码被改后未复检即入库，永久污染了原指纹键。\n2. 对应 SGLang `loader.py` 四重修复机制：\n   - 源码检出隔离与六维内容指纹：检测到 `rust/Cargo.toml` 时在 `auto` 模式下忽略未验包内产物，以“源码与外部输入摘要 + Python ABI + Rust 工具链 + 编译环境变量 + 特性集 + 扩展指纹（如 PyTorch ABI）”计算 SHA-256 指纹定位独立缓存路径。\n   - 两段式工具链探测与排他文件锁：对每组 `(package, target_fingerprint)` 加 `fcntl.flock` 排他锁，并在锁内二次检查缓存，确保 8 进程中仅 1 个执行 `cargo build --locked`，其余 7 个零编译直接复用。\n   - 编译后源码复检：编译结束后重新计算 `_source_digest`，若与编译前不一致立即报错拒绝入库。\n   - 原子落盘发布（`_stage_atomically`）：先写入同目录隐藏临时文件，依次 `flush`、`os.fsync`、`chmod(0o755)`，再以 `os.replace` 原子替换并同步父目录，彻底杜绝并发进程读到残缺半成品。\n\n二、故障二（`/dev/shm` 共享内存泄漏）根因与修复方案（6分）：\n1. 根因分析：多模态请求在入站校验拒收或头部解码抛异常时，Rust 已创建的 POSIX 共享内存段没有被可靠解除链接，日积月累撑爆 `/dev/shm`。\n2. 对应 SGLang `ShmBuffer` 三态 RAII 修复方案：\n   - 初始所有权归 Rust：将内核段句柄封装在 `Option<ShmSegment>` 中，Rust 侧默认持有解除链接（unlink）义务。\n   - 准入才移交（`release`）：仅当 Python 完成请求全部解码并正式准入（封装进下游广播存根）后，才调用幂等的 `release()` 移交清理责任。\n   - 拒收即删（`discard`）与异常自动兜底（`Drop`）：校验拒收立刻调 `discard()` 取出并销毁；哪怕在进入检验前头部解码就崩溃，对象离开作用域触发确定性 `Drop` 自动 unlink，确保零泄漏。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "提出源码树 auto 隔离策略与六维内容寻址指纹，并给出 flock 排他锁 + 锁内二次查缓存解决 8 卡并发踩踏（4分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "给出编译后源码摘要复检（防中途改码污染缓存）与临时文件 fsync + os.replace + 目录 fsync 原子发布方案（4分）"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 6,
+            "label": "完整阐述 ShmBuffer 三态所有权清理机制（初始 Rust 持有、准入成功调 release 移交、拒收调 discard 立刻删、未调异常靠 Drop 自动 unlink）（6分）"
+          }
+        ]
+      },
+      {
+        "id": "essay4",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "title": "综合设计：PyO3 出站回传性能调优与 PyTorch 跨版本原生扩展链接护栏",
+        "prompt": "请分别针对以下两个生产级跨语言工程场景给出完整设计方案与原理解释：\n（1）在嵌入式 Rust 服务端出站回传（`push_decode_result_batch`）中，系统需同时服务“每秒数百步、每步仅几 KB 的普通解码”和“偶尔出现、单帧高达 200 MB 的全提示对数概率回传”，同时可能遭遇客户端慢消费触发出站队列满背压。应如何设计 GIL 释放与通道推送策略？\n（2）当集群把底层 PyTorch 从 2.11 升级到 2.14 时，依赖 libtorch 的 Rust 扩展（`sglang-radix-tree`）可能出现 C++ 标准不兼容、移除接口报错、ABI 不匹配或找不到 `libtorch.so` 等问题。请说明 `torch_build.py` 是如何一站式化解这些风险的？",
+        "demo": "一、出站回传的阈值自适应 GIL 释放与背压策略（6分）：\n1. 设定载荷分界阈值（如 SGLang 的 1 MiB / `DETACHED_FRAME_BYTES`）：\n   - 对 ≤ 1 MiB 的常规解码小帧，保持 GIL 就地完成列式字节拼帧，避免每步解码无谓地释放与重新争抢 GIL 导致步间微秒级延迟抖动。\n   - 对 > 1 MiB 的 200 MB 巨型对数概率帧，主动调用 `py.detach` 脱离 GIL 完成大内存拷贝与帧构建，防止长时间锁死 Python 解释器饿死监控、健康或回退线程。\n2. 推送队列采用“先非阻塞尝试、满队再放锁阻塞”两段策略：优先调用 `try_push` 快速入队不触碰 GIL；仅当队列满需施加背压时才调用 `py.detach` 释放 GIL 并阻塞等待空位；若消费端已关闭停机则立即返回 `False`。\n\n二、PyTorch 2.11→2.14 跨版本链接护栏（`torch_build.py`）（6分）：\n1. 平台与显式版本门禁：限定 Linux 平台并校验当前解释器加载的 `torch.__version__` 处于显式支持窗口（2.11~2.15），跳过底层 `tch` 过严的静态版本报错（设 `LIBTORCH_BYPASS_VERSION_CHECK=1`）。\n2. 本地库定位与 CXX11 ABI 对齐：直接定位当前进程 `torch` 包根目录与 `lib/`，读取 `compiled_with_cxx11_abi()` 并注入 `LIBTORCH_CXX11_ABI`，杜绝 ABI 错配符号找不到。\n3. C++20 升级与兼容头文件前置注入：检测到 PyTorch ≥ 2.12 时自动在 `CXXFLAGS` 追加 `-std=c++20` 覆盖旧标准，并以 `-include torch_compat.h`（配合 `CC_SHELL_ESCAPED_FLAGS=1` 保护路径空格）补齐 2.13/2.14 移除的兼容接口。\n4. 动态库相对寻址与全要素指纹隔离：在 `RUSTFLAGS` 写入 `$ORIGIN/.../torch/lib` RPATH 保障运行时免手动设 `LD_LIBRARY_PATH` 即可找到 `libtorch.so`；并将 PyTorch 版本、库路径、ABI、CUDA/HIP 版本与 `torch_compat.h` SHA-256 写入构建指纹，升级 PyTorch 后自动隔离缓存重新编译。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K5",
+            "pts": 6,
+            "label": "准确给出 1 MiB 阈值分流（小帧就地免争锁、大帧 detach 放锁）与 try_push 优先 + 满队放锁阻塞背压的两段策略（6分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "讲清 PyTorch 2.11~2.15 门禁、本地库定位与 CXX11 ABI 对齐，以及 ≥2.12 追加 -std=c++20 与 -include torch_compat.h 兼容补丁（3分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 3,
+            "label": "讲清 $ORIGIN RPATH 运行期寻址机制及将 Torch 版本/ABI/头文件哈希纳入内容寻址指纹实现升级自动重编（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：Python GIL 瓶颈、Rust 所有权借用与无畏并发（对应判断 1~3、选择 1~3、填空 1~3、解答 1）",
+      "svg": "<svg viewBox=\"0 0 820 230\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">【解析图 1】Rust 借用检查器的静态排斥规则与 Send/Sync 线程安全坐标系</text>\n\n  <rect x=\"20\" y=\"44\" width=\"380\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同一作用域内的引用共存矩阵（编译期裁决，零运行开销）</text>\n  <rect x=\"34\" y=\"78\" width=\"352\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"46\" y=\"99\" font-size=\"12\" fill=\"var(--foreground)\">✓ 多个不可变共享借用（&amp;T + &amp;T）：允许并发只读</text>\n  <rect x=\"34\" y=\"120\" width=\"352\" height=\"34\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"46\" y=\"141\" font-size=\"12\" fill=\"var(--foreground)\">✓ 单个独占可变借用（&amp;mut T）：独占修改，无别名</text>\n  <rect x=\"34\" y=\"162\" width=\"352\" height=\"36\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"46\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 同时存在 &amp;mut T 与任何其他借用：直接编译报错</text>\n\n  <rect x=\"420\" y=\"44\" width=\"380\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"434\" y=\"66\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨线程并发安全双标志（为什么无需 GIL 也能防数据竞争）</text>\n  <rect x=\"434\" y=\"78\" width=\"352\" height=\"54\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"446\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Send（可跨线程移交所有权）</text>\n  <text x=\"446\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">例：请求缓冲向量装入通道送给另一线程，原线程不再可访问</text>\n  <rect x=\"434\" y=\"142\" width=\"352\" height=\"56\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"446\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Sync（可跨线程共享不可变引用 &amp;T）</text>\n  <text x=\"446\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">例：原子引用计数包装只读词表或互斥锁，多线程并发安全引用</text>\n</svg>",
+      "svg_caption": "解析图 12.1-1 Rust 静态借用排斥矩阵与 Send/Sync 跨线程并发安全坐标系",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 1（✗）、选择 1（B）、填空 1（引用计数 / 全局解释器锁 GIL）</strong>：务必区分“I/O 密集等待”与“CPU 密集计算”。CPython 靠引用计数管理对象内存，为防止多核并发读写计数崩溃而设 GIL；<code>asyncio</code> 只是单线程事件循环，在网络等待时可以高效切换，却无法让 JSON 解析、分词和图像归一化跨核并行。拆多进程又引入 ZMQ 序列化拷贝，因此必须把 CPU 数据面下沉到进程内 Rust 多线程。</li><li><strong>判断 2（✓）、选择 2（A, C, D）、填空 2（不可变共享 / 独占可变）</strong>：牢记解析图 1 左侧排斥矩阵——“多个 <code>&amp;T</code>”和“唯一 <code>&amp;mut T</code>”势不两立！选择 2 的 B 项故意把只读借用与可变借用混在一起，是典型易错干扰项。</li><li><strong>判断 3（✗）、选择 3（B）、填空 3（Send / Sync）</strong>：<code>Send</code> 管“所有权跨线程搬家”，<code>Sync</code> 管“只读引用跨线程共享”；Tokio 异步执行器专司网络 I/O，重 CPU 任务必须卸载到独立线程池，绝不能原地阻塞执行器线程。</li><li><strong>解答 1 阅卷提示</strong>：拿满分需两段并重——前半段点破 GIL 成因 + 协程失效边界 + 多进程拷贝代价；后半段紧扣唯一所有权/Drop、借用排斥、Send/Sync 通道与异步计算池隔离四要点。</li></ul>"
+    },
+    {
+      "title": "专题解析二：SGLang rust/ 七大组件箱架构与 Cargo 特性治理（对应判断 4、选择 4、填空 4、解答 2）",
+      "svg": "<svg viewBox=\"0 0 820 240\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"232\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">【解析图 2】Cargo 特性合并陷阱（sglang-mm 为何将 python/parallel 设为非默认）</text>\n\n  <!-- Left: Bad design -->\n  <rect x=\"20\" y=\"46\" width=\"376\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"34\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">反面陷阱：若将 python/parallel 放入 default 特性</text>\n  <rect x=\"34\" y=\"80\" width=\"160\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"114\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">sglang-mm (默认开)</text>\n  <text x=\"114\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">含 pyo3 + rayon</text>\n  <line x1=\"194\" y1=\"102\" x2=\"226\" y2=\"102\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"230\" y=\"80\" width=\"152\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"306\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全工作空间构建时</text>\n  <text x=\"306\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">Cargo 合并全部特性</text>\n  <rect x=\"34\" y=\"138\" width=\"348\" height=\"68\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"46\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">后果：特性泄漏污染 sglang-server！</text>\n  <text x=\"46\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">即使服务端写明关闭默认特性，仍会意外链接 rayon 线程池，</text>\n  <text x=\"46\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">打破服务端自管核预算，造成跨请求线程争抢！</text>\n\n  <!-- Right: SGLang design -->\n  <rect x=\"424\" y=\"46\" width=\"376\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"438\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang 正解：default = []，按场景显式按需启用</text>\n  <rect x=\"438\" y=\"80\" width=\"166\" height=\"54\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"521\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">sglang-server 链接 rlib</text>\n  <text x=\"521\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">零特性 → 纯内联零 rayon</text>\n  <rect x=\"618\" y=\"80\" width=\"168\" height=\"54\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"702\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Python 轮子包构建 cdylib</text>\n  <text x=\"702\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">元信息声明 python+parallel</text>\n  <rect x=\"438\" y=\"146\" width=\"348\" height=\"60\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"450\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">收益：同一份图像处理源码两头兼顾</text>\n  <text x=\"450\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">服务端内联执行严守核预算；独立 Python 扩展则开 rayon 加速</text>\n</svg>",
+      "svg_caption": "解析图 12.1-2 Cargo 特性合并陷阱对比：为何 sglang-mm 必须将 default 特性集设为空",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 4（✓）、填空 4（cdylib / rlib）</strong>：记住 SGLang <code>rust/</code> 目录的 <strong>6+1 结构</strong>——前 6 个纯 Rust 成员（<code>api-codegen</code>、<code>api-types</code>、<code>processor</code>、<code>server</code>、<code>mm</code>、<code>bench</code>）在主工作空间内零 libtorch 快速构建；第 7 个 <code>sglang-radix-tree</code> 因链接 libtorch 被显式排除并自立工作空间。凡同时服务 Python 扩展与 Rust 内部复用的组件箱，均声明双形态 <code>[\"cdylib\", \"rlib\"]</code>。</li><li><strong>选择 4（A, B, C）</strong>：结合上方解析图 2 理解 A 项——Cargo 全工作空间编译时会合并同名包特性，<code>sglang-mm</code> 故意设 <code>default = []</code> 才保住了 <code>sglang-server</code> 的线程核预算不受 <code>rayon</code> 污染！D 项错在共享输出目录下动态库文件名不可冲突，故各箱必须设定唯一库名。</li><li><strong>解答 2 阅卷提示</strong>：三问分别对应 4+3+3 分。回答第三问时务必点出 <code>release</code>（全量 LTO + <code>codegen-units = 1</code> + strip）与 <code>ci</code>（<code>lto = \"thin\"</code> + <code>codegen-units = 16</code>）的具体配置差异及收益取舍。</li></ul>"
+    },
+    {
+      "title": "专题解析三：内容寻址加载器、PyTorch ABI 对齐与 PyO3 边界零拷贝（对应判断 5~6、选择 5~6、填空 5~6、解答 3~4）",
+      "svg": "<svg viewBox=\"0 0 820 250\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"18\" y=\"28\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">【解析图 3】load_rust_extension 三模式（auto / never / force）与并发防竞态决策树</text>\n\n  <rect x=\"20\" y=\"48\" width=\"176\" height=\"56\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">检查 sys.modules</text>\n  <text x=\"108\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已导入遇 force → 报错</text>\n\n  <line x1=\"196\" y1=\"76\" x2=\"224\" y2=\"76\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"228\" y=\"48\" width=\"230\" height=\"56\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"343\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">判断是否信任包内预编译库</text>\n  <text x=\"343\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">never 或 非源码目录 且 非同名变体</text>\n\n  <line x1=\"458\" y1=\"76\" x2=\"494\" y2=\"76\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"498\" y=\"48\" width=\"302\" height=\"56\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"649\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">命中信任预装轮子 → 直接导入返回</text>\n  <text x=\"649\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生产用户机器无需安装 Cargo/rustc 编译器</text>\n\n  <line x1=\"343\" y1=\"104\" x2=\"343\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"20\" y=\"132\" width=\"780\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"34\" y=\"154\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">未命中预装库（如源码树 auto 模式或 force 模式）：进入指纹缓存与排他锁通道</text>\n\n  <rect x=\"34\" y=\"166\" width=\"176\" height=\"50\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"122\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 计算六维指纹</text>\n  <text x=\"122\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无锁优先查工具链</text>\n\n  <line x1=\"210\" y1=\"191\" x2=\"230\" y2=\"191\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"234\" y=\"166\" width=\"176\" height=\"50\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"322\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 持有排他文件锁</text>\n  <text x=\"322\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁内二次查缓存命中</text>\n\n  <line x1=\"410\" y1=\"191\" x2=\"430\" y2=\"191\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"434\" y=\"166\" width=\"166\" height=\"50\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"517\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ 锁版本编译+复检</text>\n  <text x=\"517\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">源码中途变更拒缓存</text>\n\n  <line x1=\"600\" y1=\"191\" x2=\"620\" y2=\"191\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"624\" y=\"166\" width=\"162\" height=\"50\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"705\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 刷盘原子替换</text>\n  <text x=\"705\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">防其他进程读到半成品</text>\n</svg>",
+      "svg_caption": "解析图 12.1-3 load_rust_extension 三模式（auto/never/force）与并发防踩踏决策流水线",
+      "body_html": "<p><strong>核心逐题核对：</strong></p><ul><li><strong>判断 5（✗）、选择 5（B）、填空 5（1 MiB / py.detach）</strong>：PyO3 边界性能黄金法则一是<strong>大块数据零拷贝</strong>（内联向量移交 NumPy + POSIX 共享内存三态 <code>release</code>/<code>discard</code>/<code>Drop</code> 防泄漏），二是<strong>按需释放 GIL</strong>（1 MiB 以下小帧就地拼装防步间争锁，超 1 MiB 大帧或背压满队等待再调用 <code>py.detach</code>）。</li><li><strong>判断 6（✓）、选择 6（D）、填空 6（never / os.replace）</strong>：对照解析图 3 熟记三种模式差异：预装轮子包免编译开箱即用，源码目录下 <code>auto</code> 模式坚决不信未验包内产物，转走六维指纹缓存；<code>never</code> 严禁唤起 Cargo；<code>force</code> 遇已加载模块直接报错要求重启进程。选择 6 中 <code>torch_build.py</code> 绝不私下另下 libtorch，而是直连当前解释器的 PyTorch 目录并探测 CXX11 ABI、注入 <code>-std=c++20</code>、<code>-include torch_compat.h</code> 及 <code>$ORIGIN</code> RPATH。</li><li><strong>解答 3 与解答 4 阅卷提示</strong>：解答 3 重点考查将 <code>loader.py</code> 四重机制（源码树隔离与指纹、<code>flock</code> 排他锁 + 锁内复查、编译后源码复检、临时文件 <code>fsync + os.replace</code> 原子发布）与 <code>ShmBuffer</code> 三态清理精准映射到真实线上故障；解答 4 则把 1 MiB 阈值分流与 <code>torch_build.py</code> 跨版本链接护栏串成完整工程答卷。</li></ul>"
+    }
+  ]
+}
