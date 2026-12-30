@@ -1,0 +1,908 @@
+{
+  "id": "ch14_03",
+  "chapter": 14,
+  "section": "14.3",
+  "title": "正确性防线：compute-sanitizer 四件套、低精度误差准则与批量不变性",
+  "subtitle": "跑得再快，算错一位也是零分！系统构筑工业级 GPU 算子四重质量防线：精通 compute-sanitizer 四大动态检验引擎捉拿幽灵 Bug、掌握 FP16/BF16/FP8/INT8 黄金参考与位级 ULP 误差标尺，并深入大模型推理最前沿的“批量不变性（Batch Invariance）”确定性设计。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.2 浮点数值体系（FP32/FP16/BF16/FP8/NVFP4）与舍入误差",
+    "3.3 线程块同步栅栏、内存一致性模型与 Hopper DSMEM 块簇同步",
+    "10.3 Decode 专属优化：PagedAttention 页表寻址、Split-KV 与 LSE 归并",
+    "11.3 FP8 块级缩放矩阵乘（FP32 累加提升）与 Norm+动态量化单核融合"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "compute-sanitizer 四件套动态检测机理",
+      "summary": "彻底掌握 NVIDIA compute-sanitizer 四大工具（memcheck、racecheck、initcheck、synccheck）各自的底层插桩拦截目标、典型 GPU 隐蔽故障场景以及配合 -lineinfo 精准定位源码行号的排查流。"
+    },
+    {
+      "id": "K2",
+      "name": "算子单元测试矩阵与极端边界构造工程",
+      "summary": "学会打破“只测 2 的幂高斯随机数”的盲区，系统构造素数/非对齐维度、极值与千分之一 10× 离群点、MoE 均衡/偏斜/全满极端路由以及原地（In-Place）与非原地全覆盖测试矩阵。"
+    },
+    {
+      "id": "K3",
+      "name": "低精度（FP16/BF16/FP8/INT8/FP4）黄金参考与误差判定准则",
+      "summary": "掌握以 FP32/FP64 高精度黄金参考为基准，按尾数位宽定制差异化相对/绝对容差（rtol/atol）、余弦相似度与 ULP 步长判据，并吃透 FP8/INT8 的位级整数差分层验收算法。"
+    },
+    {
+      "id": "K4",
+      "name": "浮点加法非结合律与大模型推理不确定性本质",
+      "summary": "从 IEEE 754 浮点舍入非结合律出发，揭示为何即便贪心采样（temperature=0）且消除原子加竞争，同一条提示词在不同 Batch Size 下依然会发生逐位漂移、解码分叉及 RL 训推 KL 失配。"
+    },
+    {
+      "id": "K5",
+      "name": "批量不变性（Batch Invariance）核心算子设计铁律",
+      "summary": "掌握 RMSNorm（固定归约树）、GEMM（固定 K 维分块禁动态 Split-K 切核）与 Attention（禁 SwapAB / 2CTA 动态切换、开放 Split-KV 锁定单分片、统一因果掩码路径）三大支柱的确定性重构原则。"
+    },
+    {
+      "id": "K6",
+      "name": "SGLang 验证工具箱与批量不变性源码集成实战",
+      "summary": "结合 SGLang 的 test_norm.py、test_utils.py、batch_invariance.py 与 block_info.py，理解进程级模式开关、编译缓存键（compile_key）隔离与生产级精度测试落地架构。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、compute-sanitizer 四件套：把幽灵故障扼杀在上线前",
+      "title": "为什么“跑通单测且没报错”不等于算子正确？四把动态检测手术刀全解剖",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>GPU 核函数开发中最令工程师毛骨悚然的噩梦，不是编译报错，而是<strong>“在自己开发机上测试全绿，部署到百卡生产集群却每隔几小时随机吐出 <code>NaN</code>、偶发踩坏隔壁请求 KV Cache，或换一代显卡直接卡死（Hang）”</strong>！原因在于 GPU 硬件出于极致吞吐设计，默认既不检查显存数组越界，也不校验共享内存读写竞争，更不会自动把新申请的临时显存清零。依赖肉眼看打印或碰巧跑对几次单测，根本无法筑牢生产防线。</p><p>NVIDIA 官方提供的动态二进制插桩检测套件 <strong><code>compute-sanitizer</code></strong>（新一代工具，已全面取代老旧的 <code>cuda-memcheck</code>）内置了四把各司其职的底层手术刀，每交付一个新 CUDA 算子，在合入主干前都应配齐 <code>-lineinfo</code> 调试行号信息将四件套跑遍：</p><ol><li><strong><code>memcheck</code>（内存访问与显存健康侦察）：</strong>专门截杀全局内存、共享内存与本地内存的<strong>越界读写（Out-of-bounds）</strong>、<strong>未对齐宽位访存（Misaligned Address，例如对未按 16 字节对齐的地址发起 128-bit 向量读写）</strong>、非法指令、非法指针解引用以及主机侧未释放的显存泄漏。需要特别警惕的是：PyTorch 显存缓存分配器会一次性向驱动申请大片内存池再切给小张量，导致微小的 4 字节尾部越界落在了池内相邻张量上，平时既不触发硬件页错误也不报错，却会悄无声息地污染其他层的权重或激活！配合 <code>memcheck</code> 与精简独立分配复现，能立刻把越界行揪出来。</li><li><strong><code>racecheck</code>（共享内存数据冒险侦察）：</strong>专门监控同一个线程块内部不同线程对<strong>片上共享内存（SMEM）</strong>的无保护并发访问，精准捕获三类致命数据冒险：<ul><li><strong>写后读冒险（RAW，Read-After-Write）：</strong>生产者线程向共享内存写入新数据后，缺少块同步栅栏，消费者线程就抢跑读取，读到的是上一轮陈旧值或半成品。</li><li><strong>读后写冒险（WAR，Write-After-Read）：</strong>这是单缓冲循环体里<strong>最隐蔽、最高发</strong>的幽灵 Bug！所有线程在“写入后 → 读取前”记得加了第一道栅栏，却忘了在“本轮全部读完 → 下轮重新覆写同一共享缓冲区前”补上第二道栅栏！于是跑得快的 Warp 率先冲进下一轮迭代，一脚把跑得慢的 Warp 正在读的共享内存踩烂！在同型号小数据测试中，有时因为各 Warp 凑巧步调一致而侥幸算对，一上大并发立即间歇性错乱，唯有 <code>racecheck</code> 能百分百静态级零漏报捕获。</li><li><strong>写后写冒险（WAW，Write-After-Write）：</strong>多条线程在无同步且无原子操作的情况下同时向同一共享地址写入不同数值，结果取决于硬件仲裁的不确定先后顺序。</li></ul></li><li><strong><code>initcheck</code>（未初始化全局内存读取侦察）：</strong>全程跟踪每一字节全局显存的写入状态，一旦发现某个核函数读取了“分配出来后从未被主机拷贝或设备写入过”的显存字节，立即报警！典型雷区是：调用空分配接口申请临时工作区或对齐填充槽位（如 MoE 路由对齐张量、Split-KV 临时归约缓冲区），核函数只写了有效前缀而没写填充尾部，下游核却把整行按向量宽位读进来参与乘加或规约——单测中如果驱动刚给的是一片干净全零显存就会蒙混过关，上线后复用显存池里残留的 <code>NaN</code> 或极大浮点垃圾值瞬间引爆整条推理链路！</li><li><strong><code>synccheck</code>（线程束与线程块同步违规侦察）：</strong>专门逮捕两类极具迷惑性的同步死锁与未定义行为：① <strong>分叉块同步栅栏：</strong>程序员在核函数开头写了“若线程坐标越界则直接提前返回”，后面却调用了全块同步栅栏！在较老架构上这会直接永久挂死 GPU，而在独立线程调度架构上虽偶尔不会立刻死锁，仍属严重违反 CUDA 内存模型的未定义行为；② <strong>线程束洗牌/投票掩码违规：</strong>向带掩码同步原语传入了全 1 掩码，但实际上该 Warp 内已有若干条通道落入了另一分支或已退出，未参与本指令，<code>synccheck</code> 会当场指出非法参与掩码！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">GPU 正确性第一道防线：compute-sanitizer 四大动态检验引擎拦截全景</text>\n\n  <!-- Card 1: memcheck -->\n  <rect x=\"18\" y=\"42\" width=\"394\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">① memcheck（内存越界、对齐与泄漏侦察）</text>\n  <text x=\"32\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获：全局/共享/本地内存越界读写、128-bit 未对齐访问</text>\n  <text x=\"32\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获：非法地址解引用、未释放显存与 CUDA API 错误</text>\n  <text x=\"32\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">高发雷区：非 2 的幂素数维度（如 111 / 989）尾部向量化越界</text>\n  <text x=\"32\" y=\"149\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 必加 -lineinfo 编译符号，直接精确定位出错源码行号！</text>\n\n  <!-- Card 2: racecheck -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"442\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② racecheck（共享内存数据冒险侦察）</text>\n  <text x=\"442\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获共享内存中缺乏同步保护的三类并发数据冒险：</text>\n  <text x=\"442\" y=\"106\" font-size=\"12\" fill=\"var(--error)\">  RAW（写后读未同步）· WAR（读后写覆写）· WAW（写后写撞车）</text>\n  <text x=\"442\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">高发雷区：双缓冲流水线第二轮提前覆写第一轮未读完的 SMEM</text>\n  <text x=\"442\" y=\"149\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 区分 Error（必错）与 Warning，双缓冲漏掉后置栅栏秒现形！</text>\n\n  <!-- Card 3: initcheck -->\n  <rect x=\"18\" y=\"176\" width=\"394\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"198\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">③ initcheck（未初始化全局内存读取侦察）</text>\n  <text x=\"32\" y=\"220\" font-size=\"12\" fill=\"var(--foreground)\">• 追踪显存每一字节是否曾被主机拷贝或设备核有效写入</text>\n  <text x=\"32\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获：直接分配空张量（empty）后未填满尾部便被下游读取</text>\n  <text x=\"32\" y=\"262\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">高发雷区：MoE 填充槽位或 Split-KV 临时工作区残留上次垃圾值</text>\n  <text x=\"32\" y=\"283\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 极易在单测全零显存下漏网，上线复用显存池后随机爆 NaN！</text>\n\n  <!-- Card 4: synccheck -->\n  <rect x=\"428\" y=\"176\" width=\"394\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"442\" y=\"198\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">④ synccheck（线程束/块同步违规侦察）</text>\n  <text x=\"442\" y=\"220\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获：分支发散后仅部分线程抵达块同步栅栏造成潜在死锁</text>\n  <text x=\"442\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获：Warp 洗牌/投票掩码包含已提前退出的非活跃通道</text>\n  <text x=\"442\" y=\"262\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">高发雷区：首行写早退判断“越界即 return”，下游却调用块同步！</text>\n  <text x=\"442\" y=\"283\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 绝不能仅靠程序“没卡死”蒙混过关，synccheck 必审违规掩码！</text>\n</svg>",
+      "svg_caption": "图 1：compute-sanitizer 四大动态检验引擎（memcheck / racecheck / initcheck / synccheck）的拦截域与高发缺陷图谱"
+    },
+    {
+      "badge": "二、边界压力构造与低精度黄金参考误差准则",
+      "title": "FP8 的 1 个 ULP 相对误差就高达 12.5%！如何科学设计低精度验收标尺？",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>通过 <code>compute-sanitizer</code> 证明核函数没有越界、竞争和死锁后，第二道防线是<strong>数值正确性验证</strong>。这一关的两大核心学问是：<strong>“喂什么测试数据才能逼出隐藏 Bug？”</strong>以及<strong>“低精度下差多少才算真正通过？”</strong></p><p><strong>一、专业算子单元测试矩阵构造四铁律：</strong></p><ul><li><strong>打破 2 的幂舒适区，强制注入素数与生产不规则形状：</strong>向量化加载（128-bit 每次 8 个 BF16 或 16 个 FP8）和共享内存分块在 <code>hidden_size = 4096</code> 时往往完美对齐；必须把诸如 <code>batch_size ∈ {1, 19, 38, 99, 989, 7807}</code>、<code>hidden_size ∈ {111, 500, 1536, 3584, 16384}</code> 这类奇异素数、非对齐尾部与超大维度全部纳入参数化矩阵（如 SGLang 的 <code>test_norm.py</code>），才能彻底考打尾部回退逻辑与网格跨步边界。</li><li><strong>绝不能只喂标准正态分布，必须人为注入离群点（Outlier）与极端值：</strong>大语言模型真实的激活张量普遍存在“极少数通道数值比主体大 10~100 倍”的尖峰离群特征！若只用标准正态随机数测试量化核，动态缩放因子始终落在温和区间，根本测不出饱和截断（Clamp）、极大值溢出成无穷大或小值下溢成零的隐蔽缺陷。SGLang <code>test_utils.py</code> 的经典做法是固定随机种子后，专门挑选 <strong><code>0.1%</code> 的元素乘以 <code>10</code> 倍</strong>制造真实尖峰离群点！</li><li><strong>针对稀疏与 MoE 算子，构造三档负载分布：</strong>同时覆盖<strong>均衡分配（Balanced）</strong>、<strong>三次方幂律偏斜（Imbalanced）</strong>以及<strong>单专家吃满全批次、其余专家全零（Extreme）</strong>三种极端路由，专杀空专家除零、尾块越界与共享内存调度死锁。</li><li><strong>原地（In-Place）与非原地输出全覆盖：</strong>同时测试“调用方传入已有输出缓冲（含原地修改残差张量）”与“内部新分配输出”双路径，防止指针别名（Aliasing）覆盖未读输入。</li></ul><p><strong>二、黄金参考（Golden Reference）与多精度误差标尺体系：</strong></p><p>检验低精度核函数时，切忌用低精度直接算一遍当作参考！规范流程是把低精度输入<strong>提升至 FP32（必要时 FP64）执行纯数学公式运算作为黄金参考</strong>，再把参考结果舍入回目标格式（或与核函数输出在 FP32 空间比对）。由于不同浮点格式的尾数位宽（决定了 <strong>1 ULP，即最低有效位最小步长</strong>，在数值 <code>1.0</code> 处等于 <code>2^{-尾数位数}</code>）天差地别，必须实施严格的分级验收标准：</p><table class=\"tb-table\"><thead><tr><th>目标数据类型</th><th>尾数位宽与 1 ULP 相对步长</th><th>常见误差判据与工程阈值</th><th>核心设计考量与防误杀要点</th></tr></thead><tbody><tr><td><strong>FP32</strong></td><td>23 位 · <code>1.19 × 10⁻⁷</code></td><td><code>rtol = 1e-5, atol = 1e-6</code></td><td>允许乘加融合（FMA）单次舍入与分离乘加二次舍入间的微弱末位差异</td></tr><tr><td><strong>FP16</strong></td><td>10 位 · <code>9.77 × 10⁻⁴</code></td><td><code>rtol = 1e-3, atol = 1e-3</code></td><td>单步约 <code>0.1%</code>，需警惕平方求和等大动态范围操作在核内未升 FP32 累加导致的 Inf 溢出</td></tr><tr><td><strong>BF16</strong></td><td>7 位 · <code>7.81 × 10⁻³</code></td><td><code>rtol = 1e-2, atol = 2e-2</code></td><td>单步精度就接近 <code>0.8%</code>！若沿用 FP16 的 <code>1e-3</code> 阈值会必然大面积误报失败</td></tr><tr><td><strong>FP8（E4M3）</strong></td><td>仅 3 位 · <strong><code>0.125 (12.5%)</code></strong></td><td><strong>位级 ULP 整数差统计 + 余弦相似度 &gt; 0.999</strong></td><td>仅差 1 个最小编码格相对误差就达 <code>12.5%</code>！固定 <code>rtol</code> 会失效：应把比特视作无符号整型相减，严控<strong>异号数 = 0、差 ≥ 2 ULP 数 = 0</strong>，且差 1 ULP 边界舍入占比 <code>&lt; 0.5%</code>（小张量 <code>&lt; 4%</code>）！</td></tr><tr><td><strong>INT8 / FP4</strong></td><td>极粗离散格（FP4 仅 1 位尾数）</td><td>位级编码差 + 反量化后余弦相似度 / 信噪比（SQNR）</td><td>对 INT8 需注意 <code>127 / absmax</code> 与 <code>1 / (absmax / 127)</code> 倒数顺序可能让极值点在 126↔127 间跳动 1 格，可豁免极值处 1 格跳变但对 ≥ 2 格偏差零容忍！</td></tr></tbody></table>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、浮点非结合律与大模型推理“批量不变性”之谜",
+      "title": "温度设为 0 为何同一提示词仍会吐出不同答案？揭秘非结合律与批量不变性",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>在大模型推理生产部署与前沿强化学习（RLHF / GRPO）训练中，一个困扰行业多年的诡异现象终于在近年来被彻底剖析清楚：<strong>即使把采样温度严格设为 <code>0</code>（纯贪心选最大概率 Token）、固定全部随机种子、并且所有算子早已彻底消灭了非确定性原子加竞争，只要把同一条用户提示词分别放在“单请求（Batch = 1）”和“高并发拼批（Batch = 64）”两种负载下运行，大模型吐出的文本依然会频繁发生肉眼可见的分叉！</strong></p><p>这一现象在金融审计、科学评测可复现以及在线强化学习（推理引擎生成的 Rollout 概率与训练引擎计算出的对数概率若不逐位一致，重要性采样权重失真会直接导致 RL 训练崩溃！）中构成了致命硬伤。追根溯源，罪魁祸首并非“GPU 硬件随机性”，而是两条深植底层的计算机体系结构原理的共振：</p><ol><li><strong>数学根源——IEEE 754 浮点加法不满足结合律：</strong>在理想实数域中，<code>(a + b) + c = a + (b + c)</code> 恒成立；但在有限尾数位宽的计算机浮点运算中，每一次加法后都要对阶截断并舍入！考察一个直白定量反例：在单精度 FP32 中，<code>1.0</code> 处的 1 ULP 步长约为 <code>1.19 × 10⁻⁷</code>，若先计算 <code>(1.0 + 4×10⁻⁸) + 4×10⁻⁸</code>，第一步小量落入半个 ULP 以下被彻底吞噬舍入回 <code>1.0</code>，第二步再次被吞噬，最终等于 <code>1.0</code>；而若换个括号顺序先算 <code>1.0 + (4×10⁻⁸ + 4×10⁻⁸)</code>，两个小量先汇合成 <code>8×10⁻⁸</code> 越过半个 ULP 阈值，再加 <code>1.0</code> 便成功进位为 <code>1.0 + 1.19×10⁻⁷</code>！<strong>只要同一个向量点积或归约求和的“加括号顺序（规约拓扑）”发生了哪怕一丝改变，结果的最低位就会出现 <code>1~2 ULP</code> 偏移</strong>；经过 64~128 层 Transformer 矩阵乘与 Softmax 非线性放大，一旦两个候选词元的原始 Logit 本身非常接近，微小偏移就足以让 Top-1 发生翻盘，并在自回归生成中滚雪球般彻底分道扬镳！</li><li><strong>系统诱因——高性能算子为榨干 SM 吞吐而“看人下菜碟（Batch-Dependent Dispatch）”：</strong>一个孤立的 GPU 核函数在输入形状完全相同时，其实是高度确定性的！真正破坏确定性的，是推理引擎里的<strong>启发式核调度器为了在不同 Batch Size 下都喂满全卡 SM，偷偷为同一条请求切换了不同的并行归约拓扑</strong>！具体暴露在推理链路的三大支柱算子中：<ul><li><strong>支柱一 · 归一化（RMSNorm / LayerNorm）：</strong>常规实现在批次大时让每个线程块独立算 1 行；而在极小批次时，有些优化核为了填满 132 颗 SM 会把单行切成多块跨块归约，直接改写了行内平方和的加括号顺序！</li><li><strong>支柱二 · 矩阵乘法（GEMM / Linear）：</strong>在 <code>M = 1</code>（Decode 单请求）时，cuBLAS/CUTLASS 为了防止大部分 SM 空闲，会自动启用 <strong>Split-K</strong> 把内积维 <code>K</code> 拆成 8 段由 8 颗 SM 分算再二次归约，或者切换为专用的小分块 GEMV 核；而到了 <code>M = 64</code> 时，SM 已经吃饱，调度器瞬间切回单分块大 <code>Tile_K</code> 的标准 GEMM 核！同一行激活向量与同一份权重矩阵的内积括号顺序截然不同，批量不变性荡然无存！</li><li><strong>支柱三 · 注意力机制（FlashAttention-3/4）：</strong>这是破坏批量不变性最隐蔽的“重灾区”！剖析 SGLang 的 Blackwell FA-4 真实源码，足足存在<strong>四处随批次大小悄悄改变同一查询行比特结果的切换机关</strong>：① 低并发单行 Decode 会自动切去 <strong>SwapAB</strong> 专属解码核（其矩阵转置排布与标准核舍入路径不同）；② 当批次增长跨过“一整波 SM（One Wave）”门槛时，调度器会自动把头维 256 或 MLA 核从 <strong>2-CTA 集群模式切回 1-CTA 模式</strong>（两者内部指数近似指令的舍入细节不同）；③ 开放式 <strong>Split-KV 自动分片数</strong> 会随总请求数动态增减（Batch=1 切 8 片、Batch=64 切 1 片，二次 LSE 归并顺序彻底改变，实测在 SM100 上单层即可引发高达 <code>1.2 × 10⁻⁴</code> 的差异！）；④ <strong>因果/局部掩码边界分流</strong>：在常规高速核中，为了提速，对角线以内纯有效块走“无掩码快路径”、对角线边界块走“带掩码路径”，若两条路径的指数与舍入微有差异，同一条查询行因为和不同数量的邻居共享同一个 Q 分块，所落入的路径就会不同！</li></ul></li></ol><p>由此，<strong>批量不变性（Batch Invariance）</strong>的核心工程定义与设计铁律豁然开朗：<strong>必须确保任意一条样本（查询行）计算出的每一个输出比特，只由该样本自身的输入数据决定，绝对不随同一批次中其他样本的数量或排列位置而改变！</strong>落实到三大算子即是三道死锁：① RMSNorm 强制每行采用固定线程数与固定规约树拓扑；② GEMM 锁定与 M 维度无关的固定 <code>Tile_K</code> 切分与单一核函数路径（禁用动态 Split-K）；③ FlashAttention 全局激活批量不变性标志（如 SGLang 的 <code>set_batch_invariant(True)</code>），<strong>同时关闭 SwapAB、禁止 2-CTA ↔ 1-CTA 动态切换、将开放式 Split-KV 强制锁死为 <code>num_splits = 1</code>（或全局统一固定分块长度）、并令所有 KV 块走统一的掩码代码路径</strong>，且把该模式编入编译缓存键（<code>compile_key</code>）与常规高速内核彻底隔离！诚然，开启批量不变性在极小 Batch 下会付出一定的并行度与延迟代价（典型约 <code>10%~25%</code> 性能折损），但它换来的却是 <strong><code>0-Bit</code> 逐位绝对一致</strong> 的工业级可复现推理与稳如磐石的 RL 训推一致性！</p>",
+      "svg": "<svg viewBox=\"0 0 840 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"325\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">浮点非结合律引发批量输出漂移 vs 批量不变性（Batch Invariance）确定性重构</text>\n\n  <!-- Top: Non-batch-invariant drift -->\n  <rect x=\"18\" y=\"40\" width=\"804\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">① 常规吞吐优先模式（破坏批量不变性）：同一条请求在不同并发 Batch 下结果逐位漂移！</text>\n\n  <rect x=\"32\" y=\"72\" width=\"222\" height=\"78\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"143\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Batch = 1（低并发）</text>\n  <text x=\"143\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自动切 Split-KV = 8 吃满 SM</text>\n  <text x=\"143\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">触发 SwapAB / 2-CTA 解码核</text>\n  <text x=\"143\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">规约树：((a+b)+(c+d))+...</text>\n\n  <text x=\"278\" y=\"116\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">≠</text>\n\n  <rect x=\"302\" y=\"72\" width=\"222\" height=\"78\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"413\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Batch = 64（高并发）</text>\n  <text x=\"413\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自动降 Split-KV = 1（SM 已满）</text>\n  <text x=\"413\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切回标准 1-CTA 前向主核</text>\n  <text x=\"413\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">规约树：(((a+b)+c)+d)+...</text>\n\n  <line x1=\"524\" y1=\"111\" x2=\"554\" y2=\"111\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"560\" y=\"72\" width=\"248\" height=\"78\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"684\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">灾难链式放大（即使温度 = 0）</text>\n  <text x=\"684\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每层 1 ULP 舍入差经 80 层放大</text>\n  <text x=\"684\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">→ Top-1 Logit 翻转、输出分叉！</text>\n  <text x=\"684\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">→ RL 在线采样与训练概率失配</text>\n\n  <!-- Bottom: Batch-invariant deterministic mode -->\n  <rect x=\"18\" y=\"178\" width=\"804\" height=\"134\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"32\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 批量不变性模式（Batch Invariance）：锁死“每条查询行的规约拓扑仅取决于自身输入，与同批队友彻底无关”</text>\n\n  <rect x=\"32\" y=\"212\" width=\"244\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"154\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1. RMSNorm 固定规约拓扑</text>\n  <text x=\"154\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无论 Batch 大小，每行严格按相同</text>\n  <text x=\"154\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">线程数与二叉树顺序累加平方和</text>\n  <text x=\"154\" y=\"288\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">禁止随并发动态切分归约维度</text>\n\n  <rect x=\"296\" y=\"212\" width=\"244\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"418\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2. GEMM 固定 K 维分块核</text>\n  <text x=\"418\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">禁用依赖 M 尺寸自动切换不同</text>\n  <text x=\"418\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Tile_K 或动态 Split-K 核函数</text>\n  <text x=\"418\" y=\"288\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保证每一行点积累加括号完全同构</text>\n\n  <rect x=\"560\" y=\"212\" width=\"248\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"684\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. Attention 锁单核与统一掩码</text>\n  <text x=\"684\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">禁用 SwapAB、禁用 2CTA↔1CTA 切换</text>\n  <text x=\"684\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">开放 Split-KV 强制锁定 num_splits=1</text>\n  <text x=\"684\" y=\"288\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">所有 KV 块统一掩码路径 → 逐位一致！</text>\n</svg>",
+      "svg_caption": "图 2：吞吐优先模式随 Batch 切换核拓扑引发浮点非结合律漂移（上）vs 批量不变性三支柱锁死规约拓扑实现逐位确定性（下）"
+    },
+    {
+      "badge": "四、构建持续集成（CI）四层全自动正确性守门体系",
+      "title": "从本地调试到合入主干：如何把防线沉淀为自动拦截回归的工程流水线？",
+      "k_ids": [
+        "K2",
+        "K6"
+      ],
+      "body_html": "<p>在拥有数百个手写 CUDA/CuTe/Triton 算子的大型推理引擎仓库（如 SGLang）中，单靠工程师个人自觉“口头保证没问题”绝无可能长期守住正确性底线。工业界成熟的算子质量门禁（Quality Gate）将本节全部核心手段串联为<strong>四层渐进式自动化验证流水线</strong>：</p><ol><li><strong>第一层 · 编译期与静态防御（零运行耗时）：</strong>开启严格的编译器告警（如类型收窄、未使用变量、局部内存溢出告警）以及 C++20 静态概念与编译期断言，把对齐尺寸、类型位宽、共享内存容量越界直接挡在编译阶段。</li><li><strong>第二层 · <code>compute-sanitizer</code> 夜间与关键 PR 深度扫描：</strong>针对新增或修改的底层核函数，选取一组精炼但覆盖素数维度与极端边界的小尺寸测试用例（控制耗时在数分钟内），依次跑通 <code>memcheck</code>、<code>racecheck</code>、<code>initcheck</code>、<code>synccheck</code> 四件套，要求全部 <code>0 Error</code> 方可放行。</li><li><strong>第三层 · 多形状多精度参数化单元测试（每次 PR 必跑）：</strong>如 <code>test_norm.py</code> 与 <code>test_utils.py</code> 所示，对照 FP32/FP64 黄金参考自动扫遍标准尺寸、素数尺寸、生产真实不规则尺寸、尖峰离群点与极端偏斜 MoE 路由，对 FP16/BF16 执行分级 <code>rtol/atol</code> 校验，对 FP8/INT8 执行位级 ULP 统计校验，并附带验证基准脚本自带的 <code>--verify_only</code> 校验接口防止性能脚本与实现脱节。</li><li><strong>第四层 · 确定性与批量不变性回归测试（Bit-Exact 守门）：</strong>在开启批量不变性开关后，随机抽取真实请求，将其分别打包进 <code>Batch = 1</code>、<code>Batch = 7</code>、<code>Batch = 32</code>、<code>Batch = 64</code> 以及不同打乱顺序的拼批组合中执行前向，强制断言输出张量达到<strong>逐位精确相等（零绝对误差、哈希完全一致）</strong>，彻底杜绝后续性能优化 PR 在不知情的情况下悄悄破坏确定性契约！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "工业级算子上线前“五关验尸”实战沙盘：从暗雷遍布到逐位确定交付",
+    "subtitle": "追踪一个新开发的高性能融合量化与注意力算子如何连续闯过五道生死质量门禁，把每一处隐蔽缺陷扼杀在上线之前",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "第一关 memcheck + 素数形状：抓获 128-bit 向量化尾部越界",
+        "desc": "研发同学用 hidden=4096（8 的倍数）测完觉得完美无缺；测试矩阵切入素数 hidden=111 并挂载 compute-sanitizer --tool memcheck 后瞬间亮红警：最后一条 128-bit 宽位加载跨越数组末尾 2 字节触发非法全局读！通过在主循环保留对齐宽位加载、对余数尾部回退至带边界检查的标量通道，memcheck 正式清零报错。",
+        "metrics": [
+          {
+            "label": "测试触发维度",
+            "value": "素数 hidden = 111",
+            "tone": "warning"
+          },
+          {
+            "label": "拦截工具",
+            "value": "memcheck (-lineinfo)",
+            "tone": "primary"
+          },
+          {
+            "label": "捕获缺陷类型",
+            "value": "尾部越界 16B 读取",
+            "tone": "warning"
+          },
+          {
+            "label": "修复后状态",
+            "value": "0 Errors（安全放行）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "第一关破案：切忌只测 2 的幂对齐尺寸，素数维度 + memcheck 是向量化尾部越界的头号克星",
+        "points": [
+          "PyTorch 显存池可能掩盖微小越界不崩溃，必须依靠 memcheck 的逐字节影子边界检查才能百分百捉拿。",
+          "编译核函数时附加 -lineinfo 几乎无性能损毁，却能让 sanitizer 直接报出精确到行的缺陷位置。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · memcheck 素数形状排雷：揪出 128-bit 向量化尾部越界隐患</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"32\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">测试陷阱：仅测 hidden=4096（8 的倍数）全部绿灯，切到素数 hidden=111 立刻现原形！</text>\n  <rect x=\"32\" y=\"72\" width=\"384\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"224\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">有效数据：元素 0 .. 110（共 222 字节 BF16）</text>\n  <rect x=\"418\" y=\"72\" width=\"190\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"513\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">128-bit 末包越界读 2 B！</text>\n\n  <line x1=\"320\" y1=\"126\" x2=\"320\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"18\" y=\"150\" width=\"604\" height=\"80\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"32\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">compute-sanitizer --tool memcheck 精准捕获 + 修复方案</text>\n  <text x=\"32\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">• 报错定位：Invalid __global__ read of size 16 bytes at rmsnorm.cuh:142 (Out of bounds)</text>\n  <text x=\"32\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">• 根治：主段对齐部分跑 128-bit 向量加载，剩余非对齐尾部自动回退标量安全边界检查！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "第二关 racecheck / synccheck / initcheck：扫清并发覆写、死锁与脏槽",
+        "desc": "内存不越界后，继续挂载其余三件套全检：① racecheck 在共享内存循环中抓获严重的 WAR（读后写）冒险——快 Warp 提前进入下轮覆写了慢 Warp 正在读的数据，补齐后置同步栅栏根治；② synccheck 抓到越界线程提前 return 导致后续块同步分叉违规；③ initcheck 抓到空分配临时槽位未初始化就被读取的脏值隐患，逐一清零！",
+        "metrics": [
+          {
+            "label": "racecheck 捕获",
+            "value": "SMEM WAR 覆写冒险",
+            "tone": "warning"
+          },
+          {
+            "label": "synccheck 捕获",
+            "value": "早退导致栅栏分叉",
+            "tone": "warning"
+          },
+          {
+            "label": "initcheck 捕获",
+            "value": "empty 临时区未写即读",
+            "tone": "warning"
+          },
+          {
+            "label": "四件套复检总计",
+            "value": "全部 0 Error ✓",
+            "tone": "success"
+          }
+        ],
+        "status_line": "第二关通关：四件套联审彻底清除了仅在高并发/显存复用/换卡时才会间歇发作的幽灵 Bug",
+        "points": [
+          "单缓冲共享内存循环必须成对配备“写后同步（防 RAW）”与“读完后再写前同步（防 WAR）”，漏掉后者极易漏测。",
+          "含块同步的核函数严禁部分线程提前 return 脱离同步集合，越界通道应改用谓词屏蔽并写入安全零值。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · racecheck &amp; synccheck 双剑齐发：抓出双缓冲 WAR 覆写与分叉死锁</text>\n\n  <!-- Left: racecheck WAR -->\n  <rect x=\"18\" y=\"40\" width=\"296\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"166\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">racecheck 抓获共享内存 WAR 冒险</text>\n  <rect x=\"32\" y=\"74\" width=\"268\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"166\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 0（快）：算完立刻写下一轮 SMEM[0]</text>\n  <text x=\"166\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">Warp 3（慢）：仍在读本轮 SMEM[0]！</text>\n  <rect x=\"32\" y=\"128\" width=\"268\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"166\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">WAR Hazard Error：漏加消费后置栅栏</text>\n  <text x=\"166\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">平时靠碰巧同拍掩盖，一换 GPU 立即算错</text>\n  <text x=\"166\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">修复：在消费读完与下轮覆写间补齐同步</text>\n  <text x=\"166\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">（或改为双槽交替缓冲解耦读写）</text>\n\n  <!-- Right: synccheck & initcheck -->\n  <rect x=\"326\" y=\"40\" width=\"296\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"474\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">synccheck &amp; initcheck 截杀隐蔽雷区</text>\n  <rect x=\"340\" y=\"74\" width=\"268\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"474\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">synccheck：越界线程提前 return，剩余</text>\n  <text x=\"474\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">线程调用块同步 → 违规分叉栅栏！</text>\n  <rect x=\"340\" y=\"128\" width=\"268\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"474\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">initcheck：空分配临时槽位未清零即读</text>\n  <text x=\"474\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">显存池复用脏数据触发线上随机 NaN</text>\n  <text x=\"474\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">修复：全块线程无早退共赴同步，</text>\n  <text x=\"474\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">越界通道以 0 参与归约 + 全量显式写回</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "第三关 低精度黄金参考与位级 ULP 标尺：用 10× 离群点检验 FP8 量化核",
+        "desc": "硬件安全过关后转入数值精度考验。按 SGLang test_utils.py 规范，在输入中人为注入千分之一的 10× 离群点，并与 FP32 黄金参考比对：对 BF16 采用 rtol=1e-2 / atol=2e-2 避免被 7 位尾数误杀；对 FP8 e4m3fn 放弃粗糙的固定相对误差，改用 uint8 位级整数差核验——确保符号翻转 = 0、差 ≥ 2 ULP = 0、边界 1 ULP 舍入占比仅为 0.18% (< 0.5%)，漂亮通过！",
+        "metrics": [
+          {
+            "label": "离群点压力测试",
+            "value": "0.1% 元素 × 10 尖峰",
+            "tone": "primary"
+          },
+          {
+            "label": "FP8 异号 / ≥2 ULP",
+            "value": "0 / 0（零容忍 ✓）",
+            "tone": "success"
+          },
+          {
+            "label": "FP8 1-ULP 占比",
+            "value": "0.18% (< 0.5% 红线)",
+            "tone": "success"
+          },
+          {
+            "label": "黄金参考精度",
+            "value": "FP32 全程高精度参考",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "第三关通关：科学的分级容差与位级 ULP 判据兼顾了高检出率与零误报率",
+        "points": [
+          "FP8 e4m3fn 仅 3 位尾数，单格相对间距达 12.5%，必须借助位级 ULP 统计与余弦相似度联合把关。",
+          "固定种子注入 10× 离群点能有效暴露动态分组缩放（Group Scale）溢出、下溢或截断逻辑漏洞。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · 低精度误差标尺校准：千分之一 10× 离群点注入与 FP8 位级 ULP 验收</text>\n\n  <!-- Left: Precision tolerance table -->\n  <rect x=\"18\" y=\"40\" width=\"302\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"169\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">差异化精度验收准则（对照 FP32 黄金参考）</text>\n\n  <rect x=\"30\" y=\"74\" width=\"278\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"169\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FP16（10 位尾数）：rtol=1e-3, atol=1e-3</text>\n\n  <rect x=\"30\" y=\"118\" width=\"278\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"169\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">BF16（7 位尾数）：rtol=1e-2, atol=2e-2</text>\n\n  <rect x=\"30\" y=\"162\" width=\"278\" height=\"54\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"169\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FP8 e4m3fn（仅 3 位尾数，步长 12.5%）</text>\n  <text x=\"169\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">改用位级整数差：0 异号、0 差≥2 ULP！</text>\n\n  <!-- Right: FP8 bit-level check -->\n  <rect x=\"332\" y=\"40\" width=\"290\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"477\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang test_utils.py 位级严控逻辑</text>\n\n  <text x=\"346\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">① 注入 0.1% 的 10× 离群点检验动态缩放</text>\n  <text x=\"346\" y=\"112\" font-size=\"12\" fill=\"var(--foreground)\">② 将 FP8 视作 uint8 做位级整数差 diff</text>\n  <text x=\"346\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 符号翻转数 == 0（严禁正负号错判）</text>\n  <text x=\"346\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 大偏差（diff ≥ 2 ULP）== 0（零容忍！）</text>\n  <text x=\"346\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 边界舍入 1 ULP 占比 &lt; 0.5%（小张量 &lt; 4%）</text>\n  <text x=\"346\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">既防漏杀真实 Bug，又不误杀合法半值舍入！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "第四关 批量漂移复现：抓出“温度=0 依然输出分叉”的幕后真凶",
+        "desc": "算子进入端到端推理联调后，QA 报障：温度设为 0 时，同一条 Prompt 单独发（Batch=1）与混在 64 并发里发（Batch=64）吐出的答案竟在第 17 个词分叉！逐层二分定位直指注意力与线性层——虽然全无原子竞争，但 Batch=1 时 FA4 偷偷切到了 SwapAB + Split-KV=4 + 2-CTA，而 Batch=64 时切回了标准 1-CTA + Split=1，浮点非结合律引发 1.2e-4 误差经深层放大触发 Logit 翻盘！",
+        "metrics": [
+          {
+            "label": "Batch=1 vs 64 差异",
+            "value": "单层 1.2e-4（触发分叉）",
+            "tone": "warning"
+          },
+          {
+            "label": "物理根本原因",
+            "value": "浮点非结合律 + 切核",
+            "tone": "warning"
+          },
+          {
+            "label": "触发切换机关",
+            "value": "SwapAB / 2CTA / SplitKV",
+            "tone": "warning"
+          },
+          {
+            "label": "因果边界隐患",
+            "value": "双路径掩码舍入不一致",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "第四关破局：锁定“随 Batch 动态切换归约拓扑”才是温度=0 却非确定性的真正元凶",
+        "points": [
+          "消除原子加只是确定性的第一步，只要分块或 Split-KV 份数随 Batch 变动，浮点加法非结合律就会改写比特结果。",
+          "哪怕是在无 Split-KV 的单块内，如果因果掩码块与非掩码块走了不同的近似指数路径，也会引入批内位置依赖。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · 复现批量漂移惨案：同一提示词在 Batch=1 与 Batch=64 下输出分叉！</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">贪心解码（temperature=0）对比实验：完全相同的 Prompt 放入不同并发批次</text>\n\n  <rect x=\"32\" y=\"72\" width=\"272\" height=\"48\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"168\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单独推理（Batch = 1）</text>\n  <text x=\"168\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FA4 自动选 SwapAB + Split-KV=4 + 2CTA</text>\n\n  <text x=\"320\" y=\"100\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">vs</text>\n\n  <rect x=\"336\" y=\"72\" width=\"272\" height=\"48\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"472\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">混跑推理（Batch = 64）</text>\n  <text x=\"472\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FA4 切标准核 + Split-KV=1 + 1CTA</text>\n\n  <rect x=\"18\" y=\"146\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"32\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">定位根因：浮点加法不满足结合律，四处动态切换改写了同一查询行的舍入括号顺序！</text>\n  <text x=\"32\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">• 实测单层 SM100 输出差异达 1.2e-4，跨 64 层 Transformer 指数放大导致第 17 个 Token 翻盘！</text>\n  <text x=\"32\" y=\"212\" font-size=\"12\" fill=\"var(--error)\">• 甚至在因果边界块中，不同掩码分支的 exp2 舍入路径不同也会令单行位值依赖同批队友数！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "第五关 启用批量不变性模式：四重锁死换来 0-Bit 逐位绝对一致",
+        "desc": "在进程初始化阶段调用 SGLang 的 set_batch_invariant(True) 并编入 compile_key 隔离缓存：系统自动锁定 RMSNorm 固定规约、GEMM 固定分块，并在 FA4 中一举禁用 SwapAB、禁用 2CTA↔1CTA 切换、将开放式 Split-KV 锁定为 1、强制 block_info 让全部 KV 块走统一掩码路径。复测 Batch=1 / 7 / 32 / 64 及任意乱序拼批，同一请求输出张量最大绝对误差精确归零（0.0），逐位全等交付上线！",
+        "metrics": [
+          {
+            "label": "Batch=1 vs 64 误差",
+            "value": "0.0（Bit-Exact 逐位同）",
+            "tone": "success"
+          },
+          {
+            "label": "编译缓存隔离",
+            "value": "compile_key 独立键",
+            "tone": "primary"
+          },
+          {
+            "label": "四大切换机关",
+            "value": "全部强制锁死单一路径",
+            "tone": "success"
+          },
+          {
+            "label": "全链路质量状态",
+            "value": "五关全绿 · 准予发布！",
+            "tone": "success"
+          }
+        ],
+        "status_line": "五关全胜收官：硬件零错误 + 数值严达标 + 逐位确定性，铸就真正可托付生产的工业算子！",
+        "points": [
+          "把 batch_invariant 编入编译键，确保开启确定性模式时与默认高速模式的已编译内核缓存互不污染。",
+          "虽然固定单分片在小 Batch 下会略损部分吞吐，但为金融审计、确定性评测与 RL 训推一致提供了不可替代的基石。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · 激活批量不变性（set_batch_invariant）：四锁齐下实现 0-Bit 逐位确定性</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang FA4 批量不变性模式（batch_invariance.py + interface.py + block_info.py）四重锁定：</text>\n\n  <rect x=\"32\" y=\"72\" width=\"136\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"100\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">锁 ① 禁 SwapAB</text>\n  <text x=\"100\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">统一走标准前向核</text>\n  <text x=\"100\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">杜绝单行舍入分叉</text>\n\n  <rect x=\"178\" y=\"72\" width=\"136\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"246\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">锁 ② 禁 2CTA 切换</text>\n  <text x=\"246\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全程固定单一拓扑</text>\n  <text x=\"246\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不随波次变 exp2</text>\n\n  <rect x=\"324\" y=\"72\" width=\"138\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"393\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">锁 ③ 固定 Split=1</text>\n  <text x=\"393\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">开放分片锁死为 1</text>\n  <text x=\"393\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">消灭动态二次归并</text>\n\n  <rect x=\"472\" y=\"72\" width=\"136\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"540\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">锁 ④ 统一全掩码</text>\n  <text x=\"540\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">所有 KV 块走同路径</text>\n  <text x=\"540\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">并写入编译缓存键</text>\n\n  <rect x=\"18\" y=\"166\" width=\"604\" height=\"64\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"191\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">验收结果：Batch = 1 / 7 / 32 / 64 同一查询行输出最大绝对误差 = 0.0（Bit-Exact 逐位全等！）</text>\n  <text x=\"320\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">彻底打通金融/科学审计级可复现推理与 RL 强化学习 On-Policy 训推严格一致的最后一公里！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了四件套检验、低精度误差标尺与批量不变性原理后，下面直接精读 SGLang 仓库中真实运行的四份核心质量防线与确定性源码。",
+    "dictionary": [
+      {
+        "concept": "FP32 黄金参考与多精度容差断言",
+        "symbol": "llama_rms_norm() / assert_close_norm()",
+        "file": "python/sglang/kernels/aot/tests/test_norm.py",
+        "note": "在 FP32 空间执行标准公式算出黄金参考，并对 BF16 与 FP16 分别施加差异化 rtol/atol 与素数/生产形状全覆盖"
+      },
+      {
+        "concept": "尖峰离群点与三档 MoE 负载生成器",
+        "symbol": "create_per_token_group_quant_test_data()",
+        "file": "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
+        "note": "构造 0.1%×10 尖峰离群点以及 balanced/imbalanced/extreme 三种极端 MoE 路由负载，专杀边缘缩放漏洞"
+      },
+      {
+        "concept": "FP8 / INT8 位级 ULP 分层统计验收",
+        "symbol": "assert_all_close_or_tiny_diff()",
+        "file": "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
+        "note": "将 FP8 视作 uint8 统计异号数、≥2 ULP 误差数（均须为 0）与 1 ULP 边界比例（<0.5%），并精准豁免 INT8 极值 127 截断跳变"
+      },
+      {
+        "concept": "进程级批量不变性全局状态开关",
+        "symbol": "set_batch_invariant() / is_batch_invariant()",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/batch_invariance.py",
+        "note": "无需穿透每层 autograd 签名即可在首次编译前统一开启确定性模式，并直接参与前向编译缓存键隔离"
+      },
+      {
+        "concept": "注意力确定性统一掩码路径锁定",
+        "symbol": "BlockInfo.get_n_block_min_causal_local_mask()",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/block_info.py",
+        "note": "批量不变性模式下强制返回 n_block_min 使所有 KV 块走同一掩码舍入路径，消除跨块路径分叉导致的位值差异"
+      },
+      {
+        "concept": "注意力调度器禁用动态切核与自动 Split-KV",
+        "symbol": "_get_fwd_inputs() / _flash_attn_fwd()",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/interface.py",
+        "note": "在批量不变性模式下自动禁用 SwapAB、关闭通用前向 2CTA 切换，并将开放式 num_splits 强制锁死为 1"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：黄金参考与素数/生产形状测试",
+        "title": "test_norm.py：FP32 黄金参考、BF16/FP16 分级容差与非对齐形状矩阵",
+        "file": "python/sglang/kernels/aot/tests/test_norm.py",
+        "lines": "L13-L132",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>若把输入保留在 FP16/BF16 下做平方均值参考，参考结果自身就会发生中间精度坍塌或溢出；此外，若仅用 <code>4096</code> 这类 2 的幂对齐尺寸测试，极易放过非对齐尾部越界；而拿 FP16 的 <code>1e-3</code> 容差去卡 7 位尾数的 BF16 又会大面积误报失败。</p><p><strong>核心执行机制：</strong><code>llama_rms_norm</code> 与 <code>fused_add_rms_norm</code> 严格先将 <code>x</code>、<code>residual</code> 和 <code>weight</code> 全部提升至 <code>float32</code> 完成残差加、方差与倒数平方根计算，最后一步才转回原始精度作为黄金参考；<code>assert_close_norm</code> 按数据类型精准区分容忍门槛（BF16 用 <code>rtol=1e-2, atol=2e-2</code>，FP16 用 <code>1e-3</code>）；参数化矩阵专门引入 <code>19, 99, 989</code> 与 <code>111, 500, 3584</code> 以及生产真实怪异形状 <code>(7807, 128)</code> 全面压测边界与原地写回。</p>",
+        "code": "# 1. FP32 黄金参考实现：强制升精度计算平方均值与 rsqrt，杜绝参考值自身精度坍塌\ndef llama_rms_norm(x, w, eps=1e-6):\n    orig_dtype = x.dtype\n    x = x.float()                                        # 提升至 FP32 保护累加动态范围\n    variance = x.pow(2).mean(dim=-1, keepdim=True)       # 沿最后一维高精度求均方\n    x = x * torch.rsqrt(variance + eps)                  # 计算归一化缩放因子\n    x = x * w.float()                                    # 乘以 FP32 权重\n    x = x.to(orig_dtype)                                 # 仅在最终输出时舍入回目标低精度\n    return x\n\n# 2. 按浮点尾数位宽定制差异化容差（BF16 仅 7 位尾数，1 ULP≈7.8e-3，不可照搬 FP16 的 1e-3！）\ndef assert_close_norm(actual, expected, dtype):\n    if dtype is torch.bfloat16:\n        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)\n    else:\n        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)\n\n# 3. 素数/非对齐尺寸 + 原地(specify_out=True)/非原地双路径全覆盖参数化矩阵\n@pytest.mark.parametrize(\"batch_size\", [1, 19, 99, 989])                # 含大量素数与奇数批次\n@pytest.mark.parametrize(\"hidden_size\", [111, 500, 1024, 3072, 3584, 4096, 8192, 16384])\n@pytest.mark.parametrize(\"dtype\", [torch.float16])\n@pytest.mark.parametrize(\"specify_out\", [True, False])                  # 同时测外部缓冲与内部新分配\ndef test_norm(batch_size, hidden_size, dtype, specify_out):\n    x = torch.randn(batch_size, hidden_size).to(0).to(dtype)\n    w = torch.randn(hidden_size).to(0).to(dtype)\n    y_ref = llama_rms_norm(x, w)                                        # 获取 FP32 黄金参考\n    enable_pdl = is_arch_support_pdl()                                  # 自动适配 Hopper+ PDL 特性\n    y = torch.empty_like(x) if specify_out else None\n    y = sgl_kernel.rmsnorm(x, w, out=y, enable_pdl=enable_pdl) if specify_out else sgl_kernel.rmsnorm(x, w, enable_pdl=enable_pdl)\n    torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)\n\n# 4. 专门收录线上真实推理抓取到的非规则生产形状（如 38×4096、1240×1536、7807×128）\nPRODUCTION_LIKE_NORM_CASES = [\n    (38, 4096, torch.bfloat16),\n    (1240, 1536, torch.bfloat16),\n    (7807, 128, torch.bfloat16),\n]"
+      },
+      {
+        "tab_label": "卡片 2：离群点压测与 FP8/INT8 位级验收",
+        "title": "test_utils.py：千分之一 10× 离群点、极端 MoE 路由与 FP8/INT8 位级 ULP 检验",
+        "file": "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
+        "lines": "L36-L131",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>FP8（E4M3）仅有 3 位尾数，相邻两个合法编码之间相对差距高达 <code>12.5%</code>，直接套用 <code>assert_close(rtol=1e-2)</code> 会因为合法的 1 ULP 边界舍入频频误炸，而把 <code>rtol</code> 放大到 <code>0.2</code> 又会放走严重的缩放系数错误！同时，普通正态分布测不出大模型激活尖峰与 MoE 极端偏斜路由下的量化缺陷。</p><p><strong>核心执行机制：</strong>数据生成器专门构造 <code>balanced</code> / <code>imbalanced</code>（立方偏斜）/ <code>extreme</code>（首专家全满、其余全零）三种 MoE 路由，并对稠密输入中千分之一元素乘以 <code>10</code> 倍模拟激活尖峰。<code>assert_all_close_or_tiny_diff</code> 把 <code>float8_e4m3fn</code> 按底层比特直接重解释为 <code>uint8</code> 升至 <code>int16</code> 求整数格差：强制要求<strong>符号错误数为 0、相差 ≥ 2 ULP 数为 0</strong>，仅允许不超过 <code>0.5%</code>（小张量 ≤ 4096 时为 <code>4%</code>）的元素落在 1 ULP 舍入边界；对 <code>int8</code> 还贴心豁免了极值点 <code>|x| == 127</code> 因乘除倒数顺序引起的 126↔127 单格截断跳动。</p>",
+        "code": "# 1. 构造极端测试数据：三档 MoE 负载（均衡 / 三次方偏斜 / 全压单专家）+ 0.1%×10 尖峰离群点\nif masked_layout_mode == \"balanced\":\n    masked_m = _compute_balanced_split(num_tokens, num_local_experts)\nelif masked_layout_mode == \"imbalanced\":\n    masked_m = _compute_imbalanced_split(num_tokens, num_local_experts, gen_cpu=gen_cpu)\nelif masked_layout_mode == \"extreme\":\n    # 极端边界：全部 Token 集中到专家 0，其余所有专家均为 0，专杀空专家越界或除零！\n    masked_m = torch.tensor([num_tokens] + [0] * (num_local_experts - 1), dtype=torch.int)\n# ... 稠密分支下随机挑出 0.1% 的元素放大 10 倍，制造大模型真实的 Outlier 激活尖峰：\nx[torch.randn(x.shape, device=device, generator=gen_cuda) < 0.001] *= 10\n\n# 2. 低比特 FP8 / INT8 位级 ULP 分层严格验收函数\ndef assert_all_close_or_tiny_diff(a: torch.Tensor, b: torch.Tensor):\n    assert (a.shape == b.shape) and (a.dtype == b.dtype)\n    numel = a.numel()\n    if a.dtype == torch.float8_e4m3fn:\n        # 核心绝技：将 FP8 比特无损视为 uint8，再转 int16 相减，直接测出精确的 ULP 编码步长差！\n        a_u8, b_u8 = a.view(torch.uint8), b.view(torch.uint8)\n        diff_u8 = (a_u8.to(torch.int16) - b_u8.to(torch.int16)).abs()\n        count_diff_sign = ((a_u8 >= 0) & (b_u8 < 0)).sum().item()  # 检查符号异常\n        count_tiny_diff = (diff_u8 == 1).sum().item()              # 统计 1 ULP 边界舍入个数\n        count_large_diff = (diff_u8 >= 2).sum().item()             # 统计 ≥2 ULP 的不可容忍大误差\n    elif a.dtype == torch.int8:\n        a_i16, b_i16 = a.to(torch.int16), b.to(torch.int16)\n        diff = (a_i16 - b_i16).abs()\n        # 豁免 INT8 组极值点：127/absmax 与 1/(absmax/127) 截断差异可致极值在 126↔127 间差 1 格\n        at_absmax = torch.maximum(a_i16.abs(), b_i16.abs()) == 127\n        count_diff_sign = ((a >= 0) & (b < 0)).sum().item()\n        count_tiny_diff = ((diff == 1) & ~at_absmax).sum().item()\n        count_large_diff = (diff >= 2).sum().item()\n    # 三重铁律：零符号错 + 零 ≥2 ULP 大偏差 + 1 ULP 边界误差占比 < 0.5%（小张量 < 4%）\n    assert (\n        (count_diff_sign == 0)\n        and (count_large_diff == 0)\n        and ((count_tiny_diff / numel < 0.005) or ((count_tiny_diff / numel < 0.04) and (numel <= 4096)))\n    )"
+      },
+      {
+        "tab_label": "卡片 3：批量不变性全局开关与掩码路径锁定",
+        "title": "batch_invariance.py + block_info.py：进程级确定性开关与消除边界舍入路径分叉",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/batch_invariance.py",
+        "lines": "L1-L17",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>若要求上层框架把 <code>batch_invariant</code> 布尔标志逐层透传过数十个 PyTorch <code>autograd.Function</code> 接口既繁琐又容易遗漏；而更深层的问题在于：即使调度器禁用了 SwapAB、2-CTA 与动态 Split-KV，只要内核内部仍把“全有效 KV 块”与“因果边界掩码 KV 块”拆成两条不同算术路径，同一查询行仍可能因批内其他行切分位置不同而得到不同比特！</p><p><strong>核心执行机制：</strong><code>batch_invariance.py</code> 提供轻量进程级开关（<code>set_batch_invariant</code> / <code>is_batch_invariant</code>），在首次编译前生效并被 <code>interface.py</code> 写入 <code>compile_key</code> 防止与高速模式缓存混用；随后 <code>interface.py</code> 联动关闭 <code>SwapAB</code>、禁用 <code>2CTA</code> 切换并锁死开放分片 <code>num_splits = 1</code>；而在设备端 <code>block_info.py</code> 中，一旦编译期常量 <code>self.batch_invariant</code> 为真，<code>get_n_block_min_causal_local_mask</code> 直接返回 <code>n_block_min</code>，强制所有 KV 块走完全一致的统一掩码与舍入路径，实现真正的 0-Bit 批量不变性！</p>",
+        "code": "# 文件 1：python/sglang/kernels/ops/attention/flash_attn/cute/batch_invariance.py\n# 进程级全局状态：免于穿透全部 autograd 入口签名；须在首次内核编译前设定，并写入编译缓存键\n_batch_invariant = False\n\ndef set_batch_invariant(enabled: bool) -> None:\n    global _batch_invariant\n    _batch_invariant = bool(enabled)\n\ndef is_batch_invariant() -> bool:\n    return _batch_invariant\n\n# ---- 联动点 1（同目录 interface.py L232-236, L1029-1030, L1433-1435）----\n# 1) 禁用 2CTA↔1CTA 跨波次动态切换，且禁用与标准核舍入不同的 SwapAB 解码核：\n#    disable_2cta = is_batch_invariant() or utils._get_disable_2cta_default(is_fwd=True)\n#    requested_use_swapab = False if is_batch_invariant() else ...\n# 2) 开放式 Split-KV（num_splits < 1）随批大小变化会改写二次归并顺序，确定性模式下强制锁定为 1：\n#    if num_splits < 1 and config is None and qv is None and is_batch_invariant():\n#        num_splits = 1\n# 3) 将模式标签编入 compile_key，防止确定性内核与高速常规内核共享同一份 JIT 缓存：\n#    if batch_invariant:\n#        compile_key += (\"batch_invariant\",)\n\n# ---- 联动点 2（同目录 block_info.py L142-145）----\n# 常规模式把对角线内免掩码块与边界掩码块拆成两条路径以提速，但两者舍入存在细微差异；\n# 启用 batch_invariant 后直接返回 n_block_min，强制每个 KV 块全部走统一掩码路径（对角线以下恒等）！\n#    if const_expr(self.batch_invariant):\n#        return n_block_min"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在单缓冲共享内存循环中，如果在“写入共享内存后、读取计算前”已经加了一道块同步栅栏，但在“本轮读完共享内存后、下一轮重新覆写同一缓冲区前”漏掉了第二道栅栏，compute-sanitizer 的 racecheck 将捕获到典型的 WAR（读后写）数据冒险。",
+        "ans": "T",
+        "ok": "精准锁定最高发的共享内存隐蔽 Bug！快 Warp 率先冲进下一轮覆盖慢 Warp 尚未读完的共享内存，正是标准的读后写（WAR）冒险，必须由 racecheck 严查并用后置栅栏或双缓冲消除！",
+        "bad": "完全正确！第一道栅栏防写后读（RAW），第二道栅栏防读后写（WAR）；漏掉第二道栅栏在单卡小测试中极易靠碰巧同拍蒙混过关，唯有 racecheck 能彻底揪出。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "只要一个量化归一化核函数在 hidden_size = 1024、4096、8192 的标准正态分布随机输入上全部通过误差检验，就说明它已具备直接合入大模型生产主干的完备数值与边界健壮性。",
+        "ans": "F",
+        "ok": "牢守工程测试铁律！2 的幂对齐维度测不出非对齐尾部越界（须加素数如 111 / 989），标准正态分布测不出大模型尖峰离群点引发的缩放溢出/截断（须加 0.1%×10 离群点与极端路由压测）！",
+        "bad": "非常危险的测试盲区！只测 2 的幂对齐维度和温和正态输入会放过非对齐尾部越界、尖峰离群点溢出以及空专家除零等线上高发事故。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在检验 FP8（E4M3）量化核函数时，因为 FP8 仅有 3 位尾数、相邻编码步长（1 ULP）的相对间隔高达 12.5%，所以直接照搬 FP16 的 rtol=1e-3 判定准则会造成大量合法边界舍入的误报；工业界通常采用位级 ULP 整数差统计（严控 0 异号、0 差≥2 ULP、低比例 1 ULP）配合余弦相似度来验收。",
+        "ans": "T",
+        "ok": "对低精度浮点 ULP 本质的理解无可挑剔！1/2^3 = 0.125 决定了 FP8 必须用位级 ULP 统计代替僵硬的固定相对容差，兼顾零漏杀与零误杀！",
+        "bad": "完全正确！这就是 SGLang test_utils.py 将 float8_e4m3fn 转为 uint8 做位级整数差分层严控的核心数学依据。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在大模型推理中，只要把采样温度严格设为 0（纯贪心解码）并确保所有核函数均不使用浮点原子加操作，同一条提示词在 Batch=1 和 Batch=64 下生成的输出文本就一定能保证逐位完全相同。",
+        "ans": "F",
+        "ok": "彻底破除行业经典误区！即使无原子加、温度为 0，只要 GEMM 随 M 切换 Split-K/分块，或 Attention 随 Batch 切换 SwapAB/2-CTA/自动 Split-KV 份数，浮点加法非结合律就会改写累加括号顺序引发逐位漂移与解码翻盘！",
+        "bad": "经典高频盲区！无原子加仅保证“相同 Batch 重复跑”确定；不同 Batch 之间调度器会自动切核或改 Split-KV 份数，由于浮点加法不满足结合律，极微小的 1 ULP 差异经数十层放大仍会导致贪心输出分叉！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "为了在 FlashAttention-4 中实现严格的批量不变性（Batch Invariance），在开启确定性模式后需要关闭单行解码的 SwapAB 核、禁止跨 SM 波次的 2-CTA/1-CTA 切换、将开放式自动 Split-KV 锁定为固定单分片，并让所有 KV 块走统一的掩码代码路径。",
+        "ans": "T",
+        "ok": "四重锁定精准无误！任何一项动态切换都会让同一查询行的舍入路径依赖于同批其他请求数，只有四锁齐下才能实现 0-Bit 逐位确定性。",
+        "bad": "完全正确！这正是 SGLang 在 flash_attn/cute 中为达成批量不变性而对调度器（interface.py）与块信息（block_info.py）实施的四项精确手术。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "由于批量不变性模式仅修改了注意力运行时的参数而不改变设备端核函数的编译代码，因此无需将 batch_invariant 标志加入 JIT 编译缓存键（compile_key），可直接与默认高速模式共用同一份已编译二进制。",
+        "ans": "F",
+        "ok": "细节控满分！在 block_info.py 中 batch_invariant 是编译期常量（const_expr），它直接改变了是否剥离免掩码路径的设备端机器码！因此 interface.py 必须将 batch_invariant 加入 compile_key 与常规高速缓存彻底隔离！",
+        "bad": "错误！batch_invariant 直接参与了设备端编译期分支（const_expr）来统一因果掩码路径，改变了生成的机器码本身，必须写入 compile_key 防止污染高速模式缓存。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某新写的 MoE 路由分组核函数在单元测试中每次都绿灯通过，但合入 SGLang 推理引擎上线运行十分钟后，复用显存池中的临时缓冲张量开始偶发爆出 NaN。回查发现，核函数对使用 `torch.empty` 申请的对齐填充区域未做显式写入，而下游核却将其纳入了向量归约。下列哪一款 compute-sanitizer 工具最能直接捕获此类缺陷？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. compute-sanitizer --tool memcheck"
+          },
+          {
+            "v": "B",
+            "t": "B. compute-sanitizer --tool racecheck"
+          },
+          {
+            "v": "C",
+            "t": "C. compute-sanitizer --tool initcheck"
+          },
+          {
+            "v": "D",
+            "t": "D. compute-sanitizer --tool synccheck"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "四件套精准点穴！initcheck 专查“读取了未曾被初始化写入过的全局内存字节”，正好直击 torch.empty 复用显存池脏垃圾值这一线上顽疾！",
+        "bad": "正确答案为 C（initcheck）。该场景没有越界（memcheck 放行）、没有共享内存竞争（racecheck 放行）、也没有同步分叉（synccheck 放行），唯一病根是读取了从未初始化的全局显存区域！"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】参照 SGLang `test_norm.py` 与 `test_utils.py` 的工业级算子单元测试实践，下列哪些用例构造手段能有效暴露常规随机测试难以发现的底层核函数缺陷？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在参数化维度中加入素数与非对齐尺寸（如 batch=19/989、hidden=111/3584）以及线上真实不规则形状（如 7807×128）"
+          },
+          {
+            "v": "B",
+            "t": "B. 随机抽取 0.1% 的输入元素放大 10 倍制造尖峰离群点（Outlier），压测动态量化缩放的饱和与下溢边界"
+          },
+          {
+            "v": "C",
+            "t": "C. 对 MoE 算子同时构造均衡、立方偏斜与“全部 Token 集中到专家 0、其余专家全为 0”的极端分布"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅测试全 1 常量张量且 batch_size 与 hidden_size 均为 1024 的整数倍，以加快单元测试运行速度"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "工业测试老兵水准！A 抓向量化尾部越界，B 抓量化尖峰溢出，C 抓空专家除零与负载极端边界；D 则会放走几乎全部真实线上隐蔽缺陷！",
+        "bad": "正确答案是 A、B、C。全 1 常量与 1024 整数倍输入完全掩盖了舍入误差、非对齐边界、极值动态范围与稀疏路由退化，是最低效的“自欺欺人式测试”。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在编写 BF16 RMSNorm 算子的数值正确性校验时，关于黄金参考计算方式与容差阈值选择，以下哪项工程实践最为科学合理？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 全程保持 BF16 逐操作模拟出参考值，并要求算子输出与参考值满足 rtol=1e-6, atol=1e-6"
+          },
+          {
+            "v": "B",
+            "t": "B. 先将输入与权重提升至 FP32 执行平方均值、rsqrt 与缩放得到黄金参考再转回 BF16，并鉴于 BF16 仅 7 位尾数（1 ULP≈7.8e-3），设定 rtol=1e-2, atol=2e-2 进行比对"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 BF16 动态范围与 FP32 相同，所以 BF16 容差必须与 FP32 一致设为 1e-5"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要核函数输出不包含 NaN 和 Inf，就可以免去与黄金参考的数值比对直接通过"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精确命中 test_norm.py 黄金法则！FP32 升精算参考保真度，按 7 位尾数 ULP 间距放宽至 rtol=1e-2 / atol=2e-2 杜绝合法舍入误报！",
+        "bad": "正确答案为 B。BF16 虽然指数位与 FP32 同为 8 位（动态范围相近），但尾数只有 7 位（1 ULP ≈ 0.0078），绝不能照搬 FP32（1e-5）或 FP16（1e-3）的容差，更不能在 BF16 下做中间累加当参考！"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "为什么在大模型推理中，同一条固定提示词在 `Batch = 1` 与 `Batch = 64` 下执行完全确定（无原子加）的矩阵乘法和注意力核，在 `temperature = 0` 时仍会出现输出文本分叉？最本质的底层数学与系统原因是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 的张量核心硬件内部故意混入了伪随机噪声电路以防止过拟合"
+          },
+          {
+            "v": "B",
+            "t": "B. IEEE 754 浮点加法不满足结合律，而高性能算子调度器为了在不同 Batch Size 下喂满 SM，自动切换了 Split-K / Split-KV 分片数或不同分块核，改写了同一行内积累加的括号顺序，导致微小 ULP 舍入差经深层放大触发 Top-1 翻转"
+          },
+          {
+            "v": "C",
+            "t": "C. CUDA 驱动在 Batch=64 时会自动把模型所有权重从 BF16 偷偷降级为 INT4 执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 Batch=64 时多个并发请求之间必然通过共享内存相互交换了各自的梯度"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "把数学根源（浮点非结合律）与系统诱因（随批大小动态切换分块/分片归约拓扑）完美串联，一针见血！",
+        "bad": "正确答案为 B。GPU 硬件本身并不随机，真正破坏批量不变性的是“调度器看批大小下菜碟（换分块/换 Split 份数）”叠加“浮点加法非结合律”引发的括号顺序变更！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了让大语言模型推理引擎端到端满足严格的批量不变性（Batch Invariance），在改造核心算子时应当遵守下列哪些设计准则？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. RMSNorm 强制每一行采用与批次大小彻底解耦的固定线程数与固定规约树顺序"
+          },
+          {
+            "v": "B",
+            "t": "B. GEMM 锁定固定的 K 维分块大小与单一核函数实现，禁止随 M 维度自动切换 Split-K 份数或不同微核"
+          },
+          {
+            "v": "C",
+            "t": "C. FlashAttention 禁用 SwapAB 解码核与 2-CTA/1-CTA 跨波次切换，并将开放式 Split-KV 锁定为固定份数（如单分片）且统一因果边界掩码路径"
+          },
+          {
+            "v": "D",
+            "t": "D. 根据当前实时的请求并发数动态开启不同份数的 Split-KV，只要每个分片内部算完再按原子加汇总即可保证批量不变性"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "批量不变性三根支柱全部拿捏！D 恰恰踩中两大死穴：动态 Split-KV 份数破坏跨批次归约同构，原子加汇总更直接连同批次内部都引入了非确定性到达顺序！",
+        "bad": "正确选项为 A、B、C。D 同时犯了“动态改分片数”与“非确定原子加顺序”两大忌讳，会彻底摧毁确定性。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 `test_utils.py` 中，校验 INT8 量化结果 `assert_all_close_or_tiny_diff` 时，为何专门构造了一句 `at_absmax = torch.maximum(a_i16.abs(), b_i16.abs()) == 127` 来把组内绝对最大值处的 `diff == 1` 从微小偏差计数中豁免排除？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 INT8 无法表示正数 127，所以遇到 127 必须跳过"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为核函数常用乘倒数 `x * (127 / absmax)` 而参考实现可能用除法 `x / (absmax / 127)`，浮点截断差异会导致组内恰好等于 absmax 的元素在 126 与 127 之间合法差 1 格，豁免它可避免无意义的误报，同时仍严控 ≥2 格的大误差为 0"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 test_utils.py 只测试数值范围在 [-10, 10] 的小张量，绝对不会出现 127"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了屏蔽掉所有大于 100 的量化溢出错误以强行通过 CI"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "源码级魔鬼细节全看穿！`127 / absmax` 与 `1 / (absmax / 127)` 的微弱浮点舍入可能让 `absmax * inv_scale = 126.99999`，向零截断便变成 126 而非 127——精准豁免此处 1 格跳变且零容忍 ≥2 格误差，正是工业级测试老道的体现！",
+        "bad": "正确答案为 B。每组最大的那个元素本应严格映射到 127，但由于乘倒数与除法在浮点尾数上的 1 ULP 差异，截断后极易落到 126；豁免该单格跳变既消除误报，又通过 `count_large_diff == 0` 牢牢守住了真实 Bug 防线。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 NVIDIA `compute-sanitizer` 四件套中，专门用于检测共享内存 RAW/WAR/WAW 并发数据冒险的是 （空1）；专门用于检测分支发散后仅部分线程抵达块同步栅栏或非法洗牌掩码的是 （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：检测共享内存冒险工具",
+            "std": "racecheck",
+            "accept": [
+              "racecheck",
+              "Racecheck",
+              "--tool racecheck"
+            ]
+          },
+          {
+            "ph": "空2：检测同步违规工具",
+            "std": "synccheck",
+            "accept": [
+              "synccheck",
+              "Synccheck",
+              "--tool synccheck"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "为了充分暴露大模型量化与路由算子的隐藏边缘 Bug，SGLang 的 `test_utils.py` 在生成稠密测试输入时会把千分之一的元素放大 10 倍以模拟 （空1），并在 MoE 场景中专门构造均衡、偏斜以及“全部 Token 压向单一专家、其余专家全零”的 （空2） 极端负载模式。",
+        "blanks": [
+          {
+            "ph": "空1：尖峰极值特征名",
+            "std": "离群点（Outlier）",
+            "accept": [
+              "离群点",
+              "Outlier",
+              "outlier",
+              "离群值",
+              "尖峰离群点",
+              "离群点（Outlier）",
+              "异常值"
+            ]
+          },
+          {
+            "ph": "空2：极端路由模式名",
+            "std": "extreme",
+            "accept": [
+              "extreme",
+              "极端模式",
+              "极端分布",
+              "全压单专家",
+              "extreme模式"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "衡量浮点数值离散间距的最小单位称为 （空1）（最低有效位步长）；在检验 `float8_e4m3fn` 量化结果时，SGLang `test_utils.py` 将其按比特视作 `uint8` 统计整数格差，强制要求异号数与相差 ≥2 格的大误差数均为 （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：末位最小步长简称",
+            "std": "ULP",
+            "accept": [
+              "ULP",
+              "ulp",
+              "Unit in the Last Place",
+              "末位单元"
+            ]
+          },
+          {
+            "ph": "空2：允许的大误差上限",
+            "std": "0",
+            "accept": [
+              "0",
+              "零",
+              "0个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "大模型推理在温度设为 0 且无原子加竞争时仍出现跨批次结果漂移，其最底层的数学根源在于 IEEE 754 浮点加法不满足 （空1），而直接系统诱因在于调度器随 Batch Size 自动切换核函数或动态调整 （空2） 等并行切分参数改写了累加顺序。",
+        "blanks": [
+          {
+            "ph": "空1：浮点加法失效的代数律",
+            "std": "结合律",
+            "accept": [
+              "结合律",
+              "加法结合律",
+              "非结合律",
+              "associativity",
+              "结合性"
+            ]
+          },
+          {
+            "ph": "空2：常见动态归约切分机制",
+            "std": "Split-KV / Split-K",
+            "accept": [
+              "Split-KV",
+              "Split-K",
+              "Split-KV / Split-K",
+              "split_kv",
+              "分块大小",
+              "分片数",
+              "num_splits"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SGLang FlashAttention-4 的批量不变性模式中，除了关闭单行解码的 `SwapAB` 核和禁止 `2-CTA` 动态切换外，对于调用方未显式指定的开放式 Split-KV（`num_splits < 1`），系统会强制将其锁定为 （空1）；同时在 `block_info.py` 中强制所有 KV 块走统一的 （空2） 代码路径。",
+        "blanks": [
+          {
+            "ph": "空1：锁定的 Split-KV 份数",
+            "std": "1",
+            "accept": [
+              "1",
+              "num_splits=1",
+              "单分片",
+              "1份",
+              "不分片"
+            ]
+          },
+          {
+            "ph": "空2：统一的计算分支名",
+            "std": "掩码（Mask）",
+            "accept": [
+              "掩码",
+              "Mask",
+              "mask",
+              "因果掩码",
+              "掩码（Mask）",
+              "掩码路径"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "为防止开启批量不变性后的确定性机器码与常规高速机器码发生缓存混淆，SGLang 在 `interface.py` 中把 `batch_invariant` 标志纳入了前向 （空1）；而在 `test_norm.py` 检验 BF16 RMSNorm 时，所有参考公式须先升至 （空2） 精度计算再转回目标类型。",
+        "blanks": [
+          {
+            "ph": "空1：编译缓存隔离标识",
+            "std": "compile_key",
+            "accept": [
+              "compile_key",
+              "编译键",
+              "编译缓存键",
+              "缓存键"
+            ]
+          },
+          {
+            "ph": "空2：黄金参考计算精度",
+            "std": "FP32",
+            "accept": [
+              "FP32",
+              "fp32",
+              "float32",
+              "单精度",
+              "torch.float32"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "compute-sanitizer 四件套疑难缺陷综合排雷",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "你审查同事提交的一份融合 RMSNorm + 残差加 CUDA 核函数 PR，发现代码存在四处经典硬伤：① 函数首行写了“若当前线程坐标大于等于 hidden_size 则立即 return”，但第 40 行调用了全块同步栅栏；② 循环加载每行数据时无条件执行 128-bit（8 个 BF16）向量加载，未处理非 8 倍数尾部；③ 单缓冲共享内存规约循环只在写入后加了同步，下一轮覆写前未加同步；④ 外部调用方用 `torch.empty` 申请的临时归约槽位在稀疏行未写入时直接被第二阶段累加读取。\n请逐一指出：(1) 这四处硬伤分别会被 `compute-sanitizer` 的哪一个子工具捕获，以及各自的底层错误类别名称；(2) 若只跑 `batch=32, hidden=4096` 的常规单测为什么这四个 Bug 可能全部漏网？(3) 分别给出对应的源码级修复方案。",
+        "svg": null,
+        "demo": "(1) 四处硬伤与 compute-sanitizer 工具精准对应：\n• 硬伤 ①（越界线程提前 return 后下游调用块同步）→ 由 `synccheck` 捕获，属于分支发散违规栅栏同步（Barrier Divergence / 潜在死锁）。\n• 硬伤 ②（非 8 倍数尾部强行 128-bit 向量加载）→ 由 `memcheck` 捕获，属于全局内存越界读取（Out-of-bounds Read）或未对齐访存。\n• 硬伤 ③（单缓冲共享内存下轮覆写前漏同步）→ 由 `racecheck` 捕获，属于共享内存读后写（WAR，Write-After-Read）数据冒险。\n• 硬伤 ④（empty 临时槽位未写入即被下游读取）→ 由 `initcheck` 捕获，属于读取未初始化全局内存（Uninitialized Global Memory Access）。\n(2) 为何常规 `batch=32, hidden=4096` 单测会全部漏网：\n• 4096 恰好是 8 与常规线程块大小的整数倍，既不触发越界早退（放过 ①），也完美对齐 128-bit（放过 ②）；单测运行中刚申请的显存池往往碰巧被驱动清零（放过 ④）；且小尺寸单测里各 Warp 碰巧步调近似一致未撞出肉眼可见误差（放过 ③）。\n(3) 对应修复方案：\n• ① 取消首行早退 return，改为由谓词条件守卫读写与累加（越界通道补 0），保证全块所有线程无分叉共同抵达块同步栅栏。\n• ② 按主对齐段执行 128-bit 向量加载，对剩余不足 8 元素的尾部自动回退至带 `idx < hidden_size` 守卫的标量加载；并在测试矩阵中加入 `hidden=111, 500` 等素数/非对齐尺寸。\n• ③ 在共享内存本轮读完与下轮写入之间补齐第二道块同步栅栏（或改用双缓冲乒乓槽位 / Warp 寄存器洗牌彻底消除共享内存）。\n• ④ 对未覆盖的稀疏/填充槽位在写入核内显式清零写回，或改用 `torch.zeros` 初始化，杜绝复用脏显存。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】精准将四处硬伤分别映射至 synccheck（分叉栅栏）、memcheck（越界/未对齐）、racecheck（WAR 冒险）、initcheck（未初始化全局读）。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】清晰解释为何 32×4096 对齐单测与洁净初始显存会让这四个 Bug 全部漏网，点明引入素数形状与四件套 CI 扫描的必要性。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】逐一给出完整无误的修复方案（谓词替代早退、尾部标量回退、补齐后置栅栏防 WAR、显式写零初始化）。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "低精度（BF16 / FP8 / INT8）黄金参考与位级验收准则定量设计",
+        "pts": 10,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "prompt": "你正在为一款新的“Fused RMSNorm + Per-Token-Group FP8（E4M3）动态量化”核函数编写自动化数值验收脚本（输入 BF16，输出 FP8 量化张量与 FP32 分组缩放因子）。请系统回答：(1) 黄金参考应如何设计，为何绝不能在 BF16 下做中间运算？(2) 定量计算 FP16、BF16 与 FP8（E4M3）在数值 1.0 附近的 1 ULP 相对步长，并解释为何对 FP8 输出不能直接套用 `rtol=1e-2`？(3) 参照 SGLang `test_utils.py`，给出针对 FP8 量化输出张量的位级验收规则以及压测离群点数据的构造方法。",
+        "svg": null,
+        "demo": "(1) 黄金参考设计：必须先将 BF16 输入与权重全部转为 FP32，在 FP32 空间内完成平方求均值、加 eps 取 rsqrt、乘权重以及每组求 absmax 与缩放因子 `scale = absmax / max_fp8`、再缩放并舍入至 `float8_e4m3fn`。若直接在 BF16（仅 7 位尾数）下做平方和累加，上千维的求和会产生严重大数吃小数截断误差，甚至在存在离群点时平方超过上界或失去有效精度，令参考值本身失真。\n(2) 1 ULP 相对步长定量核算（`2^{-尾数位数}`）：\n• FP16（10 位尾数）：`2^-10 ≈ 9.77 × 10⁻⁴`（约 0.1%），适配 `rtol=1e-3`。\n• BF16（7 位尾数）：`2^-7 ≈ 7.81 × 10⁻³`（约 0.78%），适配 `rtol=1e-2`。\n• FP8 E4M3（仅 3 位尾数）：`2^-3 = 0.125`（高达 12.5%！）。\n因此，只要一个恰巧落在两个 FP8 量化格正中点的元素因 GPU 硬件乘倒数与参考除法存在 1e-7 级微差而向不同侧舍入 1 个 ULP，其相对误差立刻跳到 12.5%——套用 `rtol=1e-2` 必然 100% 误炸失败；而盲目放宽到 `rtol=0.25` 又会放过差 2~3 个量化格的真正算法 Bug！\n(3) 位级验收规则与离群点构造（参照 `test_utils.py`）：\n• 压测数据构造：固定随机种子生成 BF16 正态张量后，专门抽取 `0.1%` 元素乘以 `10` 倍注入尖峰离群点，覆盖非对齐素数维度及极端零/大值分组。\n• FP8 位级验收：把核输出与参考输出按底层比特重解释为 `uint8` 再升至 `int16` 取绝对差 `diff_u8`，严守三条铁律：① 符号位翻转个数 `count_diff_sign == 0`；② 相差 ≥2 个编码格的大误差 `count_large_diff == 0`（零容忍）；③ 相差恰好 1 ULP 的边界舍入占比 `< 0.5%`（元素数 ≤4096 的小张量放宽至 `< 4%`），并可辅以反量化后的余弦相似度 `> 0.999` 双重印证；同时对 FP32 分组缩放因子执行常规高精度 `assert_close`。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】阐明全程升至 FP32 算黄金参考的规范，剖析在 BF16 下累加平方和产生精度坍塌/溢出的根因。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确算出 FP16(9.77e-4)、BF16(7.81e-3)、FP8 E4M3(0.125=12.5%) 的 1 ULP 间距，清晰说明固定 rtol 失效机理。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】完整写出 0.1%×10 离群点构造与 FP8 位级整数差三重判据（0 异号、0 ≥2 ULP、1 ULP < 0.5% / 小张量 4%）。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "浮点非结合律与强化学习（RL）推理批量不变性深度剖析",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "某大模型团队使用 SGLang 做在线强化学习（GRPO / RLHF）的 Rollout 采样，并把采样温度固定为 0 做可复现评测，却遇到两大痛点：① 同一条提示词在 Batch=1 与 Batch=64 下输出完全不同；② 推理引擎给出的采样对数概率与训练引擎重算的对数概率存在持续漂移，导致 KL 散度偶发尖峰甚至训练崩盘。请深入剖析：(1) 写出一个具体 FP32 数值反例证明浮点加法不满足结合律，并解释为何它在深层 Transformer 中会造成贪心解码翻盘；(2) 分别说明 RMSNorm、GEMM 与 FlashAttention 在常规高吞吐模式下是如何随 Batch Size 悄悄改变归约拓扑的；(3) 分别给出这三大支柱算子实现严格批量不变性的核心重构原则与性能代价权衡。",
+        "svg": null,
+        "demo": "(1) 浮点非结合律反例与放大机理：\n• 数值反例：取 FP32 下的 `a = 1.0, b = 4e-8, c = 4e-8`（FP32 在 1.0 处的 1 ULP ≈ 1.19e-7，半个 ULP ≈ 5.96e-8）。按 `((a + b) + c)` 计算，两次加 4e-8 均小于半个 ULP 被舍入吞噬，最终严格等于 `1.0`；而按 `(a + (b + c))` 先加两小数得 `8e-8 > 5.96e-8`，再加 1.0 则成功进位为 `1.0 + 1.19e-7`！\n• 放大机理：单层 1~2 ULP 误差（实测如 SM100 上不同 Split-KV 达 1.2e-4）在 64~128 层残差块、非线性归一化与指数 Softmax 中逐层累积放大；在贪心解码中只要排名前二的候选词元 Logit 差距小于误差幅度，Top-1 立即翻转，后续自回归每一步基于不同上下文迅速彻底分叉；在 RL 中则造成采样策略 π_rollout 与训练策略 π_train 产生隐性 Off-Policy 偏差，破坏重要性采样稳定性。\n(2) 常规高吞吐模式破坏批量不变性的三大源头：\n• RMSNorm：极小 Batch 时部分优化核会跨块切分隐藏维做两级归约，大 Batch 时切回单块行归约。\n• GEMM：小 M（Decode）时自动触发 Split-K（把 K 维拆多段分块算完再归约）或切专用 GEMV 核，大 M 时切回大 Tile_K 标准 GEMM，彻底改变了点积括号顺序。\n• FlashAttention：随 Batch/波次自动切换 SwapAB 解码核、2-CTA↔1-CTA 集群模式、动态调整 Split-KV 份数，以及将免掩码块与因果边界块分走两条不同舍入路径。\n(3) 三大支柱确定性重构原则与权衡：\n• RMSNorm：强制每行独立采用固定线程数与固定二叉树归约，与 Batch 维度零耦合。\n• GEMM：禁用动态 Split-K 与随 M 切换的不同 Tile_K 核，锁死统一的内积累加分块顺序。\n• FlashAttention：关闭 SwapAB、禁用 2-CTA 动态切换、将开放式 Split-KV 强制锁定为 1（或统一固定块长的确定性合并树）、并让所有 KV 块走统一掩码路径。\n• 权衡：在极小并发（Batch=1~4）下因禁用了 Split-K/Split-KV 吃满全部 SM 的特技，延迟会增加约 10%~25%；但大并发下吞吐损耗微乎其微，且一举换取了 0-Bit 逐位可复现与 RL 训推零 KL 漂移！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】给出准确有效的 FP32 非结合律数值反例，阐明微小 ULP 差经多层放大造成 Top-1 翻盘及 RL 训推 Off-Policy 偏差的机制。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确指出 RMSNorm、GEMM、FlashAttention 三大算子在常规吞吐模式下随批大小动态切核/改分片破坏归约同构的具体途径。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】系统给出三大支柱的批量不变性锁死方案，并客观评估小 Batch 延迟折损与 0-Bit 确定性收益间的工程权衡。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "SGLang FA-4 批量不变性架构落地与全链路 CI 守门方案设计",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "结合 SGLang `flash_attn/cute`（`batch_invariance.py`、`interface.py`、`block_info.py`）的真实设计，请系统解答：(1) 为什么选择进程级全局状态 `set_batch_invariant()` 而不是把标志塞进每个算子前向签名？为何调用方必须在“首次内核编译前”设置该开关？(2) 说明 `block_info.py` 中 `if const_expr(self.batch_invariant): return n_block_min` 这一行看似简单的代码，究竟消除了什么极为隐蔽的非确定性？为什么必须把 `batch_invariant` 编入 `compile_key`？(3) 为防止团队后续性能 PR 悄悄破坏批量不变性或引入隐蔽内存错误，请设计一套面向该注意力算子的自动化 CI 回归测试规范。",
+        "svg": null,
+        "demo": "(1) 进程级全局开关与生效时机设计考量：\n• 原因：推理引擎调用链需穿透模型层、注意力后端、PyTorch `autograd.Function` 与编译图封装，把开关做成进程级全局状态可避免侵入污染数十个上层接口签名，确保全进程所有注意力与关联算子步调绝对一致。\n• 必须在首次编译前设置：因为 `batch_invariant` 在 CuTe DSL 中作为编译期常量（`const_expr`）直接参与设备端代码生成，且会被读取后写入前向编译缓存键；若在已经编译并录制进 CUDA Graph 之后才切换，已缓存/已录制的旧内核不会自动重新特化。\n(2) `block_info.py` 统一掩码路径与 `compile_key` 隔离原理：\n• 隐蔽的非确定性来源：常规 FA-4 为了性能，将因果对角线以内“全有效 KV 块”走无掩码快路径，仅对角线边界块走带掩码路径（两条路径在 `exp2` 近似或边界清零上的舍入细节存在细微差异）。如果两条同一查询行因为所在批内序列组合不同而落入不同的 Q 分块边界，受其影响的免掩码/带掩码块划分就会变化，进而导致同一查询行比特位值依赖同批队友！直接返回 `n_block_min` 强制所有块全部走同一套掩码路径（对角线下方掩码恒等不改变数学值，但严格统一了浮点指令序列），根除了这一极隐蔽的位漂移！\n• 编入 `compile_key`：因为该标志直接改变了编译出的 CUBIN 机器码内容，将其编入编译键可让确定性版本与常规高速版本在内存及持久化磁盘缓存中彻底隔离，绝不互相踩踏。\n(3) 自动化 CI 回归守门规范：\n• 门禁 1（Sanitizer 安全扫雷）：抽取小尺寸含素数序列长与变长 varlen 用例，跑通 `compute-sanitizer` 的 `memcheck`/`racecheck`/`initcheck`/`synccheck` 全 0 Error。\n• 门禁 2（FP32/FP64 黄金参考精度检验）：按 FP16/BF16/FP8 分级误差标准校验输出与 LSE，覆盖因果、滑窗、分页 KV 与尖峰离群点。\n• 门禁 3（Bit-Exact 批量不变性红线测试）：激活 `set_batch_invariant(True)`，将同一组查询分别以 `Batch=1`、`Batch=7`、`Batch=64`、混合变长打包及随机打乱顺序前向执行，强制使用 `torch.equal`（严格逐位 0 误差，而非 `assert_close`！）断言同一请求的输出张量与 LSE 比特级完全一致；并验证未开启模式与开启模式切换时编译缓存键独立命中无串扰。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】阐明进程级开关免侵入穿透接口的工程优势，以及因参与编译期常量与缓存键生成而必须在首次编译前设定的约束。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】透彻剖析 `return n_block_min` 消除“免掩码快路径 vs 掩码边界路径”舍入分叉的原理，以及写入 compile_key 隔离机器码缓存的必要性。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】设计出包含四件套安全检查、分级黄金参考精度测试与 `torch.equal` 逐位 0 误差多 Batch/乱序批量不变性测试的三层 CI 守门规范。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：compute-sanitizer 四件套精准映射与边界测试压测策略（对应 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：compute-sanitizer 四件套故障映射与双缓冲共享内存三类冒险对照</text>\n\n  <!-- Left: 4 tools mapping -->\n  <rect x=\"18\" y=\"42\" width=\"396\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">四大工具对号入座（切忌张冠李戴）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"368\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"216\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--error)\">memcheck</tspan>：全局/共享越界、128-bit 未对齐、显存泄漏</text>\n\n  <rect x=\"32\" y=\"114\" width=\"368\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--warning)\">racecheck</tspan>：共享内存无同步并发读写（RAW / WAR / WAW）</text>\n\n  <rect x=\"32\" y=\"152\" width=\"368\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--primary)\">initcheck</tspan>：读取从未写入过的全局内存（empty 脏槽）</text>\n\n  <rect x=\"32\" y=\"190\" width=\"368\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"216\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--success)\">synccheck</tspan>：分支发散后违规栅栏同步与无效洗牌掩码</text>\n\n  <!-- Right: RAW/WAR/WAW in shared memory loop -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"625\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">共享内存循环中两道同步栅栏各防什么冒险？</text>\n\n  <rect x=\"442\" y=\"76\" width=\"366\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"625\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">加载至 SMEM → 【第 1 道栅栏】 → 从 SMEM 读取计算</text>\n  <text x=\"625\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">缺第 1 道栅栏 → 触发 RAW（读到尚未写完的旧值/半成品）</text>\n\n  <line x1=\"625\" y1=\"120\" x2=\"625\" y2=\"140\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"442\" y=\"144\" width=\"366\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"625\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">计算读完 SMEM → 【第 2 道栅栏】 → 下轮覆写同一 SMEM</text>\n  <text x=\"625\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">缺第 2 道栅栏 → 快 Warp 冲进下轮覆写慢 Warp 还在读的块！</text>\n  <text x=\"625\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">触发典型 WAR 冒险（单缓冲循环最容易漏掉的一道栅栏！）</text>\n</svg>",
+      "svg_caption": "图解 1：compute-sanitizer 四大引擎分工定位与单缓冲共享内存 RAW/WAR 两道栅栏剖析",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q1(T)、Q2(F)；单选/多选 Q7(C)、Q8(A,B,C)；填空 Q13(racecheck / synccheck)、Q14(离群点 / extreme)。</p><p><strong>高频易错点与阅卷讲评：</strong></p><ul><li><strong>四件套绝不混用（Q1 / Q7 / Q13 / Q19）：</strong>记住一句顺口溜——“越界对齐查 <code>memcheck</code>，共享冒险查 <code>racecheck</code>，空槽脏读查 <code>initcheck</code>，分叉死锁查 <code>synccheck</code>”。特别要牢记单缓冲共享内存循环里的<strong>第二道栅栏（防 WAR 读后写）</strong>：快 Warp 提前进下轮覆盖慢 Warp 仍在读的数据，是最容易被普通单测放走的潜伏雷！</li><li><strong>好用例自己会说话（Q2 / Q8 / Q14 / Q19）：</strong>只测 <code>hidden=4096</code> 与标准正态分布，就像只考背过的例题一样毫无区分度。必须把<strong>素数非对齐维度（111 / 989）</strong>、<strong>千分之一 10× 尖峰离群点</strong>和<strong>全压单专家（extreme）MoE 分布</strong>写进自动化测试矩阵，把潜在越界、除零与缩放溢出一次逼出原形。</li></ul>"
+    },
+    {
+      "title": "专题二：多精度 ULP 步长精算与 FP8/INT8 位级统计验收准则（对应 Q3, Q9, Q12, Q15, Q18, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：低精度浮点尾数 ULP 间距对比与 FP8/INT8 位级统计验收标准</text>\n\n  <!-- Left: ULP step comparison -->\n  <rect x=\"18\" y=\"42\" width=\"400\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"218\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">不同数据格式在数值 1.0 处的 1 ULP 步长（2^-尾数位）</text>\n\n  <text x=\"34\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">FP32（23 位尾数）</text>\n  <rect x=\"176\" y=\"79\" width=\"224\" height=\"16\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"79\" width=\"8\" height=\"16\" rx=\"3\" fill=\"var(--success)\"/>\n  <text x=\"192\" y=\"92\" font-size=\"12\" fill=\"var(--success)\">1.19e-7（黄金参考）</text>\n\n  <text x=\"34\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">FP16（10 位尾数）</text>\n  <rect x=\"176\" y=\"109\" width=\"224\" height=\"16\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"109\" width=\"32\" height=\"16\" rx=\"3\" fill=\"var(--primary)\"/>\n  <text x=\"216\" y=\"122\" font-size=\"12\" fill=\"var(--primary)\">9.77e-4 → rtol=1e-3</text>\n\n  <text x=\"34\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">BF16（7 位尾数）</text>\n  <rect x=\"176\" y=\"139\" width=\"224\" height=\"16\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"139\" width=\"76\" height=\"16\" rx=\"3\" fill=\"var(--warning)\"/>\n  <text x=\"260\" y=\"152\" font-size=\"12\" fill=\"var(--warning)\">7.81e-3 → rtol=1e-2</text>\n\n  <text x=\"34\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">FP8 e4m3（3 位）</text>\n  <rect x=\"176\" y=\"169\" width=\"224\" height=\"16\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"169\" width=\"160\" height=\"16\" rx=\"3\" fill=\"var(--error)\"/>\n  <text x=\"342\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">0.125 (12.5%!)</text>\n\n  <text x=\"218\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接用固定 atol/rtol 卡 FP8 极不合理：1 个 ULP 相对误差就高达 12.5%！</text>\n\n  <!-- Right: FP8 / INT8 bit-level rule -->\n  <rect x=\"434\" y=\"42\" width=\"388\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"628\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang test_utils.py 三重位级防线解析</text>\n\n  <rect x=\"448\" y=\"76\" width=\"360\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"628\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">红线 ① count_diff_sign == 0 且 count_large_diff == 0</text>\n  <text x=\"628\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">绝不允许异号或相差 ≥2 个编码步长（必然是逻辑/缩放 Bug）</text>\n\n  <rect x=\"448\" y=\"124\" width=\"360\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"628\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">红线 ② 1 ULP 边界舍入率 &lt; 0.5%（小张量 ≤4096 放宽至 4%）</text>\n  <text x=\"628\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">允许极少数恰好落在两量化格中点的值因倒数/除法顺序差 1 格</text>\n\n  <rect x=\"448\" y=\"172\" width=\"360\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"628\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">特例豁免 ③ INT8 极值点（|x|==127）截断差异</text>\n  <text x=\"628\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">127/absmax 与 1/(absmax/127) 可使极值在 126↔127 间跳动 1 格</text>\n</svg>",
+      "svg_caption": "图解 2：FP32/FP16/BF16/FP8 的 1 ULP 步长对比与 test_utils.py 三重位级防线",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q3(T)；单选 Q9(B)、Q12(B)；填空 Q15(ULP / 0)、Q18(compile_key / FP32)。</p><p><strong>数值验证硬核指南：</strong></p><ul><li><strong>一眼心算任意浮点格式的 1 ULP 相对间距（Q3 / Q9 / Q20）：</strong>只需记住尾数位数 <code>m</code>，在 1.0 处的步长就是 <code>2^-m</code>：FP32(23位)→<code>1.19e-7</code>、FP16(10位)→<code>9.77e-4</code>、BF16(7位)→<code>7.81e-3</code>、FP8 E4M3(3位)→<code>0.125 (12.5%)</code>！由此便立刻明白为何 BF16 须放宽至 <code>rtol=1e-2</code>，而 FP8 必须彻底摒弃固定相对误差，改走位级 ULP 整数差统计！</li><li><strong>严管红线与精准豁免的平衡艺术（Q12 / Q20）：</strong>在 <code>test_utils.py</code> 中，凡是异号或差 ≥ 2 个编码格直接 <code>0</code> 容忍判死刑；而对于落在两格正中点的 1 ULP 合法舍入，以及 INT8 组极值点因乘倒数与除法截断造成的 126↔127 单格跳变，则给予精准统计放行——这才是经得起上万次 CI 跑批考验的工业级测试代码。</li></ul>"
+    },
+    {
+      "title": "专题三：浮点非结合律深度剖析与大模型批量不变性架构实战（对应 Q4, Q5, Q6, Q10, Q11, Q16, Q17, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：浮点非结合律示例与大模型三大核心算子的批量不变性锁死架构</text>\n\n  <!-- Left: Floating point non-associativity proof -->\n  <rect x=\"18\" y=\"42\" width=\"376\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"206\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">浮点加法非结合律定量反例（精度吞噬）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"348\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"206\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">顺序 1：((1.0 + 1e-8) + 1e-8)（FP32）</text>\n  <text x=\"206\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1.0 + 1e-8 舍入回 1.0 → 再次 + 1e-8 仍等于 1.0！</text>\n\n  <rect x=\"32\" y=\"130\" width=\"348\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"206\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">顺序 2：(1.0 + (1e-8 + 1e-8))（FP32）</text>\n  <text x=\"206\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先加小数得 2e-8，再加 1.0 可能进位 → 结果 ≠ 顺序 1！</text>\n\n  <text x=\"206\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">启示：哪怕无原子加竞争，只要归约括号随 Batch 改变</text>\n  <text x=\"206\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（如换分块或换 Split-KV 份数），输出就会逐位漂移！</text>\n\n  <!-- Right: 3 Core Ops Batch Invariance checklist -->\n  <rect x=\"408\" y=\"42\" width=\"414\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">大模型推理端到端批量不变性三根支柱</text>\n\n  <rect x=\"422\" y=\"76\" width=\"386\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① RMSNorm：单行固定线程与固定树归约（禁动态分片）</text>\n  <text x=\"615\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每 Token 独立归约路径与批次内其他 Token 数量零耦合</text>\n\n  <rect x=\"422\" y=\"124\" width=\"386\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② GEMM：锁死 K 维分块与单核路由（禁随 M 切 Split-K）</text>\n  <text x=\"615\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无论 M=1 还是 M=1024，每输出元素点积累加顺序完全同构</text>\n\n  <rect x=\"422\" y=\"172\" width=\"386\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ Attention（FA4）：禁 SwapAB / 2CTA 切换 / 动态 Split + 统一掩码</text>\n  <text x=\"615\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">将 batch_invariant 写入 compile_key，与常规高速缓存彻底隔离</text>\n</svg>",
+      "svg_caption": "图解 3：FP32 非结合律定量反例与 RMSNorm / GEMM / FA-4 三大支柱批量不变性锁死全貌",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q4(F)、Q5(T)、Q6(F)；单选/多选 Q10(B)、Q11(A,B,C)；填空 Q16(结合律 / Split-KV)、Q17(1 / 掩码)。</p><p><strong>压轴专题阅卷要点（Q21 / Q22）：</strong></p><ul><li><strong>破除“温度=0 + 无原子加 = 确定性”的集体幻觉（Q4 / Q10 / Q21）：</strong>批量不变性要求的是<strong>跨不同 Batch Size 的逐位一致</strong>。只要调度器为了在 Batch=1 时填满 132 颗 SM 而启动 Split-K / Split-KV / SwapAB / 2-CTA，到了 Batch=64 又切回标准单分片核，同一行向量的加括号顺序就被彻底打乱，浮点非结合律必然制造出 1 ULP~1e-4 的偏移并在深层 Transformer 中雪球般引爆解码分叉与 RL 训推 KL 失配！</li><li><strong>FA-4 的终极魔鬼细节（Q6 / Q17 / Q22）：</strong>阅卷高分必答两点：① <code>block_info.py</code> 中 <code>return n_block_min</code> 强制所有 KV 块走统一掩码路径，堵死了免掩码快路径与边界掩码路径间微弱舍入差异引发的批内位置依赖；② 因为该标志作为编译期常量改变了最终生成的机器码，必须写入 <code>compile_key</code> 与高速模式缓存彻底隔离，且回归测试必须使用 <code>torch.equal</code> 做严格 0-Bit 逐位断言！</li></ul>"
+    }
+  ]
+}

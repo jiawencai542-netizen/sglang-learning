@@ -1,0 +1,893 @@
+{
+  "id": "ch14_02",
+  "chapter": 14,
+  "section": "14.2",
+  "title": "读懂 PTX 与 SASS：编译管线、寄存器溢出排查与记分牌停顿分析",
+  "subtitle": "掀开 GPU 编译器的最后一层黑盒：贯通 nvcc 双阶段异构编译、Fatbin 多架构后缀权限、PTX 虚拟状态空间安全封装、Local Memory 寄存器溢出根治，以及反汇编 SASS 控制字与 6 槽记分牌排班诊断，甚至学会用系统 ptxas 补丁榨干最后 10% 硬件性能。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.4 占用率（Occupancy）资源短板方程与延迟隐藏权衡",
+    "2.1 GPU 多级存储层次全景与寄存器溢出（Local Spill）机理",
+    "7.2 Hopper（SM90）革命：WGMMA、TMA、mbarrier 与 Warp 专业化",
+    "14.1 系统级与微架构剖析实战：Nsight Systems 与 Nsight Compute（NCU）"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "nvcc 双阶段异构编译管线全景",
+      "summary": "掌握 CUDA 源码经前端分离主机与设备代码、由设备前端（cicc）编译为虚拟汇编 PTX、再由后端汇编优化器（ptxas）完成寄存器分配与指令排班生成物理机器码 SASS（CUBIN）的全链路。"
+    },
+    {
+      "id": "K2",
+      "name": "Fatbin 多架构打包、JIT 前向兼容与 sm_XXa/f 后缀",
+      "summary": "彻底分清虚拟计算能力（compute_XX）与真实物理架构（sm_YY），掌握 Fatbin 多架构封装、驱动层 PTX 实时编译机制，以及 sm_90a / sm_120a 架构独占后缀与 sm_100f 家族兼容后缀的权限与分发约束。"
+    },
+    {
+      "id": "K3",
+      "name": "PTX 虚拟指令集语义与状态空间安全转换",
+      "summary": "理解 PTX 采用无限虚拟寄存器与显式状态空间（.global/.shared/.local/.const）的设计哲学，掌握通用 64 位指针向 32 位共享内存偏移的转换规范以及利用 C++20 概念约束防止地址误传的工程技巧。"
+    },
+    {
+      "id": "K4",
+      "name": "寄存器溢出（Local Spill）定位、台阶效应与压降策略",
+      "summary": "学会通过 ptxas 详尽日志与 SASS 中的 STL/LDL 指令精准抓获本地内存溢出，算清每 SM 65,536 寄存器下的占用率悬崖台阶效应，辨明盲目强制限制寄存器引发的负优化，并掌握静态展开与分块收缩的治本之策。"
+    },
+    {
+      "id": "K5",
+      "name": "物理机器码 SASS 控制字、6 槽记分牌与寄存器 Bank 冲突",
+      "summary": "读懂反汇编 SASS 中的调度控制字结构——固定延迟停顿计数（Stall Count）、线程束让渡位（Yield）、6 槽硬件记分牌（Write/Read/Wait 依赖屏障）与寄存器堆 Bank 冲突，打通 NCU 停顿与底层机器码的因果闭环。"
+    },
+    {
+      "id": "K6",
+      "name": "编译器调优实战与外部系统 ptxas 热替换机制",
+      "summary": "认识不同版本 ptxas 在寄存器着色与 WGMMA/流水线排班上的性能差异，理解 SGLang 在 CuTe DSL 中拦截导出 PTX、解析目标架构、调用指定系统 ptxas 编译 CUBIN 并通过动态库加载接口热注入的工业实践。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、CUDA 双阶段编译管线与 Fatbin 多架构机制",
+      "title": "一份源码如何横跨 Ampere、Hopper 与 Blackwell？揭秘 PTX、SASS 与 sm_90a/100f 后缀",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>许多算子工程师在写完高性能 CUDA 代码后，把编译器 <code>nvcc</code> 当作一个神秘的黑盒：源程序丢进去、动态库吐出来，至于为什么加了一行临时变量性能暴跌一半、为什么换了一张 B200 显卡就报“没有可用核函数镜像（no kernel image is available）”、为什么同一份 FlashAttention 代码升级 CUDA 版本后快了 <code>12%</code>，全都一头雾水。要真正蜕变为顶级算子专家，必须透彻读懂从源码到芯片执行的<strong>双阶段异构编译管线</strong>与两层汇编语言——<strong>PTX</strong> 与 <strong>SASS</strong>。</p><p>与普通 CPU 编译器不同，CUDA 源文件同时混写着运行在主机 CPU 上的调度代码与运行在 GPU 上的设备核函数。<code>nvcc</code> 实际上是一位总调度驱动，它依次指挥四道流水工序：</p><ol><li><strong>异构代码分离（cudafe++）：</strong>预处理并剖析源码，把纯主机端 C++ 代码拆出交给系统原生主机编译器（如 GCC/Clang），把设备端核函数提取出来送入 GPU 编译流水线，同时把核函数启动语法改写为标准的 CUDA 运行时调用桩函数。</li><li><strong>第一阶段——设备前端编译为虚拟汇编 PTX（cicc）：</strong>基于 LLVM 的设备端前端对核函数执行目标无关优化（如循环不变量外提、死代码消除、基础常量折叠），生成文本形态的<strong>并行线程执行虚拟指令集（PTX，Parallel Thread Execution）</strong>。PTX 类似 GPU 世界的跨代字节码：它假定机器拥有<strong>无限多个虚拟寄存器</strong>、尚未绑定特定芯片的物理寄存器号与具体流水线发射周期，专门面向某个虚拟计算能力（记作 <code>compute_XX</code>，如 <code>compute_90</code>）进行表述。</li><li><strong>第二阶段——后端汇编优化为物理机器码 SASS（ptxas）：</strong>真正决定核函数生死的重头戏由闭源后端编译器 <strong><code>ptxas</code></strong> 承担！它吃进 PTX，面向具体的真实物理微架构（记作 <code>sm_YY</code>，如 <code>sm_90a</code> 或 <code>sm_100f</code>）执行全套重型硬件相关优化：<strong>图着色物理寄存器分配、寄存器溢出决策、指令级调度排班、6 槽记分牌依赖屏障插入、控制字生成以及寄存器堆 Bank 避碰</strong>，最终输出可直接喂给 GPU 指令解码器执行的二进制物理机器码——<strong>SASS（Streaming Assembler）</strong>，打包在 <strong>CUBIN（CUDA Binary）</strong> 对象中。</li><li><strong>胖二进制打包与运行时装载（Fatbin）：</strong>为了用同一份安装包支持多种 GPU，构建系统把多份不同架构的 CUBIN 以及若干份备用 PTX 一起塞进名为 <strong>Fatbin</strong> 的容器（可开启尺寸压缩大幅瘦身），嵌入最终的共享库。程序运行时，CUDA 驱动按严格优先级挑选镜像：① 若 Fatbin 中存在与当前物理显卡精确匹配的 CUBIN，<strong>零延迟直接装载执行</strong>；② 若未找到匹配 CUBIN，但存在兼容且版本号不高于当前卡的 PTX，则由驱动内置的编译器现场执行<strong>实时编译（Driver JIT）</strong>将 PTX 翻译成当前卡的 SASS 并写入磁盘缓存（首次启动耗时数秒，但保证向前兼容未来新卡）；③ 若两者皆无，程序当场崩溃并抛出经典的“无可用核镜像”错误！</li></ol><p>在 Hopper 与 Blackwell 时代，架构编译参数从传统的纯数字演进出了极其关键的三类后缀，工程选型绝不可混用：</p><table class=\"tb-table\"><thead><tr><th>目标架构后缀</th><th>典型示例</th><th>硬件特性解锁范围</th><th>跨芯片前向兼容性</th></tr></thead><tbody><tr><td><strong>基线通用架构（无后缀）</strong></td><td><code>compute_80 / sm_80</code>、<code>sm_90</code></td><td>仅允许使用该代最基础的通用指令集，<strong>无法使用</strong> Hopper 专属的异步张量群组指令（WGMMA）等高级特性</td><td><strong>完全前向兼容</strong>：例如 <code>compute_80</code> 的 PTX 可在 SM90、SM100 乃至未来架构上由驱动 JIT 运行</td></tr><tr><td><strong>架构独占后缀（<code>a</code>）</strong></td><td><code>sm_90a</code>、<code>sm_120a</code></td><td><strong>全面解锁该物理芯片全部专属特技</strong>（如 SM90 的 WGMMA、FP8 专属张量指令，SM120 的原生微缩放 FP4 指令）</td><td><strong>严禁跨架构兼容</strong>：带 <code>a</code> 后缀的 CUBIN 与 PTX 锁死在精确物理架构上，拿到其它架构直接拒绝执行！</td></tr><tr><td><strong>家族兼容后缀（<code>f</code>）</strong></td><td><code>sm_100f</code>（CUDA 12.9+ 引入）</td><td>解锁同家族各变体共有的高级特性（如 Blackwell 数据中心家族共享的 <code>tcgen05</code> UMMA 与 TMEM）</td><td><strong>同家族内前向兼容</strong>：一份 <code>sm_100f</code> 二进制即可同时覆盖 <code>sm_100</code>、<code>sm_103</code>、<code>sm_107</code>，兼顾前沿算力与大幅缩减 Fatbin 体积！</td></tr></tbody></table>",
+      "svg": "<svg viewBox=\"0 0 840 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"340\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA 双阶段异构编译管线与 Fatbin 多架构封装（compute_XX / sm_XXa / sm_XXf）装载机理</text>\n\n  <!-- Stage 0: Source -->\n  <rect x=\"20\" y=\"48\" width=\"110\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"75\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CUDA 源码</text>\n  <text x=\"75\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">.cu / .cuh</text>\n  <text x=\"75\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">主机 + 设备混编</text>\n\n  <line x1=\"130\" y1=\"84\" x2=\"156\" y2=\"84\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Front-end split -->\n  <rect x=\"162\" y=\"48\" width=\"112\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前端分离器</text>\n  <text x=\"218\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">cudafe++</text>\n  <text x=\"218\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">切分主机 / 设备</text>\n\n  <!-- Host path (top) -->\n  <line x1=\"274\" y1=\"64\" x2=\"314\" y2=\"64\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"320\" y=\"44\" width=\"194\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"417\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">主机编译器（gcc / clang）→ .o</text>\n  <line x1=\"514\" y1=\"62\" x2=\"674\" y2=\"112\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- Device Stage 1: PTX -->\n  <line x1=\"274\" y1=\"104\" x2=\"314\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"320\" y=\"94\" width=\"160\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"400\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">阶段 1：cicc 前端</text>\n  <text x=\"400\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生成虚拟汇编 PTX</text>\n  <text x=\"400\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">arch=compute_XX</text>\n\n  <!-- Device Stage 2: ptxas -> SASS CUBIN -->\n  <line x1=\"480\" y1=\"131\" x2=\"508\" y2=\"131\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"514\" y=\"94\" width=\"154\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"591\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">阶段 2：ptxas 后端</text>\n  <text x=\"591\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">物理机器码 SASS</text>\n  <text x=\"591\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">code=sm_YY (CUBIN)</text>\n\n  <!-- Fatbin box -->\n  <line x1=\"668\" y1=\"131\" x2=\"684\" y2=\"131\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"690\" y=\"72\" width=\"132\" height=\"106\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"756\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">胖二进制 Fatbin</text>\n  <text x=\"756\" y=\"115\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">sm_80 / sm_90a</text>\n  <text x=\"756\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">sm_100f / sm_120a</text>\n  <text x=\"756\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">+ compute_90 PTX</text>\n  <text x=\"756\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">(--compress-mode)</text>\n\n  <!-- Bottom comparison: arch/code suffix rules -->\n  <rect x=\"20\" y=\"194\" width=\"802\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"214\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">三种目标架构后缀的硬件特性权限与跨代兼容性（现代 Hopper / Blackwell 必考）</text>\n\n  <rect x=\"34\" y=\"226\" width=\"248\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">基线架构：sm_90 / compute_90</text>\n  <text x=\"158\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">向后兼容同代及未来新一代 GPU</text>\n  <text x=\"158\" y=\"285\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">受限：无法调用 WGMMA / TMA 等</text>\n  <text x=\"158\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Hopper 架构专属高级指令！</text>\n\n  <rect x=\"296\" y=\"226\" width=\"250\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"421\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">架构专属：sm_90a / sm_120a</text>\n  <text x=\"421\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解锁 WGMMA、特定异步张量指令</text>\n  <text x=\"421\" y=\"285\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">硬约束：仅能在精确匹配芯片上运行，</text>\n  <text x=\"421\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">禁止前向兼容，不可跨代迁移！</text>\n\n  <rect x=\"560\" y=\"226\" width=\"248\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"684\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">家族兼容：sm_100f（CUDA 12.9+）</text>\n  <text x=\"684\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">覆盖同家族全系（如 sm_100/103/107）</text>\n  <text x=\"684\" y=\"285\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">解锁家族内共有的 tcgen05 UMMA</text>\n  <text x=\"684\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">兼顾前沿算力与同代变体分发减重！</text>\n</svg>",
+      "svg_caption": "图 1：nvcc 双阶段编译管线（源码 → PTX → SASS/CUBIN → Fatbin）与基线/独占（a）/家族（f）三类架构后缀权限对照"
+    },
+    {
+      "badge": "二、PTX 虚拟汇编与显式地址空间安全模型",
+      "title": "为什么高阶算子要手写内联 PTX？无限虚拟寄存器、显式状态空间与 32 位共享窗口",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>虽然绝大多数算子逻辑可以用高级 C++ 表达，但在追求极限吞吐的大模型内核中（如 SGLang 的张量核心封装、异步屏障与跨卡内存序控制），高级语言往往滞后于最新硬件指令，或难以保证编译器不擅自重排特定访存路径。此时读懂并安全封装 <strong>PTX（并行线程执行虚拟汇编）</strong> 就成了必备内功。</p><p>阅读一份 PTX 代码，只需抓住四个纲领性特征就能瞬间看透脉络：</p><ol><li><strong>强类型无限虚拟寄存器与指令后缀：</strong>PTX 寄存器带有明确的数据类型与位宽前缀（例如 32 位浮点型、32 位整型、64 位地址型、1 位谓词掩码型），单条指令通过链式点号后缀精确声明运算语义、舍入模式与内存序。例如一条标准浮点乘加指令会写明“向最近偶数舍入、32 位单精度”；一条访存指令会写明“流式缓存策略、全局状态空间、128 位四字向量打包”。由于 PTX 尚未经历物理寄存器分配，你经常在头部看到声明了三四百个虚拟寄存器——这完全正常，并不直接等同于硬件物理寄存器用量！</li><li><strong>谓词化执行（Predication）取代短分支：</strong>GPU 极其厌恶短小条件跳转引发的控制流发散，因此 PTX 允许几乎所有指令前挂载一个 1 位布尔谓词条件：条件为真则正常写回结果，条件为假则该通道直接静默丢弃写回，彻底免去分支跳转开销。</li><li><strong>显式状态空间（State Spaces）与“通用指针开销”：</strong>GPU 物理上存在多个互不相同的存储空间——片外全局内存（<code>.global</code>）、片上共享内存（<code>.shared</code>）、线程私有本地栈（<code>.local</code>）、只读常量缓存（<code>.const</code>）与参数空间（<code>.param</code>）。C++ 中的普通裸指针属于<strong>64 位通用地址（Generic Address）</strong>：如果编译器在编译期无法证明某个指针必然指向共享内存，硬件每次解引用就必须额外执行地址窗口判别电路，消耗宝贵延迟与指令槽；更关键的是，几乎所有高性能内联 PTX 共享内存与异步栅栏指令（如 <code>mbarrier</code>、TMA 目的地址、<code>ldmatrix</code>）<strong>强制要求传入 32 位共享内存窗口字节偏移量，绝不接受 64 位通用指针！</strong></li><li><strong>C++20 静态概念（Concept）筑牢内联 PTX 安全防线：</strong>如果程序员不小心把一个 64 位通用指针直接当整数强塞给 32 位 PTX 共享内存指令，或者误把全局显存地址传给 <code>mbarrier</code> 初始化指令，程序将在运行期触发极其诡异的非法地址崩溃。在 SGLang 的工业级 PTX 基础库（<code>ptx/utils.cuh</code> 与 <code>ptx/barrier.cuh</code>）中，工程师巧妙借助 C++20 编译期概念约束，严格界定“通用指针地址”“共享内存地址（允许指针或 32 位无符号偏移）”“异步栅栏地址（限定偏移或 64 位整型指针）”三层静态契约，并在统一转换入口中自动调用硬件内置转换原语将 64 位通用共享指针安全降维为 32 位共享偏移，把低级内联汇编误用彻底消灭在编译期！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、寄存器压力分析、占用率悬崖与 Local Spill 根治",
+      "title": "为什么多用 4 个寄存器性能腰斩、硬压限额反而雪上加霜？彻底解剖 Local Memory Spill",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>当 <code>ptxas</code> 把拥有数百个虚拟寄存器的 PTX 映射到真实物理 SM 上时，它面临全 GPU 最严苛的物理约束：<strong>每颗 SM 的片上物理寄存器堆总容量恒为 <code>65,536</code> 个 32 位寄存器（256 KB），且单条线程物理上限死锁在 <code>255</code> 个寄存器</strong>！这一硬约束会引发两类令新手措手不及的性能悬崖：</p><ol><li><strong>物理寄存器分配粒度的“台阶悬崖”效应：</strong>硬件为线程束分配寄存器并非按单根精确切分，而是按固定分配粒度（常见为每线程 8 个寄存器步进，即每 Warp 256 个寄存器）向上取整。假设你的线程块包含 <code>256</code> 条线程（8 个 Warp）：当单线程消耗 <code>64</code> 个寄存器时，单个线程块消耗 <code>256 × 64 = 16,384</code> 个寄存器，单颗 SM 恰好可并发驻留 <strong><code>65,536 / 16,384 = 4</code> 个线程块</strong>（32 个活跃 Warp，50% 占用率）；可一旦你随手多存了 2 个临时浮点变量，单线程寄存器涨到 <code>66~68</code> 个，向上对齐后单个线程块用量瞬间越过四分之一红线，单颗 SM 只能硬生生砍掉一整个线程块，跌至仅能驻留 <strong><code>3</code> 个线程块</strong>（占用率凭空暴跌 <code>25%</code>）！</li><li><strong>寄存器溢出（Register Spill / Local Memory Spill）的毁灭性打击：</strong>为了把活跃线程数拉高，或者当单线程同时存活的累加器实在超过 <code>255</code> 个（亦或程序员强行设定了过苛的编译限额如单线程最多 <code>64</code> 寄存器），<code>ptxas</code> 被迫把放不进物理寄存器堆的变量临时“腾挪”到片外线程私有本地内存（Local Memory）中——每次暂存插入一条 <strong><code>STL</code>（Store to Local）</strong> 指令，每次取回插入一条 <strong><code>LDL</code>（Load from Local）</strong> 指令。虽然本地内存经过 L1 与 L2 缓存，但它物理上归属片外 HBM！一旦热点内循环里出现高频 <code>STL</code>/<code>LDL</code>，原本 1 周期零开销的寄存器操作瞬间暴涨为 <code>30~400</code> 周期的高延迟访存，并且疯狂挤占宝贵的 L1 缓存行与显存带宽，导致性能断崖式崩塌！</li></ol><p><strong>如何精准侦察并治本消除溢出？</strong></p><ul><li><strong>第一招：打开 <code>ptxas</code> 详尽体检日志。</strong>在编译选项中附加详尽资源报告参数（如 <code>--ptxas-options=-v</code> 或更严格的 <code>--warn-on-local-memory-usage</code>），编译器会逐核打印四组核心体检数：<strong>物理寄存器用量（Used N registers）、共享内存静态字节数（smem）、栈帧大小（stack frame）以及溢出写入/读取字节数（spill stores / spill loads）</strong>。铁律：<strong>只要主计算核函数的 spill stores 或 spill loads 大于 0，就必须立刻反汇编排查是否落在了内层热循环里！</strong></li><li><strong>第二招：警惕“动态数组下标”引发的隐蔽落栈。</strong>物理寄存器堆没有硬件间接寻址电路！如果你在核函数中声明了一个 8 元素的局部累加数组，却用运行时才能确定的循环变量去索引它，编译器无法确定该访问哪一根物理寄存器，即便全核只用了 20 个寄存器，也会被迫把整个数组整块放进本地内存（<code>.local</code>）并用 <code>STL</code>/<code>LDL</code> 访问！根治方法是在外层小循环加上强制完全展开指令，保证每次数组下标在编译期都是已知常量。</li><li><strong>第三招：理性权衡限额工具与治本缩块。</strong>不要迷信“盲目压低 <code>maxrregcount</code> 换高占用率”的过时教条！如果算子本需 <code>112</code> 个寄存器支撑矩阵外积微核，强行压到 <code>64</code> 只会换来惨烈溢出得不偿失；应当优先通过<strong>缩小线程级累加器微块尺寸、缩短中间变量生命周期、将 64 位通用地址转为 32 位偏移、在 Hopper+ 架构下借助 Warp 专业化动态腾挪寄存器（生产者主动降配至 24~40 根，消费者反向扩配至 232~240 根）</strong>来治本解耦，仅在距台阶边缘只差 2~4 根且确认零溢出（或极低溢出仅发生在循环外）时，才借助启动边界提示（Launch Bounds）精准卡位！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、SASS 控制字、6 槽记分牌与外部 ptxas 热替换",
+      "title": "像硬件架构师一样读穿 SASS 反汇编：记分牌依赖屏障与编译器版本红利",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>当 NCU 指出某几行源码存在异常的 <code>Long Scoreboard</code>、<code>Short Scoreboard</code> 或 <code>Stall Wait</code>，但从高级源码字面上怎么看都觉得无懈可击时，终极照妖镜便是使用官方反汇编工具（如 <code>cuobjdump --dump-sass</code> 或 <code>nvdisasm</code>）把 CUBIN 还原为芯片真实执行的 <strong>SASS 物理机器码</strong>。</p><p>现代 NVIDIA GPU（自 Maxwell 架构引入软件静态排班以来，历经 Ampere、Hopper 直至 Blackwell）极大简化了硬件乱序发射电路，把指令级相关性排班的重任前置交给了后端编译器 <code>ptxas</code>。因此，你在 SASS 反汇编中看到的每一条物理指令（如 <code>FFMA</code> 浮点乘加、<code>LDG.E.128</code> 128 位全局加载、<code>LDS.128</code> 128 位共享加载、<code>IMAD</code> 整数乘加、<code>STL/LDL</code> 本地溢出），其二进制编码里都额外附带了一个极其精妙的 <strong>21 位调度控制字（Control Code / Scheduling Metadata）</strong>，包含四大决定吞吐命脉的字段：</p><ol><li><strong>Stall Count（固定停顿倒计数，4 位，取值 0~15 拍）：</strong>告诉 Warp 调度器“发射完本条指令后，本线程束至少等待多少个时钟周期才能再次参与发射竞选”。针对延迟完全确定的算术指令（例如 <code>FFMA</code> 固定 4 拍出结果），若紧随其后的下一条指令立刻读取该结果，编译器只需把本条指令的 Stall Count 设为 4 即可静态避开写后读（RAW）数据冒险，无需耗费任何硬件追踪槽位；反之，若两指令间插满了 4 条互不相关的独立计算，Stall Count 便可压到最低的 <code>1</code> 拍实现全速背靠背发射！在 NCU 中，被 Stall Count 卡住的周期恰恰归类为 <strong><code>Stall Wait</code></strong>！</li><li><strong>Yield 提示位（1 位）：</strong>指示调度器在当前指令等待期间是否优先切换给同分区的其他就绪线程束。若置位（鼓励让渡），有利于多 Warp 间公平交错隐藏延迟；若清零（保持粘滞），常用于连续发射多条共享操作数缓存的同类算术指令以榨取指令级局部性。</li><li><strong>6 槽硬件记分牌依赖屏障（Dependency Barriers，B0~B5）：</strong>访存类与异步指令（全局加载 <code>LDG</code>、共享加载 <code>LDS</code>、特殊函数 <code>MUFU</code>、异步张量指令）的返回时间随缓存命中、Bank 冲突和显存排队动态波动，根本无法靠固定 Stall Count 预测！于是硬件为每个活跃 Warp 配备了 <strong>6 个独立的异步记分牌槽位（B0~B5）</strong>，由控制字中的三组位域协同运作：<ul><li><strong>写屏障绑定（Write Barrier，WR）：</strong>发起异步加载指令（如 <code>LDG.E.128 R4, [R2]</code>）时声明占用某个记分牌（例如 <code>WR=B0</code>），硬件立即将 B0 置忙；直到片外数据真正写回物理寄存器 <code>R4..R7</code>，硬件才自动清零 B0。</li><li><strong>读屏障绑定（Read Barrier，RD）：</strong>发起异步存储指令（如 <code>STG</code>）读取源寄存器时挂载读屏障，防止后续指令在源寄存器还未真正送出前就提前覆写它（防止读后写 WAR 冒险）。</li><li><strong>等待屏障掩码（Wait Barrier Mask，6 位）：</strong>当下游计算指令（如 <code>FFMA</code>）真正要消费 <code>R4</code> 时，编译器在其控制字中置起 <code>WAIT=B0</code> 掩码。调度器一旦看到 B0 仍忙，立即冻结该线程束发射并记入 NCU 的 <strong><code>Long Scoreboard</code>（等待 LDG/LDL）或 <code>Short Scoreboard</code>（等待 LDS/MUFU）</strong>！你在 SASS 里一眼数清 <code>WR=B0</code> 与 <code>WAIT=B0</code> 之间隔了多少条独立算术指令，就能精确判断编译器的预取掩盖是否彻底生效！</li></ul></li><li><strong>寄存器重用缓存位（Reuse Flags）与寄存器堆 Bank 冲突：</strong>物理寄存器堆本身也划分为多个硬件存储体（通常 2~4 个 Bank，按物理寄存器编号模 2 或模 4 分布）。如果一条三操作数 <code>FFMA</code> 指令的多个源寄存器恰好落入同一个寄存器堆 Bank 且未命中操作数重用缓存，读取阶段就会发生额外的 <strong>寄存器堆 Bank 冲突（Register Bank Conflict）</strong>，悄悄吞掉 1~2 拍发射带宽。优秀的 <code>ptxas</code> 会在寄存器着色阶段尽力错开各操作数奇偶/模号，并标出 <code>.reuse</code> 标志把高频操作数锁在操作数收集器缓存中免重读！</li></ol><p><strong>工业界进阶秘技：为什么要动态替换系统 <code>ptxas</code>？</strong>正因为寄存器着色、记分牌排班和寄存器 Bank 避碰高度依赖 <code>ptxas</code> 内部的启发式优化器，在 FlashAttention-3/4、FP8 GEMM 等贴近物理光速的极限核函数中，<strong>同一份一字未改的 PTX 代码，交由不同小版本的 <code>ptxas</code> 编译，实测算力竟可能相差 <code>5%~15%</code></strong>！更棘手的是，诸如 Python CuTe DSL 这类前沿编译框架通常自带打包好的静态内嵌 <code>ptxas</code>，版本往往滞后于宿主机最新安装的 CUDA Toolkit。为此，SGLang 在 FlashAttention 生产代码中实现了一套极为优雅的<strong>外部 <code>ptxas</code> 热替换补丁（<code>cute_dsl_ptxas.py</code>）</strong>：拦截框架默认的核库加载入口，捕获其导出的 <code>.ptx</code> 文本、用正则自动解析出精确的目标架构标签（如 <code>sm_90a</code>），转而调用宿主机指定版本的最新系统 <code>ptxas -arch=sm_90a -O3</code> 产出最优 CUBIN，再通过 CUDA 运行时内存加载接口直接注入多张 GPU 设备——且全程包覆异常降级保护，一旦外部编译或加载失败则无缝回退至原始内嵌编译器，以零风险收割编译器最新代际红利！</p>",
+      "svg": "<svg viewBox=\"0 0 840 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"325\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">SASS 物理机器码解剖：调度控制字（Control Code）、6 槽记分牌与寄存器溢出（STL/LDL）</text>\n\n  <!-- Top: SASS instruction + Control Word anatomy -->\n  <rect x=\"18\" y=\"40\" width=\"804\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 每条物理 SASS 指令背后都携带一个 21-bit 静态调度控制字（编译器 ptxas 预先排班）</text>\n\n  <!-- SASS instruction box -->\n  <rect x=\"32\" y=\"72\" width=\"246\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"155\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">LDG.E.128 R4, [R2.64]</text>\n  <text x=\"155\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">异步 128-bit 全局加载指令</text>\n\n  <line x1=\"278\" y1=\"95\" x2=\"306\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Control word 4 fields -->\n  <rect x=\"312\" y=\"72\" width=\"116\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"370\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Stall = 4 拍</text>\n  <text x=\"370\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">固定停顿倒计数</text>\n\n  <rect x=\"436\" y=\"72\" width=\"104\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"488\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Yield 标志位</text>\n  <text x=\"488\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">提示可切他束</text>\n\n  <rect x=\"548\" y=\"72\" width=\"124\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"610\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">WR / RD 槽号</text>\n  <text x=\"610\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">锁定记分牌 B0..B5</text>\n\n  <rect x=\"680\" y=\"72\" width=\"128\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"744\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">WAIT 掩码位</text>\n  <text x=\"744\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">消费前等待 B0 就绪</text>\n\n  <text x=\"420\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">定长算术指令（如 FFMA 4 拍）靠 Stall Count 静态隔开；变长访存指令（LDG/LDS）借 6 槽硬件记分牌（B0~B5）动态异步解锁！</text>\n\n  <!-- Bottom left: Scoreboard timeline -->\n  <rect x=\"18\" y=\"180\" width=\"396\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"216\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 理想记分牌重叠 vs 过早 WAIT 堵死流水线</text>\n\n  <rect x=\"32\" y=\"212\" width=\"368\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"216\" y=\"230\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">差排班：LDG(WR=B0) 紧接 FFMA(WAIT=B0)</text>\n  <text x=\"216\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">发射后立刻卡在 B0 苦等 400 拍 → Long Scoreboard 爆表！</text>\n\n  <rect x=\"32\" y=\"262\" width=\"368\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"216\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">好排班：LDG(WR=B0) → 插入多条独立计算 → FFMA(WAIT=B0)</text>\n  <text x=\"216\" y=\"296\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">等待被独立算链掩盖，到 WAIT=B0 时数据已在途返回！</text>\n\n  <!-- Bottom right: Register Spill STL/LDL -->\n  <rect x=\"426\" y=\"180\" width=\"396\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"624\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ 寄存器溢出灾难：SASS 中的 STL / LDL 铁证</text>\n\n  <rect x=\"440\" y=\"212\" width=\"368\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"624\" y=\"230\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">触发条件：单线程活跃变量 &gt; 255 或 &gt; 限额 / 动态数组索引</text>\n  <text x=\"624\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">ptxas 报告：spill stores &gt; 0 bytes, spill loads &gt; 0 bytes</text>\n\n  <rect x=\"440\" y=\"262\" width=\"368\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"624\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">物理后果：插入 STL（写本地）/ LDL（读本地）走 L1→L2→HBM</text>\n  <text x=\"624\" y=\"296\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单周期寄存器读写暴跌百倍延迟，同时挤占 L1 与 HBM 带宽！</text>\n</svg>",
+      "svg_caption": "图 2：物理 SASS 指令 21-bit 调度控制字解剖、6 槽记分牌异步掩盖对比与 STL/LDL 寄存器溢出铁证"
+    }
+  ],
+  "sandbox": {
+    "title": "PTX 到 SASS 编译器体检演练沙盘：五步根除寄存器溢出与记分牌停顿",
+    "subtitle": "跟随一条高性能矩阵微核的真实编译与反汇编排障历程，亲眼见证从 PTX 虚拟寄存器到 SASS 记分牌排班、再到系统 ptxas 替换的 3.4× 逆袭",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "检视阶段 1 产物 PTX：确认向量化落地，同时揪出隐蔽 .local 本地栈声明",
+        "desc": "核函数经过前端 cicc 编译出文本形态的虚拟汇编 PTX。一眼确认全局加载已成功打包为 128-bit 四字指令（.v4.b32），说明未发生向量化退化；但顶部却赫然出现一段 64 字节的 .local 局部栈空间声明——原来一个 16 元素的局部累加数组使用了未展开的运行期循环下标！此时虚拟寄存器显示 420 个尚不足为惧，但 .local 声明已拉响溢出一级警报。",
+        "metrics": [
+          {
+            "label": "虚拟寄存器声明",
+            "value": "420 个（SSA 虚拟）",
+            "tone": "primary"
+          },
+          {
+            "label": "全局向量加载",
+            "value": ".v4.b32（128-bit ✓）",
+            "tone": "success"
+          },
+          {
+            "label": ".local 私有栈声明",
+            "value": "64 B（一级警报！）",
+            "tone": "warning"
+          },
+          {
+            "label": "目标架构指令集",
+            "value": ".target sm_90a",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "阶段 1 完成：PTX 是目标无关的跨代中间层，虽无法看出物理寄存器数，但已暴露非静态展开导致的本地栈隐患",
+        "points": [
+          "PTX 拥有无限虚拟寄存器，因此 PTX 中声明数百个虚拟寄存器不等于物理溢出，必须看 ptxas 分配后的真实物理数。",
+          "一旦在 PTX 头部看到非预期的 .local 栈空间声明，往往意味着局部数组存在动态下标导致无法驻留物理寄存器堆。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · 前端生成虚拟汇编 PTX：无限虚拟寄存器掩盖了真实硬件压力</text>\n\n  <rect x=\"18\" y=\"40\" width=\"278\" height=\"186\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"157\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">虚拟汇编 PTX 视图（SSA 静态单赋值）</text>\n  <rect x=\"30\" y=\"74\" width=\"254\" height=\"138\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"42\" y=\"96\" font-size=\"12\" fill=\"var(--primary)\">.target sm_90a</text>\n  <text x=\"42\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">.reg .f32 %f&lt;420&gt;;（420 个虚拟寄存器！）</text>\n  <text x=\"42\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">ld.global.v4.b32 {%r1..%r4}, [%rd1];</text>\n  <text x=\"42\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">fma.rn.f32 %f10, %f1, %f2, %f10;</text>\n  <text x=\"42\" y=\"176\" font-size=\"12\" fill=\"var(--warning)\">.local .align 4 .b8 __local_depot[64];</text>\n  <text x=\"42\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 尚无固定物理寄存器上限，未排班</text>\n\n  <line x1=\"296\" y1=\"132\" x2=\"330\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"336\" y=\"40\" width=\"286\" height=\"186\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"479\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">PTX 层就能提前看出的三大信号</text>\n  <rect x=\"350\" y=\"74\" width=\"258\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"479\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① 宽位指令已生成（.v4.b32）</text>\n  <text x=\"479\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">确认前端向量化没有被编译器拆碎</text>\n\n  <rect x=\"350\" y=\"122\" width=\"258\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"479\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">② 惊现 .local 私有栈数组！</text>\n  <text x=\"479\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">循环下标未在编译期展开，强迫落入本地内存</text>\n\n  <rect x=\"350\" y=\"170\" width=\"258\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"479\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 下一步送入 ptxas 物理寄存器分配</text>\n  <text x=\"479\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件物理硬顶：每线程最多仅 255 个 32 位寄存器！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "ptxas 详尽日志爆发红警：盲压 maxrregcount=64 引爆 STL/LDL 溢出雪崩",
+        "desc": "为了让 256 线程的块能在单 SM 上挤进 4 块拉满 50% 占用率，研发人员盲目加上了单线程硬限 64 寄存器的编译参数。结果开启 ptxas 详尽日志一看触目惊心：虽然寄存器强锁在了 64 根，但溢出了 128 B 写操作与 256 B 读操作，反汇编内循环布满密集的 STL/LDL 指令！实测耗时不降反暴涨至 68.4 us，性能腰斩近半！",
+        "metrics": [
+          {
+            "label": "物理寄存器用量",
+            "value": "64 regs（硬压上限）",
+            "tone": "warning"
+          },
+          {
+            "label": "本地内存溢出流量",
+            "value": "128B 写 / 256B 读",
+            "tone": "warning"
+          },
+          {
+            "label": "SASS 溢出特征",
+            "value": "内循环高频 STL/LDL",
+            "tone": "warning"
+          },
+          {
+            "label": "核函数实测耗时",
+            "value": "68.4 us（性能崩塌）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "阶段 2 警醒：用硬限额换来的虚假高占用率被每轮 384 B 本地内存读写彻底摧毁",
+        "points": [
+          "物理寄存器堆不支持间接寻址，且活跃工作集大于限额时 ptxas 只能靠 STL/LDL 往片外本地内存倒腾数据。",
+          "高频 STL/LDL 既拉长数十至数百拍访问延迟，又严重挤占本应用于权重与激活的 L1 缓存带宽。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · ptxas 后端日志告急：强压寄存器限额反而引爆灾难性 STL/LDL 溢出</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">ptxas -v 诊断输出（盲目设置单线程限额 64 寄存器强冲高占用率后）：</text>\n  <rect x=\"32\" y=\"72\" width=\"576\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"44\" y=\"89\" font-size=\"12\" fill=\"var(--foreground)\">Used 64 registers, 192 bytes stack frame, <tspan fill=\"var(--error)\" font-weight=\"700\">128 bytes spill stores, 256 bytes spill loads</tspan></text>\n  <text x=\"44\" y=\"106\" font-size=\"12\" fill=\"var(--error)\">SASS 反汇编循环体内塞满 STL [R1+0x20], R12 与 LDL R14, [R1+0x20]！</text>\n\n  <rect x=\"18\" y=\"136\" width=\"292\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"164\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">性能为何反降 45%？</text>\n  <text x=\"32\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">• 占用率看似从 25% 涨到 50%</text>\n  <text x=\"32\" y=\"198\" font-size=\"12\" fill=\"var(--error)\">• 但内循环每轮多出 384 B 本地内存读写</text>\n  <text x=\"32\" y=\"218\" font-size=\"12\" fill=\"var(--error)\">• 延迟从 1 拍飙到 30~400 拍，L1 彻底打爆！</text>\n\n  <rect x=\"328\" y=\"136\" width=\"294\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"475\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">寄存器溢出两大常见罪魁</text>\n  <text x=\"342\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">① 累加器分块过大 + 硬压 maxrregcount</text>\n  <text x=\"342\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">② 私有小数组使用了运行期动态下标</text>\n  <text x=\"342\" y=\"218\" font-size=\"12\" fill=\"var(--primary)\">→ 硬件寄存器堆不支持动态寻址，只能落栈！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "治本消除溢出：编译期全展开数组 + 收缩累加分块，实测耗时立砍 54%",
+        "desc": "撤掉粗暴的 64 寄存器硬限额，改行治本手术：① 给局部数组循环加上编译期完全展开提示，所有下标化为静态常量，16 个累加器直接晋升为纯物理寄存器，.local 栈彻底消失；② 适度调整微核累加维度并缩短中间指针生命周期，使自然物理寄存器占用稳定在 96 根。复查 ptxas 日志：spill stores = 0, spill loads = 0！耗时从 68.4 us 一举暴跌至 31.2 us！",
+        "metrics": [
+          {
+            "label": "物理寄存器用量",
+            "value": "96 regs（零溢出）",
+            "tone": "success"
+          },
+          {
+            "label": "本地内存溢出流量",
+            "value": "0 B / 0 B（清零！）",
+            "tone": "success"
+          },
+          {
+            "label": "核函数实测耗时",
+            "value": "68.4 → 31.2 us",
+            "tone": "success"
+          },
+          {
+            "label": "本步净加速比",
+            "value": "2.19×",
+            "tone": "success"
+          }
+        ],
+        "status_line": "阶段 3 突破：治本清零 STL/LDL 溢出后，哪怕单 SM 驻留块数比 64 限额略低，真实吞吐反而翻倍不止",
+        "points": [
+          "“零溢出 + 适中占用率”几乎总是碾压“高溢出 + 高占用率”，切忌为了凑整占用率台阶盲目硬压寄存器。",
+          "确保小数组循环全部在编译期静态展开，是消灭隐蔽本地栈落盘的最有效源码习惯。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · 治本降压：编译期常量展开消除本地栈 + 收缩微核分块实现零溢出</text>\n\n  <!-- Before vs After -->\n  <rect x=\"18\" y=\"40\" width=\"288\" height=\"186\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"162\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">改造前（强压 64 寄存器 + 动态数组）</text>\n  <text x=\"32\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">• 寄存器限额：强锁 64 寄存器</text>\n  <text x=\"32\" y=\"110\" font-size=\"12\" fill=\"var(--error)\">• 溢出读写：128 B 写 / 256 B 读</text>\n  <text x=\"32\" y=\"132\" font-size=\"12\" fill=\"var(--error)\">• 局部数组：未完全展开落入 lmem</text>\n  <text x=\"32\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• SASS 特征：高频 STL / LDL 指令</text>\n  <rect x=\"32\" y=\"174\" width=\"260\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"162\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">实测耗时：68.4 us（溢出拖垮全核）</text>\n\n  <line x1=\"306\" y1=\"132\" x2=\"332\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"338\" y=\"40\" width=\"284\" height=\"186\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"480\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">改造后（治本消栈 + 96 寄存器零溢出）</text>\n  <text x=\"352\" y=\"88\" font-size=\"12\" fill=\"var(--success)\">✓ 全部静态展开：数组直接提升至物理寄存器</text>\n  <text x=\"352\" y=\"110\" font-size=\"12\" fill=\"var(--success)\">✓ 适度收缩累加分块 + 移除强压限额</text>\n  <text x=\"352\" y=\"132\" font-size=\"12\" fill=\"var(--success)\">✓ ptxas -v：96 regs, 0 spill stores/loads</text>\n  <text x=\"352\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">✓ SASS 内循环彻底清零 STL / LDL</text>\n  <rect x=\"352\" y=\"174\" width=\"256\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"480\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">实测耗时：31.2 us（立提 2.19×！）</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "反汇编 SASS 读穿 6 槽记分牌：交错预取化解紧邻 WAIT 停顿，再提速 37%",
+        "desc": "虽然已清零溢出，但 31.2 us 下 NCU 仍报告较高的 Short Scoreboard 停顿。使用 cuobjdump 检视内循环 SASS 控制字，真相立现：128-bit 共享加载指令挂钩 WR=B1 后，紧挨着的下一条 FFMA 指令立刻标着 WAIT=B1，白白卡死等待约 26 个周期，且两个源寄存器还撞在同一寄存器堆 Bank！引入双缓冲寄存器预取（提前发射下轮 LDS 并挂载独立记分牌，中间塞入 8 条本轮独立 FFMA 计算）后，等到触发 WAIT=B1 时数据早已就绪，耗时骤降至 22.8 us！",
+        "metrics": [
+          {
+            "label": "WR→WAIT 掩盖指令",
+            "value": "0 条 → 8 条独立 FFMA",
+            "tone": "success"
+          },
+          {
+            "label": "Short Scoreboard",
+            "value": "41% → 9%",
+            "tone": "success"
+          },
+          {
+            "label": "核函数实测耗时",
+            "value": "31.2 → 22.8 us",
+            "tone": "success"
+          },
+          {
+            "label": "寄存器 Bank 冲突",
+            "value": "消除（复用缓存命中）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "阶段 4 精雕：从 SASS 控制字直观诊断出 WR 与 WAIT 间距为零，借寄存器双缓冲拉满指令级并行",
+        "points": [
+          "读 SASS 最核心的功夫就是盯紧异步加载的 WR=Bn 槽位与下游消费者 WAIT=Bn 之间隔了多少条独立算术指令。",
+          "通过循环展开与双缓冲拆开读写依赖链，可让 Warp 调度器每拍全速流转（Stall=1），彻底消化共享内存加载延迟。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · 反汇编 SASS 读穿记分牌与控制字：消除过早 WAIT 停顿与寄存器 Bank 冲突</text>\n\n  <!-- Bad SASS schedule -->\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"86\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"32\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">反汇编检视（cuobjdump --dump-sass）发现主循环排班瑕疵：</text>\n  <rect x=\"32\" y=\"70\" width=\"166\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">LDS.128 R8, [R2]</text>\n  <text x=\"115\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">WR=B1, Stall=2</text>\n  <line x1=\"198\" y1=\"92\" x2=\"218\" y2=\"92\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"224\" y=\"70\" width=\"174\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"311\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">FFMA R16, R8, R4, R16</text>\n  <text x=\"311\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">WAIT=B1（紧挨苦等 26 拍!）</text>\n  <text x=\"510\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">同时 R8/R4 落同一</text>\n  <text x=\"510\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">寄存器堆 Bank 触发冲突</text>\n\n  <line x1=\"320\" y1=\"128\" x2=\"320\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Good SASS schedule -->\n  <rect x=\"18\" y=\"150\" width=\"604\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"169\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双缓冲交错重排（预取下步 B1 的同时消费本步 B0，且操作数分配错开寄存器 Bank）：</text>\n  <rect x=\"32\" y=\"180\" width=\"144\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"104\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">LDS 下轮 (WR=B1)</text>\n  <text x=\"104\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Stall=1（零等待发）</text>\n  <line x1=\"176\" y1=\"200\" x2=\"194\" y2=\"200\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"198\" y=\"180\" width=\"212\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"304\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8 条独立 FFMA（消费本轮 B0）</text>\n  <text x=\"304\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">彻底掩盖 LDS 26 拍延迟！</text>\n  <line x1=\"410\" y1=\"200\" x2=\"428\" y2=\"200\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"432\" y=\"180\" width=\"176\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"520\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FFMA 下轮 (WAIT=B1)</text>\n  <text x=\"520\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">B1 已就绪！耗时 22.8 us</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "热替换系统新版 ptxas：不改一行核代码，再白嫖 12% 编译器后端红利",
+        "desc": "在 CuTe DSL 框架中，内置静态链接的旧版 ptxas 对复杂 SM90a 异步流水线存在次优寄存器着色。启用 SGLang 的系统 ptxas 替换钩子：拦截导出 .ptx、自动正则提取 .target sm_90a、调起宿主机新版系统 ptxas -O3 编译最新 CUBIN 并通过 cudaLibraryLoadData 热加载到全部 GPU！新版编译器将寄存器再压缩至 88 根并优化了异步屏障发射间距，耗时进一步探底至 20.1 us，较初版总加速 3.4×！",
+        "metrics": [
+          {
+            "label": "寄存器最终用量",
+            "value": "96 → 88 regs",
+            "tone": "success"
+          },
+          {
+            "label": "最终实测耗时",
+            "value": "22.8 → 20.1 us (-12%)",
+            "tone": "success"
+          },
+          {
+            "label": "全流程总加速比",
+            "value": "3.4× (68.4→20.1 us)",
+            "tone": "success"
+          },
+          {
+            "label": "线上安全机制",
+            "value": "编译/加载异常自动回退",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "全链路圆满闭环：PTX 查栈 → ptxas 清溢出 → SASS 调记分牌 → 新版后端榨干最后 12%！",
+        "points": [
+          "极致内核对 ptxas 后端排班算法极为敏感，保留导出 PTX 与切换外部 ptxas 的能力是大型推理框架的常规性能利器。",
+          "工程落地必须内置完整异常捕获与回退原始加载器的兜底路径，确保环境差异绝不阻断服务启动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · 编译器版本敏感度治理：CuTe DSL 拦截 PTX 热替换系统 ptxas 实战</text>\n\n  <rect x=\"18\" y=\"42\" width=\"604\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"32\" y=\"61\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">工业级补丁机制（cute_dsl_ptxas.py）：绕开内嵌旧版 ptxas 调度回归，无缝热换新后端</text>\n\n  <rect x=\"30\" y=\"74\" width=\"124\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"92\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 截获 .ptx</text>\n  <text x=\"92\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">解析 .target sm_90a</text>\n  <line x1=\"154\" y1=\"98\" x2=\"174\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"178\" y=\"74\" width=\"144\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"250\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 调系统 ptxas</text>\n  <text x=\"250\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">-arch=sm_90a -O3</text>\n  <line x1=\"322\" y1=\"98\" x2=\"342\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"346\" y=\"74\" width=\"130\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"411\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 产最优 CUBIN</text>\n  <text x=\"411\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">消除多余记分牌停顿</text>\n  <line x1=\"476\" y1=\"98\" x2=\"496\" y2=\"98\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"500\" y=\"74\" width=\"110\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"555\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 动态加载</text>\n  <text x=\"555\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">cudaLibraryLoad</text>\n\n  <rect x=\"18\" y=\"146\" width=\"604\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同份 PTX 经新版系统 ptxas 重编后的实测收益与安全兜底</text>\n  <text x=\"320\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 寄存器分配更紧致（96 → 88 regs），WGMMA 发射间距压缩，核函数再提速 12%（22.8 → 20.1 us）</text>\n  <text x=\"320\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若外部编译或加载任一步骤失败，自动无缝回退至原始内嵌 ptxas，保障生产零故障！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底掌握 PTX/SASS 原理后，我们深入 SGLang 真实源码，剖析外部 ptxas 编译器热替换、C++20 内联 PTX 地址空间安全契约以及工业级多架构 Fatbin 编译配置。",
+    "dictionary": [
+      {
+        "concept": "系统 ptxas 编译热替换",
+        "symbol": "_compile_ptx() / _patched_load_cuda_library()",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/cute_dsl_ptxas.py",
+        "note": "拦截 CuTe DSL 加载入口，解析 PTX 中的 .target sm_XXa 并调用宿主机 ptxas -O3 产出 CUBIN 后动态加载"
+      },
+      {
+        "concept": "内联 PTX 地址空间静态契约",
+        "symbol": "GenericAddress / SmemAddress / MBarAddress",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/utils.cuh",
+        "note": "用 C++20 Concept 在编译期严格限定共享内存与异步栅栏模板实参类型，杜绝误传错误地址空间"
+      },
+      {
+        "concept": "64 位通用指针转 32 位共享偏移",
+        "symbol": "to_shared() / mbar_wait_parity()",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "经 __cvta_generic_to_shared 将通用指针安全降维为 PTX .shared 指令所需的 32 位共享窗口偏移"
+      },
+      {
+        "concept": "Fatbin 多架构与专属/家族后缀",
+        "symbol": "-gencode=arch=compute_100f,code=sm_100f / sm_90a",
+        "file": "python/sglang/kernels/aot/CMakeLists.txt",
+        "note": "在构建脚本中按架构配置基线、sm_90a/120a 专属后缀、sm_100f 家族后缀及 --compress-mode=size 压缩"
+      },
+      {
+        "concept": "寄存器与本地溢出编译诊断选项",
+        "symbol": "--ptxas-options=--verbose,--warn-on-local-memory-usage",
+        "file": "python/sglang/kernels/aot/CMakeLists.txt",
+        "note": "在构建期强制输出寄存器用量并在发生 Local Memory Spill 时发出编译告警，早发现早治理"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：CuTe DSL 外部 ptxas 热替换",
+        "title": "拦截 PTX 并热替换宿主机最新 ptxas 后端编译加载（cute_dsl_ptxas.py）",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/cute_dsl_ptxas.py",
+        "lines": "L30-L151",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>Python CuTe DSL 编译链内部自带固定版本的嵌入式 <code>ptxas</code>，当宿主机安装了更新版本的 CUDA Toolkit（拥有更先进的 Hopper/Blackwell 寄存器分配与 WGMMA 排班算法）时，默认流程无法享受最新后端红利，甚至可能踩中旧版排班回归。</p><p><strong>核心执行机制：</strong><code>patch()</code> 猴子补丁替换 <code>CudaDialectJitCompiledFunction._load_cuda_library</code>。运行期先定位导出的 <code>.ptx</code> 文件并清理尾部空字节，再用正则精确提取 <code>.target sm_XXa</code> 架构名，调用外部系统 <code>ptxas -arch=&lt;arch&gt; -O3</code> 编出临时 CUBIN，随后调用 <code>cudaLibraryLoadData</code> 注入多张 GPU 设备；任意环节失败均优雅打印日志并自动回退到 <code>_original_load_cuda_library</code>，实现零风险极致调优。</p>",
+        "code": "def _compile_ptx(ptx_path: Path, ptx_content: str) -> bytes:\n    # 1. 从 PTX 头部正则精确提取虚拟/物理目标架构（如 sm_90a / sm_100a），确保不丢架构专属指令权限\n    match = re.search(r\"\\.target\\s+(sm_\\d+[a-z]?)\", ptx_content)\n    arch = match.group(1) if match else \"sm_90a\"\n\n    if ptx_path.read_text() != ptx_content:\n        ptx_path.write_text(ptx_content)\n\n    cubin_tmp = ptx_path.with_suffix(\".cubin.tmp\")\n    try:\n        assert CUTE_DSL_PTXAS_PATH is not None\n        # 2. 调用宿主机指定版本的系统 ptxas 以最高优化级别 -O3 将 PTX 汇编成目标架构物理 CUBIN\n        result = subprocess.run(\n            [CUTE_DSL_PTXAS_PATH, f\"-arch={arch}\", \"-O3\", \"-o\", str(cubin_tmp), str(ptx_path)],\n            capture_output=True,\n            text=True,\n        )\n        if result.returncode != 0:\n            raise RuntimeError(f\"ptxas failed: {result.stderr}\")\n        cubin_data = cubin_tmp.read_bytes()\n        # 可选保存 .cubin 产物，便于事后使用 cuobjdump --dump-sass 审查物理排班与记分牌\n        if os.environ.get(\"CUTE_DSL_KEEP_CUBIN\", \"0\") == \"1\":\n            ptx_path.with_suffix(\".cubin\").write_bytes(cubin_data)\n        return cubin_data\n    finally:\n        cubin_tmp.unlink(missing_ok=True)\n\ndef _patched_load_cuda_library(self):\n    result = _get_ptx(self)\n    if not result:\n        # 若未捕获到导出 PTX，安全回退到框架内嵌 ptxas，保障业务零中断\n        return _original_load_cuda_library(self)\n    ptx_content, ptx_path = result\n    try:\n        cubin = _compile_ptx(ptx_path, ptx_content)\n    except Exception as e:\n        _log(f\"Compilation failed ({e}), falling back to embedded ptxas\")\n        return _original_load_cuda_library(self)\n\n    # 3. 通过 CUDA Runtime 的 cudaLibraryLoadData 接口将内存中的物理 CUBIN 字节流直接装入驱动\n    import cuda.bindings.runtime as cuda_runtime\n    err, library = cuda_runtime.cudaLibraryLoadData(cubin, None, None, 0, None, None, 0)\n    if err != cuda_runtime.cudaError_t.cudaSuccess:\n        return _original_load_cuda_library(self)\n    # 4. 将装载好的物理机器码库逐一注册到进程可见的全部 GPU 设备上\n    # ... cuda_load_to_device(args) for dev in range(self.num_devices) ...\n    return [cuda_runtime.cudaLibrary_t(lib_ptr.value)]"
+      },
+      {
+        "tab_label": "卡片 2：C++20 PTX 地址空间安全契约",
+        "title": "杜绝通用指针误传：C++20 地址空间 Concept 约束与 32 位共享窗口转换",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/utils.cuh",
+        "lines": "L1-L21",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>直接手写内联 PTX 时，<code>.shared</code> 与 <code>mbarrier</code> 指令仅接受 <strong>32 位共享内存字节偏移</strong>，而普通 C++ 指针却是 64 位通用地址；若缺乏编译期强类型检查，一旦误将错误类型或非 <code>uint64_t*</code> 指针传入栅栏原语，将在运行期酿成极难追踪的硬件内存异常或错误地址解读。</p><p><strong>核心执行机制：</strong><code>ptx/utils.cuh</code> 利用 C++20 <code>concept</code> 定义了三层递进地址约束：<code>GenericAddress</code>（指针型通用地址）、<code>SmemAddress</code>（指针或 32 位整型共享偏移）以及最严格的 <code>MBarAddress</code>（仅允许整型偏移或标准 8 字节 <code>uint64_t*</code> 异步栅栏指针）。配合下游 <code>ptx/barrier.cuh</code> 中的 <code>to_shared()</code> 模板，在编译期通过 <code>if constexpr</code> 分流：指针自动调用 <code>__cvta_generic_to_shared</code> 转为 32 位偏移，整型直接透传，实现零运行时开销的类型安全 PTX 封装！</p>",
+        "code": "// 文件：python/sglang/kernels/jit/include/sgl_kernel/ptx/utils.cuh\n#pragma once\n\n#include <sgl_kernel/utils.cuh>\n#include <concepts>\n#include <cstdint>\n#include <type_traits>\n\nnamespace sglang::device {\n\n// 1. 通用地址概念：约束实参必须是标准 C++ 指针（64 位通用地址空间）\ntemplate <typename T>\nconcept GenericAddress = std::is_pointer_v<T>;\n\n// 2. 共享内存地址概念：既允许传通用指针（由 to_shared 编译期转换），也允许直接传 32 位整型共享偏移\ntemplate <typename T>\nconcept SmemAddress = GenericAddress<T> || std::integral<T>;\n\n// 3. 异步栅栏（mbarrier）地址概念：硬件规定 mbarrier 为 64 位共享内存对象，\n//    因此进一步收紧约束——只接受整型偏移或精确的 uint64_t* 指针，拦截误传普通 float*/void* 等低级失误！\ntemplate <typename T>\nconcept MBarAddress = SmemAddress<T> && (std::integral<T> || std::same_as<T, uint64_t*>);\n\n}  // namespace sglang::device"
+      },
+      {
+        "tab_label": "卡片 3：内联 PTX 共享偏移转换与屏障封装",
+        "title": "ptx/barrier.cuh：将安全契约落地到 32 位 .shared 偏移与带休眠提示的 mbarrier 轮询",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "lines": "L16-L114",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>下游算子既可能持有共享内存变量指针，也可能持有经 <code>mapa.shared::cluster.u32</code> 算出的远端 CTA 32 位共享窗口偏移。同时在 Hopper+ 异步流水线中，如果消费者线程束盲目紧循环忙等 <code>mbarrier</code>，会持续空耗发射槽位并干扰同 SM 上其他正在算矩阵的 Warp！</p><p><strong>核心执行机制：</strong><code>to_shared()</code> 受 <code>SmemAddress</code> 约束，在编译期零开销把通用指针经硬件内置原语 <code>__cvta_generic_to_shared</code> 翻译成 32 位共享窗口偏移；<code>mbar_init</code> / <code>mbar_arrive_expect_tx</code> 受 <code>MBarAddress</code> 约束，精准嵌入 <code>.shared.b64</code> 显式状态空间后缀并加 <code>\"memory\"</code> 编译器屏障防越界重排；<code>mbar_wait_parity_suspend</code> 更进一步传入纳秒级休眠提示，允许硬件在等待异步搬运期间挂起轮询释放发射资源。</p>",
+        "code": "// 文件：python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh\n// 内联 PTX 的 .shared 指令要求 32 位共享窗口字节偏移，不吃 64 位通用指针\ntemplate <SmemAddress T>\nSGL_DEVICE uint32_t to_shared(T addr) {\n  if constexpr (std::is_pointer_v<T>) {\n    // 编译期分支：通用指针通过硬件指令转换为 32 位共享内存偏移，消除运行期地址空间判别开销\n    return static_cast<uint32_t>(__cvta_generic_to_shared(addr));\n  } else {\n    // 已经是 32 位共享窗口偏移（例如 mapa.shared::cluster 算出），零指令直通\n    return static_cast<uint32_t>(addr);\n  }\n}\n\n// 受 MBarAddress 概念保护的 TMA 预期字节数到达指令：显式指定 .shared.b64 状态空间与 memory 屏障\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_arrive_expect_tx(Bar bar, uint32_t bytes) {\n  asm volatile(\"mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;\"\n               :: \"r\"(to_shared(bar)), \"r\"(bytes) : \"memory\");\n}\n\n// 带休眠提示（suspend_ns）的奇偶相位等待：避免空转轮询挤占同 SM 上其他 Warp 的指令发射带宽\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_wait_parity_suspend(Bar bar, uint32_t parity, uint32_t suspend_ns = 10'000'000u) {\n  asm volatile(\n      \"{\\n\\t.reg .pred p;\\n\\t\"                                          // 声明 1 位 PTX 谓词寄存器 p\n      \"WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\\n\\t\" // 未就绪时允许硬件短暂休眠\n      \"@!p bra WAIT_%=;\\n\\t}\\n\"                                         // 谓词取反跳转：相位未翻转则继续等待\n      :: \"r\"(to_shared(bar)), \"r\"(parity), \"r\"(suspend_ns) : \"memory\");\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在 nvcc 双阶段编译管线中，第一阶段前端生成的 PTX 已经完成了最终的物理寄存器分配、寄存器溢出决策以及 6 槽硬件记分牌排班，ptxas 仅负责把文本一对一机械编码成二进制字节。",
+        "ans": "F",
+        "ok": "精准区分两阶段分工！PTX 假定拥有无限虚拟寄存器、尚未排班；物理寄存器着色分配、Local Spill 溢出决策、指令调度、控制字与记分牌插入全都是第二阶段 ptxas 后端的核心重任！",
+        "bad": "完全颠倒了前端与后端的职责！PTX 是带无限虚拟寄存器的抽象中间汇编；真正的物理寄存器分配、溢出判定与 SASS 记分牌排班全部发生在后端 ptxas 阶段。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "带有架构独占后缀的 sm_90a（Hopper）物理 CUBIN 虽然能够解锁 WGMMA 等专属高级指令，但代价是失去了跨代前向兼容性，不能直接在 Blackwell（SM100）GPU 上装载运行。",
+        "ans": "T",
+        "ok": "架构后缀纪律严明！a（architecture-specific）后缀解锁专属指令的同时强制锁死在对应物理架构；需要同家族多芯片覆盖则应使用如 sm_100f 这样的家族兼容后缀。",
+        "bad": "完全正确！sm_90a 专为 Hopper 芯片解锁架构独占指令，严格禁止跨代前向兼容；拿到 Blackwell SM100 上加载会直接报错。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 PTX 内联汇编中，像 mbarrier 与共享内存加载这类显式标注 .shared 状态空间的指令，必须接收 32 位的共享内存窗口字节偏移，而不能直接传入未经转换的 64 位 C++ 通用指针。",
+        "ans": "T",
+        "ok": "底层地址空间概念扎实！通用指针是 64 位统一地址，必须通过 __cvta_generic_to_shared 转换为 32 位共享窗口偏移才能喂给 .shared PTX 指令。",
+        "bad": "完全正确！这就是 SGLang 在 ptx/utils.cuh 和 barrier.cuh 中专门设计 SmemAddress 概念与 to_shared() 转换原语的根本原因。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "只要通过编译选项把单线程最大寄存器限额（maxrregcount）强行压低到 32，就能让理论占用率拉满到 100%，从而必然获得比默认编译更高的核函数实测性能。",
+        "ans": "F",
+        "ok": "彻底破除“盲目追高占用率”迷思！当核函数真实工作集远超 32 寄存器时，硬压限额会迫使编译器向热循环里塞入大量 STL/LDL 本地内存溢出指令，吞噬 L1/HBM 带宽令性能暴跌！",
+        "bad": "典型反优化陷阱！盲目硬压 maxrregcount 换来的虚假高占用率一旦触发高频 Local Memory Spill（STL/LDL），延迟从 1 拍飙升至数十上百拍，实测性能往往惨遭腰斩。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在现代 NVIDIA GPU 的物理 SASS 控制字中，固定延迟算术指令（如 FFMA）主要靠 Stall Count 静态倒计数规避数据冒险，而延迟不可预测的异步访存指令（如 LDG、LDS）则依赖 6 个硬件记分牌槽位（WR/RD/WAIT 屏障）动态同步。",
+        "ans": "T",
+        "ok": "SASS 微架构控制字机理满分！固定延迟静态倒数省记分牌，可变延迟动态挂记分牌槽位，二者珠联璧合既省硬件面积又保高并发。",
+        "bad": "完全正确！这就是现代 GPU 简化乱序电路、把排班前移给 ptxas 的核心机制：定长算术走 Stall Count，变长异步访存走 6 槽记分牌（B0~B5）。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "对于已经生成好的同一份 PTX 代码，使用不同版本的 ptxas 编译器在相同 -O3 选项下重新编译，生成的 SASS 物理指令排班和核函数实测性能必定完全一致，不会出现任何差异。",
+        "ans": "F",
+        "ok": "深谙工业编译实践！不同版本 ptxas 的寄存器着色、银行避碰与异步张量排班启发式经常迭代演进，同份 PTX 换新版 ptxas 实测性能常见 5%~15% 波动，这正是 cute_dsl_ptxas.py 存在的意义！",
+        "bad": "与工业现实正好相反！ptxas 是极其复杂的启发式后端优化器，不同小版本间的寄存器分配和指令排班差异足以带来 5%~15% 的实测吞吐变化。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在执行 nvcc 编译一个包含主机调用与 GPU 核函数的源文件时，以下哪条顺序准确描述了设备端代码从源码到可执行物理机器码的完整流向？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. .cu 源码 → gcc 直接汇编 → SASS 机器码 → ptxas 反译为 PTX → 打包进 Fatbin"
+          },
+          {
+            "v": "B",
+            "t": "B. .cu 源码 → cudafe++ 分离设备代码 → cicc 编译生成虚拟汇编 PTX → ptxas 分配寄存器并排班生成物理 SASS (CUBIN) → 打包进 Fatbin"
+          },
+          {
+            "v": "C",
+            "t": "C. .cu 源码 → ptxas 前端词法分析生成 CUBIN → 运行期由 CPU 解释逐条执行 SASS 指令"
+          },
+          {
+            "v": "D",
+            "t": "D. .cu 源码 → cuobjdump 生成 Fatbin → cicc 分配物理寄存器与记分牌 → 直接写入 GPU 显存"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "双阶段编译流水线如数家珍！cudafe++ 拆离 → cicc 产 PTX → ptxas 产 SASS/CUBIN → 组装 Fatbin，环环相扣。",
+        "bad": "正确答案为 B。主机代码才交给 gcc/clang；设备代码必须先经 cudafe++ 提取，再经 cicc 产出虚拟汇编 PTX，最后由 ptxas 优化汇编成物理机器码 SASS 并装入 Fatbin。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】某生产推理算子库仅使用 `-gencode=arch=compute_80,code=sm_80` 和 `-gencode=arch=compute_90a,code=sm_90a` 两个参数编译（未保留任何 compute_XX PTX），将其部署到不同 GPU 机器上时，下列哪些判断是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 A100（sm_80）上直接加载现成 sm_80 CUBIN，零 JIT 延迟迅速运行"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 H100（sm_90）上直接加载 sm_90a CUBIN，可完整发挥 WGMMA 等 Hopper 专属指令性能"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 Blackwell B200（sm_100）上会直接报错 no kernel image is available，因为既没有 sm_100 CUBIN 也没有可被驱动 JIT 的基线 PTX"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 Blackwell B200（sm_100）上驱动会自动拿 sm_90a 的 CUBIN 反汇编成 sm_100 机器码无缝运行"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "Fatbin 装载规则滴水不漏！A、B 精确命中物理 CUBIN；C 因为 Fatbin 中无 sm_100/sm_100f 镜像且未嵌入任何可前向 JIT 的基线 PTX（且 sm_90a 严格禁止跨代运行），必定报 no kernel image！",
+        "bad": "正确答案是 A、B、C。D 错误：CUBIN 是不可跨代通用的物理机器码，且 sm_90a 明确禁跨代；想要兼容未来新卡，必须在 Fatbin 中额外保留一份非 a 后缀的基线 PTX（如 code=compute_90）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "阅读一段 PTX 虚拟汇编时，你在核函数体开头看到 `.reg .f32 %f<380>;` 和 `.local .align 4 .b8 __local_depot0[128];` 两行声明。结合 PTX 语义与硬件架构，下列推断最准确的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 该核函数已经必然超出了单线程 255 物理寄存器上限，一定发生了 125 个寄存器的硬件溢出"
+          },
+          {
+            "v": "B",
+            "t": "B. `%f<380>` 只是静态单赋值（SSA）形态的虚拟寄存器计数，不能直接判定物理寄存器超标；但 `.local` 128 字节栈空间声明明确警示源码中存在落入本地内存的局部数组或取址变量"
+          },
+          {
+            "v": "C",
+            "t": "C. `.local` 表示该 128 字节数组驻留在高速片上共享内存的 Bank 0 中，访问延迟仅 1 个周期"
+          },
+          {
+            "v": "D",
+            "t": "D. PTX 里的 `%f<380>` 代表整个线程块 32 个 Warp 共享的总物理寄存器配额为 380 个"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "老道透彻的 PTX 判读眼光！PTX 是无限虚拟寄存器，380 个生命周期不重叠的虚拟寄存器最终可能只需 32 根物理寄存器；但 `.local` 栈空间直接宣告了本地内存占用（极可能是未展开动态数组或对局部变量取了指针），必须重点核查！",
+        "bad": "正确答案为 B。虚拟寄存器数量在后端着色复用后会大幅压缩，不能直接等同于物理寄存器数；而 `.local` 是线程私有片外本地内存（绝非共享内存），出现大块 `__local_depot` 是典型的局部数组落栈警报。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "你编写的 256 线程/块矩阵微核在开启 `--ptxas-options=-v` 后输出：`Used 72 registers, 64 bytes stack frame, 32 bytes spill stores, 64 bytes spill loads`，随后你在反汇编 SASS 主循环中看到了多条 `STL` 与 `LDL` 指令。导致 `STL`/`LDL` 出现以及该核性能偏低的常见根因与首选治本方案是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 局部小数组在循环中存在动态索引未被完全展开，或设定了过严的寄存器上限；应优先对小数组循环完全展开并精简变量生命周期，而非盲目继续调低 maxrregcount"
+          },
+          {
+            "v": "B",
+            "t": "B. STL 和 LDL 是张量核心专属的快速矩阵加载指令，说明核函数已经成功激活了 Tensor Core 硬件"
+          },
+          {
+            "v": "C",
+            "t": "C. 说明共享内存分配不足，只需把动态共享内存调大到 228 KB 即可让 STL/LDL 自动消失"
+          },
+          {
+            "v": "D",
+            "t": "D. 只需把 maxrregcount 从 72 进一步强压到 32，就能把溢出字节数彻底压回 0"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "一针见血！STL/LDL 是本地内存溢出写/读铁证；常见诱因就是未静态展开的局部数组（硬件寄存器不支持动态下标）或硬限寄存器。越压低限额溢出只会越惨，必须静态展开与精简活跃工作集治本！",
+        "bad": "正确答案为 A。STL（Store to Local）与 LDL（Load from Local）是寄存器溢出/本地栈访问的物理机器码标志；调大共享内存或进一步强压 maxrregcount 都无法治本，甚至会令溢出成倍恶化。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】你使用 `cuobjdump --dump-sass` 分析某热点核函数的内层主循环机器码与控制字，下列哪些观察结果可以作为定位微架构性能瓶颈的直接证据？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 一条 `LDG.E.128` 绑定写记分牌 `WR=B0` 后，紧接着下一条 `FFMA` 就带有 `WAIT=B0`，说明全局加载与消费之间毫无独立计算掩盖，必然引发严重的 Long Scoreboard 停顿"
+          },
+          {
+            "v": "B",
+            "t": "B. 连续多条 `FFMA` 之间的 Stall Count 全为 `4` 且彼此读写同一目标寄存器，说明紧密的数据依赖链未能展开交错，将体现为 NCU 中的 Stall Wait"
+          },
+          {
+            "v": "C",
+            "t": "C. 热点循环体内反复出现 `STL` 和 `LDL` 指令，直接坐实发生了高频本地内存寄存器溢出"
+          },
+          {
+            "v": "D",
+            "t": "D. 控制字中所有 `FFMA` 指令的 Stall Count 都为 `1` 且 `WR=B0` 与 `WAIT=B0` 之间穿插了 12 条无依赖算术指令，说明该循环存在致命的依赖死锁"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "SASS 读码功力已登堂入室！A（零掩盖记分牌）、B（紧依赖链导致 Stall=4）、C（热循环 STL/LDL 溢出）全是实打实的底层铁证；D 恰恰是教科书级的完美软件流水线排班（每拍背靠背发射 + 充分隐藏异步延迟）！",
+        "bad": "正确选项为 A、B、C。D 恰恰相反：Stall=1 代表无固定周期空等、12 条独立算术指令填满 WR 到 WAIT 区间说明异步加载延迟得到了充分掩盖，是最高水准的指令排班！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "剖析 SGLang 的 `cute_dsl_ptxas.py` 源码：当启用外部系统 `ptxas` 替换 CuTe DSL 内嵌编译器时，为何必须先从导出的 PTX 内容中用正则提取 `.target sm_XXa` 架构标签，并在加载失败时保留 `_original_load_cuda_library` 回退路径？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 `ptxas` 默认总是按 `sm_52` 架构编译，若不传精确的 `-arch=sm_90a/100a` 会无法识别 Hopper/Blackwell 专属指令而报错；同时保留回退机制可确保当宿主机缺少 PTX 文件或驱动版本不匹配时服务仍能安全降级运行"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为提取 `.target` 是为了把 `sm_90a` 强行降级改成 `sm_70` 以兼容旧显卡"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 `cudaLibraryLoadData` 只能加载纯文本 PTX，不能加载二进制 CUBIN"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 CuTe DSL 禁止在 `-O3` 优化级别下运行，必须用正则强行降级为 `-O0`"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "对工程源码的理解精确到每一行防错逻辑！精准匹配 .target 架构才能合法汇编专属 PTX 指令，优雅回退内嵌编译器则守住了生产高可用底线。",
+        "bad": "正确答案为 A。`ptxas` 必须接收与 PTX `.target` 完全匹配的 `-arch` 参数（如 `sm_90a`）才能识别高级张量/异步指令；而保留回退原始加载器的机制则是生产级补丁零故障运行的关键保障。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 CUDA 双阶段编译体系中，跨代虚拟汇编中间层称为 （空1），由后端汇编优化器 （空2） 将其完成物理寄存器分配与指令排班后，生成最终可在真实 GPU 芯片上直接执行的物理机器码 SASS。",
+        "blanks": [
+          {
+            "ph": "空1：虚拟汇编简称",
+            "std": "PTX",
+            "accept": [
+              "PTX",
+              "ptx",
+              "Parallel Thread Execution",
+              "PTX虚拟汇编"
+            ]
+          },
+          {
+            "ph": "空2：后端优化汇编器名",
+            "std": "ptxas",
+            "accept": [
+              "ptxas",
+              "PTXAS",
+              "ptxas汇编器"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在构建多架构 Fatbin 时，使用架构独占后缀 `sm_90a` 可解锁 Hopper 专属的 WGMMA 等指令但不可跨代兼容；而 CUDA 12.9+ 为 Blackwell 数据中心同系芯片引入的家族兼容后缀 （空1） 可同时覆盖 `sm_100/103/107`；若要缩减多架构二进制体积，可开启 nvcc 的 （空2） 压缩参数。",
+        "blanks": [
+          {
+            "ph": "空1：Blackwell 家族后缀",
+            "std": "sm_100f",
+            "accept": [
+              "sm_100f",
+              "compute_100f",
+              "f后缀",
+              "100f",
+              "f"
+            ]
+          },
+          {
+            "ph": "空2：尺寸压缩选项",
+            "std": "--compress-mode=size",
+            "accept": [
+              "--compress-mode=size",
+              "compress-mode=size",
+              "--compress-mode",
+              "compress-mode",
+              "Fatbin压缩"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 PTX 内联汇编中，`.shared` 状态空间指令要求传入 （空1） 位的共享内存窗口偏移而非 64 位通用指针；SGLang 在 `ptx/barrier.cuh` 中通过硬件转换原语 （空2） 配合 C++20 概念约束，在编译期零开销完成通用指针到共享偏移的安全降维。",
+        "blanks": [
+          {
+            "ph": "空1：共享偏移位宽",
+            "std": "32",
+            "accept": [
+              "32",
+              "32位",
+              "32-bit",
+              "32bit"
+            ]
+          },
+          {
+            "ph": "空2：指针转换内置原语",
+            "std": "__cvta_generic_to_shared",
+            "accept": [
+              "__cvta_generic_to_shared",
+              "cvta_generic_to_shared",
+              "cvta.to.shared",
+              "to_shared"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "当物理寄存器不足或局部数组使用动态下标引发本地内存溢出时，后端会在 SASS 中插入向本地内存写入的 （空1） 指令与读回的 （空2） 指令，令原本单周期的寄存器访问骤降为数十至数百周期的片外栈访问。",
+        "blanks": [
+          {
+            "ph": "空1：写本地内存 SASS 指令",
+            "std": "STL",
+            "accept": [
+              "STL",
+              "stl",
+              "STL指令"
+            ]
+          },
+          {
+            "ph": "空2：读本地内存 SASS 指令",
+            "std": "LDL",
+            "accept": [
+              "LDL",
+              "ldl",
+              "LDL指令"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SASS 指令的 21 位调度控制字中，固定延迟算术指令的数据冒险依靠 （空1） 静态停顿计数规避；而全局或共享内存等变长异步指令则依赖每个线程束配备的 （空2） 个硬件记分牌槽位（WR/RD/WAIT 屏障）实现动态异步同步。",
+        "blanks": [
+          {
+            "ph": "空1：固定停顿字段名",
+            "std": "Stall Count",
+            "accept": [
+              "Stall Count",
+              "Stall",
+              "stall count",
+              "停顿计数",
+              "固定停顿周期"
+            ]
+          },
+          {
+            "ph": "空2：记分牌槽位数",
+            "std": "6",
+            "accept": [
+              "6",
+              "6个",
+              "六",
+              "六个",
+              "B0-B5",
+              "B0..B5"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 SGLang 的 `cute_dsl_ptxas.py` 中，为了将宿主机新版系统 `ptxas` 编译生成的二进制 CUBIN 字节流直接注入进程运行环境，需调用 CUDA Runtime 的 （空1） 接口；同时若想在源码编译阶段即时暴露所有寄存器用量与本地内存溢出隐患，可在构建选项中开启 （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：内存加载 CUBIN 接口",
+            "std": "cudaLibraryLoadData",
+            "accept": [
+              "cudaLibraryLoadData",
+              "cuModuleLoadData",
+              "cudaLibraryLoadData()"
+            ]
+          },
+          {
+            "ph": "空2：ptxas 详尽日志参数",
+            "std": "--ptxas-options=-v",
+            "accept": [
+              "--ptxas-options=-v",
+              "-v",
+              "--ptxas-options=--verbose",
+              "--warn-on-local-memory-usage",
+              "ptxas-options=-v"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "多架构 Fatbin 分发策略与 sm_90a / sm_100f 选型设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "你正在负责打包 SGLang 生产级 CUDA 算子 Wheel，需要同时支持生产集群中的 A100（sm_80）、H100（sm_90，必须启用 WGMMA/TMA）、B200/B300 同家族（sm_100/sm_103）以及消费级 RTX 5090（sm_120，启用微缩放 FP4），并尽可能在未来新卡上具备基本可运行性，同时控制 Wheel 二进制体积不爆炸。请：(1) 设计具体的 nvcc `-gencode` 参数组合方案并说明每一条选用基线、独占后缀 `a` 或家族后缀 `f` 的理由；(2) 说明为什么需要保留至少一份非 `a` 后缀的 `compute_XX` PTX，以及开启哪项编译参数压缩 Fatbin 体积。",
+        "svg": null,
+        "demo": "(1) 推荐的 `-gencode` 组合方案：\n• `-gencode=arch=compute_80,code=sm_80`：为 A100 直接预编译物理 CUBIN，零 JIT 延迟。\n• `-gencode=arch=compute_90a,code=sm_90a`：为 H100 启用 `a` 架构独占后缀，完整解锁 Hopper 专属的 WGMMA、TMA 与 FP8 高级指令（若仅写 `sm_90` 则无法编译 WGMMA）。\n• `-gencode=arch=compute_100f,code=sm_100f`：为 Blackwell 数据中心家族采用 CUDA 12.9+ 的 `f` 家族兼容后缀，一份二进制即可解锁 `tcgen05` UMMA 并同时兼容 `sm_100`/`sm_103`/`sm_107`，避免为每个小变体重复打包体积翻倍。\n• `-gencode=arch=compute_120a,code=sm_120a`：为消费级 RTX 5090 启用 `a` 专属后缀，匹配 SM120 专属微缩放 FP4 指令与架构硬分叉路径。\n• 兜底前向兼容 PTX：额外附加一条基线 PTX，例如 `-gencode=arch=compute_90,code=compute_90`（或合并在 `code=[sm_90,compute_90]` 中）。\n(2) 保留非 `a` 后缀基线 PTX 的理由：因为带 `a` 后缀的镜像（如 `sm_90a`、`sm_120a`）严格禁止跨架构前向兼容，当新发布一代 GPU 到货且尚无匹配 CUBIN 时，只有存在普通基线 PTX（如 `compute_90`），CUDA 驱动才能自动触发 Driver JIT 编译保证通用算子正常启动而非报 `no kernel image is available`。体积治理方面，在 nvcc 中开启 `--compress-mode=size`（Zstd/LZ4 高压缩比模式），可将多架构 Fatbin 体积大幅压缩 50% 以上。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准给出四类芯片对应的 gencode 参数，准确区分 sm_80 基线、sm_90a/120a 独占后缀与 sm_100f 家族后缀的硬件解锁与兼容边界。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】阐明为何必须附带一份非 a 后缀基线 PTX 实现未来新架构的驱动 JIT 前向兼容，防止出现 no kernel image 崩溃。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】清晰结合双阶段编译（CUBIN 直装 vs PTX 驱动 JIT）说明体积与启动速度权衡，并点出 `--compress-mode=size` 压缩手段。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "物理寄存器台阶悬崖与 Local Spill 溢出定量剖析",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "在每颗 SM 拥有 65,536 个 32 位物理寄存器、最大支持 2,048 个驻留线程的 GPU 上，你编写了一个 256 线程/块的算子（假设共享内存充裕，寄存器分配粒度按每线程 8 寄存器向上对齐，单线程物理硬顶 255）：\n(1) 当编译器报告单线程使用 64 个寄存器与 68 个寄存器时，分别计算单颗 SM 最多能并发驻留的线程块数与理论占用率，说明为何多出区区 4 个寄存器就造成巨大落差；\n(2) 某核函数本身活跃变量需要 104 个物理寄存器（此时零溢出），同事为了拉高占用率强行加上 `maxrregcount=64`，导致内层循环（每线程执行 128 轮）每轮产生 16 字节 `STL` 与 32 字节 `LDL`。请从带宽、延迟与缓存污染三个角度定量/定性剖析为何实测性能反而惨跌，并给出不压限额的治本优化路径。",
+        "svg": null,
+        "demo": "(1) 寄存器台阶悬崖定量核算：\n• 当单线程用 64 寄存器（已是 8 的倍数）时：每块（256 线程）需 256 × 64 = 16,384 个寄存器。单 SM 可驻留块数 = floor(65,536 / 16,384) = 4 块，即 4 × 256 = 1,024 线程，理论占用率 = 1,024 / 2,048 = 50%。\n• 当单线程用 68 寄存器时：按每线程 8 寄存器步进向上对齐为 72 寄存器！每块需 256 × 72 = 18,432 个寄存器。单 SM 可驻留块数 = floor(65,536 / 18,432) = 3 块（仅 768 线程），理论占用率 = 768 / 2,048 = 37.5%！仅多出 4 个寄存器，驻留块数便从 4 跌至 3，并行度凭空缩水 25%。\n(2) 强压 maxrregcount=64 引发溢出雪崩分析：\n• 额外访存流量爆炸：单线程 128 轮循环额外产生 128 × (16 + 32) = 6,144 B 本地内存读写，一个 32 线程的 Warp 高达 192 KB 冗余事务！\n• 延迟飙升与流水线堵死：原本 1 拍零延迟的片上寄存器操作，变成 30 拍（L1 命中）乃至 200~400 拍（L1 驱逐落至 L2/HBM）的变长访存，造成严重 Long Scoreboard 与 LG Throttle 停顿。\n• 缓存污染雪上加霜：海量私有栈帧读写冲刷挤占了 L1/L2 中本应驻留的热点输入权重与激活数据，造成主业务缓存命中率骤降。\n• 治本路径：① 检查循环内局部数组是否漏加编译期完全展开（消灭动态下标落栈）；② 将 64 位通用共享指针转为 32 位共享偏移省出寄存器；③ 缩小寄存器微核分块或缩短临时变量生命周期；④ Hopper+ 架构下借助 Warp 专业化（setmaxnreg）让生产者让出寄存器给计算消费者。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准算出 64 寄存器可驻 4 块（50% 占用率）、68 寄存器对齐至 72 后骤降至 3 块（37.5% 占用率），阐明 25% 台阶悬崖机制。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】从冗余字节量（单线程 6 KB / 单 Warp 192 KB）、访问延迟飙升（1 拍→30~400 拍）和挤占 L1/L2 缓存三个维度透彻剖析硬压限额惨败根因。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】给出静态全展开消动态下标、64 位通用指针转 32 位共享偏移、收缩微块/缩短变量寿命以及 Hopper 动态寄存器重配等治本方案。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "SASS 反汇编诊断：读穿记分牌停顿与控制字排班优化",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某大模型线性层微核在 NCU 中呈现 `Short Scoreboard = 38%`、`Stall Wait = 21%`，你对其 CUBIN 执行 `cuobjdump --dump-sass` 后截获如下精简内循环片段（右侧括号为控制字注解）：\n  (1) LDS.128 R4, [R2]           (WR=B0, Stall=2, Yield=1)\n  (2) LDS.128 R8, [R2+0x40]      (WR=B1, Stall=2, Yield=1)\n  (3) FFMA R16, R4, R8, R16      (WAIT=B0|B1, Stall=4, Yield=0)\n  (4) FFMA R16, R5, R9, R16      (Stall=4, Yield=0)\n  (5) FFMA R16, R6, R10, R16     (Stall=4, Yield=0)\n  (6) FFMA R16, R7, R11, R16     (Stall=4, Yield=0)\n请逐条诊断：(1) 为什么第 (3) 条 FFMA 会引发极高的 Short Scoreboard 停顿？(2) 为什么第 (3)~(6) 条 FFMA 的 Stall Count 全高达 4，导致严重的 Stall Wait？(3) 请给出从源码级重构该主循环的具体策略，并描述优化后理想 SASS 控制字应呈现怎样的特征。",
+        "svg": null,
+        "demo": "(1) 第 (3) 条引发高 Short Scoreboard 的根因：第 (1)(2) 条共享内存 128-bit 加载（典型物理延迟约 20~30 周期）刚发射并分别挂钩记分牌 WR=B0 与 WR=B1，紧接着第 (3) 条 FFMA 立刻带有 `WAIT=B0|B1` 掩码准备消费 R4 与 R8！两者之间没有任何独立计算指令缓冲，调度器只能冻结当前 Warp 硬等约 25 周期直至共享内存返回清除 B0/B1，直接在 NCU 中体现为暴涨的 Short Scoreboard。\n(2) 第 (3)~(6) 条引发高 Stall Wait 的根因：四条 FFMA 全部写入并读取**同一个单一累加器寄存器 R16**，形成了紧耦合的串行真数据依赖链（RAW）！每条 FFMA 的定长流水线延迟为 4 周期，下一条必须干等上一条 4 拍写回 R16 才能发射，因此编译器被迫将每条控制字的 Stall Count 全部填成 4，直接转化为 NCU 中的 Stall Wait 停顿，算力吞吐暴跌至理论值的 1/4！\n(3) 源码级重构与理想 SASS 控制字特征：\n• 消除 Short Scoreboard（寄存器双缓冲预取）：在循环启动前预先把第 0 步数据加载进第一组寄存器（如 R4..R11，挂 B0/B1）；循环体内先发射下一步数据的异步 `LDS.128` 写入另一组备用寄存器（挂 B2/B3），紧接着插入当前步的全部 FFMA 计算，把下一轮加载延迟完全隐藏在本轮算术计算背后。\n• 消除 Stall Wait（多路独立累加器打破依赖链）：把单一累加器 R16 拆成 4 路独立累加器（R16, R17, R18, R19），在循环结束后再做一次树形归约汇总！\n• 理想优化后 SASS 控制字特征：4 路独立 FFMA 彼此毫无数据依赖，编译器将其 Stall Count 全部压降至 `1` 拍背靠背全速发射；同时 `WR=B2/B3` 与下轮 `WAIT=B2/B3` 之间塞满了大量独立 FFMA，执行到 WAIT 时记分牌早已清零，Short Scoreboard 与 Stall Wait 双双崩落！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准定位第 (1)(2) 条 LDS(WR=B0/B1) 与第 (3) 条 FFMA(WAIT=B0|B1) 间距为零，无法掩盖共享内存 ~25 拍延迟而引爆 Short Scoreboard。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准定位第 (3)~(6) 条 FFMA 串联写读单一累加器 R16 形成紧 RAW 依赖链，被迫每条设 Stall=4 触发 Stall Wait 且吞吐降为 1/4。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】同时给出寄存器双缓冲预取（错开记分牌）与多路独立累加器（打破依赖链）方案，并正确描述理想控制字（Stall=1 且 WR 与 WAIT 间填满独立计算）。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "工业级编译器调优与内联 PTX 安全架构综合设计",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "prompt": "在大模型推理框架 SGLang 的实际工程演进中，核心团队同时落地了两项极具代表性的底层编译基础设施：① 在 `ptx/utils.cuh` 与 `ptx/barrier.cuh` 中用 C++20 Concept 严管内联 PTX 地址转换；② 在 `cute_dsl_ptxas.py` 中实现外部系统 `ptxas` 热替换。请结合这两项真实工程实践系统论述：(1) 若不区分通用 64 位指针与 32 位共享内存偏移，会在编译与运行期造成哪些正确性与性能隐患？SGLang 是如何做到零运行时开销防护的？(2) 当某条前沿 FlashAttention 内核在 CuTe DSL 中出现 10% 性能回归，怀疑是内置 `ptxas` 排班次优所致，请写出利用 PTX 导出、外部 `ptxas` 替换、CUBIN 持久化与 SASS 对比来闭环定位并收割收益的完整工程步骤与容错设计。",
+        "svg": null,
+        "demo": "(1) 通用指针 vs 32 位共享偏移隐患与零开销防护：\n• 正确性与性能隐患：硬件 `.shared` 与 `mbarrier` 内联 PTX 指令只认 32 位共享窗口字节偏移；若直接强转 64 位通用指针，高位截断后得到的并非正确共享窗口偏移，直接导致非法访存或栅栏死锁；而若在常规代码中留给编译器模糊的 64 位通用指针，编译器无法静态判定空间归属，会插入额外地址判别指令并白耗双倍寄存器（64 位占 2 根 32 位物理寄存器）。\n• 零开销静态防护（`utils.cuh` + `barrier.cuh`）：通过 C++20 Concept 层次约束 `GenericAddress` / `SmemAddress` / `MBarAddress` 在编译期拦截错误类型（例如禁止把 `float*` 当作 64 位栅栏地址传入）；在 `to_shared()` 中利用 `if constexpr` 编译期分支，若为指针则调用 `__cvta_generic_to_shared` 翻译为 32 位偏移，若已是整型偏移则原样直通，零运行时分支开销且大幅省寄存器！\n(2) 外部 ptxas 替换与 SASS 对比闭环步骤：\n• 步骤 1（开启保留与补丁）：设置环境变量开启 PTX 保留、CUBIN 保存与系统新版 `ptxas` 路径，在导入框架前激活 `patch()` 钩子拦截默认库加载方法。\n• 步骤 2（解析架构与编译替换）：钩子捕获导出的 `.ptx` 并剥离尾部空字节，正则解析 `.target sm_XXa` 确保精准保留架构专属权限，通过子进程调用宿主机最新 `ptxas -arch=<arch> -O3` 编出临时 CUBIN，利用 `cudaLibraryLoadData` 注入全卡设备。\n• 步骤 3（SASS 对比定量核验）：分别保存内嵌版与新版 `ptxas` 生成的 `.cubin`，用 `cuobjdump --dump-sass` 与 `--ptxas-options=-v` 对比物理寄存器数量、是否存在 `STL/LDL` 溢出、以及主循环中 WGMMA / TMA 记分牌等待间距，结合冷 L2 微基准坐实 ~10% 提速。\n• 步骤 4（生产容错兜底）：外部 PTX 未找到、子进程返回码非零或任意设备的 `cudaLibraryLoadData` 失败时，均记录告警并自动无缝回退至原始 `_original_load_cuda_library`，同时清理临时文件，确保线上高可用。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】阐明通用 64 位指针直传 .shared PTX 的截断崩溃/额外判别/双倍寄存器隐患，以及 SGLang 借 C++20 Concept + if constexpr + __cvta_generic_to_shared 实现编译期零开销防护。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】完整写出 PTX 捕获 → 正则解析 .target 架构 → 调系统 ptxas -O3 编 CUBIN → cudaLibraryLoadData 多卡加载 → SASS 反汇编定量对比的工程闭环。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确涵盖生产级异常兜底设计（缺失 PTX / 编译失败 / 加载失败自动回退原始内嵌加载器及临时产物清理）。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：双阶段编译管线、Fatbin 装载决策与架构后缀权限（对应 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：Fatbin 中 arch / code 组合装载决策树（CUBIN 直装 vs PTX JIT vs 架构硬拒）</text>\n\n  <!-- Scenario 1 -->\n  <rect x=\"20\" y=\"46\" width=\"256\" height=\"182\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"148\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">情形 ① 精确命中 CUBIN（最快）</text>\n  <rect x=\"34\" y=\"82\" width=\"228\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"148\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">编译参数：arch=compute_90a,</text>\n  <text x=\"148\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">code=sm_90a → 运行在 H100</text>\n  <text x=\"148\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 零编译延迟直接加载物理机器码</text>\n  <text x=\"148\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 完整解锁 WGMMA / TMA 专属指令</text>\n  <text x=\"148\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">注意：同一份 sm_90a CUBIN 若放到</text>\n  <text x=\"148\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">B200 (sm_100) 将直接报错拒绝加载！</text>\n\n  <!-- Scenario 2 -->\n  <rect x=\"292\" y=\"46\" width=\"256\" height=\"182\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">情形 ② 仅含 PTX 触发驱动 JIT</text>\n  <rect x=\"306\" y=\"82\" width=\"228\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">编译参数：arch=compute_80,</text>\n  <text x=\"420\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">code=compute_80 → 跑在 H100</text>\n  <text x=\"420\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">⚠ 无现成 sm_90 CUBIN，驱动现编 PTX</text>\n  <text x=\"420\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">✓ 首次启动卡顿但自动缓存后续命中</text>\n  <text x=\"420\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">优势：能保证未来未发布的新卡跑起来</text>\n  <text x=\"420\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">劣势：无法发挥新架构专属指令</text>\n\n  <!-- Scenario 3 -->\n  <rect x=\"564\" y=\"46\" width=\"256\" height=\"182\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"692\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">情形 ③ 缺少匹配与 PTX 导致崩溃</text>\n  <rect x=\"578\" y=\"82\" width=\"228\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"692\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">编译参数：仅 code=sm_80（无 PTX）</text>\n  <text x=\"692\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">运行在 B200 (sm_100)</text>\n  <text x=\"692\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">✗ 抛出经典运行时灾难错误：</text>\n  <text x=\"692\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">no kernel image is available</text>\n  <text x=\"692\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">工业正解：主力架构全打 CUBIN</text>\n  <text x=\"692\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">+ 最高基线附带一份 PTX 兜底！</text>\n</svg>",
+      "svg_caption": "图解 1：Fatbin 中精确 CUBIN 直装、基线 PTX 驱动 JIT 与缺失镜像崩溃三种情形全析",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q1(F)、Q2(T)；单选/多选 Q7(B)、Q8(A,B,C)；填空 Q13(PTX / ptxas)、Q14(sm_100f / --compress-mode=size)。</p><p><strong>阅卷高频失分点剖析：</strong></p><ul><li><strong>严分两阶段边界（Q1 / Q7）：</strong>前端 <code>cicc</code> 产出的 PTX 是带无限虚拟寄存器的文本中间码；后端 <code>ptxas</code> 才是决定物理寄存器数、Local Spill 和 SASS 排班的核心引擎。</li><li><strong>架构三后缀铁律（Q2 / Q8 / Q14 / Q19）：</strong>无后缀（<code>sm_90</code>）能前向兼容但锁死了 WGMMA 等高级指令；<code>a</code> 后缀（<code>sm_90a</code> / <code>sm_120a</code>）全解锁但绝对禁止跨代运行；<code>f</code> 后缀（<code>sm_100f</code>）是 CUDA 12.9+ 针对 Blackwell 家族推出的黄金折中，解锁家族共有高级特性并一包通吃 <code>sm_100/103/107</code>！同时别忘在多架构分发中保留至少一份非 <code>a</code> 基线 PTX，否则新卡上必遇 <code>no kernel image is available</code> 崩溃。</li></ul>"
+    },
+    {
+      "title": "专题二：PTX 虚拟寄存器辨析、寄存器台阶悬崖与 STL/LDL 溢出排查（对应 Q3, Q4, Q9, Q10, Q15, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：物理寄存器槽位台阶效应与强制压限额（maxrregcount）诱发溢出代价模型</text>\n\n  <!-- Left: Register step function -->\n  <rect x=\"18\" y=\"42\" width=\"400\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"218\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">每 SM 65,536 寄存器下的占有率悬崖核算</text>\n\n  <rect x=\"32\" y=\"76\" width=\"372\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"218\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单线程 64 寄存器 → 每 SM 最多 65536 / 64 = 1024 线程</text>\n  <text x=\"218\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">对 256 线程/块：可驻留 4 个块（32 Warp，50% 占用率）</text>\n\n  <rect x=\"32\" y=\"124\" width=\"372\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"218\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">单线程涨到 68 寄存器 → 按粒度对齐后仅够 3 个块！</text>\n  <text x=\"218\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">多用区区 4 个寄存器，占用率直接悬崖式暴跌 25%（4→3 块）</text>\n\n  <rect x=\"32\" y=\"172\" width=\"372\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"218\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">但若原本需 112 寄存器却硬压至 64 → 暴跌灾难！</text>\n  <text x=\"218\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">48 个活跃变量被迫反复 STL/LDL 溢出到 L1/HBM，性能反降！</text>\n\n  <!-- Right: Spill vs Reuse decision -->\n  <rect x=\"434\" y=\"42\" width=\"388\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"628\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">遇到 ptxas 报告 spill &gt; 0 时的四步排查清单</text>\n\n  <text x=\"448\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">1. 查局部数组下标：循环是否漏加完全展开导致落栈？</text>\n  <text x=\"448\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">2. 查指针空间：通用 64 位指针是否未转为 32 位共享偏移？</text>\n  <text x=\"448\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">3. 查微核累加器与限额：是否盲设过苛 maxrregcount？</text>\n  <text x=\"448\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">4. 查 Hopper+ 专业化：是否可让生产者降配、消费者扩配</text>\n  <text x=\"448\" y=\"186\" font-size=\"12\" fill=\"var(--primary)\">   （setmaxnreg 动态腾挪寄存器给矩阵计算 Warp 组）？</text>\n  <text x=\"448\" y=\"214\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心原则：宁可少驻 1 块，绝不让热点内循环出现高频溢出！</text>\n</svg>",
+      "svg_caption": "图解 2：65,536 物理寄存器下的占用率台阶悬崖核算与 Local Spill 四步排查清单",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q3(T)、Q4(F)；单选 Q9(B)、Q10(A)；填空 Q15(32 / __cvta_generic_to_shared)、Q16(STL / LDL)。</p><p><strong>定量核算与防坑提示：</strong></p><ul><li><strong>虚拟寄存器 ≠ 物理寄存器（Q9）：</strong>PTX 采用近似 SSA 形式，每个中间值都给新编号，所以声明 <code>%f&lt;380&gt;</code> 毫不稀奇；真正要拉警报的是 PTX 中意外冒出的 <code>.local</code> 栈空间（动态数组下标落栈）和 <code>ptxas -v</code> 里大于 0 的 <code>spill stores/loads</code>。</li><li><strong>64 → 68 寄存器的 25% 悬崖（Q20）：</strong>按 8 寄存器粒度向上对齐后，68 实际按 <strong>72</strong> 计费：<code>256 × 72 = 18,432</code>，<code>floor(65536 / 18432) = 3</code> 块，相比 64 寄存器的 4 块凭空少掉一整块！但切记 Q4 与 Q20 的反面教训：如果算子本需 104 根寄存器，绝不可强压 <code>maxrregcount=64</code>，否则内循环每轮 <code>STL/LDL</code> 产生 192 KB/Warp 冗余流量，彻底打崩 L1 缓存与延迟。</li></ul>"
+    },
+    {
+      "title": "专题三：SASS 控制字与 6 槽记分牌读码实战及外部 ptxas 热替换（对应 Q5, Q6, Q11, Q12, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：SASS 控制字记分牌协同机制与 CuTe DSL 外部 ptxas 热替换流程</text>\n\n  <!-- Left: Scoreboard & Stall decoding -->\n  <rect x=\"18\" y=\"42\" width=\"396\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SASS 两条协同防冒险机制分工对照</text>\n\n  <rect x=\"32\" y=\"76\" width=\"368\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 固定延迟算术指令（FFMA / IMAD 等）</text>\n  <text x=\"216\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">延迟编译期确定（如 4 拍）→ 控制字直接写 Stall Count</text>\n  <text x=\"216\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需占用宝贵的 6 槽记分牌！若被紧邻消费则表现为 Stall Wait</text>\n\n  <rect x=\"32\" y=\"148\" width=\"368\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 可变延迟异步指令（LDG / LDS / MUFU / WGMMA）</text>\n  <text x=\"216\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发射时挂钩写/读记分牌（WR/RD B0..B5），下游指令设 WAIT</text>\n  <text x=\"216\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未返时阻塞表现为 Long / Short Scoreboard，靠预取拉开间距</text>\n\n  <!-- Right: PTX address space safety & ptxas patch -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"625\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">内联 PTX 地址空间安全与系统 ptxas 补丁要点</text>\n\n  <rect x=\"442\" y=\"76\" width=\"366\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"625\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">64 位通用地址 vs 32 位共享内存偏移（utils.cuh / barrier.cuh）</text>\n  <text x=\"625\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">PTX .shared 指令只吃 32 位共享窗口偏移，不可直传 64 位指针</text>\n  <text x=\"625\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">用 C++20 Concept 静态验收类型 + __cvta_generic_to_shared 转换</text>\n\n  <rect x=\"442\" y=\"148\" width=\"366\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"625\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">为什么有时要替换 CuTe DSL 内嵌的 ptxas？</text>\n  <text x=\"625\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">不同 CUDA 版本 ptxas 的寄存器分配与排班启发式存在 5~15% 波动</text>\n  <text x=\"625\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">拦截导出 PTX → 调新版系统 ptxas -O3 编 CUBIN → 失败自动回退</text>\n</svg>",
+      "svg_caption": "图解 3：SASS 固定停顿（Stall）vs 动态 6 槽记分牌分工，以及安全 PTX 封装与外部 ptxas 替换架构",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q5(T)、Q6(F)；多选 Q11(A,B,C)；单选 Q12(A)；填空 Q17(Stall Count / 6)、Q18(cudaLibraryLoadData / --ptxas-options=-v)。</p><p><strong>压轴大题阅卷精析（Q21 / Q22）：</strong></p><ul><li><strong>把 NCU 指标精准映射回 SASS 机器码（Q21）：</strong>看到 <code>Short Scoreboard</code> 就去 SASS 里找 <code>LDS</code> 的 <code>WR=Bn</code> 与紧随其后的 <code>WAIT=Bn</code> 之间有没有独立算术掩盖；看到 <code>Stall Wait</code> 就去找连续算术指令是不是写读同一个累加器寄存器导致 <code>Stall=4</code>！开出的处方必须成对出现——<strong>寄存器双缓冲预取（治 Short Scoreboard）+ 多路独立累加器展开（治 Stall Wait）</strong>，把控制字调优到 <code>Stall=1</code> 满拍发射。</li><li><strong>工程级编译器治理意识（Q6 / Q12 / Q22）：</strong>读透 <code>cute_dsl_ptxas.py</code> 的四大关键细节：正则提取 <code>.target sm_XXa</code> 防架构失配、<code>ptxas -O3</code> 产出 CUBIN、<code>cudaLibraryLoadData</code> 多卡动态装载、以及任何环节异常自动回退原始内嵌加载器。这正是工业级算子库既榨干最后 10% 性能又守住线上零故障的工程典范！</li></ul>"
+    }
+  ]
+}

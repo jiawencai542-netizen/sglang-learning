@@ -1,0 +1,879 @@
+{
+  "id": "ch11_03",
+  "chapter": 11,
+  "section": "11.3",
+  "title": "FP8 块级缩放矩阵乘（FP32 累加提升）与 Norm+动态量化单核融合",
+  "subtitle": "直击 DeepSeek-V3 / DeepGEMM 与 SGLang 工业级 FP8 推理双引擎：深度剖析 Hopper FP8 WGMMA 14-bit 内部累加精度陷阱与每 K=128 步 CUDA Core FP32 缩放提升、Fused RMSNorm+1×128 动态组量化单核融合，以及低批量 FP8 Block GEMV 与 SwapAB 调度。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "5.2 LayerNorm / RMSNorm、Welford 算法与残差垂直融合",
+    "6.5 瘦长矩阵与尾部优化：Split-K、Stream-K、GEMV 与 L2 Swizzling",
+    "7.2 Hopper（SM90）革命：WGMMA、TMA、mbarrier 与 Warp 专业化",
+    "11.1 量化算子谱系（W4A16/W8A8/FP8/FP4）与微缩放粒度体系"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Hopper FP8 WGMMA 14-bit 累加器截断陷阱",
+      "summary": "理解 Hopper SM90 FP8 张量核心内部累加器仅约 14 位有效精度（13 位尾数 + 1 隐含位）的硬件真相，及长 K 维直接累加引发 ~2% 精度退化的机理。"
+    },
+    {
+      "id": "K2",
+      "name": "DeepGEMM 双层累加提升（FP32 Promotion）",
+      "summary": "精通“每 K=128 块清零局部累加器连发 4 拍 k=32 MMA → 转 CUDA Core 标准 23-bit FP32 FMA 乘 s_a×s_b 提升”如何一石二鸟解决截断误差与细粒度块缩放。"
+    },
+    {
+      "id": "K3",
+      "name": "双层累加的异步重叠与寄存器代价权衡",
+      "summary": "掌握 Tensor Core WGMMA 与 CUDA Core FFMA 异步并发隐藏、双组累加器寄存器开销，以及为何 1×128 激活 × 128×128 权重天然对齐 K=128 提升周期。"
+    },
+    {
+      "id": "K4",
+      "name": "Fused RMSNorm + 1×128 动态组量化单核融合",
+      "summary": "吃透 1 Warp = 4 个 8-Lane 子束 = 512 元素寄存器驻留、消除 4B/元 BF16 往返、BF16 精确 2ⁿ 缩放及 Warp 广播打包列主序 int32 缩放直供 TMA 的极致工程。"
+    },
+    {
+      "id": "K5",
+      "name": "Decode 极小批量 FP8 Block GEMV 专核优化",
+      "summary": "掌握内积 K 维重排不变性免 Shuffle 直载 m16n8k32、每 K=128 提升、SMEM 行距 K+16 消 Bank 冲突、双缓冲寄存器流水与 Side Projection 伴随融合。"
+    },
+    {
+      "id": "K6",
+      "name": "全批量段块级 FP8 GEMM 调度：SwapAB 与 Stream-K",
+      "summary": "理解低中批量 SwapAB（Dᵀ = W·Aᵀ）省 SMEM 与提权重复用的原理、操作数互换带来的缩放主维同步互换，以及尾波空闲率触发 Stream-K 的工程策略。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、深藏硅片里的精度暗礁",
+      "title": "Hopper FP8 WGMMA 14-bit 累加精度陷阱与 DeepGEMM 双层 FP32 缩放提升",
+      "k_ids": [
+        "K1",
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>当大模型推理从 BF16 迈入 Hopper（SM90）的 FP8 时代，工程师在兴奋地看到张量核心理论峰值算力直接翻倍（H100 从 990 TFLOPS 飙升至 1980 TFLOPS）之余，却在长隐层维度（如 K = 4096 或 7168）的真实模型验证中撞上了一座极其隐蔽的硬件暗礁——<strong>哪怕把 WGMMA 的累加类型明确设为 FP32，连续跑完整个 K 维后的输出竟然出现了高达 1% ~ 2% 的系统性相对误差！</strong></p><p>深入微架构剖析（由 DeepSeek-V3 技术报告与社区精测共同揭开）才发现惊人真相：为了把 FP8 张量核心吞吐做成 BF16 的整整 2 倍并控制芯片面积与功耗，<strong>Hopper（SM90）的 FP8 WGMMA 指令在硬件内部并没有配备完整的 IEEE-754 23 位尾数 FP32 累加器，而是只保留了大约 14 位有效精度（1 位符号 + 8 位阶码 + 约 13 位显式尾数 ＋ 1 位隐含前导 1，业内俗称“14-bit 有效尾数/低精内部累加器”，仅在写回寄存器时才补齐成 32 位格式）！</strong></p><p>回顾第 0.2 节的“大数吃小数（Swamping）”定理，这一设计埋下的隐患立刻一目了然：在长达 K = 7168 的矩阵点积中，1 条 `m64nNk32` 指令推进 32 个 K，全长需要连续叠加 224 条 WGMMA！当局部累加和滚大到一定量级后，只有约 13~14 位精度的内部对阶右移会把后续大量微小乘积项截断抹平，导致误差随 K 维长度线性甚至超线性恶化！与此同时，Hopper 张量核心原生<strong>只支持无缩放的裸 FP8 乘加</strong>，无法在硬件内部识别 11.1 节介绍的 <strong>1×128 激活 × 128×128 权重</strong> 细粒度块缩放因子。</p><p><strong>DeepSeek 团队在 DeepGEMM 中提出的“双层累加提升（Two-Level Accumulation / Promotion）”以极其优雅的一石二鸟之策同时终结了这两大难题：</strong></p><ol><li><strong>第一层（Tensor Core 短块硬件累加，K = 128）：</strong>因为激活按 <code>1×128</code> 缩放、权重按 <code>128×128</code> 缩放，所以沿内积维每连续 <strong>128 个元素</strong>内的所有激活与权重恰好共享唯一一对标量缩放因子 <code>(s_a, s_b)</code>！在进入这 128-K 块时，硬件先借 WGMMA 首拍的 <code>scale-d = 0</code> 谓词<strong>零开销清空局部累加器 <code>c_local</code></strong>，然后全速连发仅 <strong>4 条</strong> <code>k = 32</code> 的 FP8 WGMMA 指令（<code>4 × 32 = 128</code>）。区区 4 拍短点积根本来不及积累显著的 14-bit 截断误差！</li><li><strong>第二层（CUDA Core 完整 IEEE-754 FP32 缩放提升）：</strong>每当这 4 条 WGMMA 刚算完 1 个 128-K 子块，立刻由拥有<strong>完整 23 位尾数</strong>的通用 <strong>CUDA Core FFMA 单元</strong>接手，从共享内存或寄存器读入当前块的激活缩放 <code>s_a</code> 与权重缩放 <code>s_b</code>，执行一次高精度融合乘加：<strong><code>acc_global = fmaf(c_local, s_a × s_b, acc_global)</code></strong>！</li><li><strong>异步重叠与代价核算：</strong>有人担心“每 128 步就惊动一次 CUDA Core，会不会把宝贵的 2× FP8 算力优势拖垮？”定量核算立刻给出定心丸：以 H100 为例，CUDA Core FP32 FFMA 算力约 67 TFLOPS，FP8 Tensor Core 算力 1980 TFLOPS，吞吐比约为 <strong>1 : 30</strong>；而每完成 128 次 FP8 乘加（256 FLOPs），我们仅仅在每个输出元素上做 <strong>1 次标量缩放乘加（2 FLOPs）</strong>，算力需求比仅为 <strong>1 : 128</strong>！更重要的是，借助 Hopper WGMMA 的异步非阻塞特性，<strong>当 Tensor Core 在后台马不停蹄计算第 <code>kb + 1</code> 块时，CUDA Core 恰好在前台同步完成第 <code>kb</code> 块的 <code>fmaf</code> 缩放提升</strong>！唯一的硬代价是寄存器翻倍（必须同时保存一份给 WGMMA 写入的 <code>c_local</code> 和一份完整高精度的全局 <code>acc_global</code>），因此在 Hopper 上必须结合 7.2 节的 <code>setmaxnreg</code> 压榨 DMA 束寄存器来反哺数学消费者，并将最终相对误差从 ~2% 骤降至 <strong>&lt; 0.05%</strong>！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"298\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Hopper FP8 WGMMA 14-bit 累加缺陷与每 K=128 步 CUDA Core FP32 缩放提升双层架构（DeepGEMM 思想）</text>\n\n  <!-- Top: Problem (naive full-K WGMMA) -->\n  <rect x=\"20\" y=\"46\" width=\"800\" height=\"74\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素全程硬件累加（忽略 Hopper FP8 WGMMA 内部仅约 14-bit 有效尾数精度）：</text>\n  <text x=\"40\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">K = 4096/7168 连续发射上百条 m64nNk32 叠加到同一内部低精累加器 → 尾数右移截断引发“大数吃小数”，相对误差飙升至 ~2%！</text>\n  <text x=\"40\" y=\"110\" font-size=\"12\" fill=\"var(--muted-foreground)\">且 Hopper 张量核心原生不支持 1×128 / 128×128 细粒度块缩放因子，无法跨块共享同一全局缩放！</text>\n\n  <!-- Bottom: DeepGEMM Two-level Promotion Architecture -->\n  <rect x=\"20\" y=\"134\" width=\"800\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"420\" y=\"156\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 双层累加提升（Two-Level Promotion）：一石二鸟同时解决“14-bit 截断”与“1×128 / 128×128 块级缩放”</text>\n\n  <!-- Stage 1: Inner K=128 WGMMA/MMA -->\n  <rect x=\"36\" y=\"170\" width=\"236\" height=\"104\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"154\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 内层短块累加（K = 128）</text>\n  <text x=\"154\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">首拍 scale-d=0 自动清零 c_local</text>\n  <text x=\"154\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">连发 4 拍 k=32 FP8 MMA</text>\n  <text x=\"154\" y=\"257\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅 4 步短内积 → 14-bit 几乎零截断!</text>\n\n  <line x1=\"272\" y1=\"222\" x2=\"306\" y2=\"222\" stroke=\"var(--primary)\" stroke-width=\"2.2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Stage 2: CUDA Core Promotion -->\n  <rect x=\"312\" y=\"170\" width=\"252\" height=\"104\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"438\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② CUDA Core FP32 缩放提升</text>\n  <text x=\"438\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读本块缩放 s_a(1×128) 与 s_b(128×128)</text>\n  <text x=\"438\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">acc += fmaf(c_local, s_a × s_b)</text>\n  <text x=\"438\" y=\"257\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">标准 IEEE-754 23 位尾数高精度累加!</text>\n\n  <line x1=\"564\" y1=\"222\" x2=\"598\" y2=\"222\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Stage 3: Async Overlap -->\n  <rect x=\"604\" y=\"170\" width=\"200\" height=\"104\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"704\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 硬件并发隐藏开销</text>\n  <text x=\"704\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">WGMMA 后台算块 k+1</text>\n  <text x=\"704\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">CUDA Core 前台提升块 k</text>\n  <text x=\"704\" y=\"257\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">相对误差 &lt; 0.05% · 高吞吐!</text>\n</svg>",
+      "svg_caption": "图 1：Hopper FP8 WGMMA 14-bit 内部累加精度陷阱与 DeepGEMM 每 K=128 步双层 FP32 缩放提升并发架构"
+    },
+    {
+      "badge": "二、斩断中间 BF16 显存往返",
+      "title": "Fused（Residual-Add +）RMSNorm + 1×128 FP8 动态组量化单核融合工程解剖",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>在块级 FP8 矩阵乘法之前，Transformer 每一层的输入都要依次经过<strong>残差相加 → RMSNorm 归一化 → 1×128 在线动态 FP8 量化</strong>三道访存密集型前序工序。如果不做垂直算子融合，单独执行 RMSNorm 与动态量化核函数，每处理 1 个隐层元素就会产生惊人的 HBM 流量浪费：RMSNorm 读 2B 输入写 2B BF16 归一化结果，紧接着量化核又必须重新从 HBM 读回这 2B BF16 才写出 1B FP8 载荷——<strong>仅中间 BF16 的写回再读出就白白吞噬了 4 字节/元素，比最终 FP8 载荷本身大整整 4 倍！</strong></p><p>SGLang 的真实融合核函数 <code>rmsnorm_fp8_group_quant_kernel</code> 将残差加、RMSNorm 与 1×128 UE8M0 动态量化彻底熔铸为唯一一个单核，让整行激活自始至终驻留在片上寄存器中零 HBM 往返，把有效访存流量从 7 B/元直接砍到 3 B/元（降幅高达 <strong>57%</strong>）！其片上微架构编排堪称 GPU 线程映射的艺术品：</p><ul><li><strong>绝妙的 1 Warp = 4 个 8-Lane 子束 = 512 元素几何对齐：</strong>每个分组固定为 <code>128</code> 个元素，每条线程单次执行 32 字节（<code>16</code> 个 BF16/FP16 = 8 个双半精度向量 <code>T2</code>）的宽向量加载，因此恰好 <strong>8 条连续线程（1 个 8-Lane 子束）不多不少覆盖 1 个 128 元素分组</strong>！于是 1 个 32 线程的完整 Warp 天然同时掌管 <strong>4 个连续分组（共 512 元素）</strong>——而这 4 个分组各自产出的 4 个 8-bit UE8M0 缩放字节，拼在一起正好严丝合缝凑成 <strong>1 个 32 位 <code>int32</code> 打包缩放字</strong>！</li><li><strong>PDL 衔接与权重预先加载：</strong>在支持程序化依赖启动（PDL，Hopper/Blackwell）的架构上，核函数不等上游算子完全退场就提前启动，趁着等待空隙先把静态的归一化权重 <code>weight</code> 预加载进寄存器数组，随后才调用 <code>PDLWaitPrimary</code> 同步并读取刚落盘的动态激活与残差！</li><li><strong>双链 FP32 RMS 归约与“先舍入再量化”位级对齐：</strong>全行平方和采用双累加链（<code>acc0</code>、<code>acc1</code>）打破单链 FMA 延迟依赖（在 Blackwell 上更进一步调用硬件混合精度指令 <code>fma_f32_bf16</code>），经 Warp 蝶形规约与极轻量共享内存跨束汇总算出倒数均方根 <code>r</code>。接着在寄存器内原地算出归一化值 <code>x · g · r</code>，<strong>并特意先舍入回 BF16/FP16 载体 <code>y</code></strong>，再在 16-bit 域上用 8-Lane 子束 3 步洗牌归约求出 <code>amax</code>——此举确保单核融合产出的 FP8 字节与非融合两步路径严格一致！</li><li><strong>BF16 精确 2ⁿ 乘法与列主序 <code>int32</code> 打包写出：</strong>算出 UE8M0 偏置指数 <code>exp</code> 与倒数 <code>quant_scale = 2^(127 - exp)</code> 后，因为乘 2 的整数次幂绝不产生尾数舍入误差，BF16 分支直接用一条 <code>__hmul2(y[j], scale2)</code> 双路并算后强转 <code>fp8x2_e4m3_t</code>，每线程一次性发出 16 字节合并存储写回 <code>output_q</code>！最后，由 <code>warp::broadcast</code> 从 0、8、16、24 号线程集齐 4 个子束的 UE8M0 字节拼成 1 个 32 位整型，仅由 <code>lane 0</code> 按 <strong>列主序 <code>stride = (1, padded_m)</code></strong> 写出到 <code>output_s</code>——直接无缝对接 DeepGEMM 的 TMA 缩放加载格式，零转置、零二次启动！</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 305\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"293\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Fused (Residual-Add +) RMSNorm + 1×128 UE8M0 FP8 组量化单核数据流（rmsnorm_fp8_group_quant.cuh）</text>\n\n  <!-- Step 1: 1 Warp = 4 Subwarps = 512 elements -->\n  <rect x=\"20\" y=\"48\" width=\"246\" height=\"156\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"143\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 1 Warp = 4 子束 = 512 元素</text>\n  <rect x=\"34\" y=\"82\" width=\"218\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"143\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子束 0 (Lane 0..7) → 组 0 (128元)</text>\n  <rect x=\"34\" y=\"110\" width=\"218\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"143\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子束 1 (Lane 8..15) → 组 1 (128元)</text>\n  <rect x=\"34\" y=\"138\" width=\"218\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"143\" y=\"155\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子束 2 (Lane 16..23) → 组 2 (128元)</text>\n  <rect x=\"34\" y=\"166\" width=\"218\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"143\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子束 3 (Lane 24..31) → 组 3 (128元)</text>\n\n  <line x1=\"266\" y1=\"126\" x2=\"296\" y2=\"126\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Register-resident RMSNorm & Subwarp Max -->\n  <rect x=\"302\" y=\"48\" width=\"248\" height=\"156\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"426\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 寄存器全程驻留（省 4B/元往返）</text>\n  <text x=\"426\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程一次载 16 BF16 (32B)</text>\n  <text x=\"426\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">可选 x += residual 并写回残差</text>\n  <text x=\"426\" y=\"141\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">双链 FP32 平方和 → 求 r = rsqrt()</text>\n  <text x=\"426\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">归一化舍入 T2 → 8-Lane 归约 amax</text>\n  <text x=\"426\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">算出 UE8M0 指数 e 与精确 2ⁿ 倒数</text>\n\n  <line x1=\"550\" y1=\"126\" x2=\"580\" y2=\"126\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 3: Coalesced FP8 + Packed Col-major int32 scale -->\n  <rect x=\"586\" y=\"48\" width=\"234\" height=\"156\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"703\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 双路直写 DeepGEMM 原生布局</text>\n  <rect x=\"600\" y=\"84\" width=\"206\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"703\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FP8 载荷：16B 向量化合并写</text>\n  <text x=\"703\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[num_tokens, kDim] 行连续</text>\n  <rect x=\"600\" y=\"138\" width=\"206\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"703\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">缩放：Warp 广播拼 1×int32</text>\n  <text x=\"703\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">{b3,b2,b1,b0} 按列主序落盘!</text>\n\n  <!-- Bottom comparison strip -->\n  <rect x=\"20\" y=\"218\" width=\"800\" height=\"68\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HBM 访存账本对比（每元素，不含残差更新）：</text>\n  <text x=\"215\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">未融合：读 BF16(2B) + 写 BF16(2B) + 再读 BF16(2B) + 写 FP8(1B) = 7.0 B/元</text>\n  <text x=\"635\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单核融合：读 BF16(2B) + 写 FP8(1B) ≈ 3.0 B/元（流量骤降 57%！）</text>\n</svg>",
+      "svg_caption": "图 2：Fused Residual-Add + RMSNorm + 1×128 UE8M0 FP8 组量化单核的 4 子束 Warp 映射与列主序 int32 打包写出链路"
+    },
+    {
+      "badge": "三、Decode 极小批量的 FP8 专核破局",
+      "title": "当 Batch 缩至 1~16：hopper_fp8_block_gemv 如何用免 Shuffle 直载与副路融合榨干带宽",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>上面讲的 DeepGEMM WGMMA 主力核函数在 Prefill 或大批量（<code>M ≥ 64</code>）时所向披靡，但一进入自回归 Decode 阶段（<code>M = 1 ~ 16</code>），最小 M 维度高达 64 的 Hopper WGMMA 指令立刻陷入尴尬：75%~98% 的矩阵行都在填零空算，共享内存和 TMA 描述符准备的固定开销也显得过于笨重。</p><p>为了在极小批量 FP8 块级缩放推理中依然把 HBM 带宽压榨到极致，SGLang 工程师专门打造了轻量锋利的 <strong><code>hopper_fp8_block_gemv_kernel</code></strong>（面向 <code>M ≤ 8</code> 或 <code>M ≤ 16</code>），整套核函数处处闪烁着第一性原理的微架构巧思：</p><ol><li><strong>利用内积 K 维重排不变性，彻底省掉 Shuffle 与 <code>ldmatrix</code>：</strong>我们知道数学内积 <strong><code>Σ_k W[n, k] · X[m, k]</code> 与求下标 <code>k</code> 的顺序完全无关</strong>！因此，对于 Warp 级同步张量指令 <code>mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32</code>（将 16 行权重放进 M=16 侧、把 8 个 Token 的激活放进 N=8 侧），核函数干脆让每个线程组 <code>(g = lane/4, t = lane%4)</code> 在权重 <code>wq</code> 与激活 <code>sx</code> 上采用<strong>完全一致的 <code>t × 32</code> 连续 16 字节向量读取模式</strong>——双方 K 维元素的重标号严丝合缝一一对应，直接把从全局和共享内存抓出来的 <code>uint4</code> 寄存器原样塞给 <code>mma_m16n8k32_e4m3</code>，<strong>0 次跨线程洗牌、0 条 <code>ldmatrix</code> 指令</strong>！</li><li><strong>同样严守每 <code>K = 128</code> 步 FP32 缩放提升：</strong>在寄存器里用双缓冲数组 <code>buf_a</code> / <code>buf_b</code> 配合流式只读提示 <code>__ldcs</code>（避免大权重污染 L1 缓存，保护留在片上的小激活）提前异步预取下一批权重块；每处理 1 个 128-K 块，先清零局部 <code>float c[4] = {0}</code>，连续发射 4 条 <code>mma_m16n8k32_e4m3</code>（<code>4 × 32 = 128</code>），随即乘以该块对应的权重缩放 <code>wsc</code> 与共享内存中的激活缩放 <code>sxs</code>，用标准 FP32 <code>fmaf</code> 提升累加至全局 <code>acc</code>！</li><li><strong>共享内存 <code>K + 16</code> 精确填充零冲突：</strong>所有 <code>M</code> 个 Token 的 FP8 激活 <code>xq</code> 极小（例如 16 × 4096 = 64 KB），一次性加载驻留共享内存供所有权重行复用。如果按原始步长 <code>K</code>（128 的倍数）存储，四分之一束的 8 个行组读取同列 16B 槽时会全部撞进相同的 4 个共享内存 Bank 引爆 8-Way 冲突；只需把每行步长设为 <strong><code>sx_stride = K + 16</code></strong>（<code>16 mod 32 = 16</code>），8 个行组恰好精准错开分布在全部 32 个独立 Bank 上，0-Way 冲突！</li><li><strong>副路投影伴随融合（Side Projection Fusion）：</strong>在现代大模型（如 MoE 架构或带轻量路由/门控分支的层）中，紧挨着主 FP8 投影往往还有一个极窄的 BF16 副路矩阵乘（例如列数 <code>S ≤ 8</code> 的路由线性层）。若另起一个核函数，不仅白白多付几微秒 Kernel Launch 开销，还要再读一遍输入激活！<code>hopper_fp8_block_gemv</code> 巧妙地在 Grid 尾部追加 <code>side_n</code> 个伴随线程块（当线程块编号大于等于主 GEMV 块数时走副路投影分支），<strong>借着主 GEMV 几百个块运行的时间窗口免费并发算完副路投影</strong>，实现零额外端到端延迟！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、跨越全批量区间的统一调度",
+      "title": "中低批量 SwapAB（Dᵀ = W·Aᵀ）与尾波 Stream-K 动态切换的工程量化收益",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>当批量大小落在 <code>M = 17 ~ 256</code> 这段尴尬的“中低批量过渡带”（例如高并发 Decode 批处理、投机解码多草稿验证，或较短的 Prefill 请求）时，既超过了单核 GEMV（<code>M ≤ 16</code>）的甜蜜区，又远不够把常规 <code>128 × 128 × 128</code> 的块级 FP8 GEMM 喂饱（例如 <code>M = 96</code> 跑 <code>128</code> 高瓦片会直接空算 25% 的行，且每级共享内存必须同时塞下 128 行 A 与 128 列 B）。</p><p>翻开 SGLang 的 <code>fp8_blockwise_scaled_mm_entry.cuh</code> 与 <code>fp8_blockwise_scaled_mm_sm120.cuh</code>，我们可以学到工业界在全批量区间打通性能断层的两项核心调度利器：</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>批量区间 (M)</th><th>调度路径与瓦片形状 (M×N×K)</th><th>每级 SMEM 载荷估算</th><th>核心优化动因</th></tr></thead><tbody><tr><td><strong>极小批量 (M ≤ 16)</strong></td><td><code>hopper_fp8_block_gemv</code>（手写专核）</td><td>常驻整份 <code>M×(K+16)</code> 激活</td><td>免 Shuffle 直喂 m16n8k32 + K-Split + 副路融合</td></tr><tr><td><strong>低批量 (M ≤ 128 或 M%4≠0)</strong></td><td><strong>SwapAB 转置</strong>：<code>128 × 32 × 128</code></td><td><code>(128+32)×128 = 20 KB</code></td><td>权重放 M=128 轴单次读取；省 37.5% SMEM 开足 4 级流水</td></tr><tr><td><strong>中批量 (128 &lt; M ≤ 256)</strong></td><td><strong>SwapAB 转置</strong>：<code>128 × 64 × 128</code></td><td><code>(128+64)×128 = 24 KB</code></td><td>64 宽 Token 瓦片令权重读取摊销翻倍，3 级流水依然零停顿</td></tr><tr><td><strong>大批量 (M &gt; 256)</strong></td><td>常规 <code>128 × 128 × 128</code>（或 PingPong/Stream-K）</td><td><code>(128+128)×128 = 32 KB</code></td><td>最大化 M×N 算术强度；尾波 <code>waste &gt; 0.5</code> 自动切 Stream-K</td></tr></tbody></table></div><p>请务必留意 <strong>SwapAB 转置路径（计算 <code>Dᵀ = W · Aᵀ</code>）的一个极易写错的细节</strong>：原本未转置时，左操作数 A 是激活（1×128 缩放，即沿 M 维逐行独立，所以 <code>SFA</code> 主维为 <code>MN-major</code>），右操作数 B 是权重（128×128 缩放，<code>SFB</code> 主维为 <code>K-major</code>）；<strong>一旦执行 SwapAB 把权重放到新左操作数 A'、激活放到新右操作数 B'，两者的缩放因子布局主维也必须精确对调</strong>——<code>SFA'</code>（权重）变为 <code>K-major</code>，<code>SFB'</code>（激活）变为 <code>MN-major</code>，且每个瓦片的缩放数从 <code>(128, 1, 1)</code> 精确变为 <code>(1, TileN, 1)</code>！SGLang 在冷 L2 真实基准测试中证实：仅这一套将 SwapAB 延伸至 <code>M ≤ 256</code> 的调优，在 Qwen3 FP8 <code>out_proj (M=96)</code> 上就把延迟从常规 Stream-K 的 51.74 μs 直接劈到了 <strong>38.23 μs（提速 1.35×）</strong>！而当进入大批量常规路径时，主机端会实时根据 SM 数量计算最后一个执行波次的空闲浪费率 <strong><code>waste = 1 − last_wave / num_sm</code></strong>：一旦 <code>waste &gt; 0.5</code>（尾波超半数 SM 闲置），立刻无缝切换至 <code>StreamKScheduler</code> 均衡切分剩余工作量，彻底封堵尾波悬崖！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "FP8 块级推理全链路推演沙盘：从 Norm+动态量化单核融合到 K=128 双层 FP32 缩放提升",
+    "subtitle": "5 步贯通一条真实 Transformer 线性层的端到端 FP8 硬件流水：单核融合产出列主序缩放 → 4 拍短块 MMA → CUDA Core 23-bit 提升 → 低批量专核与 SwapAB 切换",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "融合核入口：PDL 提前预取静态权重并寄存器驻留完成 RMS 归约",
+        "desc": "rmsnorm_fp8_group_quant_kernel 借助 PDL 在上游尾声提前预取 weight 到寄存器，随后等待激活就绪、完成可选残差加与写回，并用 acc0/acc1 双累加链算出整行倒数均方根 r，全程不落盘中间 BF16。",
+        "metrics": [
+          {
+            "label": "每线程读取宽度",
+            "value": "32B (16 BF16)",
+            "tone": "primary"
+          },
+          {
+            "label": "中间 BF16 落盘",
+            "value": "0 字节！(省 4B/元)",
+            "tone": "success"
+          },
+          {
+            "label": "跨核隐藏机制",
+            "value": "PDL 预取权重",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：整行激活留在寄存器中，r = rsqrt(mean(x²) + eps) 就绪，立即原地进入组量化阶段。",
+        "points": [
+          "在 PDLWaitPrimary 之前先预取静态权重 weight[kIters]，充分利用上游核退场前的闲置访存带宽。",
+          "双累加链 acc0/acc1 打破 FP32 FMA 指令级数据依赖，配合 Blackwell 混合 fma_f32_bf16 进一步加速。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：融合核预取权重 + PDL 等待上游 + 寄存器驻留完成残差加与全行 RMS 归约</text>\n\n  <rect x=\"24\" y=\"48\" width=\"246\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">PDL 隐藏与权重预取</text>\n  <text x=\"147\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在上游核未完全退场前提前启动</text>\n  <text x=\"147\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">先把静态 weight[kIters] 载入寄存器</text>\n  <text x=\"147\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">再调 PDLWaitPrimary 等待激活就绪</text>\n  <text x=\"147\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">掩盖静态权重加载与启动空泡</text>\n\n  <line x1=\"270\" y1=\"120\" x2=\"300\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"306\" y=\"48\" width=\"248\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"430\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">32B 向量载入与可选残差加</text>\n  <text x=\"430\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程读 16 个 BF16 = 8 个 T2</text>\n  <text x=\"430\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若启用 FusedAdd：x += res</text>\n  <text x=\"430\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">顺手把更新后的残差写回显存</text>\n  <text x=\"430\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">整行 x[kIters] 全程留在寄存器!</text>\n\n  <line x1=\"554\" y1=\"120\" x2=\"584\" y2=\"120\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"590\" y=\"48\" width=\"226\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"703\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双链 FP32 平方和求 rsqrt</text>\n  <text x=\"703\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc0/acc1 双累加链破指令依赖</text>\n  <text x=\"703\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 内蝶形求和 → 跨 Warp 汇总</text>\n  <text x=\"703\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">r = rsqrt(sum / kDim + eps)</text>\n  <text x=\"703\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需再回头读一遍输入张量！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "4 个 8-Lane 子束并行 1×128 量化与列主序 int32 打包写出",
+        "desc": "1 个 Warp 天然拆成 4 个 8-Lane 子束（各管 128 元）：各子束先将归一化结果舍入到 BF16/FP16 以对齐非融合精度，3 步蝶形洗牌求出 amax 与 UE8M0 指数，乘精确 2 的幂次倒数写出 16B FP8 载荷，并由 lane 0 广播拼成 1 个列主序 int32 缩放字。",
+        "metrics": [
+          {
+            "label": "子束归约步数",
+            "value": "3 步 (8-Lane)",
+            "tone": "primary"
+          },
+          {
+            "label": "单 Warp 产出缩放",
+            "value": "4 字节 = 1×int32",
+            "tone": "success"
+          },
+          {
+            "label": "端到端 HBM 节流",
+            "value": "7B → 3B (降 57%)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：FP8 激活载荷与 TMA 原生列主序打包 UE8M0 缩放同步落盘，无需额外转置核！",
+        "points": [
+          "BF16 乘以精确 2 的整数次幂倒数 quant_scale 无尾数截断，可直接走双路 __hmul2 提速。",
+          "4 个 UE8M0 字节按列主序（stride=(1, padded_m)）打包为 int32 写出，完美契合 DeepGEMM 下游消费布局。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：8-Lane 子束原地动态量化 + 4 组 UE8M0 打包为列主序 int32 写回</text>\n\n  <rect x=\"24\" y=\"48\" width=\"256\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">8-Lane 子束 1×128 统计</text>\n  <text x=\"152\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">y = cast&lt;BF16&gt;(x · g · r)</text>\n  <text x=\"152\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在 16-bit 域取 local_amax2</text>\n  <text x=\"152\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">warp::reduce_max&lt;8&gt; 仅 3 步洗牌</text>\n  <text x=\"152\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">4 个子束并行互不干扰！</text>\n\n  <line x1=\"280\" y1=\"120\" x2=\"310\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"316\" y=\"48\" width=\"234\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"433\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">UE8M0 精确 2ⁿ 乘法转 FP8</text>\n  <text x=\"433\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">e = cast_to_ue8m0(amax / 448)</text>\n  <text x=\"433\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">inv_s = 2^(127 − e)</text>\n  <text x=\"433\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">BF16 下直接 __hmul2 零误差!</text>\n  <text x=\"433\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每线程 16B 合并写 FP8 载荷</text>\n\n  <line x1=\"550\" y1=\"120\" x2=\"580\" y2=\"120\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"586\" y=\"48\" width=\"230\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"701\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 广播拼列主序 int32</text>\n  <text x=\"701\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">broadcast 采集 lane 0,8,16,24</text>\n  <text x=\"701\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">packed = b0|b1&lt;&lt;8|b2&lt;&lt;16|b3&lt;&lt;24</text>\n  <text x=\"701\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">lane 0 写 output_s[g4×stride + row]</text>\n  <text x=\"701\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接对齐 DeepGEMM TMA 布局!</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "块级 FP8 GEMM 内层循环：每 K=128 块清零局部累加器连发 4 拍 MMA",
+        "desc": "下游块级 FP8 GEMM 按 128-K 步进滑动：每个 K=128 子块内激活（1×128）与权重（128×128）缩放因子恒定。首拍通过 scale-d=0 清空局部累加器，连发 4 拍 k=32 FP8 MMA 覆盖 128 个内积元素。",
+        "metrics": [
+          {
+            "label": "单块内 MMA 拍数",
+            "value": "4 拍 (4×32=128)",
+            "tone": "primary"
+          },
+          {
+            "label": "清零局部累加器",
+            "value": "scale-d=0 (0 额外指令)",
+            "tone": "success"
+          },
+          {
+            "label": "14-bit 截断漂移",
+            "value": "被扼杀在 4 拍内",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：当前 128-K 子块短点积部分和 c_local 就绪，未发生明显大数吃小数截断。",
+        "points": [
+          "若不每 128 步中断提升而连跑 224 拍（K=7168），Hopper 14-bit 累加器截断误差会滚雪球式扩大至 ~2%。",
+          "1×128 激活与 128×128 权重的块边界恰好与 4 拍 k=32（128 元素）硬件提升周期天衣无缝对齐。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：块级 FP8 矩阵乘内循环——每 K=128 块清零局部累加器并连发 4 拍 k=32 MMA</text>\n\n  <rect x=\"24\" y=\"48\" width=\"224\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"136\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前 K=128 缩放边界</text>\n  <text x=\"136\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">激活 A 块：共享 1 个 s_a</text>\n  <text x=\"136\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">权重 B 块：共享 1 个 s_b</text>\n  <text x=\"136\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">块内所有 128 次乘加同缩放！</text>\n  <text x=\"136\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">天然划分出局部累加边界</text>\n\n  <line x1=\"248\" y1=\"120\" x2=\"278\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"284\" y=\"48\" width=\"532\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"550\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tensor Core 连发 4 拍 FP8 MMA（覆盖 4 × 32 = 128 元素）</text>\n\n  <rect x=\"302\" y=\"88\" width=\"114\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"359\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">拍 0 (k=0..31)</text>\n  <text x=\"359\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">scale-d=0 清零!</text>\n\n  <rect x=\"428\" y=\"88\" width=\"114\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"485\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">拍 1 (k=32..63)</text>\n  <text x=\"485\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">累加进 c_local</text>\n\n  <rect x=\"554\" y=\"88\" width=\"114\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"611\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">拍 2 (k=64..95)</text>\n  <text x=\"611\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">累加进 c_local</text>\n\n  <rect x=\"680\" y=\"88\" width=\"118\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"739\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">拍 3 (k=96..127)</text>\n  <text x=\"739\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">产出完整块部分和</text>\n\n  <text x=\"550\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">仅 4 拍后立刻停下送出提升——将 Hopper 14-bit 累加器截断误差扼杀在摇篮中！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "CUDA Core 23-bit 完整 FP32 缩放提升（Promotion）与异步并发隐藏",
+        "desc": "每完成一个 K=128 子块，CUDA Core 读入联合缩放标量 s_a × s_b，以完整 23-bit 尾数 IEEE-754 fmaf 将 c_local 提升累加进全局高精度 acc_fp32；与此同时 Tensor Core 异步启动下一块 kb+1 的 WGMMA 掩盖提升耗时。",
+        "metrics": [
+          {
+            "label": "提升单元精度",
+            "value": "完整 23-bit FP32",
+            "tone": "success"
+          },
+          {
+            "label": "相对精度误差",
+            "value": "~2% → < 0.05%",
+            "tone": "success"
+          },
+          {
+            "label": "提升算力占比",
+            "value": "极小 (1:128 MAC)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：高精度累加与细粒度块缩放一步到位，CUDA Core 提升隐藏在异步 WGMMA 背后！",
+        "points": [
+          "相比把 FP8 反量化成 BF16 再乘，先在 FP8 张量核心做完 128-K 乘加再做 1 次标量缩放提升，算力直接保持 2× 屋顶！",
+          "代价是需多保有一组全局 FP32 累加器寄存器，在 Hopper 上通常配合 setmaxnreg 动态向数学束倾斜寄存器。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：CUDA Core 标准 IEEE-754 FP32 缩放提升（Promotion）与双缓冲并发隐藏</text>\n\n  <rect x=\"24\" y=\"48\" width=\"380\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"214\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">CUDA Core 高精度 FP32 提升公式</text>\n  <text x=\"214\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">联合缩放标量：s_block = s_a[m, kb] × s_b[nb, kb]</text>\n  <rect x=\"44\" y=\"112\" width=\"340\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"214\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">acc_fp32 = fmaf(c_local, s_block, acc_fp32)</text>\n  <text x=\"214\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">完整 23 位尾数累加，长 K=7168 零大数吃小数！</text>\n\n  <rect x=\"428\" y=\"48\" width=\"388\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"622\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">吞吐重叠与寄存器权衡</text>\n  <text x=\"622\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• WGMMA 异步算块 kb+1 ‖ CUDA Core 提升块 kb</text>\n  <text x=\"622\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 每 128 MAC 仅做 1 次 FFMA，吞吐占比极小</text>\n  <text x=\"622\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 代价：需额外维护一组全局 FP32 acc 寄存器</text>\n  <text x=\"622\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 需借助 setmaxnreg 压榨 DMA 束反哺数学束</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "面向小/中批量的形态演进：FP8 Block GEMV 专核与 SwapAB 全段满载",
+        "desc": "面对 Decode 极小批量（M≤16），切换至 hopper_fp8_block_gemv（免 Shuffle 直载 m16n8k32 + K+16 SMEM 防冲突 + 副路伴随融合）；面对中低批量（M≤256），切换 SwapAB（128×32/64×128）压低 SMEM 并将权重单次读取复用至整批 Token。",
+        "metrics": [
+          {
+            "label": "M≤16 专核冲突",
+            "value": "K+16 Padding → 0 冲突",
+            "tone": "success"
+          },
+          {
+            "label": "M≤128 SwapAB 省 SMEM",
+            "value": "32KB → 20KB (−37.5%)",
+            "tone": "primary"
+          },
+          {
+            "label": "M=96 实测提速",
+            "value": "51.7μs → 38.2μs (1.35×)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "完成：从 M=1 单 Token Decode 到 M=4096 超长 Prefill，块级 FP8 全谱系精度与吞吐双双拉满！",
+        "points": [
+          "hopper_fp8_block_gemv 在 Grid 末尾多挂 side_n 个块，在主 GEMV 运行窗口内免费算完窄列 BF16 副路投影。",
+          "大批量 M>256 时，主机端按尾波浪费率 waste > 0.5 动态在常规调度与 Stream-K 间择优切换。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"208\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：面向 Decode 极小批量的专核演化——FP8 Block GEMV 与 SwapAB 全段满载</text>\n\n  <rect x=\"24\" y=\"48\" width=\"384\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"216\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">M ≤ 16：hopper_fp8_block_gemv_kernel</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 16 权重行放 M=16 侧，8 Token 放 N=8 侧（m16n8k32）</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 内积 K 维重排不变性 → 全局 uint4 直载零 Shuffle!</text>\n  <text x=\"40\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 共享内存激活步长 K+16 彻底消除四分之一束 Bank 冲突</text>\n  <text x=\"40\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 4 次 MMA 即 fmaf 提升 + 额外块顺带融算 Side 投影!</text>\n  <text x=\"40\" y=\"184\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 双寄存器缓冲 buf_a/buf_b + __ldcs 流式不污 L1</text>\n\n  <rect x=\"432\" y=\"48\" width=\"384\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"624\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">中低 M（M ≤ 256）：SwapAB + Stream-K 分发</text>\n  <text x=\"448\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• SwapAB：算 Dᵀ = W × Aᵀ（权重放 M=128，Token 放 N）</text>\n  <text x=\"448\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• M≤128 用 128×32×128，M≤256 用 128×64×128</text>\n  <text x=\"448\" y=\"140\" font-size=\"12\" fill=\"var(--success)\">• 每级 SMEM 从 32KB 降至 20/24KB，权重单次读取复用</text>\n  <text x=\"448\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• M&gt;256 回切常规 128×128×128；尾波 waste&gt;0.5 启 Stream-K</text>\n  <text x=\"448\" y=\"184\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 全批量区间 [1, ∞) 无缝无缝隙满载！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将 Fused RMSNorm+FP8 组量化、Decode 专核 FP8 Block GEMV 提升循环，以及 SM120/全批量块级 FP8 GEMM 入口分发，逐行映射到 SGLang 真实工业源码。",
+    "dictionary": [
+      {
+        "concept": "残差+RMSNorm+1×128 UE8M0 FP8 融合核",
+        "symbol": "rmsnorm_fp8_group_quant_kernel",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rmsnorm_fp8_group_quant.cuh",
+        "note": "1 Warp = 4 个 8-Lane 子束寄存器全程驻留，消除 BF16 往返并打包输出列主序 int32 缩放。"
+      },
+      {
+        "concept": "Decode 专核 FP8 块级 GEMV 与副路融合",
+        "symbol": "hopper_fp8_block_gemv_kernel / mma_m16n8k32_e4m3",
+        "file": "python/sglang/kernels/jit/csrc/gemm/hopper_fp8_block_gemv.cuh",
+        "note": "K 维同标号免 Shuffle 直载，每 4 次 m16n8k32 即 CUDA Core fmaf 提升，K+16 避碰兼融 Side 投影。"
+      },
+      {
+        "concept": "块级缩放 FP8 矩阵乘统一 FFI 入口",
+        "symbol": "fp8_blockwise_scaled_mm",
+        "file": "python/sglang/kernels/jit/csrc/gemm/fp8_blockwise/fp8_blockwise_scaled_mm_entry.cuh",
+        "note": "面向 PyTorch/TVM FFI 暴露的块级 FP8 矩阵乘入口，路由至底层架构专核。"
+      },
+      {
+        "concept": "SwapAB 与 Stream-K 全批量块级 FP8 分发",
+        "symbol": "sm120_fp8_blockwise_dispatch_shape / Sm120BlockwiseScaleConfig",
+        "file": "python/sglang/kernels/jit/csrc/gemm/fp8_blockwise/fp8_blockwise_scaled_mm_sm120.cuh",
+        "note": "M≤128/256 启用 SwapAB（128×32/64×128）压低 SMEM，大 M 依据尾波浪费率 waste>0.5 切换 Stream-K。"
+      },
+      {
+        "concept": "Hopper SM90 分组块级 FP8 MoE 核",
+        "symbol": "launch_sm90_fp8_blockwise_scaled_group_mm",
+        "file": "python/sglang/kernels/aot/csrc/moe/fp8_blockwise_moe_kernel.cu",
+        "note": "CUTLASS 3.x SM90 块级 FP8 Grouped GEMM，结合 LayoutSFA/SFB 与主循环内 FP32 缩放提升。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：Fused RMSNorm + 1×128 UE8M0 动态量化",
+        "title": "rmsnorm_fp8_group_quant.cuh — 8-Lane 子束原地量化与 Warp 广播列主序 int32 打包",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rmsnorm_fp8_group_quant.cuh",
+        "lines": "L174-L246",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>消除“RMSNorm 写 BF16 到 HBM → 独立量化核再读 BF16 写 FP8”带来的 4B/元素多余显存往返，并直接输出 DeepGEMM TMA 所需的列主序打包 <code>int32</code> UE8M0 缩放布局。</p><p><strong>输入与核心步骤：</strong>接续上半段已留在寄存器中的残差更新后行向量 <code>x[kIters]</code>、预取的 <code>weight[kIters]</code> 与全行倒数均方根 <code>r</code>：① 原地计算 <code>x * weight * r</code> 并先舍入回 <code>T2</code>（BF16/FP16）以与非融合精度对齐；② 8 条连续线程组成 1 个 128 元素子束，通过 <code>warp::reduce_max&lt;8&gt;</code> 仅 3 步洗牌算出本组 <code>amax</code> 及 UE8M0 指数 <code>exp</code>；③ BF16 路径直接借精确 2 的幂次 <code>__hmul2</code> 零舍入缩放并 16B 合并写回 <code>output_q</code>；④ 通过 4 次 <code>warp::broadcast</code> 收集 0/8/16/24 号线程的缩放字节，由 <code>lane 0</code> 打包成 1 个 <code>int32</code> 按列主序落盘，并触发 <code>PDLTriggerSecondary</code>。</p>",
+        "code": "// 前半段已完成：预取 weight -> PDLWaitPrimary -> 载入 x (+可选残差加写回) -> 全行双链平方和求出 r\n#pragma unroll\nfor (uint32_t i = 0; i < kIters; ++i) {\n  const uint32_t packed_g = i * kWarpsPerRow + warp_in_row; // 当前打包 int32 组号（每字 4 组=512元）\n  const uint32_t group_idx = packed_g * 4u + subwarp_id;    // 本 8-Lane 子束负责的 1x128 组号\n  const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;\n\n  // 1) 在寄存器原地完成归一化，并先舍入回 T2 (BF16/FP16) 确保与非融合路径位级对齐\n  vec_t y;\n#pragma unroll\n  for (uint32_t j = 0; j < kPacks; ++j) {\n    const auto v = cast<fp32x2_t>(x[i][j]);\n    const auto g = cast<fp32x2_t>(weight[i][j]);\n    y[j] = cast<T2>(fp32x2_t{v.x * g.x * r, v.y * g.y * r});\n  }\n\n  // 2) 8-Lane 子束蝶形 max 归约（3 步洗牌算出 128 元 amax），并生成 UE8M0 指数与零除法倒数\n  T2 local_amax2 = math::abs(y[0]);\n#pragma unroll\n  for (uint32_t j = 1; j < kPacks; ++j) local_amax2 = math::max(local_amax2, math::abs(y[j]));\n  const auto amax2 = cast<fp32x2_t>(warp::reduce_max<kLanesPerGroup>(local_amax2));\n  const float amax = math::max(math::max(amax2.x, amax2.y), 1e-10f); // 防全零块除零\n  const int32_t exp = device::fp8::cast_to_ue8m0(amax * kFP8MaxInv);\n  const float quant_scale = device::fp8::inv_scale_ue8m0(exp);\n\n  // 3) 缩放并转换至 FP8：BF16 下乘精确 2 的幂次零尾数舍入，直接 __hmul2 提速\n  out_vec_t q_out;\n  if constexpr (std::is_same_v<T, bf16_t>) {\n    const auto scale2 = cast<T2>(fp32x2_t{quant_scale, quant_scale});\n#pragma unroll\n    for (uint32_t j = 0; j < kPacks; ++j) q_out[j] = static_cast<fp8x2_e4m3_t>(__hmul2(y[j], scale2));\n  } else {\n    const fp32x2_t scale2{quant_scale, quant_scale};\n#pragma unroll\n    for (uint32_t j = 0; j < kPacks; ++j) {\n      const auto sv = math::mul_f32x2(cast<fp32x2_t>(y[j]), scale2);\n      q_out[j] = device::fp8::pack_fp8<false>(sv.x, sv.y);\n    }\n  }\n  if (valid && group_idx < kNumGroups) q_out.store(output_q_ptr, vec_idx); // 16B 合并写 FP8\n\n  // 4) 收集本 Warp 4 个子束的 UE8M0 字节，打包为 1 个列主序 int32 写回（直供 DeepGEMM TMA！）\n  const uint32_t my_byte = (group_idx < kNumGroups) ? static_cast<uint32_t>(exp & 0xFF) : 0u;\n  const uint32_t b0 = warp::broadcast(my_byte, 0),  b1 = warp::broadcast(my_byte, 8);\n  const uint32_t b2 = warp::broadcast(my_byte, 16), b3 = warp::broadcast(my_byte, 24);\n  if (valid && lane_id == 0 && packed_g < kPackedGroups) {\n    const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);\n    params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] = static_cast<int32_t>(packed);\n  }\n}\nPDLTriggerSecondary<kUsePDL>(); // 立即唤醒下游依赖核函数重叠启动"
+      },
+      {
+        "tab_label": "卡片 2：每 K=128 步 FP32 提升 + 免 Shuffle 块级 GEMV",
+        "title": "hopper_fp8_block_gemv.cuh — m16n8k32 四拍短块累加 + CUDA Core fmaf 提升与双缓冲流水",
+        "file": "python/sglang/kernels/jit/csrc/gemm/hopper_fp8_block_gemv.cuh",
+        "lines": "L184-L233",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>针对 Decode 极小批量（<code>M ≤ 16</code>），既避免 WGMMA 64 行填零空算，又彻底消除跨线程 Shuffle 与共享内存 Bank 冲突，同时精准执行 1×128 / 128×128 块缩放与每 K=128 步 FP32 提升。</p><p><strong>核心执行步骤：</strong>① 外层采用双阶段寄存器缓冲（<code>buf_a</code>/<code>buf_b</code>）配合 <code>__ldcs</code> 流式加载权重，实现计算与 HBM 权重加载完全重叠；② 共享内存激活采用 <code>sx_stride = K + 16</code> 消除 8-Way Bank 冲突，且与权重采用相同的 <code>t * 32</code> 连续读取方式（利用内积 K 维重排不变性免去一切 Shuffle！）；③ 每次处理 1 个 128-K 块时，清零局部累加器 <code>float c[4] = {0}</code>，连发 4 次 <code>mma_m16n8k32_e4m3</code>（<code>4×32=128</code>），随即读入权重缩放 <code>wsc</code> 与对应两个 Token 的激活缩放 <code>sxs</code>，用标准 IEEE-754 <code>fmaf</code> 提升累加进全局 <code>acc[mg][0..3]</code>！</p>",
+        "code": "// 主计算 lambda：对寄存器缓冲中的 kUnroll 个 128-K 缩放块执行“4 拍 FP8 MMA + FP32 缩放提升”\nauto compute = [&](const uint4(&buf)[kUnroll][4], const uint32_t kb) {\n#pragma unroll\n  for (uint32_t u = 0; u < kUnroll; ++u) {\n    const size_t koff = static_cast<size_t>(kb + u) * kFp8BlockK; // kFp8BlockK = 128\n    // 拆解已预取至寄存器的 2 行权重片段（行 g 与行 g+8，各 32 字节 = 32 个 FP8）\n    const uint32_t r[8] = {buf[u][0].x, buf[u][0].y, buf[u][0].z, buf[u][0].w,\n                           buf[u][1].x, buf[u][1].y, buf[u][1].z, buf[u][1].w};\n    const uint32_t s[8] = {buf[u][2].x, buf[u][2].y, buf[u][2].z, buf[u][2].w,\n                           buf[u][3].x, buf[u][3].y, buf[u][3].z, buf[u][3].w};\n    const float wsc = __ldg(wsrow + kb + u); // 读取本 128x128 权重块的 FP32 缩放因子\n#pragma unroll\n    for (uint32_t mg = 0; mg < kMGroups; ++mg) {\n      // 从带 K+16 Padding（0 Bank 冲突）的共享内存直读 32 个 FP8 激活（与权重同 K 标号免 Shuffle!）\n      const uint8_t* xg = sx + static_cast<size_t>(mg * 8 + g) * sx_stride + t * 32 + koff;\n      const uint4 x0 = *reinterpret_cast<const uint4*>(xg);\n      const uint4 x1 = *reinterpret_cast<const uint4*>(xg + 16);\n      const uint32_t q[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};\n\n      // 关键 1：每 K=128 块清零局部累加器 c[4]，连发 4 拍 m16n8k32（4*32=128）规避长累加截断\n      float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n#pragma unroll\n      for (uint32_t j = 0; j < 4; ++j) {\n        const uint32_t a[4] = {r[2 * j], s[2 * j], r[2 * j + 1], s[2 * j + 1]};\n        const uint32_t b[2] = {q[2 * j], q[2 * j + 1]};\n        mma_m16n8k32_e4m3(c, a, b);\n      }\n      // 关键 2：转交 CUDA Core 完整 23-bit IEEE-754 FP32 fmaf 施加联合块缩放 s_w * s_x 并提升累加！\n      const float s0 = wsc * sxs[(mg * 8 + 2 * t) * nkb + kb + u];\n      const float s1 = wsc * sxs[(mg * 8 + 2 * t + 1) * nkb + kb + u];\n      acc[mg][0] = fmaf(c[0], s0, acc[mg][0]);\n      acc[mg][1] = fmaf(c[1], s1, acc[mg][1]);\n      acc[mg][2] = fmaf(c[2], s0, acc[mg][2]);\n      acc[mg][3] = fmaf(c[3], s1, acc[mg][3]);\n    }\n  }\n};\n\n// 双阶段寄存器流水线：后台异步流式载入下一批权重 buf_b，前台立刻计算当前批 buf_a\nfor (uint32_t kb = kb_begin; kb < kb_end; kb += 2 * kUnroll) {\n  const bool has_b = kb + kUnroll < kb_end;\n  if (has_b) load(buf_b, kb + kUnroll);\n  compute(buf_a, kb);\n  if (has_b) {\n    if (kb + 2 * kUnroll < kb_end) load(buf_a, kb + 2 * kUnroll);\n    compute(buf_b, kb + kUnroll);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3：块级 FP8 入口与 SwapAB / Stream-K 调度",
+        "title": "fp8_blockwise_scaled_mm_entry.cuh & sm120.cuh — 全批量段块级 FP8 GEMM 形态分发",
+        "file": "python/sglang/kernels/jit/csrc/gemm/fp8_blockwise/fp8_blockwise_scaled_mm_entry.cuh",
+        "lines": "L16-L28",
+        "explain_html": "<p><strong>解决的架构问题：</strong>工业级推理服务在同一实例上同时服务短批量 Decode/验证与大批量 Prefill，单一的 <code>128×128×128</code> 瓦片无法在所有 M 维度同时跑满带宽与算力。<code>fp8_blockwise_scaled_mm_entry.cuh</code> 作为统一 FFI 入口，将调用导流至底层形态分发器 <code>sm120_fp8_blockwise_dispatch_shape</code>。</p><p><strong>分发逻辑精要：</strong>在对应的 <code>fp8_blockwise_scaled_mm_sm120.cuh</code> 中，针对 <code>M ≤ 128</code>（或非 4 倍数）分派 <code>SwapAB(128×32×128)</code> 压低每级 SMEM 至 20 KB 且单次读权重；针对 <code>128 &lt; M ≤ 256</code> 分派 <code>SwapAB(128×64×128)</code> 让权重读取摊销翻倍；针对 <code>M &gt; 256</code> 分派常规 <code>128×128×128</code>，并在尾波空闲率 <code>waste &gt; 0.5</code> 时自动启用 <code>StreamKScheduler</code> 填平尾波空泡。</p>",
+        "code": "// 文件 1：fp8_blockwise_scaled_mm_entry.cuh（统一对外 FFI 入口）\n#include \"fp8_blockwise_scaled_mm_sm120.cuh\"\n\nnamespace sglang {\n// 对接 PyTorch/SGLang 推理引擎的块级缩放 FP8 矩阵乘标准接口：\n// mat_a: [M, K] FP8 行主序，scales_a: [M, K/128] FP32 M-major（1x128 激活缩放）\n// mat_b: [K, N] FP8 列主序，scales_b: [K/128, N/128] FP32 K-major（128x128 权重缩放）\nvoid fp8_blockwise_scaled_mm(\n    tvm::ffi::TensorView out,\n    tvm::ffi::TensorView mat_a,\n    tvm::ffi::TensorView mat_b,\n    tvm::ffi::TensorView scales_a,\n    tvm::ffi::TensorView scales_b) {\n  // 内部路由至按批量 M 自适应择优分派的 SwapAB / Cooperative / Stream-K 内核族：\n  //   M <= 128 或 M%4!=0 -> SwapAB 128x32x128 (ScalesPerTile=<1,32,1>, 20KB/级)\n  //   128 < M <= 256     -> SwapAB 128x64x128 (ScalesPerTile=<1,64,1>, 24KB/级)\n  //   M > 256            -> 常规 128x128x128 (ScalesPerTile=<128,1,1>, waste>0.5 启 Stream-K)\n  fp8_blockwise_scaled_mm_sm120(out, mat_a, mat_b, scales_a, scales_b);\n}\n}  // namespace sglang"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在 Hopper（SM90）架构上，只要把 FP8 WGMMA 指令的累加类型指定为 FP32（f32），其硬件内部累加器就严格具备完整的 IEEE-754 23 位尾数精度，连续累加数千个 K 维度也完全不会产生比普通 CUDA Core 更严重的截断误差。",
+        "ans": "F",
+        "ok": "精准击破最大硬件迷思！Hopper FP8 WGMMA 硬件内部累加器仅保留约 14 位有效精度（约 13 位显式尾数），长 K 连续累加会产生高达 ~2% 的截断误差，这正是 DeepGEMM 必须定期做 CUDA Core FP32 提升的根本原因！",
+        "bad": "经典硬核陷阱！虽然 PTX 写着 .f32 累加，但 Hopper FP8 WGMMA 内部仅保留约 14-bit 有效精度，必须每 K=128 步向 CUDA Core 的 23-bit 完整 FP32 累加器执行缩放提升！"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 DeepGEMM 风格的 1×128 激活 × 128×128 权重块级 FP8 矩阵乘中，每执行完 4 拍 k=32 的 FP8 MMA（刚好推进 K=128）后立即转交 CUDA Core 执行一次 FP32 缩放提升，既施加了该块的细粒度缩放因子，又抑制了硬件累加器的低位截断。",
+        "ans": "T",
+        "ok": "一石二鸟的架构美学完全领悟！4 × 32 = 128 精准对齐 1×128 和 128×128 缩放边界，一次 CUDA Core fmaf 同时完成块缩放与高精度提升！",
+        "bad": "完全正确！块级缩放边界（K=128）与防止 14-bit 累加器漂移的提升周期天然重合，实现了精度与性能双赢。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "由于 Hopper 上 CUDA Core 的 FP32 算力远低于 FP8 Tensor Core（约 1 : 30），在每个 K=128 块末尾执行一次标量缩放提升必然会导致整体矩阵乘法耗时暴涨数倍，彻底抵消 FP8 的 2× 算力优势。",
+        "ans": "F",
+        "ok": "算术账本清清楚楚！每 128 次 FP8 乘加（256 FLOPs）仅做 1 次 CUDA Core FFMA（2 FLOPs，需求比仅 1:128），远小于 1:30 的硬件算力比，且能与异步 WGMMA 并发重叠隐藏！",
+        "bad": "用定量计算破除误解：算力需求比 1:128 远低于硬件算力比 1:30，再加上 WGMMA 与 CUDA Core 异步重叠，缩放提升开销几乎完全被隐藏，实测仍能逼近 FP8 峰值吞吐。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 rmsnorm_fp8_group_quant_kernel 中，一个 32 线程的 Warp 恰好划分成 4 个连续的 8-Lane 子束，分别负责 4 个相邻的 128 元素分组，使得 4 个子束产出的 4 个 UE8M0 缩放字节恰好由 lane 0 通过 Warp 广播打包为 1 个列主序 int32 一次写回。",
+        "ans": "T",
+        "ok": "对 SGLang 真实源码几何映射了如指掌！每线程 16 元素 × 8 Lane = 128 元素/组，4 组 = 512 元素 = 4 字节 UE8M0 = 1 个 int32，严丝合缝！",
+        "bad": "完全正确！这种 1 Warp = 4 子束 = 512 元素 = 1 个打包 int32 的对齐设计避免了任何跨 Warp 通信，且直接产出 DeepGEMM 原生 TMA 缩放布局。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 hopper_fp8_block_gemv_kernel 中，将共享内存中 FP8 激活矩阵的行步长设为 sx_stride = K + 16（而非原始 K），是为了让四分之一束（8 个行组）并发读取 16 字节槽时精准错开到不同 Bank，消除 8-Way Bank 冲突。",
+        "ans": "T",
+        "ok": "共享内存 Bank 数学直击要害！K 是 128 的倍数，行距 K+16 令相邻行错开 16 字节（4 个 32-bit Bank），8 行恰好打满 32 个独立 Bank 实现 0-Way 冲突！",
+        "bad": "完全正确！源码注释第 127 行明确指出：g * S + 32 * t 在 S ≡ 16 (mod 32) 时将 8 个行组的 16B 槽分散到互异 Bank 上。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在块级 FP8 GEMM 采用 SwapAB（计算 Dᵀ = W · Aᵀ）以优化中低批量性能时，虽然左右两个 FP8 矩阵操作数互换了位置，但两份缩放因子 SFA 与 SFB 的内存主维（MN-major vs K-major）可以保持原样无需对调。",
+        "ans": "F",
+        "ok": "火眼金睛避开致命布局坑！左右操作数互换后，新 A' 成了权重（128×128，缩放主维须切为 K-major），新 B' 成了逐 Token 激活（1×128，缩放主维须切为 MN-major），必须同步互换！",
+        "bad": "严重错误！查看 fp8_blockwise_scaled_mm_sm120.cuh 第 326 行可知，SwapAB 时 SFA 与 SFB 的主维必须从 (MN, K) 精确对调为 (K, MN)！"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Hopper（SM90）架构上执行大维度（如 K = 7168）的 FP8 矩阵乘法时，若直接在 WGMMA 硬件累加器中连续跑完全部 224 条 m64nNk32 指令而不做中途提升，最可能引发的核心问题是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因硬件内部累加器仅约 14 位有效精度（13 位显式尾数），在长 K 累加中发生严重对阶截断与大数吃小数，导致输出相对误差恶化至 ~2%"
+          },
+          {
+            "v": "B",
+            "t": "B. 超过 128 步后硬件会直接抛出非法指令异常并强制终止 CUDA 上下文"
+          },
+          {
+            "v": "C",
+            "t": "C. WGMMA 会自动回退为软件 FP64 模拟执行，导致耗时暴涨 100 倍"
+          },
+          {
+            "v": "D",
+            "t": "D. 不会产生任何精度问题，只有采用 INT8 时才存在累加截断"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "一击命中！Hopper FP8 WGMMA 不会报错也不会回退，而是悄无声息地用 14-bit 内部精度把长 K 点积截断出 ~2% 误差，唯有定期做 CUDA Core FP32 提升才能根治！",
+        "bad": "牢记 Hopper FP8 WGMMA 硬件缺陷：约 14-bit 内部累加精度在长 K 下引发大数吃小数（~2% 误差），因此必须每 K=128 步升入 CUDA Core 标准 FP32 累加器，选 A。"
+      },
+      {
+        "id": "mc2",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "请结合下图所示的 rmsnorm_fp8_group_quant_kernel 单个 Warp 的线程映射结构（每线程处理 16 个 BF16 = 32B，隐藏维度 D = 4096，配置 kWarpsPerRow = 4），回答：① 该行总共需要分成多少个 1×128 分组与多少个打包 int32 缩放字？② 在单次外循环迭代中，这 4 个 Warp 共处理多少个元素、需要循环 kIters 几次完成整行？",
+        "svg": "<svg viewBox=\"0 0 840 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"153\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"26\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">子束线程映射图：rmsnorm_fp8_group_quant_kernel 中单个 32 线程 Warp 的职责切分</text>\n\n  <rect x=\"24\" y=\"46\" width=\"184\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 0 (Lane 0..7)</text>\n  <text x=\"116\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 Lane 管 16 元素</text>\n  <text x=\"116\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">覆盖 128 元素 → 字节 b0</text>\n  <text x=\"116\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代表：Lane 0</text>\n\n  <rect x=\"226\" y=\"46\" width=\"184\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"318\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 1 (Lane 8..15)</text>\n  <text x=\"318\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 Lane 管 16 元素</text>\n  <text x=\"318\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">覆盖 128 元素 → 字节 b1</text>\n  <text x=\"318\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代表：Lane 8</text>\n\n  <rect x=\"428\" y=\"46\" width=\"184\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"520\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 2 (Lane 16..23)</text>\n  <text x=\"520\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 Lane 管 16 元素</text>\n  <text x=\"520\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">覆盖 128 元素 → 字节 b2</text>\n  <text x=\"520\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代表：Lane 16</text>\n\n  <rect x=\"630\" y=\"46\" width=\"186\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"723\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 3 (Lane 24..31)</text>\n  <text x=\"723\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 Lane 管 16 元素</text>\n  <text x=\"723\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">覆盖 128 元素 → 字节 b3</text>\n  <text x=\"723\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代表：Lane 24</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. ① 共 32 个分组、8 个打包 int32 缩放字；② 单次迭代 4 个 Warp 处理 2048 元素，需循环 kIters = 2 次"
+          },
+          {
+            "v": "B",
+            "t": "B. ① 共 32 个分组、32 个打包 int32 缩放字；② 单次迭代处理 1024 元素，需循环 kIters = 4 次"
+          },
+          {
+            "v": "C",
+            "t": "C. ① 共 64 个分组、16 个打包 int32 缩放字；② 单次迭代处理 512 元素，需循环 kIters = 8 次"
+          },
+          {
+            "v": "D",
+            "t": "D. ① 共 16 个分组、4 个打包 int32 缩放字；② 单次迭代处理 4096 元素，需循环 kIters = 1 次"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "维度精算 100% 精准！① D/128 = 4096/128 = 32 组，每 4 组打包 1 个 int32 → 32/4 = 8 个 int32；② 每 Warp 每次迭代覆盖 4×128 = 512 元素，4 个 Warp 覆盖 4×512 = 2048 元素，故 kIters = 4096/2048 = 8/4 = 2 次！",
+        "bad": "套用源码公式逐一核对：kNumGroups = 4096/128 = 32；kPackedGroups = 32/4 = 8；每 Warp 每轮管 512 元，4 Warp 管 2048 元，故 kIters = ceil(8 / 4) = 2，选 A。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 rmsnorm_fp8_group_quant_kernel 单核融合设计中，下列哪些工程细节直接贡献了端到端性能提升或数值正确性？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 整行激活自残差加、RMS 归约到 1×128 组量化全程驻留寄存器，彻底消除中间 BF16 写入再读出的 4 字节/元素 HBM 往返"
+          },
+          {
+            "v": "B",
+            "t": "B. 在调用 PDLWaitPrimary 等待上游算子激活就绪之前，预先将静态权重 weight 加载进寄存器以隐藏访存延迟"
+          },
+          {
+            "v": "C",
+            "t": "C. 归一化结果先舍入回 BF16/FP16 后再求子束 amax，且在 BF16 下利用精确 2 的幂次缩放直接执行 __hmul2 提速"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了把 4 个子束的 UE8M0 字节拼成一个 int32，必须把所有字节写进共享内存并调用一次全块 __syncthreads()"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "对融合核每一处精雕细琢都洞若观火！D 错在 4 个子束本来就在同一个 Warp 内，只需 4 条零延迟寄存器级 warp::broadcast(my_byte, 0/8/16/24) 即可拼成 int32，绝不需要走共享内存和 __syncthreads()！",
+        "bad": "A、B、C 均出自 rmsnorm_fp8_group_quant.cuh 真实优化；D 错在同 Warp 内 4 个子束直接用 warp::broadcast 寄存拼装，完全无需共享内存或块同步。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Decode 极小批量专核 hopper_fp8_block_gemv_kernel 中，为什么能够将从全局内存（wq）和共享内存（sx）直接按 16 字节 uint4 读出的 FP8 数据原封不动喂给 mma.sync.m16n8k32.e4m3，而完全不需要执行跨线程 Shuffle 或 ldmatrix？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为矩阵点积（内积）满足加法交换律与 K 维重排不变性，只要权重与激活两个操作数沿 K 维施加完全一致的向量装载重标号，最终点积和严格不变"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为硬件 mma.m16n8k32 指令会自动探测全局指针并在硅片内部动态执行任意地址转置"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为该核函数在启动前先调用 cuBLAS 把整个权重矩阵提前转置了一份副本"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 FP8 乘法的结果不依赖操作数元素的配对关系，任意乱序相乘结果都相同"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "第一性数学洞察满分！源码第 17 行开宗明义：“Both MMA operands relabel k identically, so fragments load straight from global memory without shuffles; a dot product is invariant to k order.”",
+        "bad": "核心在“双方同步重标号 k”＋“点积对 k 求和次序不变”（Σ a_{π(k)} b_{π(k)} = Σ a_k b_k），绝不是硬件自动转置或任意乱配，选 A。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 hopper_fp8_block_gemv_kernel 的微架构级深度优化手段，下列陈述哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 对大体量权重采用流式加载提示 __ldcs（避免污染 L1 缓存），对可复用的块缩放因子采用只读缓存加载 __ldg"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 Grid 末尾额外追加 side_n 个伴随线程块，复用同一核函数启动窗口并行算完极窄的 BF16 副路投影（如 MoE 门控）"
+          },
+          {
+            "v": "C",
+            "t": "C. 采用 buf_a / buf_b 双阶段寄存器流水线，在当前权重块送入 4 拍 m16n8k32 计算的同时后台异步预取下一批权重"
+          },
+          {
+            "v": "D",
+            "t": "D. 整个核函数全程关闭了 K=128 块缩放提升，把所有 K 块全部在单次 mma 中连加到底再于末尾乘一次全局均值缩放"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部命中真实源码细节！D 明显错误：源码第 205-217 行在每个 128-K 块内清零 c[4] 跑 4 次 MMA 后立刻 fmaf 乘 wsc * sxs 提升进 acc！",
+        "bad": "A、B、C 精准还原 hopper_fp8_block_gemv.cuh 四大绝技；D 违背了块级缩放每 128-K 块独立乘缩放提升的基本原理。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 fp8_blockwise_scaled_mm_sm120.cuh 的全批量形态分发中，针对 M = 96 这一典型中低批量解码/验证形状，SGLang 调度器会将其分派给哪条路径，其最核心的硬件收益是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 分派给 SwapAB (128×32×128)，将权重放到满行的 M'=128 轴、Token 放到 N'=32 轴，每级 SMEM 仅占 20 KB（省 37.5%）并让权重只读一次服务整批 Token"
+          },
+          {
+            "v": "B",
+            "t": "B. 分派给常规 128×128×128 并强行填零 32 行激活，因为非转置路径在任何 M 下都比 SwapAB 快"
+          },
+          {
+            "v": "C",
+            "t": "C. 分派给 SwapAB (128×16×128)，因为 SM120 块级 Collective 原生支持最小 Tile N=16"
+          },
+          {
+            "v": "D",
+            "t": "D. 分派给纯 CUDA Core 标量矩阵乘，绕开张量核心以节省共享内存"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "连源码第 435 行关于“Tile N=16 不被 SM120 块级 Collective 支持（需要 EPI_TILE_N=32 与 B LDSM N≥32）”的细节陷阱 C 都识破了！M=96 ≤ 128 走 SwapAB 128×32×128，实测提速 1.35×！",
+        "bad": "核对分发阈值：M ≤ 128 走 SwapAB 128×32×128（每级 (128+32)×128 = 20 KB），且 N=16 不受 SM120 blockwise collective 支持，选 A。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "Hopper（SM90）的 FP8 WGMMA 指令在硬件内部累加器上仅保留约【空1】位有效精度（约 13 位显式尾数 ＋ 1 位隐含前导 1），相比标准 IEEE-754 FP32（24 位有效精度）整整少了约 10 位；因此在 DeepGEMM 中，每连续执行【空2】条 k=32 的 FP8 WGMMA（推进 128 个 K 元素）后，必须将局部部分和提升至 CUDA Core 标准 FP32 累加器中。",
+        "blanks": [
+          {
+            "ph": "空1：Hopper FP8 内部有效精度位数",
+            "std": "14",
+            "accept": [
+              "14",
+              "14位",
+              "14-bit",
+              "14bit"
+            ]
+          },
+          {
+            "ph": "空2：每个 K=128 块包含的 WGMMA 拍数",
+            "std": "4",
+            "accept": [
+              "4",
+              "四",
+              "4条",
+              "4拍"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 DeepGEMM 块级 FP8 矩阵乘（1×128 激活 × 128×128 权重）的内循环中，每进入一个新的 K=128 子块，硬件先将第一条 WGMMA 指令的累加谓词【空1】置为 0 以零开销覆写清空局部累加器；算完 4 拍后，CUDA Core 执行的高精度缩放提升公式为 acc_global = fmaf(c_local, 【空2】, acc_global)。",
+        "blanks": [
+          {
+            "ph": "空1：WGMMA 累加清零控制谓词名",
+            "std": "scale-d",
+            "accept": [
+              "scale-d",
+              "scale_d",
+              "scaled",
+              "accumulate"
+            ]
+          },
+          {
+            "ph": "空2：激活与权重块缩放乘积表达式",
+            "std": "s_a * s_b",
+            "accept": [
+              "s_a * s_b",
+              "s_a*s_b",
+              "s_a × s_b",
+              "sa * sb",
+              "sa*sb",
+              "s_x * s_w",
+              "wsc * sxs"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "按算术吞吐估算：在 H100 上 FP8 Tensor Core（1980 TFLOPS）与 CUDA Core FP32（67 TFLOPS）的峰值算力比约为 30:1；而在每 K=128 块做一次 CUDA Core 缩放提升时，单个输出元素经历 128 次 FP8 乘加（256 FLOPs）仅伴随 1 次 FP32 缩放 FMA（2 FLOPs），两者计算量需求比仅为【空1】；该方案最主要的片上硬件代价是额外消耗了一整套用于保存全局高精度部分和的【空2】资源。",
+        "blanks": [
+          {
+            "ph": "空1：需求比（约简分数或冒号比）",
+            "std": "1:128",
+            "accept": [
+              "1:128",
+              "1 : 128",
+              "1/128",
+              "128:1"
+            ]
+          },
+          {
+            "ph": "空2：片上高速稀缺存储资源",
+            "std": "寄存器（Register File）",
+            "accept": [
+              "寄存器",
+              "寄存器堆",
+              "RF",
+              "Register",
+              "Register File",
+              "寄存器（Register File）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 rmsnorm_fp8_group_quant_kernel 中，若输入隐藏层采用 BF16 且不含残差写回，将“独立 RMSNorm ＋ 独立 FP8 组量化”合并为单核寄存器驻留融合后，每元素的总 HBM 读写流量从 7 字节骤降至约【空1】字节；同时为了直接喂给 DeepGEMM TMA，Warp 内 4 个子束的 UE8M0 缩放字节打包成 1 个 int32 后按【空2】（行主序/列主序）布局写回显存。",
+        "blanks": [
+          {
+            "ph": "空1：融合后每元素 HBM 字节数",
+            "std": "3",
+            "accept": [
+              "3",
+              "3.0",
+              "3B",
+              "3字节",
+              "3.0625"
+            ]
+          },
+          {
+            "ph": "空2：output_s 缩放张量主维排布",
+            "std": "列主序（MN-major）",
+            "accept": [
+              "列主序",
+              "col-major",
+              "column-major",
+              "MN-major",
+              "列优先",
+              "列主序（MN-major）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 hopper_fp8_block_gemv_kernel 中，为避免 16 字节共享内存读取触发 8-Way Bank 冲突，激活缓存行步长被设为【空1】字节；同时核函数在读取大规模权重矩阵时选用【空2】加载原语以提示硬件流式绕过 L1 缓存、保护留在片上的小激活，且允许在 Grid 末尾追加最多 8 个伴随块免费算完 BF16 副路投影。",
+        "blanks": [
+          {
+            "ph": "空1：含 K 的行步长表达式",
+            "std": "K + 16",
+            "accept": [
+              "K + 16",
+              "K+16",
+              "k + 16",
+              "k+16"
+            ]
+          },
+          {
+            "ph": "空2：流式缓存提示内联函数",
+            "std": "__ldcs",
+            "accept": [
+              "__ldcs",
+              "ldcs",
+              "ld.global.cs"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 fp8_blockwise_scaled_mm_sm120.cuh 中，当 M ≤ 128 启用 SwapAB（Tile 形状 128×32×128）时，每一级共享内存仅占用【空1】KB（比常规 128×128×128 的 32 KB 节省 37.5%）；而当 M > 256 回到常规 Cooperative 路径时，一旦计算出的最后一个执行波次 SM 空闲浪费率 waste 大于【空2】，主机端便自动切换至 Stream-K 调度器消除尾波悬崖。",
+        "blanks": [
+          {
+            "ph": "空1：每级共享内存千字节数",
+            "std": "20",
+            "accept": [
+              "20",
+              "20KB",
+              "20 KB",
+              "20480"
+            ]
+          },
+          {
+            "ph": "空2：触发 Stream-K 的浪费率阈值",
+            "std": "0.5",
+            "accept": [
+              "0.5",
+              "50%",
+              "0.5f",
+              "一半"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Hopper FP8 WGMMA 14-bit 累加缺陷与 DeepGEMM 双层提升定量剖析",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "DeepSeek-V3 在 H800/H100 上使用 FP8 进行大规模训练与推理时，放弃了传统 Per-Tensor 连续 WGMMA 累加，转而采用“1×128 激活 × 128×128 权重 ＋ 每 K=128 步 CUDA Core FP32 缩放提升”的 DeepGEMM 方案。（1）请从硬件微架构与数值表示原理，阐明为何 Hopper FP8 WGMMA 在长 K 维连续累加会产生严重精度退化？（2）写出每 K=128 步双层累加提升的完整执行流程，说明它如何同时解决“14-bit 截断”和“细粒度块缩放”两大难题；（3）结合 H100 算力比例（1980 TFLOPS FP8 vs 67 TFLOPS FP32）定量分析 CUDA Core 提升为何几乎不构成性能瓶颈，并指出该方案最大的片上硬件资源代价是什么？",
+        "svg": null,
+        "demo": "（1）虽然 Hopper FP8 WGMMA 在指令签名上声明使用 FP32 累加，但硬件内部点积累加器为换取 2× 吞吐与面积效率，实际只保留了约 14 位有效精度（约 13 位显式尾数 + 1 位隐含前导 1），比标准 IEEE-754 FP32 整整少了 10 位尾数。当沿长 K 维（如 4096 或 7168）连续累加百余条 WGMMA 时，一旦累加和增大，对阶右移会把后续微小乘积截断吞噬（大数吃小数），造成高达 ~2% 的系统性相对误差。\n（2）双层累加提升流程（每步推进 K=128）：\n① 清零短块累加：将当前 128-K 子块首条 WGMMA 的 scale-d 置 0，零开销覆写清空局部累加器 c_local；\n② 短块硬件乘加：连续发射 4 条 m64nNk32 FP8 WGMMA（4×32=128），因为仅累加 4 拍，14-bit 内部精度截断误差微乎其微，且这 128 个元素恰好全部共享同一对块缩放因子 (s_a, s_b)；\n③ CUDA Core FP32 提升：将 c_local 转交给具有完整 23 位尾数的 CUDA Core 执行 acc_global = fmaf(c_local, s_a * s_b, acc_global)。\n由此一石二鸟：既以高精度 FP32 完成了长 K 维跨块累加（将误差压至 <0.05%），又无需反量化输入即施加了细粒度 1×128 / 128×128 块缩放！\n（3）定量算力与代价分析：\n- 算力比核算：每 128 次 FP8 MAC（256 FLOPs）仅做 1 次标量缩放乘加（2 FLOPs），FP32 与 FP8 计算需求比仅为 1 : 128；而 H100 上 CUDA Core 与 FP8 Tensor Core 硬件峰值比高达 67 : 1980 ≈ 1 : 30（供给能力是需求的 4 倍以上！），且借助异步 WGMMA 与 CUDA Core 并发重叠，提升耗时可被完全隐藏在下一块计算窗口内。\n- 最大资源代价：数学消费者线程束必须额外多占一整份与输出瓦片等大的全局高精度 FP32 累加器寄存器（寄存器压力大幅攀升），必须依赖 Hopper setmaxnreg 压榨 DMA 束反哺数学束，或精细控制 Tile 尺寸避免寄存器溢出。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】准确点出 Hopper FP8 WGMMA 内部仅约 14 位有效精度（13 位尾数）及长 K 累加引发大数吃小数截断漂移的根因。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】清晰阐述每 4 拍 k=32 清零局部累加器 + CUDA Core fmaf(c_local, s_a*s_b, acc) 一举兼得精度与块缩放的机制。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】给出 1:128 需求比 vs 1:30 硬件比定量证明与异步重叠逻辑，并准确点出额外全局 FP32 累加器寄存器压力代价。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "Fused RMSNorm + 1×128 动态 FP8 量化单核融合带宽账本与微架构设计",
+        "pts": 12,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某千亿模型隐藏层维度 D = 7168（恰好 56 个 128 元素分组），Batch 大小 M = 256 个 Token，输入激活与残差均为 BF16，目标输出为 1×128 UE8M0 FP8 激活（供 DeepGEMM 消费）。（1）请定量对比“拆分为 FusedAdd+RMSNorm 核 ＋ 独立动态组量化核”与“单核融合 rmsnorm_fp8_group_quant_kernel”两者的总 HBM 读写流量（含残差更新写回，单位 MB），算出流量节省比例；（2）详细说明单核融合中 1 个 32 线程 Warp 如何划分为 4 个 8-Lane 子束完成 512 元素的归一化、amax 归约与列主序 int32 缩放打包，并解释为何对 D=7168（56 组 = 14 个打包 int32）无需额外填充尾字节；（3）指出在 BF16 输入下为何可直接执行 __hmul2 乘以倒数缩放因子而不损失尾数精度。",
+        "svg": null,
+        "demo": "（1）总元素数 = 256 × 7168 = 1,835,008（约 1.835M），BF16 占 3.67 MB，FP8 占 1.835 MB，UE8M0 缩放占 256 × 56 = 14.3 KB（可忽略）。\n- 拆分双核方案 HBM 流量：\n  核 1（FusedAdd+RMSNorm）：读 x(3.67MB) + 读 res(3.67MB) + 写新 res(3.67MB) + 写中间 BF16 归一化输出 y(3.67MB) = 14.68 MB；\n  核 2（动态量化）：重读中间 BF16 y(3.67MB) + 写 FP8 q(1.835MB) + 写缩放(0.014MB) = 5.52 MB；\n  总流量 ≈ 20.20 MB（约 11 B/元素）。\n- 单核融合方案 HBM 流量：\n  读 x(3.67MB) + 读 res(3.67MB) + 写新 res(3.67MB) + 直接写 FP8 q(1.835MB) + 写缩放(0.014MB) = 12.86 MB（约 7 B/元素）。\n- 节省流量 = 7.34 MB（精确省去中间 BF16 的 1 写 + 1 读 = 4 B/元），流量骤降 7.34 / 20.20 ≈ 36.3%！（若不含残差读写，则从 7B 降至 3B，降幅高达 57.1%！）。\n（2）Warp 几何与打包设计：\n- 每条线程加载 32B（16 个 BF16），8 条连续线程构成 1 个子束恰好覆盖 128 元素分组；1 个 32 线程 Warp 拥有 4 个子束覆盖 512 元素。\n- 寄存器中算完 y = cast<BF16>(x*g*r) 后，各子束独立调用 warp::reduce_max<8>（仅 3 步蝶形洗牌）求得 amax 与 8 位 UE8M0 指数，随即写回 16B FP8 载荷。\n- 接着用 warp::broadcast 从 lane 0、8、16、24 收集 4 个子束的 UE8M0 字节，由 lane 0 拼为 1 个 32-bit int32 按列主序 stride=(1, padded_m) 一次性合并写回。因为 D=7168 含 56 组恰好被 4 整除（56/4 = 14 个满载 int32），尾部无多余空字节需要补零。\n（3）因为 UE8M0 的倒数缩放 quant_scale = 2^(127 - exp) 是精确的 2 的整数次幂（尾数全 0），在 IEEE-754 / BF16 乘法中，乘以 2 的整数次幂只修改 8 位阶码而不触动 7 位尾数（在非溢/非下溢区间内严格零舍入误差），因此直接转 BF16 后调用双路 __hmul2(y[j], scale2) 即可在保持精确的同时将缩放吞吐翻倍！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准列出拆分 vs 融合两套 HBM 流量明细（20.20MB vs 12.86MB，省 4B/元中间 BF16 往返，降幅 36.3%/无残差 57.1%）。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】完整阐述 1 Warp = 4×8-Lane 子束 = 512 元、3 步蝶形 reduce_max、broadcast 拼列主序 int32 及 56%4==0 满字对齐。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】从浮点阶码/尾数机理证明 UE8M0 倒数是精确 2 的幂次，BF16 直接 __hmul2 零尾数舍入误差。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Decode 极小批量 FP8 Block GEMV 专核架构与避碰设计",
+        "pts": 10,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "在 Decode 批量 M = 4、K = 4096、N = 4096 时，SGLang 放弃 Hopper WGMMA 通用 GEMM，转而启动专核 hopper_fp8_block_gemv_kernel（并伴随 4 列 BF16 副路路由投影）。（1）说明为何 M = 4 时 WGMMA 通用 GEMM 效率低，而专核如何用 mma.m16n8k32 交换角色并凭借“内积 K 维重排不变性”彻底消除跨线程 Shuffle？（2）证明为什么把共享内存中激活数组行距设为 K + 16 字节能将 8-Way Bank 冲突降至 0-Way？（3）阐明伴随副路投影（Side Projection）融合设计的工作机理及零额外延迟优势。",
+        "svg": null,
+        "demo": "（1）Hopper WGMMA 硬件最小 M 维度为 64，当 M = 4 时 64 行中有 60 行（93.75%）全为填零空算，且 TMA + 4 Warp 协同启动的固定延迟较重。hopper_fp8_block_gemv 改用轻量 Warp 级 mma.sync.m16n8k32.e4m3，把 16 行权重放进 M=16 侧（满载）、把最多 8 个 Token 放进 N=8 侧；同时因为内积 Σ_k w_k · x_k 与求和次序无关，核函数让线程组 (g=lane/4, t=lane%4) 从权重 wq 与共享内存激活 sx 上同步以 t×32 步进读取连续 32 字节（2 个 uint4），对双方 K 维施加了完全相同的标号置换，因此读出即可直接拼入 a[4]、b[2] 喂给 mma 指令，彻底免除了 ldmatrix 与跨线程 Shuffle！\n（2）GPU 共享内存由 32 个 4 字节宽 Bank 交错组成，跨度 128 字节绕回一次。当四分之一束（g = 0..7 共 8 组）并发读取同一 K 偏移（32·t）的 16 字节（占连续 4 个 Bank）激活槽时：若行距为 K（4096，恰好是 128 的整数倍），则第 g 行地址 (g·4096 + 32·t) mod 128 恒等于 32·t，8 个行组全部撞在相同的 4 个 Bank 上爆发严重 8-Way 冲突！改为 sx_stride = K + 16 = 4112 后，第 g 行起始字节偏移对 128 取模等于 (16·g) mod 128，分别对应 Bank 组 {0..3}, {4..7}, ..., {28..31}，8 行精准铺满全部 32 个独立 Bank，实现严格 0-Way Bank 冲突！\n（3）伴随副路投影在启动网格时仅在 num_main_blocks 后追加 side_n = 4 个额外 CTA（几乎不增加新波次，甚至顺便填补主 GEMV 尾波空闲 SM！）。当 blockIdx.x >= num_main_blocks 时，这 4 个块跳过主 GEMV 逻辑，复用同一动态共享内存起始段作跨 Warp 归约缓冲，并行算完 4 列 BF16 副路投影——既免去 1 次独立的 CUDA Kernel 启动延迟（省 ~3~5 μs），又把计算时间完全隐藏在主 FP8 GEMV 的执行周期之内！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】阐明 M=4 下 WGMMA 93.75% 空算缺陷、专核 W放M/X放N 映射，以及内积 K 重排不变性免 Shuffle 原理。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】用模 128 字节（32 Bank）严格证明 S=K 爆发 8-Way 冲突、S=K+16 使 8 行均布 32 个独立 Bank 实现 0 冲突。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】清晰阐述 Grid 尾部追加 side_n 伴随块复用启动与运行窗口，消除独立启动延迟并掩盖副路耗时。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "全批量段块级 FP8 调度决策与 SwapAB 内存布局推导",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "某 Blackwell 消费级工作站卡（SM120，单 SM 最大可用共享内存 99 KB，总 SM 数 170 颗）部署 Qwen3 块级 FP8 推理（1×128 激活 × 128×128 权重），面临一层投影形状 K = 5120、N = 5120，分别考察 M = 64、M = 200 与 M = 512 三个批量大小。（1）参照 fp8_blockwise_scaled_mm_sm120.cuh 的调度规则，判断这三种批量分别命中哪条路径及瓦片形状，并核算每种路径每级流水线消耗的 A+B 载荷共享内存字节数与 99 KB 下最多可开出的级数；（2）写出 M = 64 执行 SwapAB 转置后，新操作数 A'、B'、D' 以及缩放因子 SFA'、SFB' 各自的逻辑维度、内存主维（Row/Col 或 MN/K-major）与单瓦片缩放数量 ScalesPerTile；（3）针对 M = 512 常规路径，核算总瓦片数与在 170 颗 SM 上的尾波浪费率 waste，判断是否会触发 Stream-K 调度？",
+        "svg": null,
+        "demo": "（1）按 fp8_blockwise_scaled_mm_sm120.cuh 分发策略：\n- M = 64（≤ 128）：命中 SwapAB，瓦片形状 (M', N', K) = 128 × 32 × 128。每级 A'+B' 共享内存载荷 = (128 + 32) × 128 × 1B = 20,480 B（20 KB）。扣除尾声与缩放 SMEM 预留后，99 KB 内轻松开出 3~4 级流水线！\n- M = 200（128 < M ≤ 256）：命中 SwapAB，瓦片形状 128 × 64 × 128。每级载荷 = (128 + 64) × 128 × 1B = 24,576 B（24 KB），可开出 3 级流水线，且权重每读一遍服务 64 个 Token（摊销翻倍）。\n- M = 512（> 256）：命中常规 Cooperative，瓦片形状 128 × 128 × 128。每级载荷 = (128 + 128) × 128 × 1B = 32,768 B（32 KB），在 99 KB 扣除尾声后仅能开出约 2 级流水线，靠高算术强度跑满算力。\n（2）M = 64 执行 SwapAB（Dᵀ = W · Aᵀ）后完整规格：\n- 新 A' = 权重 W：形状 [N, K] = [5120, 5120]，RowMajor；\n- 新 B' = 激活 A：形状 [K, M] = [5120, 64]，ColumnMajor；\n- 新 D' = outᵀ：形状 [N, M] = [5120, 64]，ColumnMajor（内存字节流与行主序 [M, N] 完全等价，零转置写出！）；\n- 缩放主维严格对调：SFA'（权重 128×128 缩放）为 K-major，SFB'（激活 1×128 缩放）为 MN-major；\n- ScalesPerTile = Shape<_1, _32, _1>（每瓦片 1 个权重块缩放 × 32 个 Token 各自 1 个激活缩放 × 1 个 K=128 组）。\n（3）M = 512 尾波浪费率精算：\n- 瓦片数 = ceil(512/128) × ceil(5120/128) = 4 × 40 = 160 个瓦片；\n- 170 颗 SM 上 last_wave = 160 % 170 = 160；\n- waste = 1 − 160 / 170 = 10 / 170 ≈ 0.059（仅 5.9%），远低于阈值 0.5！\n因此不会触发 Stream-K，直接走开销更低的常规 Cooperative（Void 调度器）即可单波次高效跑完！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准判断三批量的分发路径与瓦片形状，算准每级 SMEM 载荷（20KB / 24KB / 32KB）与 SM120 99KB 流水级数。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】完整正确写出 SwapAB 后 A'/B'/D' 的布局（D' ColMajor 零转置等价）与 SFA'(K-major)/SFB'(MN-major) 主维对调及 ScalesPerTile=<1,32,1>。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】正确算出 160 瓦片、waste ≈ 5.9% < 0.5，得出不触发 Stream-K 而选常规调度的准确结论。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Hopper 14-bit 累加缺陷与 DeepGEMM 双层提升（覆盖 TF1、TF2、TF3、MC1、FL1、FL2、FL3、ES1）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"218\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：Hopper FP8 WGMMA 14-bit 截断积累 vs 每 K=128 步 CUDA Core FP32 提升时序对比</text>\n\n  <rect x=\"24\" y=\"48\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"92\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">执行单元 / K 块</text>\n  <rect x=\"166\" y=\"48\" width=\"160\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"246\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">K 块 0 (0..127)</text>\n  <rect x=\"332\" y=\"48\" width=\"160\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"412\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">K 块 1 (128..255)</text>\n  <rect x=\"498\" y=\"48\" width=\"160\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"578\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">K 块 2 (256..383)</text>\n  <rect x=\"664\" y=\"48\" width=\"152\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"740\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">K 块 3 (384..511)</text>\n\n  <rect x=\"24\" y=\"88\" width=\"136\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"92\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">TMA 异步预取</text>\n  <rect x=\"166\" y=\"88\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"246\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">预取块 1 + s_a1/s_b1</text>\n  <rect x=\"332\" y=\"88\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"412\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">预取块 2 + s_a2/s_b2</text>\n  <rect x=\"498\" y=\"88\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"578\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">预取块 3 + s_a3/s_b3</text>\n  <rect x=\"664\" y=\"88\" width=\"152\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"740\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">预取块 4 + 缩放</text>\n\n  <rect x=\"24\" y=\"130\" width=\"136\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/><text x=\"92\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tensor Core (FP8)</text>\n  <rect x=\"166\" y=\"130\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"246\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4×WGMMA → c[0]</text>\n  <rect x=\"332\" y=\"130\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"412\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4×WGMMA → c[1]</text>\n  <rect x=\"498\" y=\"130\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"578\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4×WGMMA → c[0]</text>\n  <rect x=\"664\" y=\"130\" width=\"152\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"740\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4×WGMMA → c[1]</text>\n\n  <rect x=\"24\" y=\"172\" width=\"136\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"92\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">CUDA Core (FFMA)</text>\n  <rect x=\"166\" y=\"172\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/><text x=\"246\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等待块 0 完成</text>\n  <rect x=\"332\" y=\"172\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"412\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">acc += s0·c[0] (23b)</text>\n  <rect x=\"498\" y=\"172\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"578\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">acc += s1·c[1] (23b)</text>\n  <rect x=\"664\" y=\"172\" width=\"152\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"740\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">acc += s2·c[0] (23b)</text>\n</svg>",
+      "svg_caption": "图解 1：DeepGEMM 双层累加异步流水甘特图——Tensor Core 4 拍短块 WGMMA 与 CUDA Core 23-bit FP32 缩放提升无缝并发",
+      "body_html": "<p><strong>核心机制速记：</strong>Hopper FP8 WGMMA 内部有效精度仅约 <strong>14-bit</strong>（TF1 错、MC1 选 A、FL1 空 1），但 4 拍 <code>k=32</code> 短块（FL1 空 2）恰好对齐 1×128 / 128×128 块边界！首拍置 <code>scale-d = 0</code> 零成本清零局部累加器（FL2 空 1），4 拍后立刻由 CUDA Core <code>fmaf(c_local, s_a * s_b, acc)</code> 升入完整 23-bit FP32 全局累加器（TF2 对、FL2 空 2）。</p><ul><li><strong>性能与代价账本（TF3 错、FL3、ES1）：</strong>每 128 MAC 仅做 1 次标量提升，算力需求比 <strong>1 : 128</strong> 远小于 H100 的 <strong>1 : 30</strong> 硬件供给比，并能与异步 WGMMA 重叠隐藏；唯一显著片上代价是额外占有一整套全局 FP32 累加器<strong>寄存器</strong>，需靠 <code>setmaxnreg</code> 精细平衡。</li></ul>"
+    },
+    {
+      "title": "专题二：Fused RMSNorm+FP8 动态组量化单核融合（覆盖 TF4、MC2、MC3、FL4、ES2）",
+      "svg": null,
+      "svg_caption": "",
+      "body_html": "<p><strong>核心记忆锚点：</strong><code>1 Warp = 4 个 8-Lane 子束 = 4 组 (512 元素) = 1 个列主序 int32 缩放字</code>！</p><ul><li><strong>TF4（对）、MC2（选 A）与 MC3（选 ABC）：</strong>D=4096 时共 32 组、8 个打包 <code>int32</code>，4 个 Warp 每轮吞 2048 元，<code>kIters = 2</code>；4 个子束在同 Warp 内直接靠 4 条寄存器 <code>warp::broadcast</code> 拼接，绝不碰共享内存与 <code>__syncthreads()</code>（排除 MC3-D）。</li><li><strong>FL4 与 ES2 流量精算：</strong>融合斩断了中间 BF16 激活的 1 次写入 + 1 次重读（省 4B/元素），不含残差读写时每元素 HBM 流量从 7B 锐减至 3B（降 57%），含残差读写时从 11B 降至 7B（降 36.3%）；且 BF16 乘以精确 2 的幂次 UE8M0 倒数零尾数误差，直接 <code>__hmul2</code> 提速。</li></ul>"
+    },
+    {
+      "title": "专题三：Decode 极小批量 FP8 Block GEMV 专核（覆盖 TF5、MC4、MC5、FL5、ES3）",
+      "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：hopper_fp8_block_gemv 共享内存 K+16 填充避碰原理与内积 K 维免 Shuffle 直载</text>\n\n  <rect x=\"24\" y=\"48\" width=\"386\" height=\"154\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"217\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 无填充行距 S = K（128 的倍数）读激活 sx</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 8 个 Token 行（g=0..7）同列读 16B 槽地址 = g·K + 32·t</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">• 因 K ≡ 0 (mod 128)，8 条线程全部撞进同一组 4 Bank！</text>\n  <text x=\"40\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 爆发严重 8-Way Bank 冲突，SMEM 吞吐暴跌至 1/8！</text>\n  <text x=\"40\" y=\"168\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若给每个 Token 补 16 字节（S = K + 16）：</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  g·(K+16) mod 128 = 16·g → 8 行错开占满 32 个 Bank (0 冲突)!</text>\n\n  <rect x=\"430\" y=\"48\" width=\"386\" height=\"154\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"623\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 内积重排不变性：免 Shuffle 直塞 m16n8k32</text>\n  <text x=\"446\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 数学铁律：Σ_k W[n, k] · X[m, k] 与 k 的排列顺序无关！</text>\n  <text x=\"446\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• W 与 X 均由 t = lane%4 步进 t×32 读两段 16B (uint4)</text>\n  <text x=\"446\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 双方 k 标号同步置换 → 无需 ldmatrix 也无需跨线程 Shuffle！</text>\n  <text x=\"446\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">• 4 次 m16n8k32 算满 128-K → 立刻 fmaf 乘 wsc×sxs 提升</text>\n  <text x=\"446\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 额外 side_n 个 CTA 同步算完 BF16 副路投影，零额外启动！</text>\n</svg>",
+      "svg_caption": "图解 2：hopper_fp8_block_gemv 共享内存 K+16 填充破除 8-Way Bank 冲突与内积 K 维免 Shuffle 直载原理",
+      "body_html": "<p><strong>三大微架构杀手锏：</strong></p><ul><li><strong>免 Shuffle 直载（MC4 选 A、ES3(1)）：</strong>点积对求和维度 K 排列不变，只要 W 与 X 同步按 <code>t×32</code> 向量装载，直接喂入 <code>mma.m16n8k32</code>，0 Shuffle、0 <code>ldmatrix</code>！</li><li><strong>K+16 精准避碰（TF5 对、FL5 空 1、ES3(2)）：</strong><code>g·(K+16) mod 128 = 16·g</code> 将 8 个行组的 16B 槽铺满 32 个独立 Bank，彻底消灭 8-Way Bank 冲突。</li><li><strong>流式缓存 + 副路伴随融合（MC5 选 ABC、FL5 空 2、ES3(3)）：</strong>权重走 <code>__ldcs</code> 不污染 L1，缩放走 <code>__ldg</code>；Grid 末尾多挂 <code>side_n</code> 个伴随块免费算完 BF16 副路投影，零额外 Kernel 启动延迟！</li></ul>"
+    },
+    {
+      "title": "专题四：全批量段块级 FP8 调度——SwapAB 与 Stream-K（覆盖 TF6、MC6、FL6、ES4）",
+      "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"828\" height=\"213\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：中低批量 SwapAB（Dᵀ = W · Aᵀ）降低每级共享内存占用与权重复用对比</text>\n\n  <rect x=\"24\" y=\"48\" width=\"386\" height=\"154\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"217\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">常规路径（M=96 跑 128×128×128 Tile）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 激活 A 放 M=128 侧 → 96 行有效，32 行填零空算（25% 浪费）</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 每级 SMEM 占 (128+128)×128×1B = 32 KB / Stage</text>\n  <text x=\"40\" y=\"142\" font-size=\"12\" fill=\"var(--warning)\">• SM120 仅 99 KB SMEM，32KB/级最多塞 2 级，难以隐藏延迟</text>\n  <text x=\"40\" y=\"168\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 实测 Qwen3 out_proj (M=96)：约 51.74 μs</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" fill=\"var(--error)\">• 仅适合 M &gt; 256 的高批量 Prefill 场景</text>\n\n  <rect x=\"430\" y=\"48\" width=\"386\" height=\"154\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"623\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SwapAB 路径（M≤128 用 128×32×128；M≤256 用 128×64×128）</text>\n  <text x=\"446\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 权重 W 放 M'=128 侧（100% 满行），Token 放 N'=32/64 侧</text>\n  <text x=\"446\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 每级 SMEM 骤降至 (128+32)×128 = 20 KB（省 37.5%！）</text>\n  <text x=\"446\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 99 KB SMEM 轻松开出 3~4 级异步流水线，且权重只读一次</text>\n  <text x=\"446\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 实测 Qwen3 out_proj (M=96)：38.23 μs（提速 1.35×！）</text>\n  <text x=\"446\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 注意操作数互换后，缩放主维同步互换：SFA(W) K-major，SFB(A) MN-major</text>\n</svg>",
+      "svg_caption": "图解 3：SwapAB（128×32×128 / 128×64×128）较常规 128×128×128 压低 SMEM 占用、提速中低批量实测对比",
+      "body_html": "<p><strong>全段无断层调度规律：</strong></p><ul><li><strong>MC6（选 A）、FL6 空 1 与 ES4(1)：</strong>M≤128 切 SwapAB <code>128×32×128</code>，每级载荷仅 <strong>20 KB</strong>（省 37.5% SMEM），且 <code>Dᵀ</code> 列主序与行主序 <code>[M,N]</code> 物理字节完全等价零转置！M∈(128, 256] 切 <code>128×64×128</code>（24 KB/级）翻倍权重摊销。</li><li><strong>TF6（错）与 ES4(2)：</strong>SwapAB 互换 A/B 后，缩放主维必须同步由 <code>(MN, K)</code> 对调为 <strong><code>(K, MN)</code></strong>，单瓦片缩放变为 <code>(1, TileN, 1)</code>！</li><li><strong>FL6 空 2 与 ES4(3)：</strong>大批量 <code>M > 256</code> 时检查尾波浪费率 <code>waste = 1 − last_wave / num_sm</code>，仅当 <strong><code>waste > 0.5</code></strong> 才启 Stream-K；M=512 在 170 SM 上 <code>waste = 5.9%</code>，走轻量常规调度最优。</li></ul>"
+    }
+  ]
+}

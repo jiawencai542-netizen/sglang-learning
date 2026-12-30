@@ -1,0 +1,904 @@
+{
+  "id": "ch05_03",
+  "chapter": 5,
+  "section": "5.3",
+  "title": "安全 Softmax 到单遍流式 Online Softmax 的数学递推推导",
+  "subtitle": "从 FP16/FP32 指数溢出红线与 3-Pass 访存墙出发，严密推导单遍流式 Online Softmax 与块级并行合并定律，掌握 GPU 原生 log₂ 域（MUFU.EX2）优化，并架起直通下卷 FlashAttention 与 Split-KV 的数学桥梁。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.2 浮点数值体系（FP32/FP16/BF16）与溢出边界",
+    "4.1 Warp 洗牌指令（Shuffle）与零共享内存蝶形规约",
+    "5.2 LayerNorm / RMSNorm、Welford 算法与单遍寄存器驻留"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "朴素 Softmax 指数溢出红线与 Safe 3-Pass 流量瓶颈",
+      "summary": "定量掌握 FP16（x > 11.09）与 FP32（x > 88.72）下 e^x 溢出产 Inf/Inf=NaN 的临界点，证明平移不变性，核算经典 Safe Softmax 3-Pass 的 4V 访存账本。"
+    },
+    {
+      "id": "K2",
+      "name": "单遍流式 Online Softmax 递推公式严谨推导",
+      "summary": "严格推导运行态二元组 (m_i, d_i) 的回拉修正因子 e^(m_{i-1}−m_i) 与数学归纳不变式，实现单遍求出全局统计量、把 3-Pass 压缩为 2-Pass（4V→3V）。"
+    },
+    {
+      "id": "K3",
+      "name": "块级并行合并定律（Block-wise）与高阶规约",
+      "summary": "掌握任意两互不相交分片 (m_A, d_A) 与 (m_B, d_B) 的可结合并行合并算子，理解其无缝接入 Warp Shuffle 与 Hopper Cluster DSMEM 跨块归约的机制。"
+    },
+    {
+      "id": "K4",
+      "name": "log₂ 域 MUFU.EX2 硬件原生加速与 LSE 表示",
+      "summary": "剖析 GPU 仅有原生二进制指数 MUFU.EX2 的微架构现实，掌握“先减 raw_max 再乘 log₂e/T”防溢出次序以及对数和指数 LSE = m + ln(d) 的压缩等价表达。"
+    },
+    {
+      "id": "K5",
+      "name": "寄存器驻留免重算策略与行宽分级选型",
+      "summary": "辨析 MoE 路由短行（Warp 内寄存器融合 TopK）、大模型 152K 词表（多 CTA Cluster 聚合寄存器免重算 exp2 实现 1 读 1 写）与超长上下文 2-Pass Online 的选型边界。"
+    },
+    {
+      "id": "K6",
+      "name": "通向 FlashAttention：联动输出 Õ 的动态重缩放",
+      "summary": "推导将 Online Softmax 回拉因子同步施加到加权输出累加器 Õ 的递推式（对比 FA-1 与 FA-2 延迟除法），阐明破除 O(S²) 注意力显存墙的数学第一性原理。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、数值崩塌与 Safe Softmax 3-Pass 困局",
+      "title": "为什么朴素 Softmax 必爆 NaN？Safe Softmax 又是如何撞上 HBM 带宽墙的？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>Softmax 是贯穿大语言模型推理全生命线的核心算子——从注意力机制里的相关性打分归一化、MoE 混合专家路由门控概率，到解码末端的 15 万维超大词表采样，无处不在。给定一行实数向量（Logits）<code>x = (x₁, x₂, …, x<sub>V</sub>)</code>，朴素 Softmax 定义为 <code>p<sub>i</sub> = e<sup>x<sub>i</sub></sup> / Σ<sub>j=1..V</sub> e<sup>x<sub>j</sub></sup></code>。然而，只要在 GPU 上直接套用这个公式，程序几秒内就会输出满屏 <code>NaN</code>！</p><p>根因在于<strong>指数函数的爆炸式增长极易击穿浮点数的最大表示上界</strong>：</p><ul><li>在 <strong>FP16</strong> 格式下，最大有限正数仅为 <code>65,504</code>，因此只要任意一个元素 <code>x<sub>i</sub> &gt; ln(65504) ≈ 11.09</code>，<code>e<sup>x<sub>i</sub></sup></code> 立刻上溢为 <code>+∞</code>；随后分子与分母双双变成 <code>+∞</code>，计算 <code>(+∞) / (+∞)</code> 瞬间引爆 <strong><code>NaN</code></strong>！</li><li>即便升维到 <strong>FP32</strong>（最大有限正数约 <code>3.4028 × 10³⁸</code>），只要 <code>x<sub>i</sub> &gt; ln(3.4028 × 10³⁸) ≈ 88.72</code>（这在低温度采样 <code>T = 0.1</code> 将原始 logit 放大 10 倍后极为常见！），<code>e<sup>x<sub>i</sub></sup></code> 同样立即上溢为 <code>+∞</code> 并污染整行！</li><li>反过来，如果整行元素都是较大的负数（如 <code>x<sub>i</sub> = −100</code>），所有 <code>e<sup>x<sub>i</sub></sup></code> 都会下溢为 <code>0.0</code>，导致 <code>0 / 0 = NaN</code>！</li></ul><p>数值分析的经典解药是利用 Softmax 的<strong>平移不变性</strong>——给所有元素同减该行最大值 <code>m = max<sub>j</sub> x<sub>j</sub></code>，分子分母同乘常数 <code>e<sup>−m</sup></code> 精确抵消：<code>p<sub>i</sub> = e<sup>x<sub>i</sub>−m</sup> / Σ<sub>j</sub> e<sup>x<sub>j</sub>−m</sup></code>。这就是<strong>安全 Softmax（Safe Softmax）</strong>：平移后每一项满足 <code>x<sub>i</sub> − m ≤ 0</code>，故指数项严格落在 <code>(0, 1]</code> 之间<strong>永不上溢</strong>；同时至少存在最大值位置满足 <code>e<sup>m−m</sup> = e<sup>0</sup> = 1.0</code>，保证分母 <code>d ≥ 1.0</code> <strong>永不除零下溢</strong>！</p><p>然而，当行宽 <code>V</code> 很大（例如 Qwen/DeepSeek 词表 <code>V = 152,064</code>，或注意力序列长 <code>S = 65,536</code>），单线程块寄存器根本装不下整行数据时，朴素实现的 Safe Softmax 暴露了惨重的 <strong>3-Pass HBM 带宽灾难</strong>：① <strong>第 1 遍</strong>读完整个长度为 <code>V</code> 的行求出全局最大值 <code>m</code>，跨块同步；② <strong>第 2 遍</strong>被迫重新从 HBM 把整行再读一遍，累加分母 <code>d = Σ e<sup>x<sub>j</sub>−m</sup></code>，再次同步；③ <strong>第 3 遍</strong>第三次从 HBM 读入整行，计算 <code>e<sup>x<sub>i</sub>−m</sup> / d</code> 写回输出！整整 <strong>3 读 1 写 = 4V 个元素</strong>的 HBM 往返流量（若像早期 MoE Softmax 那样第 1 遍还把软截断后的值写回全局输出再重读，甚至膨胀至 5V），性能惨遭带宽腰斩！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、单遍统计奇迹：Online Softmax 数学推导",
+      "title": "用“动态基准回拉因子”将 Pass 1 与 Pass 2 合二为一：Online Softmax 递推证明",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>2018 年 NVIDIA 研究员 Milakov 与 Gimelshein 提出了一个堪称改变大模型历史走向的洞察：<strong>为什么第 2 遍求分母非要苦等第 1 遍把全局最大值 <code>m<sub>V</sub></code> 找出来再重头算？我们完全可以在扫描第 1 遍的同时，边更新运行态最大值 <code>m<sub>i</sub></code>，边用乘法修正因子把之前已经算好的旧分母“一键拉齐”到新最大值基准上！</strong></p><p>让我们用高中数学归纳法极其优雅地推导出<strong>单遍流式 Online Softmax 递推公式</strong>。假设扫描完前 <code>i−1</code> 个元素后，我们手中已经握有截至目前的局部最大值 <code>m<sub>i−1</sub> = max<sub>1≤j≤i−1</sub> x<sub>j</sub></code> 以及严格以 <code>m<sub>i−1</sub></code> 为基准的局部指数和 <code>d<sub>i−1</sub> = Σ<sub>j=1..i−1</sub> e<sup>x<sub>j</sub> − m<sub>i−1</sub></sup></code>。现在流式读入第 <code>i</code> 个新元素 <code>x<sub>i</sub></code>：</p><div class='tb-callout tint-primary'><strong>一、单元素流式 Online Softmax 递推（初始 m₀ = −∞, d₀ = 0）：</strong><br/>1. 更新运行态最大值：<code>m<sub>i</sub> = max(m<sub>i−1</sub>, x<sub>i</sub>)</code><br/>2. 动态重缩放旧分母并并入新项：<strong><code>d<sub>i</sub> = d<sub>i−1</sub> · e<sup>m<sub>i−1</sub> − m<sub>i</sub></sup> + e<sup>x<sub>i</sub> − m<sub>i</sub></sup></code></strong><br/><em>【数学归纳证明】</em> 将归纳假设代入右侧展开：<code>d<sub>i−1</sub> · e<sup>m<sub>i−1</sub> − m<sub>i</sub></sup> + e<sup>x<sub>i</sub> − m<sub>i</sub></sup> = [Σ<sub>j=1..i−1</sub> e<sup>x<sub>j</sub> − m<sub>i−1</sub></sup>] · e<sup>m<sub>i−1</sub> − m<sub>i</sub></sup> + e<sup>x<sub>i</sub> − m<sub>i</sub></sup> = Σ<sub>j=1..i−1</sub> e<sup>x<sub>j</sub> − m<sub>i</sub></sup> + e<sup>x<sub>i</sub> − m<sub>i</sub></sup> = Σ<sub>j=1..i</sub> e<sup>x<sub>j</sub> − m<sub>i</sub></sup></code>，严丝合缝！而且因 <code>m<sub>i−1</sub> − m<sub>i</sub> ≤ 0</code> 与 <code>x<sub>i</sub> − m<sub>i</sub> ≤ 0</code>，全部指数项均严格落在 <code>(0, 1]</code>，<strong>绝对数值稳定、永不上溢！</strong></div><p>仅靠这两行公式，原来需要两遍扫描 + 两次同步才能算出的全局 <code>(m<sub>V</sub>, d<sub>V</sub>)</code>，如今<strong>一遍流式读取</strong>全部拿下！随后只需再走第 2 遍写回最终概率（<strong>2-Pass Online Softmax</strong>），总 HBM 流量瞬间从 <code>4V</code>（3 读 1 写）降至 <code>3V</code>（2 读 1 写），带宽利用率立提 <strong><code>4/3 = 1.33×</code></strong>！</p><p>更令人拍案叫绝的是，上述单元素递推可以原封不动地推广为支持 GPU 千线程并行规约的<strong>块级合并算子（Block-wise Online Softmax）</strong>：设互不相交的任意两个分片 <code>A</code> 与 <code>B</code> 各自独立算出了自己的局部统计量二元组 <code>(m<sub>A</sub>, d<sub>A</sub>)</code> 与 <code>(m<sub>B</sub>, d<sub>B</sub>)</code>，则合并后的整块统计量 <code>(m, d)</code> 为：</p><div class='tb-callout tint-success'><strong>二、块级并行合并定律（满足严格交换律与结合律）：</strong><br/>• <code>m = max(m<sub>A</sub>, m<sub>B</sub>)</code><br/>• <strong><code>d = d<sub>A</sub> · e<sup>m<sub>A</sub> − m</sup> + d<sub>B</sub> · e<sup>m<sub>B</sub> − m</sup></code></strong></div><p>请注意观察这个二元合并公式的工程威力：其中较大基准那一侧的指数项为 <code>e<sup>0</sup> = 1</code>（原封不动），较小基准那一侧乘以衰减系数 <code>e<sup>−|m<sub>A</sub>−m<sub>B</sub>|</sup> ≤ 1</code> 精准对齐到较高基准！因为该算子同时满足<strong>交换律与结合律</strong>，它像 Welford 合并一样可以直接丢进第 4 章学过的 <strong>Warp Shuffle 蝶形规约树</strong>、共享内存跨 Warp 汇总，甚至 Hopper 架构的 <strong>Cluster 跨 CTA 分布式共享内存（DSMEM）</strong>中并行归并！</p>",
+      "svg": "<svg viewBox=\"0 0 840 290\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"290\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Softmax 三代算法演进：Safe 3-Pass → Online 2-Pass → Block-wise 块级并行合并（超长行宽 V）</text>\n\n  <!-- Row 1: Safe 3-Pass -->\n  <rect x=\"18\" y=\"42\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"32\" y=\"63\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">① 经典安全 Safe Softmax（3-Pass：先求全局 max，再重读求 sum，再重读写出）</text>\n  <rect x=\"32\" y=\"73\" width=\"176\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"120\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Pass 1: 读 x[0..V) 求 m</text>\n  <line x1=\"208\" y1=\"87\" x2=\"236\" y2=\"87\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"238\" y=\"73\" width=\"206\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"341\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Pass 2: 重读 x 求 d = Σe^(x−m)</text>\n  <line x1=\"444\" y1=\"87\" x2=\"472\" y2=\"87\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"474\" y=\"73\" width=\"194\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"571\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Pass 3: 再读 x 写 e^(x−m)/d</text>\n  <text x=\"744\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3 读 + 1 写 = 4V</text>\n  <text x=\"744\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">+ 2 次全块同步</text>\n\n  <!-- Row 2: Online 2-Pass -->\n  <rect x=\"18\" y=\"124\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"145\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② 单遍统计 Online Softmax（2-Pass：边找新高边缩放旧分母，把 Pass 1 与 Pass 2 压成 1 遍！）</text>\n  <rect x=\"32\" y=\"155\" width=\"388\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"226\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Pass 1: 读 1 遍 x，同步递推 m_new=max(m,x) 与 d_new=d·e^(m−m_new)+e^(x−m_new)</text>\n  <line x1=\"420\" y1=\"169\" x2=\"454\" y2=\"169\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"456\" y=\"155\" width=\"212\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"562\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Pass 2: 读 x 写 e^(x−m_V)/d_V</text>\n  <text x=\"744\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2 读 + 1 写 = 3V</text>\n  <text x=\"744\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">1.33× 带宽节省！</text>\n\n  <!-- Row 3: Block-wise + Register Resident -->\n  <rect x=\"18\" y=\"206\" width=\"804\" height=\"70\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"32\" y=\"227\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ 块级并行合并（Block-wise）+ 寄存器驻留 / Cluster 协同（SGLang sampling/softmax.cuh）</text>\n  <rect x=\"32\" y=\"237\" width=\"440\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"252\" y=\"255\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各 Warp 算局部 (m_j, d_j) 并缓存 e^(x−m_j) 于寄存器 → 合并 (m, d) 后直接乘 scale 写出！</text>\n  <line x1=\"472\" y1=\"251\" x2=\"504\" y2=\"251\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"506\" y=\"237\" width=\"162\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"587\" y=\"255\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零重读 HBM · 零重算 exp</text>\n  <text x=\"744\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1 读 + 1 写 = 2V！</text>\n  <text x=\"744\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">信息论绝对下界 2.0×</text>\n</svg>",
+      "svg_caption": "图 1：从 Safe 3-Pass 到 Online 2-Pass 再到块级合并 + 寄存器驻留（1 读 1 写极限）的 Softmax 三代演进"
+    },
+    {
+      "badge": "三、硬件原生 log₂ 域、LSE 与免重算策略",
+      "title": "GPU 为什么钟爱 2^x（MUFU.EX2）？LSE 压缩表示与 1 读 1 写终极寄存器驻留",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>把 Online Softmax 搬到真实 NVIDIA GPU 上执行时，有三条直接决定核函数能否跑出工业级峰值性能的底层秘技，全部真实体现在 SGLang 的 <code>math.cuh</code> 与 <code>sampling/softmax.cuh</code> 中：</p><ul><li><strong>秘技 1：换底至 <code>log₂</code> 域直通单条硬件指令 <code>MUFU.EX2</code>。</strong>NVIDIA GPU 的特殊函数单元（SFU/MUFU）原生硬件只实现以 2 为底的指数指令 <code>ex2.approx.ftz.f32</code>，根本没有原生自然底 <code>e<sup>x</sup></code> 指令！调用标准 <code>expf(x)</code> 会触发编译器额外插入乘常数与多段修正指令。因此，工业级 Softmax 与 FlashAttention 一律利用换底恒等式 <code>e<sup>(x − m)/T</sup> = 2<sup>(x − m) · (log₂e / T)</sup></code>（其中 <code>log₂e = 1.44269504f</code>），将温度倒数与换底常数提前合成单一标量 <code>log2_scale = log₂e / T</code>！</li><li><strong>秘技 2：“先减原始最大值，再乘缩放因子”的防溢出铁律。</strong>初学者常喜欢先把所有 <code>x</code> 乘以 <code>log2_scale</code>，再找缩放后的最大值并相减。大错特错！一旦遇到极大有限值（如 <code>10³⁸</code> 或 NaN 检测器注入的 <code>10³⁰</code>）配低温 <code>T &lt; 1</code>，先乘 <code>log2_scale</code> 会直接溢出为 <code>+∞</code>，随后 <code>(+∞) − (+∞)</code> 瞬间变成 <code>NaN</code>！正确顺序是利用 <code>T &gt; 0</code> 时的单调性，<strong>先对原始未经缩放的 logits 求出 <code>raw_max</code></strong>，再计算 <code>ex2((x − raw_max) · log2_scale)</code>——此时最大值位置精确等于 <code>0 × log2_scale = 0</code>，<code>ex2(0) = 1.0</code> 永远固若金汤！</li><li><strong>秘技 3：利用块级合并做到“1 读 1 写 + 零二次 <code>exp2</code> 计算”！</strong>回头审视 <code>sampling/softmax.cuh</code> 的惊艳架构：每个 Warp 读入自己负责的那一段词表元素并保留在寄存器里，先用 Warp 内最大值 <code>raw_max</code> 算完局部 <code>vecs[i] = ex2((x_i − raw_max) · log2_scale)</code> 覆写回寄存器，并顺手累出局部 <code>SoftmaxStats {base = raw_max · log2_scale, warp_sum}</code>；随后跨 Warp（乃至跨最多 16 个 Hopper Cluster CTA 通过 <code>st.async</code> 异步直写对端 SMEM）合并出全局 <code>(row_max, row_sum)</code>；最后回写时，<strong>根本不用重读 HBM，甚至连 <code>ex2</code> 都不用重算</strong>，只需给每个 Warp 算一个标量重缩放因子 <strong><code>scale = ex2(base − row_max) / row_sum</code></strong>，把寄存器里早已算好的 <code>vecs[i]</code> 乘以 <code>scale</code> 直接写出！于是连 152,064 维超大词表都被压进了 <strong>1 读 1 写（2V 流量）的物理绝对下界</strong>，且每个元素全生命周期仅执行 1 次 <code>MUFU.EX2</code>！</li></ul><p>此外，在跨分片存储与通信中，二元组 <code>(m, d)</code> 还可以无损压缩为单一标量——<strong>对数和指数（Log-Sum-Exp, LSE）</strong>：<code>LSE = ln(Σ e<sup>x<sub>j</sub></sup>) = m + ln(d)</code>（在 <code>log₂</code> 域为 <code>m<sub>2</sub> + log₂(d)</code>）。任意位置的概率直接等于 <code>e<sup>x<sub>i</sub> − LSE</sup></code>；合并两个分片的 <code>LSE<sub>A</sub></code> 与 <code>LSE<sub>B</sub></code> 只需 <code>max(LSE<sub>A</sub>, LSE<sub>B</sub>) + ln(1 + e<sup>−|LSE<sub>A</sub> − LSE<sub>B</sub>|</sup>)</code>，这正是下卷 FlashAttention 反向传播与 Decode Split-KV 归并的核心数据结构！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、从行宽选型到 FlashAttention 的桥梁",
+      "title": "Online Softmax 终极升华：如何同步重缩放加权输出 Õ 彻底粉碎 O(S²) 显存墙？",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>在真实的生产级大模型算子库中，绝没有“一把锤子敲所有钉子”，而是按行宽与硬件特性精准分级选型：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>业务场景与典型行宽 V</th><th>最优执行范式</th><th>HBM 访存次数</th><th>SGLang 真实工程代表</th></tr></thead><tbody><tr><td><strong>MoE 路由门控</strong>（V = 8~256 专家）</td><td>Sub-Warp / 单 Warp 寄存器全驻留 + 融合 Top-K 选优</td><td>严格 1 读（写回仅 Top-K 项）</td><td><code>topkGatingSoftmax</code>（零 SMEM 蝶形洗牌，1 束管多行）</td></tr><tr><td><strong>大模型词表采样</strong>（V = 32K~152K）</td><td>Block-wise 块级 Online + 寄存器全驻留（大词表用 Hopper Cluster 多 SM 拼寄存器池）</td><td>严格 1 读 1 写（2V 下界）</td><td><code>sampling/softmax.cuh</code>（<code>SoftmaxStats</code> + <code>st.async</code> Cluster）</td></tr><tr><td><strong>超长行单块装不下时</strong>（极端宽行）</td><td>2-Pass Online Softmax 流式扫描</td><td>2 读 1 写（3V，比 3-Pass 省 25%）</td><td>通用流式 Softmax 核</td></tr><tr><td><strong>自注意力机制</strong>（S = 4K~1M）</td><td><strong>Online Softmax 融合矩阵乘 QKᵀ 与 PV（FlashAttention）</strong></td><td><strong>O(S²) 矩阵零落盘，仅读写 O(S·d)！</strong></td><td>下卷第 10 章 FlashAttention 1/2/3/4</td></tr></tbody></table></div><p>让我们在此刻就提前拆解<strong>下卷第 10 章 FlashAttention 最核心的数学引擎</strong>——你会惊喜地发现，它其实就是本节 Online Softmax 的自然延伸！在标准注意力计算 <code>O = Softmax(Q Kᵀ / √d) · V</code> 中，分数矩阵 <code>S = Q Kᵀ / √d</code> 的尺寸高达 <code>[N, N]</code>（序列长 128K、32 头、BF16 下单层高达 1 TB，根本放不下也读不起！）。如果我们沿 <code>K, V</code> 的序列维把它们切成一块块装得进 SRAM 的小分块 <code>(K<sub>1</sub>, V<sub>1</sub>), (K<sub>2</sub>, V<sub>2</sub>), …</code>，边算当前块分数 <code>S<sub>t</sub> = Q K<sub>t</sub>ᵀ / √d</code> 边做 Online Softmax，能否<strong>顺手就把对 <code>V</code> 的加权求和 <code>O</code> 也在线更新出来</strong>，从而彻底不让 <code>S</code> 与 <code>P</code> 触碰 HBM？</p><p>答案完全肯定！核心在于维护<strong>未除以分母的运行态加权输出累加器 <code>Õ</code></strong>（即 <code>Õ<sub>t</sub> = Σ<sub>前 t 块</sub> e<sup>S<sub>j</sub> − m<sub>t</sub></sup> · V<sub>j</sub></code>）。当第 <code>t</code> 块到来、最大值从 <code>m<sub>old</sub></code> 刷新到 <code>m<sub>new</sub> = max(m<sub>old</sub>, m̃<sub>t</sub>)</code> 时，只要计算一次衰减回拉因子 <strong><code>α = e<sup>m<sub>old</sub> − m<sub>new</sub></sup> ≤ 1</code></strong>，并把<strong>完全相同的 <code>α</code> 同步乘到旧分母 <code>d<sub>old</sub></code> 与旧输出累加器 <code>Õ<sub>old</sub></code> 上</strong>：</p><div class='tb-callout tint-primary'><strong>FlashAttention-2 延迟除法 Online 更新三联公式：</strong><br/>1. 基准更新：<code>m<sub>new</sub> = max(m<sub>old</sub>, rowmax(S<sub>t</sub>))</code>，<code>α = e<sup>m<sub>old</sub> − m<sub>new</sub></sup></code><br/>2. 分母同步重缩放：<code>d<sub>new</sub> = α · d<sub>old</sub> + rowsum(e<sup>S<sub>t</sub> − m<sub>new</sub></sup>)</code><br/>3. <strong>输出同步重缩放：<code>Õ<sub>new</sub> = α · Õ<sub>old</sub> + e<sup>S<sub>t</sub> − m<sub>new</sub></sup> · V<sub>t</sub></code></strong><br/>4. 循环全部结束后仅在尾声执行<strong>唯一 1 次归一化除法</strong>：<code>O = Õ<sub>final</sub> / d<sub>final</sub></code>！</div><p>对照一下：相比 FlashAttention-1 在每个内循环里都维护“已除以 <code>d</code> 的 <code>O</code>”（每轮既要乘 <code>d<sub>old</sub>·α/d<sub>new</sub></code> 又要除 <code>d<sub>new</sub></code>），FlashAttention-2 维护未归一化的 <code>Õ</code> 并把除法推迟到全部 K/V 分块扫完后的尾声，大幅削减了内循环里拖慢 Tensor Core 的非矩阵乘标量除法指令，同时数学上 100% 严格等价！掌握了这组三联公式，你就已经握住了敲开下卷第 10 章 FlashAttention 大门的金钥匙！</p>",
+      "svg": "<svg viewBox=\"0 0 840 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">通往下卷第 10 章 FlashAttention 的黄金桥梁：Online Softmax 联动加权输出 Õ 的单遍重缩放</text>\n\n  <!-- Old state -->\n  <rect x=\"20\" y=\"48\" width=\"212\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"126\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">旧片上寄存器状态（前 t−1 块）</text>\n  <text x=\"126\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">局部最大值：m_old</text>\n  <text x=\"126\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">局部指数和：d_old</text>\n  <text x=\"126\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">未归一输出：Õ_old = Σ e^(S−m_old)·V</text>\n  <text x=\"126\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（全程驻留 SRAM/寄存器）</text>\n\n  <!-- New Tile -->\n  <rect x=\"20\" y=\"182\" width=\"212\" height=\"74\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"126\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">流式载入新分块 Tile t</text>\n  <text x=\"126\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分数块 S_t = Q · K_tᵀ（块最大值 m̃_t）</text>\n  <text x=\"126\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">对应值块 V_t，绝不写回 HBM！</text>\n\n  <!-- Arrows -->\n  <line x1=\"232\" y1=\"109\" x2=\"274\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"232\" y1=\"219\" x2=\"274\" y2=\"178\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- Online Rescale Engine -->\n  <rect x=\"276\" y=\"48\" width=\"356\" height=\"208\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"454\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Online Softmax 同步重缩放核心引擎</text>\n  <rect x=\"292\" y=\"84\" width=\"324\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"454\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 刷新基准：m_new = max(m_old, m̃_t)</text>\n  <rect x=\"292\" y=\"128\" width=\"324\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"454\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. 计算回拉因子：α = e^(m_old − m_new) ≤ 1</text>\n  <rect x=\"292\" y=\"172\" width=\"324\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"454\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 同步缩放分母：d_new = α · d_old + Σ e^(S_t − m_new)</text>\n  <rect x=\"292\" y=\"214\" width=\"324\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"454\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. 同步缩放输出：Õ_new = α · Õ_old + e^(S_t − m_new) · V_t</text>\n\n  <line x1=\"632\" y1=\"152\" x2=\"664\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Final epilogue -->\n  <rect x=\"666\" y=\"76\" width=\"154\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"743\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最终尾声（仅 1 次）</text>\n  <text x=\"743\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">O = Õ_final / d_final</text>\n  <text x=\"743\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">彻底消灭 O(S²) 的</text>\n  <text x=\"743\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注意力分数矩阵落盘！</text>\n  <text x=\"743\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">额外记录 LSE =</text>\n  <text x=\"743\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">m_final + ln(d_final)</text>\n</svg>",
+      "svg_caption": "图 2：Online Softmax 同步重缩放 (m, d, Õ) 直通 FlashAttention 破除 O(S²) 显存墙的完整数据流"
+    }
+  ],
+  "sandbox": {
+    "title": "从指数溢出到 Online Softmax 与 FlashAttention 重缩放五步推演沙盘",
+    "subtitle": "用具体数组 [2.0, 4.0, 1.0, 5.0] 拆成双分片手把手演绎在线修正、块级合并、MUFU.EX2 与 Õ 重缩放",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "朴素 Softmax 数值崩溃与 Safe 3-Pass 流量瓶颈诊断",
+        "desc": "检验 FP16 与 FP32 下 e^x 的上溢临界红线，理解减最大值 m 带来的平移不变安全性，并诊断传统 3-Pass 扫描造成的 4V 全局流量放大。",
+        "metrics": [
+          {
+            "label": "FP16 溢出红线",
+            "value": "x > 11.09 → +Inf",
+            "tone": "warning"
+          },
+          {
+            "label": "FP32 溢出红线",
+            "value": "x > 88.72 → +Inf",
+            "tone": "warning"
+          },
+          {
+            "label": "Safe 3-Pass 流量",
+            "value": "3 读 1 写 = 4V",
+            "tone": "warning"
+          },
+          {
+            "label": "Safe 数值范围",
+            "value": "e^(x−m) ∈ (0, 1]",
+            "tone": "success"
+          }
+        ],
+        "status_line": "诊断状态：Safe Softmax 解决了 NaN 崩溃，但 3 遍 HBM 遍历成了大词表与长序列的性能杀手。",
+        "points": [
+          "未减最大值直接算 e^x 在 FP16 下超过 11.09 就爆 +Inf，进而产 +Inf/+Inf = NaN；减 m 后分子 ≤ 1 且分母 ≥ 1 绝对安全。",
+          "传统 Safe Softmax 的第 2 遍求分母完全依赖第 1 遍的全局最大值 m，被迫重读整行，造成 4V 流量与两次同步。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">状态 1：朴素 Softmax 指数溢出红线 vs 经典 Safe Softmax 的 3-Pass 困局</text>\n\n  <rect x=\"24\" y=\"46\" width=\"268\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"158\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素公式：e^(x_i) / Σ e^(x_j)</text>\n  <text x=\"158\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FP16 最大值 = 65504 ⇒ ln(65504) ≈ 11.09</text>\n  <text x=\"158\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">当 logit = 12.0：e¹² ≈ 162,754 → +Inf！</text>\n  <text x=\"158\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FP32 最大值 ≈ 3.4×10³⁸ ⇒ ln ≈ 88.72</text>\n  <text x=\"158\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">当 logit = 100.0：e¹⁰⁰ → +Inf！</text>\n  <rect x=\"38\" y=\"172\" width=\"240\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"158\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">+Inf / +Inf = NaN，整行概率彻底崩毁！</text>\n\n  <rect x=\"308\" y=\"46\" width=\"268\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"442\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Safe Softmax（减去行最大值 m）</text>\n  <text x=\"442\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">∀i: x_i − m ≤ 0 ⇒ e^(x_i−m) ∈ (0, 1]</text>\n  <text x=\"442\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最大值处必为 e⁰ = 1 ⇒ 分母 d ≥ 1 绝不下溢！</text>\n  <text x=\"442\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">但传统实现需扫 3 遍全局内存：</text>\n  <text x=\"442\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Pass1 找 m → Pass2 求 d → Pass3 写出</text>\n  <rect x=\"322\" y=\"172\" width=\"240\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"442\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">词表 V=152K 时 3 读 1 写严重拖慢带宽！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "单遍流式 Online 递推：扫过分片 A [2.0, 4.0] 动态回拉旧分母",
+        "desc": "不预知全局最大值，单遍扫描分片 A：先见 2.0 建初态 (2.0, 1.0)；再见新高 4.0 时，立即把旧分母乘以回拉系数 e^(2.0−4.0) 精准对齐到新基准 4.0！",
+        "metrics": [
+          {
+            "label": "当前最大值 m_A",
+            "value": "2.0 → 4.0",
+            "tone": "primary"
+          },
+          {
+            "label": "基准回拉因子 α",
+            "value": "e^(−2) ≈ 0.1353",
+            "tone": "primary"
+          },
+          {
+            "label": "局部指数和 d_A",
+            "value": "1·e^(−2)+1 = 1.1353",
+            "tone": "success"
+          },
+          {
+            "label": "回头重读次数",
+            "value": "0 次（严格单遍）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：分片 A 仅扫描 1 遍就产出了精确无误差的局部统计量 (m_A=4.0, d_A=1.1353)。",
+        "points": [
+          "只要 m_new ≥ m_old，指数差 m_old − m_new 必 ≤ 0，回拉因子 α ∈ (0, 1] 绝不产生上溢。",
+          "如果新元素小于当前最大值，m 不变（α = e^0 = 1），直接把 e^(x_i − m) 加进 d 即可。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 2：单遍流式递推（分片 A = [2.0, 4.0]）——遇到新高时用 e^(m_old−m_new) 回拉旧分母</text>\n\n  <!-- x0 = 2.0 -->\n  <rect x=\"24\" y=\"48\" width=\"168\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">读入 x₀ = 2.0</text>\n  <text x=\"108\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">初态：m = −∞, d = 0</text>\n  <text x=\"108\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m₀ = max(−∞, 2) = 2.0</text>\n  <text x=\"108\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">d₀ = 0 + e^(2−2) = 1.0</text>\n\n  <line x1=\"192\" y1=\"101\" x2=\"226\" y2=\"101\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- x1 = 4.0 -->\n  <rect x=\"228\" y=\"48\" width=\"348\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"402\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">读入 x₁ = 4.0（刷新最大值 2.0 → 4.0！）</text>\n  <text x=\"402\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m₁ = max(2.0, 4.0) = 4.0；回拉修正因子 = e^(2.0 − 4.0) = e^(−2)</text>\n  <text x=\"402\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">d₁ = d₀ · e^(−2) + e^(4−4) = 1 · e^(−2) + 1 ≈ 1.1353</text>\n  <text x=\"402\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">精确等于真值 e^(2−4) + e^(4−4)，全程从未回头重读 x₀！</text>\n\n  <rect x=\"24\" y=\"170\" width=\"552\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"300\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">核心不变式：每一步结束后，d_k 永远严格等于以当前最大值为基准的精确指数和 Σ e^(x_j − m_k)</text>\n  <text x=\"300\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">因为 m_old − m_new ≤ 0，修正因子 α ∈ (0, 1] 绝不溢出！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "块级并行合并：双分片 (m_A, d_A) 与 (m_B, d_B) 蝶形一拍合龙",
+        "desc": "分片 B [1.0, 5.0] 并行算出 (m_B=5.0, d_B=1.0183)，随后两条线程/两个 Warp 执行满足结合律的块级合并公式，一步合成精确全局统计量 (5.0, 1.4360)！",
+        "metrics": [
+          {
+            "label": "合并全局最大 m",
+            "value": "max(4.0, 5.0) = 5.0",
+            "tone": "primary"
+          },
+          {
+            "label": "A 侧回拉系数",
+            "value": "e^(4−5) = 0.3679",
+            "tone": "primary"
+          },
+          {
+            "label": "合并全局分母 d",
+            "value": "1.4360（精确匹配）",
+            "tone": "success"
+          },
+          {
+            "label": "2-Pass 流量缩减",
+            "value": "4V → 3V (1.33×)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：无需等待第一遍全局同步，单遍扫完加一次蝶形合并就拿到全行精确 (m, d)！",
+        "points": [
+          "块级合并同时满足交换律与结合律，可直接替代求和原语接入 Warp Shuffle、CTA 共享内存或 Hopper Cluster 规约树。",
+          "若超长行装不进寄存器，此时仅需第 2 遍读取写回概率即可，总流量由 4V 降至 3V。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">状态 3：块级并行合并（Block-wise Online Softmax）——任意双分片经 Warp Shuffle 一拍合龙</text>\n\n  <rect x=\"24\" y=\"46\" width=\"256\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分片 A：[2.0, 4.0]</text>\n  <text x=\"152\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m_A = 4.0</text>\n  <text x=\"152\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">d_A = e^(−2) + 1 ≈ 1.1353</text>\n\n  <rect x=\"320\" y=\"46\" width=\"256\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"448\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分片 B：[1.0, 5.0]</text>\n  <text x=\"448\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m_B = 5.0</text>\n  <text x=\"448\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">d_B = e^(−4) + 1 ≈ 1.0183</text>\n\n  <line x1=\"152\" y1=\"118\" x2=\"256\" y2=\"146\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"448\" y1=\"118\" x2=\"344\" y2=\"146\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"24\" y=\"148\" width=\"552\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"300\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合并算子 (m_A, d_A) ⊕ (m_B, d_B)（满足交换律与结合律）</text>\n  <text x=\"300\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = max(4.0, 5.0) = 5.0 ；  d = d_A · e^(4−5) + d_B · e^(5−5) = 1.1353×0.3679 + 1.0183 = 1.4360</text>\n  <text x=\"300\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">验证真值：e^(2−5) + e^(4−5) + e^(1−5) + e^(5−5) = 0.0498 + 0.3679 + 0.0183 + 1.0 = 1.4360 ✓</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "硬件原生 log₂ 域（MUFU.EX2）+ 寄存器驻留免重算写回",
+        "desc": "利用 GPU 唯一原生指数指令 ex2.approx 替换软件 expf；先减原始 raw_max 再乘 log₂e/T 防溢出，并把局部 ex2 值留在寄存器，合并后只需单次标量乘法即可 1 读 1 写落盘！",
+        "metrics": [
+          {
+            "label": "硬件指令路径",
+            "value": "单条 MUFU.EX2",
+            "tone": "success"
+          },
+          {
+            "label": "减法防溢出顺序",
+            "value": "先减 raw_max 后乘",
+            "tone": "warning"
+          },
+          {
+            "label": "写回重算 exp 次数",
+            "value": "0 次（单次乘法！）",
+            "tone": "success"
+          },
+          {
+            "label": "驻留 HBM 流量",
+            "value": "1 读 1 写 = 2V 下界",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：SGLang sampling/softmax.cuh 通过寄存器缓存 + Cluster 合并逼近 2V 物理绝对下界！",
+        "points": [
+          "因为 e^(x−row_max)/row_sum = e^(x−base) · [e^(base−row_max)/row_sum]，缓存了局部指数值就完全无需重算第二次 exp2！",
+          "将 SoftmaxStats {max, sum} 在 log₂ 域通过 Hopper Cluster st.async 跨 SM 交换，可让 152K 超大词表全部常驻多块寄存器。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 4：硬件原生 log₂ 域（MUFU.EX2）与寄存器免重算指数写回（SGLang sampling/softmax.cuh）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"268\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 局部计算（在 log₂ 域下）</text>\n  <text x=\"158\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">log2_scale = log₂(e) / T</text>\n  <text x=\"158\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">先减 raw_max 再乘 log2_scale（防大数溢出！）</text>\n  <text x=\"158\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">vecs[i] = ex2.approx((x − raw_max) · log2_scale)</text>\n  <text x=\"158\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接覆写存在寄存器 vecs[] 里！</text>\n\n  <line x1=\"292\" y1=\"103\" x2=\"322\" y2=\"103\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"324\" y=\"46\" width=\"252\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"450\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨 Warp / Cluster 合并后一步缩放</text>\n  <text x=\"450\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">合并得全局 row_max 与 row_sum</text>\n  <text x=\"450\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">scale = ex2(base − row_max) / row_sum</text>\n  <text x=\"450\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">out[i] = vecs[i] × scale（单次乘法！）</text>\n  <text x=\"450\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全程零重读 HBM、零二次 MUFU.EX2！</text>\n\n  <rect x=\"24\" y=\"174\" width=\"552\" height=\"50\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"300\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">为什么改用 2^x？因为 NVIDIA GPU 特殊函数单元只内置原生 MUFU.EX2 指令，没有自然底 exp！</text>\n  <text x=\"300\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">且配合 Hopper Cluster（最多 16 CTA）联手驻留寄存器，连 152K 超大词表也能做到 1 读 1 写！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "终极桥梁：同步重缩放未归一化输出 Õ，直通第 10 章 FlashAttention",
+        "desc": "当 Softmax 后紧跟乘以 V 的加权求和时，将同一回拉因子 α 同步施加到运行态输出 Õ 上，把除法推迟到最后一块结束，彻底消除 O(S²) 注意力矩阵 HBM 读写！",
+        "metrics": [
+          {
+            "label": "状态三元组",
+            "value": "(m, d, Õ) 全驻片上",
+            "tone": "primary"
+          },
+          {
+            "label": "中间 P 矩阵落盘",
+            "value": "0 字节（消灭 O(S²)）",
+            "tone": "success"
+          },
+          {
+            "label": "FA-2 内循环除法",
+            "value": "0 次（推迟至尾声）",
+            "tone": "success"
+          },
+          {
+            "label": "Split-KV 归并标量",
+            "value": "LSE = m + ln(d)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "推演完成：从 Safe Softmax 到 Online 递推与 FlashAttention 输出重缩放的完整数学闭环已打通！",
+        "points": [
+          "Õ_new = e^(m_old − m_new) · Õ_old + e^(S_t − m_new) · V_t 与分母 d_new 共享同一个回拉因子 α，在数学上 100% 等价全局注意力。",
+          "记录单标量 LSE = m + ln(d) 即可在 Decode Split-KV 与反向传播中无损重建与合并任意分片。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">状态 5：升华至 FlashAttention——Online Softmax 同步重缩放未归一化输出 Õ</text>\n\n  <rect x=\"24\" y=\"46\" width=\"264\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"156\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分片 A 结束后（m_A=4.0, d_A=1.135）</text>\n  <text x=\"156\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">未归一输出累加器：</text>\n  <text x=\"156\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Õ_A = e^(−2)·V₀ + 1.0·V₁</text>\n  <text x=\"156\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">暂不除以 d_A（FlashAttention-2 技巧）</text>\n\n  <line x1=\"288\" y1=\"94\" x2=\"318\" y2=\"94\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"320\" y=\"46\" width=\"256\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"448\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">并入分片 B（m_new=5.0, α=e^(−1)）</text>\n  <text x=\"448\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Õ_AB = α·Õ_A + e^(−4)·V₂ + 1.0·V₃</text>\n  <text x=\"448\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最终仅末尾做 1 次除法：</text>\n  <text x=\"448\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">O = Õ_AB / d_AB（精确等价全局 Softmax·V！）</text>\n\n  <rect x=\"24\" y=\"158\" width=\"552\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"300\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心历史意义：打破注意力机制的 O(S²) 显存墙！</text>\n  <text x=\"300\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">正是这个简单的回拉因子 α = e^(m_old − m_new)，让 128K 长上下文注意力无需在 HBM 物化几十 GB 的 P 矩阵，</text>\n  <text x=\"300\" y=\"217\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">也直接支撑起 Split-KV 解码时通过 LSE = m + ln(d) 无损归并多块注意力输出！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面我们对照三份真实 SGLang 生产源码，亲眼见证从“经典 3-Pass Safe Softmax”到“Warp 寄存器全驻留 Softmax+TopK”，再到“log₂ 域块级 Online Softmax + Hopper Cluster 1 读 1 写极限”以及底层数学原语的完整演进！",
+    "dictionary": [
+      {
+        "concept": "经典 3-Pass 全局内存 Safe Softmax",
+        "symbol": "moeSoftmax<T, TPB>",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_topk_softmax_kernels.cu",
+        "note": "教科书级 3-Pass 参照系：Pass 1 求 max、Pass 2 重读求 sum、Pass 3 重读归一化，用于超大非 2 幂专家数回退"
+      },
+      {
+        "concept": "Warp 寄存器驻留融合 Softmax + TopK",
+        "symbol": "topkGatingSoftmax<T, VPT, NUM_EXPERTS, ...>",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_topk_softmax_kernels.cu",
+        "note": "整行 logits 一次读入寄存器 row_chunk[VPT]，零 SMEM 蝶形洗牌求 max 与 sum，原地融合 Top-K 选优"
+      },
+      {
+        "concept": "log₂ 域块级 Online Softmax 统计量对",
+        "symbol": "struct SoftmaxStats { float max; float sum; }",
+        "file": "python/sglang/kernels/jit/csrc/sampling/softmax.cuh",
+        "note": "封装单 Warp 的 log₂ 域局部最大值与局部指数和，用于块内与跨 Hopper Cluster 并行归并"
+      },
+      {
+        "concept": "硬件原生 MUFU.EX2 与 Cluster 1 读 1 写核",
+        "symbol": "softmax_kernel / device::ptx::ex2_approx",
+        "file": "python/sglang/kernels/jit/csrc/sampling/softmax.cuh",
+        "note": "先减 raw_max 再乘 log2_scale 调 ex2.approx，块级合并后单次乘 scale 写出，0 重读 HBM、0 二次 exp2"
+      },
+      {
+        "concept": "编译期换底常数校验（log₂e 与 ln2）",
+        "symbol": "device::math::log2e / loge2",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/math.cuh",
+        "note": "定义精确换底常数并 static_assert(log2e * loge2 == 1.0f)，为所有 MUFU.EX2 算子提供基石"
+      },
+      {
+        "concept": "零分支 1 步牛顿迭代高精度倒数",
+        "symbol": "device::math::rcp_nr_ftz",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/math.cuh",
+        "note": "先发单条 rcp.approx.ftz 再做 1 步 FMA 牛顿精化，实现 0-ULP 等价精确倒数且无分支停顿"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：3-Pass Safe vs 寄存器驻留 Warp Softmax",
+        "title": "moe_topk_softmax_kernels.cu：正反双轨对照（3-Pass 全局重读 vs 零 SMEM 蝶形融合）",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_topk_softmax_kernels.cu",
+        "lines": "L102-L148 & L463-L506",
+        "explain_html": "<p><strong>绝佳的同一文件对比教材：</strong>在 SGLang 的 MoE 门控路由文件里，同时并存着两套思路截然不同的 Softmax 实现。上半段通用回退核 <code>moeSoftmax</code> 是标准的 <strong>3-Pass Safe Softmax</strong>——因为不知道列数上限，被迫第 1 遍把转换后的值写到全局内存 <code>output</code> 并求 <code>float_max</code>，第 2 遍从全局 <code>output</code> 重读算 <code>Z</code>，第 3 遍再次重读 <code>output</code> 乘以 <code>1/Z</code> 写回，历经两次 <code>BlockReduce</code> 与 <code>__syncthreads()</code>！</p><p><strong>下半段高速路径 <code>topkGatingSoftmax</code></strong> 则面向小 2 幂专家数（如 8~256 专家）：一次性用 128-bit 交错合并加载把整行拉进线程私有寄存器数组 <code>row_chunk[VPT]</code>，仅靠子束宽度为 <code>THREADS_PER_ROW</code> 的蝶形洗牌 <code>SHFL_XOR</code> 在寄存器内零共享内存、零块同步完成 <code>max</code>、<code>expf</code>、<code>sum</code> 与缩放，紧接着直接在同一寄存器数组上完成 Top-K 选优！</p>",
+        "code": "// ===== 对照 A：moeSoftmax 通用 3-Pass 全局内存 Safe Softmax (L102-L148) =====\n// Pass 1：遍历全局内存，应用 softcapping/bias，暂存回全局 output 并规约全局最大值\nfor (int ii = threadIdx.x; ii < num_cols; ii += TPB) {\n  const int idx = thread_row_offset + ii;\n  float val = convert_to_float<T>(input[idx]);\n  output[idx] = val;                                   // 被迫落盘到全局内存！\n  threadData = max(val, threadData);\n}\nconst float maxElem = BlockReduce(tmpStorage).Reduce(threadData, MaxReduceOp());\nif (threadIdx.x == 0) float_max = maxElem;\n__syncthreads();                                       // 同步点 1\n// Pass 2：被迫重新从全局 output 读回整行，累加指数分母 Z\nthreadData = 0;\nfor (int ii = threadIdx.x; ii < num_cols; ii += TPB)\n  threadData += exp((output[thread_row_offset + ii] - float_max));\nconst auto Z = BlockReduce(tmpStorage).Sum(threadData);\nif (threadIdx.x == 0) normalizing_factor = 1.f / Z;\n__syncthreads();                                       // 同步点 2\n// Pass 3：第三次读取全局 output，重算 exp 并乘 1/Z 写回（流量高达 4~5V！）\nfor (int ii = threadIdx.x; ii < num_cols; ii += TPB) {\n  const int idx = thread_row_offset + ii;\n  output[idx] = exp((output[idx] - float_max)) * normalizing_factor;\n}\n\n// ===== 对照 B：topkGatingSoftmax 寄存器驻留零 SMEM 蝶形融合 (L463-L506) =====\nfloat thread_max = row_chunk[0];                       // 整行已一次性载入私有寄存器 row_chunk[]\nfor (int ii = 1; ii < VPT; ++ii) thread_max = max(thread_max, row_chunk[ii]);\n// 子束内蝶形 Shuffle 求行最大值：零 SMEM、零 __syncthreads()！\nfor (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2)\n  thread_max = max(thread_max, SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, thread_max, mask, THREADS_PER_ROW));\nfloat row_sum = 0;\nfor (int ii = 0; ii < VPT; ++ii) {                     // 原地覆写寄存器为 e^(x-m)，免除二次 expf！\n  row_chunk[ii] = expf(row_chunk[ii] - thread_max);\n  row_sum += row_chunk[ii];\n}\nfor (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2)\n  row_sum += SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, row_sum, mask, THREADS_PER_ROW);\nconst float reciprocal_row_sum = 1.f / row_sum;\nfor (int ii = 0; ii < VPT; ++ii) row_chunk[ii] *= reciprocal_row_sum; // 紧接在寄存器内选 Top-K！"
+      },
+      {
+        "tab_label": "卡片 2：log₂ 域块级 Online Softmax 主核",
+        "title": "sampling/softmax.cuh：SoftmaxStats 块级合并 + MUFU.EX2 + 1 读 1 写免重算",
+        "file": "python/sglang/kernels/jit/csrc/sampling/softmax.cuh",
+        "lines": "L87-L90 & L203-L274",
+        "explain_html": "<p><strong>堪称巅峰的工业级 Online Softmax 实现：</strong>该核函数专为 32K~152K 超大词表采样设计，把本节四大核心思想融于一炉：① 先对原始 logits 求出 Warp 局部 <code>raw_max</code>，再算 <code>ex2_approx((x − shift) * log2_scale)</code>（先减后乘彻底防溢出，直通单条 <code>MUFU.EX2</code>）并把指数值直接缓存回寄存器 <code>vecs[]</code>；② 打包 <code>SoftmaxStats {base, warp_sum}</code> 写入共享池（多 CTA Cluster 模式直接用 <code>st.async.shared::cluster</code> 异步推送给所有对端 CTA，零 <code>MEMBAR.GPU</code>！）；③ 每一条 Warp 以完全一致的顺序执行<strong>块级 Online Softmax 合并</strong> <code>lane_sum += partials[j].sum * ex2_approx(partials[j].max - row_max)</code>；④ 最终只需一步标量乘法 <code>scale = ex2_approx(base - row_max) / row_sum</code> 缩放寄存器里的 <code>vecs[]</code> 写出，实现 <strong>1 读 1 写 + 0 次二次指数计算</strong>！</p>",
+        "code": "// 每个 Warp 在 log2 域下的局部统计量对：(缩放后局部最大值, 局部 2^x 指数和)\nstruct alignas(8) SoftmaxStats { float max; float sum; };\n\n// 1) 先在原始 logits 上求 Warp 局部最大值（T>0 时缩放单调，避免大数先乘 log2_scale 溢出！）\nfloat thr_max = kNegInf;\nfor (uint32_t n = 0; n < kVecsPerThread; ++n)\n  for (uint32_t i = 0; i < kVecSize / 2; ++i)\n    thr_max = fmaxf(thr_max, fmaxf(vecs[n][i].x, vecs[n][i].y));\nconst auto raw_max = warp::reduce_max(thr_max);\nconst bool empty = raw_max == kNegInf;\nconst auto shift = empty ? 0.0f : raw_max;\nconst auto base = shift * log2_scale;                  // 换算至 log2 域作为本 Warp 基准\n\n// 2) 单条硬件 MUFU.EX2 算出局部指数值，原地覆写寄存器 vecs[] 以便末尾免重算！\nfloat thr_sum = 0.0f;\nfor (uint32_t n = 0; n < kVecsPerThread; ++n)\n  for (uint32_t i = 0; i < kVecSize / 2; ++i) {\n    auto& [x, y] = vecs[n][i];\n    x = ptx::ex2_approx((x - shift) * log2_scale);     // 硬件原生 ex2.approx.ftz.f32\n    y = ptx::ex2_approx((y - shift) * log2_scale);\n    thr_sum += x + y;\n  }\nconst auto warp_stats = SoftmaxStats{empty ? kNegInf : base, warp::reduce_sum(thr_sum)};\n// 将各 Warp 统计量发布至 SMEM 池（Cluster 模式下用 st.async 推送全簇并等 mbarrier）\nif constexpr (!kUseCluster) { if (lane_id == 0) s_pool[warp_id] = warp_stats; __syncthreads(); }\n\n// 3) 块级并行 Online Softmax 合并：所有 Warp 同序规约确保逐位一致的 row_max / row_sum\nfloat lane_max = kNegInf;\nfor (uint32_t j = 0; j < kPerLane; ++j) {\n  const auto slot = j * kWarpSize + lane_id;\n  partials[j] = slot < pool_size ? s_pool[slot] : SoftmaxStats{kNegInf, 0.0f};\n  lane_max = fmaxf(lane_max, partials[j].max);\n}\nconst auto row_max = warp::reduce_max(lane_max);\nfloat lane_sum = 0.0f;\nfor (uint32_t j = 0; j < kPerLane; ++j)                // 经典块级重缩放合并定律！\n  lane_sum += partials[j].sum * ptx::ex2_approx(partials[j].max - row_max);\nconst auto row_sum = warp::reduce_sum(lane_sum);\n\n// 4) 仅算一个标量重缩放因子 scale，直接乘寄存器中已算好的 vecs[] 写出（零二次 exp2！）\nconst auto scale = empty ? 0.0f : ptx::ex2_approx(base - row_max) / row_sum;\nfor (uint32_t n = 0; n < kVecsPerThread; ++n) {\n  if (vec_base + n * kSoftmaxThreads < num_vecs) {\n    for (uint32_t i = 0; i < kVecSize / 2; ++i) { vecs[n][i].x *= scale; vecs[n][i].y *= scale; }\n    vecs[n].store(output, vec_base + n * kSoftmaxThreads);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3：底层换底常数与无分支精确倒数",
+        "title": "sgl_kernel/math.cuh：log2e/loge2 精确契约与 rcp_nr_ftz 牛顿迭代倒数",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/math.cuh",
+        "lines": "L17-L28 & L194-L208",
+        "explain_html": "<p><strong>底层数学基础设施：</strong>在 Softmax、FlashAttention 以及量化算子中，最频繁调用的两个底层数学构造分别是“自然指数向二进制指数的精确换底常数”与“无分支高精度倒数”。在 <code>math.cuh</code> 中，<code>log2e</code> 与 <code>loge2</code> 在编译期通过 <code>static_assert(log2e * loge2 == 1.0f)</code> 校验双射自洽性；而 <code>rcp_nr_ftz</code> 则演示了 GPU 上如何用 <strong>1 条近似 MUFU 倒数指令（<code>rcp.approx.ftz.f32</code>）+ 1 步 FMA 牛顿-拉夫逊精化迭代</strong>（<code>r ← r + r · (1 − x·r)</code>）在完全无分支的前提下达到与 IEEE 精确倒数 <code>__frcp_rn</code> 0-ULP 逐位等价！</p>",
+        "code": "namespace device::math {\n\n// 换底核心常数：将 e^x 转化为 GPU 原生单条 MUFU.EX2 指令 2^(x * log2e)\ninline constexpr float log2e = 1.44269504088896340736f;\ninline constexpr float loge2 = 0.693147180559945309417f;\nstatic_assert(log2e * loge2 == 1.0f, \"log2e * loge2 must be 1\"); // 编译期双射自洽校验\n\n// 无分支 1 步牛顿迭代高精度倒数：对所有正正规数达到 0-ULP 等价 IEEE __frcp_rn\nSGL_DEVICE float rcp_nr_ftz(float x) {\n  const float sx = x > 0.0f ? x : 1.0f;                // 非正数与 NaN 映射为安全值 1.0（免分支）\n  float r;\n  // 第 1 步：单条 MUFU.RCP 硬件指令获取 ~23-bit 初始近似倒数\n  asm volatile(\"rcp.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(sx));\n  // 第 2 步：牛顿-拉夫逊迭代 r_new = r + r * (1 - sx * r)，两条精确舍入 FMA 抹平尾数误差\n  r = __fmaf_rn(__fmaf_rn(-sx, r, 1.0f), r, r);\n  return x > 0.0f ? r : 0.0f;                          // 非正/NaN 返回 0.0f\n}\n\n}  // namespace device::math"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在 FP16 半精度下直接计算朴素 Softmax，只要行内任意一个 logit 大于约 11.09，e^x 就会超过 FP16 最大正数 65,504 上溢为 +Inf，进而导致 (+Inf)/(+Inf) 产生 NaN。",
+        "ans": "T",
+        "ok": "精准无误！ln(65504) ≈ 11.0899，因此哪怕是极普通的 logit = 12 也会在 FP16 下直接爆出 +Inf/NaN，必须先做 Safe 平移！",
+        "bad": "完全正确！ln(65504) ≈ 11.09 是 FP16 指数上溢的硬红线，所以实际算子中绝不允许直接对原始值算 e^x。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "单遍流式 Online Softmax 在遇到新的更大值 m_new > m_old 时，需要对之前累积的旧分母 d_old 乘以回拉系数 e^(m_old − m_new)；由于 m_old − m_new < 0，该回拉系数严格位于 (0, 1) 之间，绝不会发生数值上溢。",
+        "ans": "T",
+        "ok": "严谨透彻！负指数值域严格在 (0, 1) 内，只会把旧分母按比例缩小对齐到更高的基准，绝对数值安全！",
+        "bad": "完全正确！当 m_new > m_old 时，m_old − m_new 必为负数，e^(m_old − m_new) 严格落在 (0, 1) 内永不上溢。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "块级并行 Online Softmax 合并算子 (m_A, d_A) ⊕ (m_B, d_B) 因为包含非线性的指数缩放，所以只满足交换律而不满足结合律，无法用于 Warp Shuffle 树形并行规约。",
+        "ans": "F",
+        "ok": "完美避坑！从数学定义看，合并结果永远等于总集合 S = A ∪ B 的 (max(S), Σ_{x∈S} e^{x−max(S)})，与划分括号顺序完全无关，故严格满足交换律与结合律（仅存在浮点极小舍入序差异），是树形并行规约的绝佳算子！",
+        "bad": "判断反了！无论是 (A⊕B)⊕C 还是 A⊕(B⊕C)，数学上都严格等于全体元素以全局最大值为基准的精确指数和，完全满足结合律与交换律！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在支持温度缩放（T > 0）的 log₂ 域 Softmax 核中，为了减少运算步骤，应该先把原始 logits 全部乘以 (log₂e / T)，再对缩放后的值求最大值并相减。",
+        "ans": "F",
+        "ok": "极高警觉性！若原始 logit 极大（如 1e38）且温度 T 很小（如 0.1），先乘缩放因子会直接溢出成 +Inf，随后 (+Inf) − (+Inf) 产生 NaN！必须利用 T > 0 的单调性先在原始值上求 raw_max，再算 (x − raw_max) · (log₂e / T)！",
+        "bad": "这是 SGLang softmax.cuh 专门注释防坑的经典问题！先乘后减在极大 logit 配低温时会爆 Inf−Inf=NaN，必须先减 raw_max 再乘 log2_scale！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 SGLang 的 sampling/softmax.cuh 中，每个 Warp 先以本 Warp 局部最大值算完局部 ex2 值并覆写缓存在寄存器里，等跨 Warp/Cluster 合并出全局 (row_max, row_sum) 后，无需重读 HBM 也无需重算 exp2，仅乘以单个标量 scale = ex2(base − row_max) / row_sum 即可直接写回正确概率。",
+        "ans": "T",
+        "ok": "吃透了源码精髓！代数恒等式 2^(x·s − base) · 2^(base − row_max) / row_sum = 2^(x·s − row_max) / row_sum 直接砍掉整整一轮 HBM 重读和整整一轮 MUFU.EX2 重算！",
+        "bad": "完全正确！这是寄存器驻留 + 块级合并结合出的终极杀招：1 读 1 写，且每个元素全生命周期仅执行 1 次 MUFU.EX2！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "FlashAttention-2 相比 FlashAttention-1 的核心数学改进之一，是把 Online Softmax 的分母除法从每个 K/V 分块内循环中移出，循环内只维护未归一化的加权输出 Õ 并用 α = e^(m_old − m_new) 同步缩放，直到所有分块扫完后才统一除以最终分母 d_final。",
+        "ans": "T",
+        "ok": "直通下卷第 10 章！推迟除法至循环尾声不仅数学 100% 等价，还大大减少了内循环中阻塞 Tensor Core 流水线的非矩阵乘标量运算。",
+        "bad": "完全正确！这正是 FlashAttention-2 简化内循环非矩阵乘开销（Non-matmul FLOPs）的核心技巧之一。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "对一行长度为 V = 152,064 的 FP32 logits（每元素 4 字节）执行标准 Safe Softmax（3-Pass：不落盘中间转换数组，仅 3 遍读 + 1 遍写）与流式 2-Pass Online Softmax（2 遍读 + 1 遍写），单行 HBM 总流量分别约为多少 KB？（按 1 KB = 1024 字节计）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 3-Pass 约 1188 KB，Online 2-Pass 约 594 KB"
+          },
+          {
+            "v": "B",
+            "t": "B. 3-Pass 约 2376 KB（4V × 4B），Online 2-Pass 约 1782 KB（3V × 4B）"
+          },
+          {
+            "v": "C",
+            "t": "C. 3-Pass 约 1782 KB，Online 2-Pass 约 1188 KB"
+          },
+          {
+            "v": "D",
+            "t": "D. 两者流量完全相同，均为 1188 KB"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "核算精准！1V × 4B = 152064 × 4 / 1024 = 594 KB。3-Pass（3读1写 = 4V）= 4 × 594 = 2376 KB；Online 2-Pass（2读1写 = 3V）= 3 × 594 = 1782 KB！",
+        "bad": "先算 1V 的大小：152064 × 4B / 1024 = 594 KB。3-Pass 为 4V = 2376 KB，Online 2-Pass 为 3V = 1782 KB，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "单遍流式 Online Softmax 依次扫描三个元素 x₁ = 1.0，x₂ = 3.0，x₃ = 2.0。扫完 x₃ 后，运行态二元组 (m₃, d₃) 的精确数学表达式是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. m₃ = 2.0，d₃ = e^(−1) + e^1 + 1"
+          },
+          {
+            "v": "B",
+            "t": "B. m₃ = 3.0，d₃ = e^(−2) + 1 + e^(−1)"
+          },
+          {
+            "v": "C",
+            "t": "C. m₃ = 3.0，d₃ = e^(−2) + e^(−1) + e^(−1)"
+          },
+          {
+            "v": "D",
+            "t": "D. m₃ = 3.0，d₃ = 1 + e^(−2) + e^1"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "步步精准！x₁=1 ⇒ (1, 1)；x₂=3 ⇒ m₂=3, d₂ = 1·e^(1−3) + e^(3−3) = e^(−2) + 1；x₃=2 ≤ 3 ⇒ m₃=3, d₃ = d₂·e⁰ + e^(2−3) = e^(−2) + 1 + e^(−1)！",
+        "bad": "套用递推式并校验不变式：最大值为 3.0，故 d₃ 必等于 Σ e^(x_j − 3) = e^(−2) + e⁰ + e^(−1)，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在块级并行 Online Softmax 中，Warp 0 算出统计量 (m₀ = 2.0, d₀ = 3.0)，Warp 1 算出统计量 (m₁ = 4.0, d₁ = 2.0)。两者合并后的总统计量 (m, d) 等于多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. m = 4.0，d = 3.0 + 2.0 = 5.0"
+          },
+          {
+            "v": "B",
+            "t": "B. m = 4.0，d = 3.0 · e^(−2) + 2.0"
+          },
+          {
+            "v": "C",
+            "t": "C. m = 4.0，d = 3.0 + 2.0 · e^(−2)"
+          },
+          {
+            "v": "D",
+            "t": "D. m = 3.0，d = 3.0 · e^(−1) + 2.0 · e^1"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准套用合并公式！m = max(2, 4) = 4.0；d = d₀·e^(2−4) + d₁·e^(4−4) = 3.0·e^(−2) + 2.0！",
+        "bad": "基准由 2.0 与 4.0 中的较大者 4.0 决定，因此基准较低的 Warp 0（m₀=2.0）需乘衰减因子 e^(2−4) = e^(−2)，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 GPU 上 Softmax 的 log₂ 域硬件优化与对数和指数 LSE = m + ln(d)，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. NVIDIA GPU 的 MUFU 硬件原生实现的是 2^x（ex2.approx）而非 e^x，因此换底为 2^((x−m)·log₂e) 可显著减少指令数"
+          },
+          {
+            "v": "B",
+            "t": "B. 已知整行的单标量 LSE = m + ln(d) 后，任意位置的 Softmax 概率可直接由 p_i = e^(x_i − LSE) 无损还原"
+          },
+          {
+            "v": "C",
+            "t": "C. 将温度倒数 1/T 与 log₂e 合并成单一常数 log2_scale = log₂e / T，可在每个元素上省去一次单独的浮点除法"
+          },
+          {
+            "v": "D",
+            "t": "D. 用 2^x 换底计算出的 Softmax 概率分布与以 e 为底的标准 Softmax 在数学定义上属于完全不同的分布"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选无误！D 是经典误区：因为 2^(u · log₂e) ≡ e^u 是严格恒等式，换底后数学定义 100% 相同，仅底层的硬件实现通路更贴近 MUFU.EX2！",
+        "bad": "正确答案为 A、B、C。恒等式 2^(u·log₂e) = e^u 决定了两者在数学上完全等价，并非不同分布！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 sampling/softmax.cuh 中，针对 V = 152,064 的超大词表（FP32），为何仅靠单个 CTA 难以将整行完全驻留寄存器，而需要引入 Hopper Thread Block Cluster（最多 16 个 CTA 协同处理同一行）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为单个 CTA 无法访问超过 64 KB 的全局显存地址空间"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为单行 FP32 需占约 608 KB 寄存器容量，远超单 SM 仅 256 KB 的物理寄存器文件上限；通过多 CTA Cluster 切分同一行并经 DSMEM st.async 汇聚统计量，即可用多 SM 聚合寄存器池装下全行，实现 1 读 1 写极限"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为单个 CTA 内部不能使用 Warp Shuffle 指令"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 Cluster 可以跳过所有的指数计算"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "融会贯通了第 1、3、5 章全部硬件知识！152,064 × 4B ≈ 608 KB，而单 SM 物理寄存器文件总容量仅 65536 × 4B = 256 KB！只有把 1 行切给同一个 Cluster 内的 4~8 个 CTA（4~8 颗 SM 聚合 1~2 MB 寄存器池！），再用 Hopper 硬件 DSMEM st.async 极速汇总 SoftmaxStats，才能在超大词表上守住 1 读 1 写与零 Spill！",
+        "bad": "核心制约是单 SM 物理寄存器文件仅 256 KB，根本装不下 608 KB 的一整行 FP32 logits！多 CTA Cluster 聚合多颗 SM 的寄存器池并低延迟交换统计量，选 B。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在基于 Online Softmax 的分块注意力（FlashAttention-2 范式）中，当新分块 Tile t 使局部最大值从 m_old 升高到 m_new（令 α = e^(m_old − m_new)）时，以下哪些表述是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 未归一化的旧输出累加器 Õ_old 必须先乘以同一个回拉因子 α，再加上本块的新贡献 e^(S_t − m_new) · V_t"
+          },
+          {
+            "v": "B",
+            "t": "B. 局部指数和分母必须同步更新为 d_new = α · d_old + rowsum(e^(S_t − m_new))"
+          },
+          {
+            "v": "C",
+            "t": "C. 在整个 K/V 分块循环过程中，大小为 S × S 的注意力分数矩阵与概率矩阵从头到尾不需要写回 HBM"
+          },
+          {
+            "v": "D",
+            "t": "D. 只有当每个 K/V 分块恰好只包含 1 个 Token 时，这种重缩放公式才成立，对多 Token 矩阵分块不成立"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "完全掌握！D 错误在于块级合并对任意大小的矩阵分块（如 B_c = 64 或 128）都严格成立，这正是 FlashAttention 可以打满 Tensor Core GEMM 的根本原因！",
+        "bad": "正确答案为 A、B、C。块级 Online 重缩放对任意分块尺寸 B_c 均严格成立，因此可充分利用 Tensor Core 高效分块计算！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 FP16 格式下，朴素 Softmax 在 logit 超过约（空1）时即发生上溢变为 +Inf；Safe Softmax 通过将每行元素同减去行最大值 m，确保所有指数项严格落在区间 (0, 1] 内且分母恒大于等于（空2），彻底杜绝上溢与除零。",
+        "blanks": [
+          {
+            "ph": "空1：FP16 上溢临界值（保留2位小数）",
+            "std": "11.09",
+            "accept": [
+              "11.09",
+              "11.08",
+              "11.1",
+              "ln(65504)"
+            ]
+          },
+          {
+            "ph": "空2：Safe Softmax 分母的最小下界",
+            "std": "1",
+            "accept": [
+              "1",
+              "1.0",
+              "1.0f"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "单遍流式 Online Softmax 在读入新元素 x_i 更新最大值 m_i = max(m_{i-1}, x_i) 后，分母更新公式为 d_i = d_{i-1} · （空1） + e^(x_i − m_i)；借此将超长行 Softmax 从 3-Pass 压缩为（空2）-Pass，HBM 流量减少 25%。",
+        "blanks": [
+          {
+            "ph": "空1：旧分母回拉修正因子表达式",
+            "std": "e^(m_{i-1} - m_i)",
+            "accept": [
+              "e^(m_{i-1} - m_i)",
+              "e^(m_{i-1}-m_i)",
+              "exp(m_{i-1}-m_i)",
+              "exp(m_old-m_new)",
+              "e^(m_old-m_new)",
+              "e^(m_old - m_new)"
+            ]
+          },
+          {
+            "ph": "空2：压缩后的遍历遍数",
+            "std": "2",
+            "accept": [
+              "2",
+              "两",
+              "二"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "将互不相交的两个分片统计量 (m_A, d_A) 与 (m_B, d_B) 并行合并时，先取 m = max(m_A, m_B)，再按 d = d_A · e^(m_A − m) + d_B · （空1）合并分母；因为该合并运算同时满足交换律与（空2），可直接嵌入 Warp Shuffle 蝶形规约树。",
+        "blanks": [
+          {
+            "ph": "空1：分片 B 的缩放系数",
+            "std": "e^(m_B - m)",
+            "accept": [
+              "e^(m_B - m)",
+              "e^(m_B-m)",
+              "exp(m_B-m)",
+              "exp(m_B - m)"
+            ]
+          },
+          {
+            "ph": "空2：并行归约必须满足的代数律",
+            "std": "结合律",
+            "accept": [
+              "结合律",
+              "结合性",
+              "associativity"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "为直通 NVIDIA GPU 特殊函数单元的原生指令（空1），工业级 Softmax 常把自然指数换底为 2^((x−m)·log₂e)；而将整行统计量 (m, d) 压缩为单一标量的对数和指数定义为 LSE = m + （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：GPU 原生 2^x 指令名",
+            "std": "ex2.approx",
+            "accept": [
+              "ex2.approx",
+              "MUFU.EX2",
+              "ex2.approx.ftz.f32",
+              "ex2",
+              "EX2"
+            ]
+          },
+          {
+            "ph": "空2：LSE 公式第二项",
+            "std": "ln(d)",
+            "accept": [
+              "ln(d)",
+              "log(d)",
+              "ln d",
+              "log d"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SGLang 的 sampling/softmax.cuh 中，每个 Warp 在算完局部 ex2 值并驻留寄存器、再经跨 Warp/Cluster 合并出全局 (row_max, row_sum) 后，只需将寄存器里的局部值乘以单个标量 scale = （空1） / row_sum 即可直接写回，使 HBM 流量压至理论下界（空2）遍读写（1 读 1 写）。",
+        "blanks": [
+          {
+            "ph": "空1：标量重缩放因子分子",
+            "std": "2^(base - row_max)",
+            "accept": [
+              "2^(base - row_max)",
+              "2^(base-row_max)",
+              "ex2(base - row_max)",
+              "ex2(base-row_max)",
+              "ex2_approx(base - row_max)",
+              "exp2(base-row_max)",
+              "e^(m_local-m_global)"
+            ]
+          },
+          {
+            "ph": "空2：读写总遍历遍数（读+写）",
+            "std": "2",
+            "accept": [
+              "2",
+              "两",
+              "二"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 FlashAttention-2 的分块循环中，遇到新块更新最大值后，令回拉因子 α = e^(m_old − m_new)，未归一化输出累加器按 Õ_new = （空1） · Õ_old + e^(S_t − m_new) · V_t 同步更新；直至全部 K/V 分块扫完，才在尾声执行唯一一次除以（空2）的归一化操作。",
+        "blanks": [
+          {
+            "ph": "空1：旧累加器缩放系数符号",
+            "std": "α",
+            "accept": [
+              "α",
+              "alpha",
+              "e^(m_old-m_new)",
+              "e^(m_old - m_new)"
+            ]
+          },
+          {
+            "ph": "空2：尾声统一除数",
+            "std": "d_final",
+            "accept": [
+              "d_final",
+              "d",
+              "l",
+              "l_final",
+              "row_sum",
+              "最终分母",
+              "全局分母"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Online Softmax 单遍递推公式的数学归纳证明与块级合并手算验证",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "(1) 简述朴素 Softmax 在 FP16 与 FP32 下的上溢临界点，并用数学归纳法严格证明单遍流式 Online Softmax 递推公式（m_i = max(m_{i-1}, x_i)，d_i = d_{i-1} · e^(m_{i-1} − m_i) + e^(x_i − m_i)）满足不变式 d_k = Σ_{j=1..k} e^(x_j − m_k)；(2) 给定一行 4 元素向量 x = [1.0, 3.0, 2.0, 5.0]，将其切分为分片 A = [1.0, 3.0] 与分片 B = [2.0, 5.0]。请先分别计算两分片的局部统计量 (m_A, d_A) 与 (m_B, d_B)，再用块级合并公式合出全局 (m, d)，并验证它与全局 Safe Softmax 直接算出的分母完全相等（保留 e 的幂次解析形式即可）。",
+        "svg": null,
+        "demo": "(1) 溢出临界：FP16 最大值 65,504 ⇒ x > ln(65504) ≈ 11.09 溢出 +Inf；FP32 最大值 3.4028×10³⁸ ⇒ x > ln(3.4028×10³⁸) ≈ 88.72 溢出 +Inf，引发 Inf/Inf = NaN。\n数学归纳证明：\n• 奠基（k=1）：初态 m₀ = −∞, d₀ = 0 ⇒ m₁ = max(−∞, x₁) = x₁，d₁ = 0 + e^(x₁ − x₁) = 1 = Σ_{j=1..1} e^(x_j − m₁)，成立。\n• 归纳步：设 k−1 时有 d_{k-1} = Σ_{j=1..k-1} e^(x_j − m_{k-1})。第 k 步 m_k = max(m_{k-1}, x_k)，代入递推式：\n  d_k = [Σ_{j=1..k-1} e^(x_j − m_{k-1})] · e^(m_{k-1} − m_k) + e^(x_k − m_k)\n      = Σ_{j=1..k-1} e^(x_j − m_k) + e^(x_k − m_k) = Σ_{j=1..k} e^(x_j − m_k)，证毕！\n(2) 分片计算：\n• 分片 A = [1.0, 3.0]：m_A = 3.0，d_A = e^(1−3) + e^(3−3) = e^(−2) + 1。\n• 分片 B = [2.0, 5.0]：m_B = 5.0，d_B = e^(2−5) + e^(5−5) = e^(−3) + 1。\n• 块级合并：m = max(3.0, 5.0) = 5.0；\n  d = d_A · e^(3−5) + d_B · e^(5−5) = (e^(−2) + 1)·e^(−2) + (e^(−3) + 1)·1 = e^(−4) + e^(−2) + e^(−3) + 1。\n• 全局 Safe 直接校验：m = 5.0，d = e^(1−5) + e^(3−5) + e^(2−5) + e^(5−5) = e^(−4) + e^(−2) + e^(−3) + 1，完全一致！",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】准确给出 FP16 (~11.09) 与 FP32 (~88.72) 指数上溢红线及 NaN 机制"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 5,
+            "label": "【5分】奠基与归纳步推理严密，准确展示指数相加消去 m_{k-1} 的核心代数过程"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 5,
+            "label": "【5分】准确算出分片 A/B 局部二元组并经块级公式合出 e^(−4)+e^(−2)+e^(−3)+1 与全局校验一致"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "超大词表（V=152,064）Softmax 架构设计与寄存器/Cluster 容量定量核算",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "现需在 NVIDIA H100（单 SM 物理寄存器文件 256 KB、每线程最多 255 个 32-bit 寄存器、支持 Thread Block Cluster）上为大模型解码阶段实现 V = 152,064 的 FP32 Softmax（输入 FP32，输出 FP32，带每行温度 T > 0）。(1) 核算一整行 FP32 数据总字节数，说明为何单个线程块绝对无法将全行装进单颗 SM 的寄存器文件；(2) 若启用大小为 8 的 Cluster（8 个 CTA 协同处理同一行，每个 CTA 512 线程），核算每条线程需缓存多少个 FP32 元素及对应 32-bit 寄存器数量，并说明如何在保持 1 读 1 写的前提下免除写回阶段的二次 exp2 计算；(3) 写出带温度缩放时 log₂ 域防溢出的精确计算顺序并解释其必要性。",
+        "svg": null,
+        "demo": "(1) 整行 FP32 总字节数 = 152,064 × 4B = 608,256 字节 ≈ 594 KB。而单颗 SM 物理寄存器文件总容量仅有 256 KB（65,536 个 32-bit 寄存器），远小于 594 KB！因此单 CTA 无论怎么分派线程都装不下整行（强行驻留会触发灾难性 Local Spill，只能退回 2-Pass 或 3-Pass）。\n(2) 启用 8-CTA Cluster（共 8 × 512 = 4,096 线程协同覆盖同一行）：每线程只需负责 ⌈152,064 / 4,096⌉ = 38 个元素（按 4 字节向量对齐约 40 个 FP32 = 仅 40 个 32-bit 寄存器！8 颗 SM 聚合了 2 MB 寄存器池，轻松装下且维持高 Occupancy！）。\n免重算 exp2 流程：① 各 Warp 先按局部 raw_max 算出局部 2^((x−raw_max)·log2_scale) 直接覆写存回寄存器数组，同时累出局部 SoftmaxStats {base = raw_max·log2_scale, warp_sum}；② 通过 Hopper DSMEM st.async 把各 Warp 统计量异步写入 Cluster 内所有对端 CTA 的共享池并合并出全局 (row_max, row_sum)；③ 写回阶段每 Warp 仅算一个标量重缩放因子 scale = ex2(base − row_max) / row_sum，直接把寄存器内缓存的值乘以 scale 写出，全程严格 1 读 1 写（2V）且零二次 MUFU.EX2！\n(3) 防溢出顺序：先求原始未缩放 logits 的 raw_max，再计算 ex2_approx((x − raw_max) * (log₂e / T))。若错误地先乘 log₂e / T，极大有限 logit 遇小温度 T 会直接上溢为 +Inf，继而 Inf − Inf 产出 NaN；先减 raw_max 则保证最大值处严格为 0 × scale = 0 ⇒ ex2(0) = 1.0，绝对安全！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准算出整行 594 KB > 单 SM 256 KB 物理寄存器上限，阐明单 CTA 无法驻留根因"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】算出 8-CTA Cluster 每线程 ~38~40 FP32 寄存器，并讲清局部 ex2 缓存 + scale 单乘免重算机理"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确写出先减 raw_max 后乘 log₂e/T 的顺序并解释防止大 logit 配低温溢出 NaN 的原因"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "直通 FlashAttention：Online Softmax 联动输出 Õ 的数学证明与显存节省核算",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "prompt": "考虑自注意力中单个 Query 行向量 q 与切成两块的 Key/Value 分块 (K₁, V₁) 与 (K₂, V₂) 的分块流式计算（忽略 1/√d 记入分数 S₁ = q K₁ᵀ, S₂ = q K₂ᵀ）。(1) 写出 FlashAttention-2 延迟除法范式下，处理完分块 1 得到 (m₁, d₁, Õ₁) 后，并入分块 2 更新得到 (m₂, d₂, Õ₂) 以及最终输出 O 的完整数学公式，并严格证明最终结果 O = Õ₂ / d₂ 与一次性拼接全局分数 [S₁, S₂] 计算的标准注意力输出完全等价；(2) 以 128K 长上下文（S = 131,072）、32 个注意力头、BF16（2 字节）为例，估算如果不做 Online Softmax 分块融合而将完整注意力分数/概率矩阵 S 与 P 写入 HBM，仅单层单样本就需要消耗多少 GB 显存？",
+        "svg": null,
+        "demo": "(1) FlashAttention-2 延迟除法公式：\n• 分块 1：m₁ = max(S₁)，P̃₁ = e^(S₁ − m₁)，d₁ = rowsum(P̃₁)，Õ₁ = P̃₁ · V₁。\n• 分块 2：m̃₂ = max(S₂)，m₂ = max(m₁, m̃₂)，回拉因子 α = e^(m₁ − m₂)；\n  P̃₂ = e^(S₂ − m₂)，d₂ = α · d₁ + rowsum(P̃₂)，Õ₂ = α · Õ₁ + P̃₂ · V₂。\n• 尾声归一化：O = Õ₂ / d₂。\n等价性证明：\n• 分子：Õ₂ = e^(m₁ − m₂)·(e^(S₁ − m₁)·V₁) + e^(S₂ − m₂)·V₂ = e^(S₁ − m₂)·V₁ + e^(S₂ − m₂)·V₂ = Σ_{全局} e^(S_j − m₂)·V_j；\n• 分母：d₂ = e^(m₁ − m₂)·Σ₁ e^(S_j − m₁) + Σ₂ e^(S_j − m₂) = Σ_{全局} e^(S_j − m₂)；\n• 故 Õ₂ / d₂ = [Σ e^(S_j − m₂)·V_j] / [Σ e^(S_j − m₂)] = Softmax([S₁, S₂]) · [V₁; V₂]，100% 严格等价！\n(2) 显存消耗估算：单个注意力头矩阵大小 = 131,072 × 131,072 ≈ 1.718 × 10¹⁰ 个元素；BF16（2B）下单个头占 34.36 GB（= 32 GiB）；32 个头单张矩阵就高达 32 × 32 GiB = 1,024 GiB = 1 TB（若同时存 S 与 P 甚至达 2 TB）！这远远击穿任何单卡 80 GB 显存容量，而 Online Softmax 同步重缩放让这块 1 TB 矩阵彻底消失于无形！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确写出分块 1/2 的 (m, d, Õ) 延迟除法更新三联公式与尾声 O = Õ₂ / d₂"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】严格展开指数相乘消去 m₁，证明 Õ₂ / d₂ 与全局 Softmax([S₁,S₂])·[V₁;V₂] 严格等价"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准算出 32 × 131072² × 2B = 1024 GiB (1 TB) 的灾难性显存墙，凸显分块价值"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "LSE 单标量归并推导（为 Decode Split-KV 铺路）与工程选型综合题",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4",
+          "K6"
+        ],
+        "prompt": "在长上下文解码（Decode）阶段，为了打满所有 SM，常把一条长 KV Cache 拆给多个线程块并行计算（Split-KV），每个线程块仅向全局临时缓冲写回该分片的“已归一化局部注意力输出 O_k”与一个 FP32 标量“对数和指数 LSE_k = m_k + ln(d_k)”。(1) 请由 LSE_A、LSE_B 与局部输出 O_A、O_B 推导出两分片合并后的全局 LSE 与精确全局输出 O 的表达式（要求全程数值稳定，仅出现非正指数）；(2) 对比说明以下三个算子分别应选用哪一种 Softmax 实现范式及原因：MoE 64 专家门控路由、32K 词表 FP32 采样、超长 128K 序列自注意力。",
+        "svg": null,
+        "demo": "(1) LSE 数值稳定归并推导：\n设局部和 Z_A = e^(LSE_A)，Z_B = e^(LSE_B)，令 M = max(LSE_A, LSE_B)，Δ = |LSE_A − LSE_B| ≥ 0。\n• 全局 LSE：LSE = ln(e^(LSE_A) + e^(LSE_B)) = M + ln(e^(LSE_A − M) + e^(LSE_B − M)) = M + ln(1 + e^(−Δ))（因 −Δ ≤ 0，绝不上溢！）。\n• 局部输出权重：分片 A 的真实权重 w_A = e^(LSE_A) / (e^(LSE_A) + e^(LSE_B)) = e^(LSE_A − LSE) = 1 / (1 + e^(LSE_B − LSE_A))（或用 sigm(LSE_A − LSE_B)！）；同理 w_B = 1 − w_A = e^(LSE_B − LSE)。\n• 全局精确输出：O = w_A · O_A + w_B · O_B = e^(LSE_A − LSE) · O_A + e^(LSE_B − LSE) · O_B（指数项均 ≤ 0，绝对稳定！）。\n(2) 三大场景工程选型：\n• MoE 64 专家门控路由：行极短，采用 Sub-Warp/单 Warp 寄存器全驻留 + 零 SMEM 蝶形 Shuffle，直接把 Softmax 与 Top-K 融合在单核（如 topkGatingSoftmax），1 次读 HBM、零块同步。\n• 32K 词表 FP32 采样：单行 128 KB 可驻留单 CTA 或小 Cluster 寄存器池，采用 log₂ 域 MUFU.EX2 + 块级 SoftmaxStats 合并 + 缓存局部 ex2 值，实现 1 读 1 写与零二次 exp2（如 sampling/softmax.cuh）。\n• 128K 长序列自注意力：S×S 矩阵高达 TB 级，必须采用 Online Softmax 同步重缩放 (m, d, Õ) 的 FlashAttention 分块融合，结合 Decode 阶段的 Split-KV + LSE 归并！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】正确推出数值稳定的全局 LSE = max(LSE_A,LSE_B) + ln(1 + e^(−|LSE_A−LSE_B|))"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】正确推出全局输出归并式 O = e^(LSE_A−LSE)·O_A + e^(LSE_B−LSE)·O_B（或 sigmoid 权重等价式）"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】对 MoE 64 专家、32K 词表采样与 128K 注意力三种场景给出准确、贴合硬件约束的范式选型"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：指数溢出红线与三代 Softmax HBM 账本（对应 Q1, Q7, Q13, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱一：指数溢出红线标尺与三代 Softmax 的 HBM 总流量定量对比（FP32=4B/元素）</text>\n\n  <!-- Left: Overflow ruler -->\n  <rect x=\"20\" y=\"46\" width=\"330\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"185\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">e^x 硬件上溢临界红线（x_max = ln(MAX_VAL)）</text>\n  <rect x=\"36\" y=\"84\" width=\"298\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"185\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">FP16：MAX = 65,504 ⇒ x &gt; 11.09 即溢出 +Inf</text>\n  <text x=\"185\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">大模型 logits 常见 20~50，FP16 朴素算必爆 NaN！</text>\n  <rect x=\"36\" y=\"132\" width=\"298\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"185\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">FP32/BF16：MAX ≈ 3.4×10³⁸ ⇒ x &gt; 88.72 溢出</text>\n  <text x=\"185\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">低温度采样（如 T=0.1）放大 10× 后极易突破 88.72！</text>\n  <text x=\"185\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Safe 减 m 后：x−m ≤ 0 ⇒ e^(x−m) ∈ (0, 1]</text>\n  <text x=\"185\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">分子永不上溢，且至少 1 项为 e⁰=1 保证分母 d ≥ 1！</text>\n\n  <!-- Right: HBM traffic bars -->\n  <rect x=\"368\" y=\"46\" width=\"452\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"594\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">超长词表（V = 152,064，FP32）单行 HBM 流量对比</text>\n  <text x=\"384\" y=\"98\" font-size=\"12\" fill=\"var(--error)\">Safe 3-Pass</text>\n  <rect x=\"480\" y=\"83\" width=\"260\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"610\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4V = 16V 字节（3读1写）</text>\n  <text x=\"752\" y=\"98\" font-size=\"12\" fill=\"var(--error)\">1.00×</text>\n\n  <text x=\"384\" y=\"136\" font-size=\"12\" fill=\"var(--primary)\">Online 2-Pass</text>\n  <rect x=\"480\" y=\"121\" width=\"195\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"577\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3V = 12V 字节（2读1写）</text>\n  <text x=\"688\" y=\"136\" font-size=\"12\" fill=\"var(--primary)\">1.33×</text>\n\n  <text x=\"384\" y=\"174\" font-size=\"12\" fill=\"var(--success)\">寄存器/Cluster</text>\n  <rect x=\"480\" y=\"159\" width=\"130\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"545\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2V = 8V 字节（1读1写）</text>\n  <text x=\"624\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2.00× 下界</text>\n\n  <text x=\"594\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（注：当输入为 BF16 2B、输出为 FP32 4B 时，1读1写更降至 6V 字节！）</text>\n</svg>",
+      "svg_caption": "图解 1：FP16/FP32 指数上溢临界红线与 Safe 3-Pass / Online 2-Pass / 寄存器驻留 1-Pass HBM 流量对比",
+      "body_html": "<p><strong>两个必背临界数：</strong>FP16 最大值 65,504 → <code>ln(65504) ≈ 11.09</code>；FP32 最大值 3.4×10³⁸ → <code>ln(3.4×10³⁸) ≈ 88.72</code>。超过即爆 <code>+Inf</code> 引发 <code>Inf/Inf = NaN</code>。Safe Softmax 同减行最大值 <code>m</code>，让所有 <code>e^(x−m) ∈ (0, 1]</code> 且分母 <code>d ≥ 1</code>，但传统 3-Pass 需要 <strong>3 读 1 写 = 4V</strong>（Q7 中 V=152,064 FP32 为 4×594 = 2376 KB），Online 2-Pass 砍掉一遍读降至 <strong>3V</strong>（1782 KB），而借助寄存器驻留 / Cluster 池更可逼近 <strong>2V</strong>（1 读 1 写）的物理绝对下界！</p><p><strong>客观题速对：</strong>Q1(✓)、Q7(B，2376 KB vs 1782 KB)、Q13(11.09；1)。</p>"
+    },
+    {
+      "title": "专题二：Online 递推、块级并行合并与 LSE 压缩表示（对应 Q2, Q3, Q8, Q9, Q10, Q14, Q15, Q19, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱二：块级并行 Online Softmax (m, d) 合并树与 LSE 恒等式手算模板</text>\n\n  <rect x=\"24\" y=\"46\" width=\"388\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">块级合并通用法则（两两蝶形规约）</text>\n  <rect x=\"40\" y=\"80\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"123\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">左块 (m_A, d_A)</text>\n  <text x=\"123\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：(3.0, 2.0)</text>\n  <rect x=\"230\" y=\"80\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"313\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">右块 (m_B, d_B)</text>\n  <text x=\"313\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：(5.0, 1.5)</text>\n  <line x1=\"123\" y1=\"124\" x2=\"195\" y2=\"148\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"313\" y1=\"124\" x2=\"241\" y2=\"148\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"40\" y=\"150\" width=\"356\" height=\"62\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"218\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">m = max(3.0, 5.0) = 5.0</text>\n  <text x=\"218\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">d = 2.0·e^(3−5) + 1.5·e^(5−5) = 2e^(−2) + 1.5 ≈ 1.7707</text>\n  <text x=\"218\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">较大基准那侧乘 e⁰=1，较小那侧乘 e^(−Δ) 收缩对齐！</text>\n\n  <rect x=\"430\" y=\"46\" width=\"386\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"623\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">LSE（Log-Sum-Exp）单标量压缩等价表示</text>\n  <text x=\"623\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">LSE = ln(Σ e^x_j) = m + ln(d)</text>\n  <text x=\"623\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 任意元素概率可直接还原：p_i = e^(x_i − LSE)</text>\n  <text x=\"623\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 合并两个 Split-KV 分片的 LSE_A 与 LSE_B：</text>\n  <text x=\"623\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  LSE = max(LSE_A, LSE_B) + ln(1 + e^(−|LSE_A − LSE_B|))</text>\n  <text x=\"623\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 只需为每个 Split 存 1 个 FP32 标量 LSE，</text>\n  <text x=\"623\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">  即可无损归并任意多块注意力输出（第 10 章核心！）</text>\n</svg>",
+      "svg_caption": "图解 2：块级并行合并算子 (m_A,d_A) ⊕ (m_B,d_B) 与 LSE 单标量压缩归并手算模板",
+      "body_html": "<p><strong>万能解题模板：</strong>无论是单元素 Online 递推还是双分片块级合并，记住口诀<strong>“大基准不变，小基准乘衰减”</strong>！先取新基准 <code>m = max(m_A, m_B)</code>，再算 <code>d = d_A·e^(m_A−m) + d_B·e^(m_B−m)</code>。因为两项指数差均 ≤ 0，永远落在 <code>(0, 1]</code> 绝不上溢；而且合并算子严格满足交换律与结合律（Q3 务必纠正误区！），可直接接入 Warp Shuffle 与跨 SM Cluster 规约。</p><p><strong>LSE 核心恒等式：</strong><code>LSE = m + ln(d)</code> 把两个标量压缩为一个标量，合并两个 Split-KV 分片时只需 <code>M + ln(1 + e^(−|Δ|))</code>，输出权重直接等于 <code>e^(LSE_k − LSE)</code>，彻底为第 10 章 Split-KV 打好地基！</p><p><strong>客观题速对：</strong>Q2(✓)、Q3(✗)、Q8(B)、Q9(B，3.0·e^(−2) + 2.0)、Q10(A, B, C)、Q14(e^(m_{i-1} - m_i)；2)、Q15(e^(m_B - m)；结合律)。</p>"
+    },
+    {
+      "title": "专题三：log₂ 域 MUFU.EX2 工程排雷、Cluster 驻留与 FlashAttention 桥梁（对应 Q4, Q5, Q6, Q11, Q12, Q16, Q17, Q18, Q20, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱三：log₂ 域防溢出减法顺序与 FlashAttention 输出重缩放推演核对</text>\n\n  <rect x=\"24\" y=\"46\" width=\"384\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">易错排雷：温度缩放时的“先减后乘”铁律</text>\n  <rect x=\"40\" y=\"82\" width=\"352\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"216\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 错误：先乘 s = log₂e/T 再找 max 并相减</text>\n  <text x=\"216\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若 logit = 1e38 且 T = 0.1 ⇒ x·s 直接溢出 +Inf ⇒ Inf−Inf = NaN！</text>\n  <rect x=\"40\" y=\"146\" width=\"352\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"216\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 正确（SGLang softmax.cuh）：先求 raw_max，</text>\n  <text x=\"216\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">算 ex2((x − raw_max) · (log₂e / T))</text>\n  <text x=\"216\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">因 T&gt;0 单调，最大值处必为 0·s = 0 ⇒ ex2(0)=1 永不 NaN！</text>\n\n  <rect x=\"426\" y=\"46\" width=\"390\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"621\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FlashAttention-1 vs FlashAttention-2 重缩放对比</text>\n  <text x=\"621\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FA-1（每块都维持已归一化 O）：</text>\n  <text x=\"621\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">O_new = (d_old·α / d_new)·O_old + (P_t / d_new)·V_t</text>\n  <text x=\"621\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（每轮迭代都要对整块 O 做除法与双重缩放）</text>\n  <text x=\"621\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FA-2（推迟除法至循环尾声，维护未归一化 Õ）：</text>\n  <text x=\"621\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Õ_new = α · Õ_old + P_t · V_t ； 末尾 O = Õ / d_final</text>\n  <text x=\"621\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">循环内彻底消除非矩阵乘除法，显著减轻非 Tensor 算力负担！</text>\n</svg>",
+      "svg_caption": "图解 3：温度缩放“先减后乘”防溢出对比与 FlashAttention-1 vs FA-2 延迟除法重缩放图谱",
+      "body_html": "<p><strong>三大工业级考点：</strong>① <strong>先减 raw_max 再乘 log₂e/T</strong>（Q4、Q20）：避免极大 logits 乘以低温倒数直接爆 <code>+Inf</code> 再相减得 <code>NaN</code>；② <strong>单 SM 寄存器墙与 Hopper Cluster 破局</strong>（Q11、Q20）：152,064 个 FP32 占 594 KB，超过单 SM 仅 256 KB 物理寄存器上限，只有靠 8-CTA Cluster 聚拢多 SM 寄存器池并缓存局部 <code>ex2</code> 值，合并后单乘 <code>scale = ex2(base − row_max) / row_sum</code> 才能 1 读 1 写免重算指数；③ <strong>直通 FlashAttention-2</strong>（Q6、Q12、Q21）：维护未归一化输出 <code>Õ</code> 并与 <code>d</code> 共享同一个回拉因子 <code>α = e^(m_old − m_new)</code>，把除法推迟到最后一块结束，彻底消灭 128K 序列下高达 <strong>1 TB</strong> 的注意力矩阵显存墙！</p><p><strong>客观题速对：</strong>Q4(✗)、Q5(✓)、Q6(✓)、Q11(B)、Q12(A, B, C)、Q16(ex2.approx；ln(d))、Q17(2^(base - row_max)；2)、Q18(α；d_final)。</p>"
+    }
+  ]
+}

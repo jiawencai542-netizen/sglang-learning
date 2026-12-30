@@ -1,0 +1,889 @@
+{
+  "id": "ch02_02",
+  "chapter": 2,
+  "section": "2.2",
+  "title": "全局内存合并访存（Memory Coalescing）与扇区事务精算",
+  "subtitle": "吃透 32B 扇区与 128B 缓存行硬件事务粒度，熟练手算连续、错位、跨步及 AoS/SoA 布局的有效带宽利用率",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.1 线性内存与多维步长（Stride）",
+    "1.3 SIMT 锁步执行",
+    "2.1 GPU 多级存储层次全景"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "32B 扇区与 128B 缓存行粒度",
+      "summary": "理解 GPU 内存子系统以 32 字节对齐扇区为最小事务传输单位、4 个扇区组成 1 条 128 字节缓存行的物理边界规律。"
+    },
+    {
+      "id": "K2",
+      "name": "合并访存机理与带宽利用率公式",
+      "summary": "掌握加载存储单元将线程束 32 条线程地址汇总去重为独立扇区事务的机制，以及有效带宽利用率的精确核算方程。"
+    },
+    {
+      "id": "K3",
+      "name": "五大经典模式扇区事务手算",
+      "summary": "精准手算对齐连续、非对齐错位、跨步 Stride-k、束内乱序置换及全束广播五种模式触发的 32B 扇区数与带宽浪费率。"
+    },
+    {
+      "id": "K4",
+      "name": "二维张量行优先连续维映射铁律",
+      "summary": "掌握多维张量展平后将最内层步长为 1 的连续维度绑定至线程束内连续变化线程编号的映射准则，杜绝按列跨步灾难。"
+    },
+    {
+      "id": "K5",
+      "name": "AoS 与 SoA 数据布局重排",
+      "summary": "通过定量扇区推演对比结构体数组（AoS）与数组结构体（SoA）在部分字段访问时的有效带宽倍率差异与工程选型。"
+    },
+    {
+      "id": "K6",
+      "name": "写合并、字节掩码与 KV Cache 实战",
+      "summary": "理解全局写操作的 L2 扇区写合并与字节使能掩码机制，剖析大模型 KV Cache“行间散射、行内整 Warp 合并”工业范式。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、硬件事务传输粒度",
+      "title": "为什么 GPU 无法“只取 4 字节”：32B 扇区（Sector）与 128B 缓存行（Cache Line）",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在上一节建立 GPU 存储层次账本后，一个紧迫的工程问题随之而来：为什么同样是读写 1 GB 的浮点张量，有些核函数能轻松跑出 H100 显存峰值 90% 以上的有效吞吐（约 3.0 TB/s），而另一些看似逻辑完全等价的核函数却连 0.4 TB/s 都达不到？答案直指 GPU 全局内存子系统最核心的硬件机制——<strong>合并访存（Memory Coalescing）</strong>。</p><p>现代 GPU 为了支撑每秒数太字节的极高显存吞吐，其内存控制器、L2 缓存与片外高带宽显存（HBM）之间的总线宽度极宽，不可能针对单条线程的 4 字节请求发起零碎传输。在硬件电路层面，全局内存子系统划定了两个生死攸关的对齐粒度：</p><ul><li><strong>32 字节对齐扇区（Sector，32B）</strong>：现代 NVIDIA 架构（从 Volta、Ampere、Hopper 至 Blackwell）中，L1 缓存与 L2 缓存之间、以及 L2 与片外 HBM 之间执行数据搬运的<strong>最小独立内存事务单位</strong>。整个全局显存的线性字节地址空间被物理切分为互不重叠的 32 字节对齐块：0 至 31 字节为第 0 号扇区，32 至 63 字节为第 1 号扇区，依此类推；任意字节地址对应的扇区编号恒等于<strong>地址除以 32 向下取整</strong>。哪怕整个线程束只请求了某个扇区里的 1 个字节，内存控制器也必须把该扇区完整的 32 字节全部搬回，其余 31 字节随之白白消耗总线带宽。</li><li><strong>128 字节对齐缓存行（Cache Line，128B）</strong>：L1 数据缓存与 L2 缓存进行标签（Tag）管理的基本块大小，每条 128 字节对齐缓存行恰好由 <strong>4 个连续的 32 字节扇区</strong>拼成（地址除以 128 向下取整即为缓存行号）。值得注意的是，现代 GPU 的 L1 缓存支持“按扇区跟踪有效位（Sub-line Sector Tracking）”：也就是说，当某条请求只触及某条 128 字节缓存行里的 1 个 32 字节扇区时，L1 会为该 128 字节行分配一个标签槽位，但实际向 L2/HBM 发起的物理数据传输仅限于那 <strong>1 个 32 字节扇区</strong>，而非盲目拉回全部 128 字节。这相比早年无扇区跟踪时代大幅减轻了单点错位惩罚，但 32 字节仍是不可再分的硬性底线。</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、合并访存机理与精算方程",
+      "title": "线程束 32 线程地址汇总机制与有效带宽利用率定量推演",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>由于 GPU 采用单指令多线程（SIMT）模型，一个线程束（Warp）内的 <strong>32 条线程</strong>在同一时钟周期同步发射一条全局内存加载或存储指令，同时向流多处理器内部的加载/存储单元（LSU）递交最多 32 个独立的内存地址。LSU 并不会傻傻地发出 32 次独立内存请求，而是立刻启动<strong>地址合并器（Memory Coalescing Unit）</strong>：硬件检查这 32 个活跃线程各自请求的数据落在了哪些 32 字节对齐扇区内，把落入<strong>同一个 32 字节扇区</strong>的多个线程请求合并（去重）为<strong>唯一一次 32 字节扇区事务</strong>，数据返回后再按各自字节偏移精准分发到对应线程的寄存器中。</p><p>由此，我们得到了评估任意全局访存指令真实效率的第一核心公式——<strong>有效带宽利用率（Memory Transaction Efficiency）</strong>：</p><div class=\"tb-callout tint-primary\"><p><strong>有效带宽利用率 η = 线程束实际需要的有效数据总字节数 ÷ (硬件触发的独立 32 字节扇区总数 × 32 字节)</strong></p><p>其中，设线程束内所有活跃线程访问的字节区间所覆盖的不同 32 字节扇区集合为 S，则独立扇区总数就是集合 S 的元素个数 |S|。每次加载/存储指令向 HBM 或 L2 实际消耗的总流量为 <strong>32 × |S| 字节</strong>。</p></div><p>以大模型中最常见的单精度浮点（FP32，每元素 4 字节）为例，全束 32 条线程各读 1 个元素，有效数据总量为 <strong>32 × 4 字节 = 128 字节</strong>。我们来手算四种截然不同的访存轨迹：</p><ol><li><strong>模式一：对齐连续访问（Stride = 1，起始地址为 32B/128B 倍数）</strong>。32 条线程访问字节区间 [0, 127]，恰好严丝合缝地填满 <strong>4 个 32 字节扇区</strong>（即 1 条完整 128 字节缓存行）。总传输 4 × 32 = 128 字节，有效带宽利用率 = 128 ÷ 128 = <strong>100%</strong>，一字节都不浪费。</li><li><strong>模式二：起始地址非对齐错位（如偏移 +4 字节）</strong>。32 条线程访问连续的 [4, 131] 共 128 字节。由于起始落在了第 0 号扇区的第 4 字节处，导致第 0 号扇区浪费前 4 字节，第 1、2、3 号扇区满载，而最后一条线程（31 号线程）读的 [128, 131] 恰好溢出到了第 4 号扇区，致使第 4 号扇区仅用 4 字节、浪费 28 字节！硬件共触发 <strong>5 个 32 字节扇区</strong>（160 字节），有效带宽利用率跌至 128 ÷ 160 = <strong>80%</strong>（同时还多占用了 1 条 L1 缓存行槽位）。</li><li><strong>模式三：小跨步访问（Stride = 2，相邻线程间隔 2 个 FP32 即 8 字节）</strong>。32 条线程分布在 [0, 251] 区间内，横跨 8 个连续的 32 字节扇区。每个 32 字节扇区原本能装 8 个浮点数，但隔一取一导致每扇区只取走 4 个（16 字节），另 16 字节全部沦为陪跑！共触发 <strong>8 个扇区</strong>（256 字节），有效利用率腰斩至 128 ÷ 256 = <strong>50%</strong>。</li><li><strong>模式四：大跨步访问（Stride &gt;= 8，相邻线程间距 &gt;= 32 字节）</strong>。只要相邻线程地址间距达到或超过 32 字节，任意两条线程都不可能落入同一个 32 字节扇区！结果 32 条线程惨烈地撕裂为 <strong>32 个独立的 32 字节扇区</strong>，总传输量暴涨至 32 × 32 = <strong>1,024 字节</strong>，而真正有用的仅有 128 字节，有效带宽利用率暴跌至 128 ÷ 1,024 = <strong>12.5%</strong>——整整 <strong>87.5%</strong> 的昂贵 HBM 显存带宽被白白挥霍！如果是 FP16（每元素 2 字节）遭遇跨步大于等于 32 字节，每扇区只用 2 字节，利用率甚至会惨跌至 <strong>64 ÷ 1,024 = 6.25%</strong>（慢 16 倍）！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"324\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14.5\" font-weight=\"700\" fill=\"var(--foreground)\">Warp 32 线程读取 FP32（有效数据 128B）在四种访存模式下的 32B 扇区事务精算对比</text>\n\n  <!-- Mode 1: Aligned Sequential -->\n  <text x=\"24\" y=\"64\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">① 对齐连续（Stride=1）</text>\n  <rect x=\"190\" y=\"46\" width=\"110\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"245\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区0 (T0..T7)</text>\n  <rect x=\"304\" y=\"46\" width=\"110\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"359\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区1 (T8..T15)</text>\n  <rect x=\"418\" y=\"46\" width=\"110\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"473\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区2 (T16..T23)</text>\n  <rect x=\"532\" y=\"46\" width=\"110\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"587\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区3 (T24..T31)</text>\n  <text x=\"738\" y=\"64\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">4 扇区=128B · 100%</text>\n\n  <!-- Mode 2: Misaligned +4B -->\n  <text x=\"24\" y=\"128\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">② 错位偏移（+4B）</text>\n  <rect x=\"190\" y=\"110\" width=\"90\" height=\"26\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <rect x=\"190\" y=\"110\" width=\"14\" height=\"26\" rx=\"2\" fill=\"var(--error)\" fill-opacity=\"0.3\"/>\n  <text x=\"241\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区0(浪4B)</text>\n  <rect x=\"284\" y=\"110\" width=\"84\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"326\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区1(满)</text>\n  <rect x=\"372\" y=\"110\" width=\"84\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"414\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区2(满)</text>\n  <rect x=\"460\" y=\"110\" width=\"84\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"502\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区3(满)</text>\n  <rect x=\"548\" y=\"110\" width=\"94\" height=\"26\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <rect x=\"562\" y=\"110\" width=\"80\" height=\"26\" rx=\"2\" fill=\"var(--error)\" fill-opacity=\"0.22\"/>\n  <text x=\"595\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">扇区4(用4B)</text>\n  <text x=\"738\" y=\"128\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">5 扇区=160B · 80%</text>\n  <text x=\"420\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（注：首扇区浪费前 4B，尾扇区仅用前 4B 而浪费后 28B，共多搬 1 个 32B 扇区）</text>\n\n  <!-- Mode 3: Stride = 2 -->\n  <text x=\"24\" y=\"198\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">③ 跨步 Stride=2（8B）</text>\n  <rect x=\"190\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S0半</text>\n  <rect x=\"246\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"272\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S1半</text>\n  <rect x=\"302\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"328\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S2半</text>\n  <rect x=\"358\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"384\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S3半</text>\n  <rect x=\"414\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"440\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S4半</text>\n  <rect x=\"470\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"496\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S5半</text>\n  <rect x=\"526\" y=\"180\" width=\"52\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"552\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S6半</text>\n  <rect x=\"582\" y=\"180\" width=\"60\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"612\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S7半</text>\n  <text x=\"738\" y=\"198\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">8 扇区=256B · 50%</text>\n  <text x=\"420\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（每 32B 扇区含 8 个 FP32，隔一取一仅用 4 个即 16B，总跨度 256B 触发 8 扇区）</text>\n\n  <!-- Mode 4: Stride >= 8 -->\n  <text x=\"24\" y=\"268\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">④ 大跨步 Stride&gt;=8</text>\n  <rect x=\"190\" y=\"250\" width=\"68\" height=\"26\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"224\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">S0(仅T0)</text>\n  <rect x=\"266\" y=\"250\" width=\"68\" height=\"26\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"300\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">S1(仅T1)</text>\n  <rect x=\"342\" y=\"250\" width=\"68\" height=\"26\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"376\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">S2(仅T2)</text>\n  <text x=\"448\" y=\"268\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">. . . 共 32 个独立扇区 . . .</text>\n  <rect x=\"556\" y=\"250\" width=\"86\" height=\"26\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"599\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">S31(仅T31)</text>\n  <text x=\"738\" y=\"268\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">32 扇区=1024B · 12.5%</text>\n  <text x=\"420\" y=\"302\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">核心定律：相邻线程间距 &gt;= 32B 时，每线程独占 1 个 32B 扇区，仅取 4B 浪费 28B，87.5% 显存带宽瞬间蒸发！</text>\n</svg>",
+      "svg_caption": "图 1：FP32（有效 128B）在对齐连续、+4B 错位、Stride=2 跨步与 Stride>=8 大跨步四种模式下的 32B 扇区事务拆解图。"
+    },
+    {
+      "badge": "三、五类访存模式全景速查与高频误区",
+      "title": "五大访存模式定量对比表：破除“束内必须顺序递增”的经典误区",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在实际面试与笔试精算中，除了连续与跨步之外，还有两类极易考倒考生的特殊模式：<strong>束内乱序置换（Permuted Access）</strong>与<strong>全束同址广播（Uniform Broadcast）</strong>。请重点对照下表，彻底扫清盲区：</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>访存模式（均以全束 32 线程读 FP32 为例）</th><th>覆盖独立 32B 扇区数</th><th>实际传输流量</th><th>有效带宽利用率</th><th>核心机理与考场辨析</th></tr></thead><tbody><tr><td><strong>1. 对齐连续（Stride = 1）</strong></td><td>4 个扇区</td><td>128 B</td><td><strong>100%</strong></td><td>理论最优基准，恰好填满 1 条 128B 缓存行。</td></tr><tr><td><strong>2. 束内乱序置换（仍在同一 128B 对齐块内）</strong></td><td><strong>4 个扇区</strong></td><td><strong>128 B</strong></td><td><strong>100%</strong></td><td><strong>超高频考点！</strong>合并单元仅按扇区集合去重，不要求线程号与地址单调递增；32 线程逆序或两两交叉读同一 128B 行，仍为 100% 合并！</td></tr><tr><td><strong>3. 非对齐连续（基址偏移 +4B ~ +28B）</strong></td><td>5 个扇区</td><td>160 B</td><td><strong>80%</strong></td><td>首尾各跨出一个非满载扇区，额外多搬 32B，且横跨 2 条 128B 缓存行。</td></tr><tr><td><strong>4. 等距跨步（Stride = 2 / 4 / &gt;=8）</strong></td><td>8 / 16 / 32 个</td><td>256 / 512 / 1024 B</td><td><strong>50% / 25% / 12.5%</strong></td><td>FP32 跨步达到 8（32B）时即触底 12.5%，继续增大步长（如 16、32、64）扇区数保持 32 不再恶化（但可能加剧缓存冲突）。</td></tr><tr><td><strong>5. 全束同址广播（32 线程读同一 4B 地址）</strong></td><td><strong>1 个扇区</strong></td><td>32 B</td><td>按独有字节 12.5%（但总事务仅 1 次）</td><td>所有线程命中同一扇区并由硬件广播，仅耗 1 个扇区事务；若是标量常量，优先经由参数常量缓存更佳。</td></tr></tbody></table></div><p>特别提醒另一个边界细节：<strong>条件分支掩码（Predicated / Masked Access）</strong>。若在一个线程束中，仅有前 16 条线程满足边界条件参与全局读取（读取连续 64 字节对齐区），后 16 条线程被分支屏蔽处于非活跃态，硬件合并器<strong>只统计活跃线程的地址</strong>，因此仅触发 <strong>2 个 32 字节扇区（64 字节）</strong>而非 4 个；但若仅有偶数号线程（0, 2, 4, ..., 30）活跃去读间隔 8 字节的位置，则活跃线程横跨全部 4 个扇区，依然触发 4 个扇区（128 字节），有效率降为 64 ÷ 128 = 50%。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、二维张量映射与 AoS vs SoA 重排",
+      "title": "二维行优先张量的合并铁律，以及 AoS 到 SoA 的 4 倍带宽跃迁",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>理解了单条指令的扇区合并机理后，如何将其落实到真实的多维张量与复合数据结构设计中？两大工程铁律直接决定算子生死：</p><p><strong>铁律一：二维及多维张量的最内层连续维（步长为 1 的维度）必须映射给同一线程束内连续变化的线程编号。</strong>在 PyTorch 与 C/C++ 默认的行优先（Row-Major）存储中，一个形状为 <code>M 行 × N 列</code> 的矩阵在物理显存中按行依次拼接，元素 <code>(r, c)</code> 与 <code>(r, c+1)</code> 在内存中紧挨着（步长 = 1），而同一列相邻两行元素 <code>(r, c)</code> 与 <code>(r+1, c)</code> 之间相隔整整 <strong>N 个元素</strong>（步长 = N）。因此，切分二维线程网格时，必须让线程块的最内层快变维度（即决定线程束内 32 条相邻线程的编号）去索引<strong>列号 c</strong>，而外层维度去索引<strong>行号 r</strong>。一旦反过来把束内连续线程绑到行号 r 上去“竖着按列扫描”，只要矩阵列数 N 达到 8（对 FP32）或 16（对 FP16），相邻线程地址跨距立刻突破 32 字节，触发 32 扇区大溃败，有效带宽直坠 12.5% 或 6.25%！若算法逻辑天生必须对矩阵转置或按列读写（如矩阵转置算子），则必须先按行合并读入片上共享内存，在片上完成转置后，再按行合并写回全局显存（将在第 3 章详述）。</p><p><strong>铁律二：将面向对象的结构体数组（AoS，Array of Structures）重构为面向并行的数组结构体（SoA，Structure of Arrays）。</strong>在 CPU 面向对象编程中，开发者习惯把每个粒子或每个词元（Token）的多个属性打包成一个结构体，再排成数组（AoS）：例如每个节点包含 <code>(x, y, z, w)</code> 四个 FP32 字段共 16 字节。然而在 GPU 算子中，某一阶段往往只需要单独扫描所有节点的 <code>x</code> 字段（或者仅更新某一个状态标志位）。在 AoS 布局下，0 号线程读第 0 个节点的 <code>x</code>（偏移 0B），1 号线程读第 1 个节点的 <code>x</code>（偏移 16B），相邻线程天然存在 <strong>16 字节跨步（Stride = 4 个 FP32）</strong>！每个 32 字节扇区只能容纳 2 个有用 <code>x</code>（8 字节），其余 24 字节的 <code>y, z, w</code> 虽然本阶段完全不用，却被迫陪跑占满总线！32 条线程共触发 <strong>16 个 32 字节扇区（512 字节）</strong>，有效带宽利用率惨跌至 <strong>128 ÷ 512 = 25%</strong>。将其重排为 <strong>SoA 布局</strong>——即开辟四个独立连续数组分别存放全部 <code>x</code>、全部 <code>y</code>、全部 <code>z</code>、全部 <code>w</code>——之后，32 条线程访问全部 <code>x</code> 紧邻连续，扇区数从 16 骤降至 <strong>4 个（128 字节）</strong>，有效带宽利用率瞬间拉满至 <strong>100%</strong>，不改任何硬件直接收获 <strong>4 倍真实访存提速</strong>！需要注意的唯一边界权衡是：倘若某个算子每次必然<strong>同时读取该结构体的全部 4 个字段</strong>（共 16 字节），那么 AoS 反而支持直接做单条 128 位向量化加载（下一节 2.3 精讲），此时需根据“单字段高频访问 vs 全字段绑定访问”的真实比例决策。</p>",
+      "svg": "<svg viewBox=\"0 0 840 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"259\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14.5\" font-weight=\"700\" fill=\"var(--foreground)\">AoS（结构体数组） vs SoA（数组结构体）：读取单字段 x 的带宽利用率 4 倍差距</text>\n\n  <!-- Top track: AoS -->\n  <rect x=\"24\" y=\"48\" width=\"792\" height=\"94\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.06\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"69\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">AoS 布局（每结构体含 x, y, z, w 共 16B）→ 32 线程只读取各元素 x 字段</text>\n\n  <!-- Sector 0 -->\n  <rect x=\"40\" y=\"80\" width=\"232\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"4 2\"/>\n  <rect x=\"44\" y=\"84\" width=\"26\" height=\"24\" rx=\"2\" fill=\"var(--primary)\" fill-opacity=\"0.28\" stroke=\"var(--primary)\"/>\n  <text x=\"57\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">x0</text>\n  <rect x=\"72\" y=\"84\" width=\"82\" height=\"24\" rx=\"2\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"113\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">y0 z0 w0</text>\n  <rect x=\"158\" y=\"84\" width=\"26\" height=\"24\" rx=\"2\" fill=\"var(--primary)\" fill-opacity=\"0.28\" stroke=\"var(--primary)\"/>\n  <text x=\"171\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">x1</text>\n  <rect x=\"186\" y=\"84\" width=\"82\" height=\"24\" rx=\"2\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"227\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">y1 z1 w1</text>\n\n  <!-- Sector 1 -->\n  <rect x=\"282\" y=\"80\" width=\"232\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"4 2\"/>\n  <rect x=\"286\" y=\"84\" width=\"26\" height=\"24\" rx=\"2\" fill=\"var(--primary)\" fill-opacity=\"0.28\" stroke=\"var(--primary)\"/>\n  <text x=\"299\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">x2</text>\n  <rect x=\"314\" y=\"84\" width=\"82\" height=\"24\" rx=\"2\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"355\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">y2 z2 w2</text>\n  <rect x=\"400\" y=\"84\" width=\"26\" height=\"24\" rx=\"2\" fill=\"var(--primary)\" fill-opacity=\"0.28\" stroke=\"var(--primary)\"/>\n  <text x=\"413\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">x3</text>\n  <rect x=\"428\" y=\"84\" width=\"82\" height=\"24\" rx=\"2\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"469\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">y3 z3 w3</text>\n\n  <text x=\"664\" y=\"96\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">...共 16 个 32B 扇区（512B）</text>\n  <text x=\"664\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">有效率 = 128B / 512B = 25%</text>\n  <text x=\"276\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每个 32B 扇区仅含 2 个有用 x（8B），其余 24B 无用字段被迫随车搬运</text>\n\n  <!-- Bottom track: SoA -->\n  <rect x=\"24\" y=\"156\" width=\"792\" height=\"96\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.06\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"177\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">SoA 布局（x[], y[], z[], w[] 按字段分数组连续存放）→ 32 线程紧邻读取 x[0..31]</text>\n\n  <rect x=\"40\" y=\"188\" width=\"118\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"99\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">S0: x0..x7</text>\n  <rect x=\"166\" y=\"188\" width=\"118\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"225\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">S1: x8..x15</text>\n  <rect x=\"292\" y=\"188\" width=\"118\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"351\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">S2: x16..x23</text>\n  <rect x=\"418\" y=\"188\" width=\"118\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"477\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">S3: x24..x31</text>\n\n  <text x=\"676\" y=\"204\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">仅 4 个 32B 扇区（128B）</text>\n  <text x=\"676\" y=\"222\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">有效率 = 100%（提速 4×）</text>\n  <text x=\"288\" y=\"241\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">y[], z[], w[] 存放于独立连续区，无需参与本次访存事务，带宽零浪费</text>\n</svg>",
+      "svg_caption": "图 2：16 字节四字段结构体在单字段扫描场景下的 AoS（16 扇区 · 25%）与 SoA（4 扇区 · 100%）双轨物理布局对比。"
+    },
+    {
+      "badge": "五、写合并与大模型 KV Cache 工业实践",
+      "title": "全局写合并（Store Coalescing）、字节使能掩码与 KV Cache 散射写入破局",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>合并访存绝非“只管读不管写”——全局内存写操作同样严格受制于 32 字节扇区粒度。当线程束执行全局写指令时，硬件写合并缓冲与 L2 缓存会将落入同一 32 字节对齐扇区的多个线程写入请求合并为一次扇区写事务。更为精妙的是，针对“扇区内只有部分字节被修改”（例如非对齐写入或带分支掩码的部分写）的场景，硬件写请求会随数据附带一张 <strong>32 位字节使能掩码（Byte-Enable Mask）</strong>：哪一位为 1，L2/显存控制器就只覆盖哪一个字节，避免为了改写 4 字节而先从 HBM 读回整行再修改写回的灾难。尽管字节掩码保证了局部写的正确性，但若 32 条线程以大跨步分散写入 32 个互不相同的 32 字节扇区，硬件仍不得不发射 <strong>32 次独立的扇区写事务</strong>，写通道吞吐同样会骤降至峰值的八分之一，并严重挤压 L2 缓存写回队列。</p><p>那么，在大语言模型推理最核心、每天执行数十亿次的 <strong>分页键值缓存写入算子（Paged KV Cache Store）</strong> 中，工程师是如何化解“逻辑不连续”与“硬件强合并”之间矛盾的呢？在分页注意力架构中，同一批次（Batch）的 64 个新生成词元（Token）在输入张量中按行连续排列，但它们要被写入物理 KV Cache 池中的目标物理槽位编号（Slot Index）是由内存页表动态分配的，彼此之间完全随机跳跃（例如 0 号词元写 512 号槽，1 号词元写 19 号槽）。如果犯了初级错误——让一个线程束的 32 条线程各自负责 1 个不同词元的第 0 号元素，那么这 32 条线程的目标地址将跳往 32 个完全随机的物理槽位，瞬间酿成 <strong>32 扇区全散射写入灾难</strong>！</p><p>真正的工业级解法（正是 SGLang 生产内核采用的经典范式）叫做<strong>“行间散射、行内整 Warp 合并”</strong>：观察到每个词元的一条完整 K 或 V 向量通常长达数百至数千字节（例如 8 个注意力头 × 每头 128 维 × FP16 = 2,048 字节），且<strong>单条槽位行内部在物理显存中绝对连续</strong>。因此，架构师不再按“一线程一词元”划分任务，而是把<strong>一整个线程束（32 条线程）或数个线程束整体指派给同一个词元</strong>！先由该线程束统一读取这个词元对应的唯一物理槽位号，随后束内全部 32 条线程沿着该词元连续的 2,048 字节行并排步进、齐头并进地执行对齐连续读与对齐连续写。如此一来，尽管不同线程束之间跳向了显存中风马牛不相及的物理槽位，但<strong>每一个线程束内部发出的每一次读与写，都 100% 落在了连续对齐的 32 字节扇区上</strong>，稳稳吃满片外 HBM 峰值带宽！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：Warp 32 线程全局访存扇区事务与带宽利用率实时精算",
+    "subtitle": "切换 5 种真实访存轨迹，直观透视 32B 扇区合并器如何工作以及为何布局一错带宽立跌 8 倍",
+    "steps": [
+      {
+        "badge": "第1步 · 对齐连续",
+        "title": "基准理想态：128B 对齐、步长 Stride = 1 连续读取 FP32",
+        "desc": "线程束 32 条线程顺序读取从 0x0000 起始的 32 个 FP32（共 128 字节）。地址合并器将其规整打包为 4 个满载的 32 字节扇区事务（即 1 条完整 128B 缓存行）。",
+        "metrics": [
+          {
+            "label": "触发 32B 扇区数",
+            "value": "4 个（128 B）",
+            "tone": "success"
+          },
+          {
+            "label": "有效带宽利用率",
+            "value": "100%",
+            "tone": "success"
+          },
+          {
+            "label": "单扇区浪费字节",
+            "value": "0 字节",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：完美合并基准 · 每一字节片外 HBM 传输均转化为有效计算输入",
+        "points": [
+          "0–7 号线程落扇区 0，8–15 号落扇区 1，16–23 号落扇区 2，24–31 号落扇区 3。",
+          "所有带宽密集型算子的首要工程目标，就是把核心循环的访存轨迹塑造成这种形态。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">场景 1：128B 对齐连续访问（FP32，相邻线程间隔 4B）</text>\n  <text x=\"420\" y=\"56\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">起始地址 0x0000（32B 与 128B 双对齐）· T0 读 [0..3], T1 读 [4..7], ..., T31 读 [124..127]</text>\n\n  <!-- 128B cache line frame -->\n  <rect x=\"44\" y=\"74\" width=\"752\" height=\"82\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"420\" y=\"94\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">单一 128B 缓存行（Cache Line #0）= 4 个满载 32B 扇区</text>\n\n  <rect x=\"60\" y=\"106\" width=\"172\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"146\" y=\"129\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 0（0–31B）T0..T7</text>\n\n  <rect x=\"242\" y=\"106\" width=\"172\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"328\" y=\"129\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 1（32–63B）T8..T15</text>\n\n  <rect x=\"424\" y=\"106\" width=\"172\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"510\" y=\"129\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 2（64–95B）T16..T23</text>\n\n  <rect x=\"606\" y=\"106\" width=\"174\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"693\" y=\"129\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 3（96–127B）T24..T31</text>\n\n  <text x=\"420\" y=\"186\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">核算：有效数据 128B ÷ 总传输（4 × 32B = 128B）= 100% 满载合并！</text>\n</svg>"
+      },
+      {
+        "badge": "第2步 · 束内乱序",
+        "title": "破除迷思：束内 32 线程逆序/乱序访问同一 128B 对齐行",
+        "desc": "若 0 号线程读取第 31 号元素、31 号线程读取第 0 号元素（或其他任意束内双射置换），只要全部请求仍落在同一组 4 个 32B 扇区内，硬件合并器按扇区集合去重后仍只发 4 次事务。",
+        "metrics": [
+          {
+            "label": "触发 32B 扇区数",
+            "value": "4 个（128 B）",
+            "tone": "success"
+          },
+          {
+            "label": "有效带宽利用率",
+            "value": "100%",
+            "tone": "success"
+          },
+          {
+            "label": "顺序递增必要性",
+            "value": "非必须（只看扇区集合）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：仍为 100% 完美合并 · 硬件合并单元不在乎束内线程的先后排列次序",
+        "points": [
+          "决定合并性能的是“32 条线程地址集合覆盖了多少个独立 32B 扇区”，而非地址必须随线程号单调递增。",
+          "这是笔试与面试中最高频的概念陷阱题，务必牢记！"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">场景 2：束内乱序置换（如相邻线程交换或逆序读取同一 128B 对齐块）</text>\n\n  <!-- Threads row -->\n  <rect x=\"80\" y=\"52\" width=\"140\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"150\" y=\"71\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T0 读元素 [31]</text>\n  <rect x=\"260\" y=\"52\" width=\"140\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"330\" y=\"71\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T1 读元素 [30]</text>\n  <rect x=\"440\" y=\"52\" width=\"140\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"510\" y=\"71\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">... 任意双射置换 ...</text>\n  <rect x=\"620\" y=\"52\" width=\"140\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"690\" y=\"71\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T31 读元素 [0]</text>\n\n  <!-- Crossing arrows -->\n  <line x1=\"150\" y1=\"80\" x2=\"680\" y2=\"118\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"690\" y1=\"80\" x2=\"150\" y2=\"118\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- 4 Sectors still exact same -->\n  <rect x=\"60\" y=\"122\" width=\"172\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"146\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 0（被 T24..31 覆盖）</text>\n  <rect x=\"242\" y=\"122\" width=\"172\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"328\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 1（被 T16..23 覆盖）</text>\n  <rect x=\"424\" y=\"122\" width=\"172\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"510\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 2（被 T8..15 覆盖）</text>\n  <rect x=\"606\" y=\"122\" width=\"174\" height=\"36\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"693\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 3（被 T0..7 覆盖）</text>\n\n  <text x=\"420\" y=\"188\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">破除迷思：合并单元只按 32B 扇区集合去重，不要求线程号与地址严格递增，利用率仍为 100%！</text>\n</svg>"
+      },
+      {
+        "badge": "第3步 · 非对齐错位",
+        "title": "起始偏移 +4B：跨越 5 个 32B 扇区与 2 条 128B 缓存行",
+        "desc": "数据虽仍连续，但起始指针未能 32 字节对齐（偏移 +4B），导致 32 个 FP32 落在字节区间 [4, 131]，首扇区空出前 4B、尾扇区仅用前 4B 而浪费 28B。",
+        "metrics": [
+          {
+            "label": "触发 32B 扇区数",
+            "value": "5 个（160 B）",
+            "tone": "warning"
+          },
+          {
+            "label": "有效带宽利用率",
+            "value": "80%（128/160）",
+            "tone": "warning"
+          },
+          {
+            "label": "跨越 L1 缓存行",
+            "value": "2 条（多占标签槽）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：轻微非对齐惩罚 · 多搬运 1 个多余的 32B 扇区，平白折损 20% 显存带宽",
+        "points": [
+          "对连续数组切片（如跳过首元素偏移 +4B）时极易引入非对齐错位，工业界通常通过内存池按 128B/256B 对齐分配来根除。",
+          "若需进一步做 128-bit 向量化加载，+4B 错位更会直接导致硬件对齐异常（见 2.3 节）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">场景 3：非对齐起始错位（起始地址偏移 +4B，跨占 5 个 32B 扇区）</text>\n  <text x=\"420\" y=\"55\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">32 线程读取字节区间 [4B, 131B] · 落入 扇区 0 [0..31], 扇区 1 [32..63], 扇区 2 [64..95], 扇区 3 [96..127], 扇区 4 [128..159]</text>\n\n  <!-- 5 sectors -->\n  <rect x=\"36\" y=\"76\" width=\"144\" height=\"60\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <rect x=\"36\" y=\"76\" width=\"24\" height=\"60\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.32\"/>\n  <text x=\"116\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 0</text>\n  <text x=\"116\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">弃 4B / 用 28B</text>\n\n  <rect x=\"190\" y=\"76\" width=\"136\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"258\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 1</text>\n  <text x=\"258\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">满用 32B</text>\n\n  <rect x=\"336\" y=\"76\" width=\"136\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"404\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 2</text>\n  <text x=\"404\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">满用 32B</text>\n\n  <rect x=\"482\" y=\"76\" width=\"136\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"550\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 3</text>\n  <text x=\"550\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">满用 32B</text>\n\n  <rect x=\"628\" y=\"76\" width=\"176\" height=\"60\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <rect x=\"652\" y=\"76\" width=\"152\" height=\"60\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.28\"/>\n  <text x=\"720\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">扇区 4（T31 尾）</text>\n  <text x=\"720\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">仅用 4B / 弃 28B</text>\n\n  <text x=\"420\" y=\"168\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">32B 扇区粒度核算：5 × 32B = 160B，有效率 = 128 ÷ 160 = 80%</text>\n  <text x=\"420\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（注：同时横跨 2 条 128B L1 缓存行，额外多占一个 L1 缓存行标签槽位）</text>\n</svg>"
+      },
+      {
+        "badge": "第4步 · AoS 跨步",
+        "title": "结构体数组 AoS（16B/结构体）单字段读取：有效率暴跌至 25%",
+        "desc": "每个结构体含 4 个 FP32 字段共 16B，32 线程仅需读取首字段 x。相邻线程间隔 16B，每个 32B 扇区仅含 2 个有用 x（8B），被迫拖回大量无用的 y/z/w 陪跑数据。",
+        "metrics": [
+          {
+            "label": "触发 32B 扇区数",
+            "value": "16 个（512 B）",
+            "tone": "warning"
+          },
+          {
+            "label": "有效带宽利用率",
+            "value": "25%（128/512）",
+            "tone": "warning"
+          },
+          {
+            "label": "陪跑浪费比例",
+            "value": "75%（384 B 无用）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：严重跨步浪费 · 3/4 的片外 HBM 带宽全部浪费在搬运本步根本不用的结构体字段上",
+        "points": [
+          "只要把结构体数组（AoS）重构为数组结构体（SoA），让全部 x 字段紧邻排布，扇区数立刻由 16 降至 4。",
+          "AoS 仅在算子每次必然同时消费全部字段并配合 128-bit 向量宽加载时才具备优势。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">场景 4：AoS 跨步 Stride=4（16B 结构体仅取首字段 x）</text>\n  <text x=\"420\" y=\"55\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">相邻线程地址间距 = 4 × 4B = 16B · 每 32B 扇区只能容纳 2 条线程的有用字段（8B 有用，24B 浪费）</text>\n\n  <rect x=\"34\" y=\"72\" width=\"182\" height=\"68\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.1\" stroke=\"var(--error)\"/>\n  <text x=\"125\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">扇区 0（32B）</text>\n  <text x=\"125\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0.x | 浪12B | T1.x | 浪12B</text>\n  <text x=\"125\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">仅用 8B（25%）</text>\n\n  <rect x=\"228\" y=\"72\" width=\"182\" height=\"68\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.1\" stroke=\"var(--error)\"/>\n  <text x=\"319\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">扇区 1（32B）</text>\n  <text x=\"319\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T2.x | 浪12B | T3.x | 浪12B</text>\n  <text x=\"319\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">仅用 8B（25%）</text>\n\n  <text x=\"498\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">... 共 16 个扇区 ...</text>\n\n  <rect x=\"592\" y=\"72\" width=\"214\" height=\"68\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.1\" stroke=\"var(--error)\"/>\n  <text x=\"699\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">扇区 15（32B）</text>\n  <text x=\"699\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T30.x | 浪12B | T31.x | 浪12B</text>\n  <text x=\"699\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">仅用 8B（25%）</text>\n\n  <text x=\"420\" y=\"172\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">核算：触发 16 扇区（512B 流量）仅换回 128B 有效数据 → 有效带宽利用率 25%！</text>\n  <text x=\"420\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">3.35 TB/s 理论显存峰值在此布局下最高只能跑出 0.84 TB/s 有效吞吐</text>\n</svg>"
+      },
+      {
+        "badge": "第5步 · 跨步灾难与重构",
+        "title": "二维按列大跨步（12.5%） vs 行内映射与 KV Cache 整 Warp 破局（100%）",
+        "desc": "行优先矩阵若让同一 Warp 沿列读取（Stride>=8 FP32），32 线程撕裂为 32 个独立扇区仅剩 12.5% 利用率；改为行内连续映射或“整 Warp 协作搬运单条 KV 行”即可瞬间恢复 100% 满速。",
+        "metrics": [
+          {
+            "label": "按列大跨步扇区",
+            "value": "32 个（1024 B · 12.5%）",
+            "tone": "warning"
+          },
+          {
+            "label": "行内映射重构后",
+            "value": "4 个（128 B · 100%）",
+            "tone": "success"
+          },
+          {
+            "label": "真实显存吞吐提升",
+            "value": "8.0×（八倍提速）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：重构完成 · 牢记“最内层连续维绑定束内相邻线程号”与“行间散射、行内整 Warp 合并”铁律",
+        "points": [
+          "当跨步 >= 32 字节时，每个线程独占 1 个 32B 扇区，FP32 利用率触底 12.5%，FP16 更是惨跌至 6.25%。",
+          "在大模型分页 KV Cache 中，让完整 Warp 协作读写同一词元的连续 K/V 向量，完美化解了页表随机跳转的写合并难题。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">场景 5：二维矩阵按列访问灾难（12.5%） vs SoA / 行内 Warp 映射重构（100%）</text>\n\n  <!-- Left: Bad Column access -->\n  <rect x=\"26\" y=\"48\" width=\"374\" height=\"148\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"213\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例：行优先矩阵按列分给同一 Warp（Stride=N）</text>\n  <text x=\"213\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0 读 A[0][c]，T1 读 A[1][c]（跨 N 个元素）</text>\n  <text x=\"213\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只要 N &gt;= 8（FP32 跨距 &gt;= 32B）：</text>\n  <text x=\"213\" y=\"142\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">32 线程撕裂为 32 个独立扇区 = 1024B！</text>\n  <text x=\"213\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">有效带宽利用率跌至底谷：128 / 1024 = 12.5%</text>\n  <text x=\"213\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">带宽白白浪费 87.5%，算子慢 8 倍</text>\n\n  <line x1=\"406\" y1=\"122\" x2=\"436\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Right: Good Row / SoA / KV-Cache Warp-per-Row -->\n  <rect x=\"442\" y=\"48\" width=\"372\" height=\"148\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"628\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">正解：最内层连续维绑定束内连续线程号</text>\n  <text x=\"628\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 矩阵运算：同一 Warp 沿行内连续列号推进</text>\n  <text x=\"628\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 结构数据：将 AoS 重排为 SoA 字段连续数组</text>\n  <text x=\"628\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• KV Cache 写入：行间按页表跳，行内整 Warp 连续写</text>\n  <text x=\"628\" y=\"166\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">回归 4 扇区 = 128B · 有效带宽利用率 100%！</text>\n  <text x=\"628\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">相比按列跨步直提 8 倍真实显存吞吐</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节精讲的 32B 扇区合并原则、步长校验与“行间散射、行内整 Warp 合并”范式，完整映射到 SGLang 真实生产算子库（kvcache.cuh、warp.cuh、tile.cuh 与 copy.cu）中，逐行拆解工业级代码如何把合并访存写死在类型系统与编译期约束里。",
+    "dictionary": [
+      {
+        "concept": "KV Cache 行内整 Warp 合并搬运核",
+        "symbol": "store_kvcache_kernel",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/kvcache.cuh",
+        "note": "页表索引在行间随机跳转，但每个 Warp 协作读写同一 Token 的连续 K/V 字节切片，守住 100% 写合并。"
+      },
+      {
+        "concept": "主机启动前最内层连续维与对齐强校验",
+        "symbol": "TensorMatcher::with_strides({-1, 1}).ensure_alignment",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/kvcache.cuh",
+        "note": "在核函数启动前强制检查 K/V 及其 Cache 的最内层列步长严格为 1 且满足合并对齐，拦截非合并张量。"
+      },
+      {
+        "concept": "线程束均匀合并读写原语",
+        "symbol": "warp::load_bytes / warp::store_bytes",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "通过 CopyTrait 驱动 32 条线程按束步进协同搬运连续字节段，并自动处理不整除 32 向量时的尾部掩码。"
+      },
+      {
+        "concept": "128B 合并底线自动位宽决策器",
+        "symbol": "LoadStorePattern::get_vec_bytes",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "检查单行字节能否整除 4B×32=128B，优先确保至少 128B 完整合并，再向上推高单线程向量宽度。"
+      },
+      {
+        "concept": "束内相邻线程映射相邻地址封装",
+        "symbol": "tile::Memory<T>::warp()",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/tile.cuh",
+        "note": "以 tid = get_lane_id()、tsize = 32 访问 ptr[tid + offset * 32]，从接口层根绝跨步错误。"
+      },
+      {
+        "concept": "小张量绕过 Copy Engine 连续合并直写核",
+        "symbol": "copy_to_gpu_no_ce_kernel",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/copy.cu",
+        "note": "通过按值传参把小数组送入参数常量区，单线程按连续下标 idx 写入 output[idx] 完成单事务合并写。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片1：KV Cache 整 Warp 合并核",
+        "title": "kvcache.cuh：store_kvcache_kernel —— 页表随机槽位下的“行间散射、行内整 Warp 合并”",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/kvcache.cuh",
+        "lines": "L44-L82",
+        "explain_html": "<p><strong>解决的硬件瓶颈</strong>：大模型推理中，每轮 Decode/Prefill 都要把新算出的 K/V 张量写入分页 KV Cache。虽然不同 Token 的目标槽位号 <code>index</code> 经由页表随机散射（行间极不连续），但单条 K/V 行内部字节连续（往往达 1 KB~4 KB）。</p><p><strong>核心设计逻辑</strong>：该核函数严禁“一线程负责一 Token”，而是把 <code>kNumThreads</code>（必为 32 的倍数，即 <code>kNumSplit</code> 个完整线程束）分配给同一个 <code>item_id</code>（同一 Token）。每个 Warp 通过 <code>split_id</code> 领取该行的一段连续字节切块，先以 <code>warp::load_bytes</code> 让 32 条线程并排连续读入寄存器，再根据统一查到的 <code>index</code> 计算出目标槽位行首 <code>k_dst/v_dst</code>，最后用 <code>warp::store_bytes</code> 执行 100% 合并写回！此外，启动器 <code>StoreKVCacheKernel::run</code> 还在 CPU 侧调用 <code>with_strides({-1, 1})</code> 强制验明最内层连续维步长为 1。</p>",
+        "code": "// 模板参数：kKBytes/kVBytes 为单个 Token 的 K/V 行字节数；kNumThreads 为协作搬运单行的总线程数（32 的倍数）\ntemplate <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL, typename TLoc>\n__global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams params) {\n  using namespace device;\n  static_assert(kNumThreads % kWarpThreads == 0);   // 强制按整 Warp（32 线程）粒度切分，保合并底线\n  constexpr uint32_t kNumSplit = kNumThreads / kWarpThreads; // 单个 Token 由几个 Warp 协作搬运\n  constexpr uint32_t kKSplitBytes = static_cast<uint32_t>(kKBytes) / kNumSplit;\n  constexpr uint32_t kVSplitBytes = static_cast<uint32_t>(kVBytes) / kNumSplit;\n\n  // 将二维 Block 映射到全局 Warp 编号，再解算出当前 Warp 负责哪个 Token (item_id) 及第几段切片 (split_id)\n  const auto warp_id = blockIdx.x * blockDim.y + threadIdx.y;\n  const auto item_id = warp_id / kNumSplit;\n  const auto split_id = warp_id % kNumSplit;\n  if (item_id >= params.batch_size) return;\n\n  PDLWaitPrimary<kUsePDL>();  // Hopper+ 依赖等待上游算子写完输入 K/V\n  // 全 Warp 32 线程读取完全相同的目标物理槽位号 index（触发广播，仅 1 次极小读取）\n  const auto index = static_cast<const TLoc*>(params.indices)[item_id * params.stride_indices];\n  // 定位当前 Warp 负责的源数据连续切片首址\n  const auto k_src = pointer::offset(params.k, item_id * params.stride_k_bytes, split_id * kKSplitBytes);\n  const auto v_src = pointer::offset(params.v, item_id * params.stride_v_bytes, split_id * kVSplitBytes);\n\n  // 核心合并读：32 条线程沿着连续字节行并排步进，100% 满载 32B 扇区合并加载至寄存器\n  using enum warp::LoadStorePattern::type;\n  const auto k = warp::load_bytes<kKSplitBytes, WARP_UNIFORM_16B>(k_src);\n  const auto v = warp::load_bytes<kVSplitBytes, WARP_UNIFORM_16B>(v_src);\n\n  PDLTriggerSecondary<kUsePDL>();\n  if (index != params.reserved_skip_index) {\n    // 行间按 index 随机跳至物理槽位，但同一 Warp 内部 32 线程落于同一槽位的连续区间！\n    const auto k_dst = pointer::offset(params.k_cache, index * params.stride_k_cache_bytes, split_id * kKSplitBytes);\n    const auto v_dst = pointer::offset(params.v_cache, index * params.stride_v_cache_bytes, split_id * kVSplitBytes);\n    // 核心合并写：触发满载 32B 扇区写合并，杜绝随机散射写入\n    warp::store_bytes<kKSplitBytes, WARP_UNIFORM_16B>(k_dst, k);\n    warp::store_bytes<kVSplitBytes, WARP_UNIFORM_16B>(v_dst, v);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片2：128B 合并底线决策器",
+        "title": "warp.cuh：CopyTrait 与 LoadStorePattern::get_vec_bytes —— 编译期锁死 128B 合并访存",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "lines": "L237-L296",
+        "explain_html": "<p><strong>解决的硬件瓶颈</strong>：当单条数据行字节数 <code>kBytes</code> 各异时（例如某些头维较小的模型），如果盲目挑过大的单线程向量位宽，可能导致同一 Warp 中只剩少数线程有活干、破坏全束 128B 合并效率。</p><p><strong>核心设计逻辑</strong>：<code>LoadStorePattern::get_vec_bytes</code> 在编译期检查 <code>kBytes % (4 * 32)</code>（即是否为 128B 整数倍）：一旦达标，就在保证全束 32 线程均匀干活的前提下取最大公约数扩宽至最高 16B/32B；若连 128B 都整除不了，则回退为 <code>gcd(kBytes, 4)</code> 优先守住 4B 连续合并底线。随后 <code>CopyTrait::for_each</code> 通过 <code>tile::Memory&lt;vec_t&gt;::warp()</code> 让 <code>lane_id</code> 映射到 <code>ptr[lane_id + i * 32]</code>，每轮迭代跨出完整的 <code>32 × sizeof(vec_t)</code> 字节，并在最后一轮用 <code>in_bound</code> 安全拦截尾部越界线程（活跃掩码只触发有效扇区）。</p>",
+        "code": "// 编译期束级搬运模板：按单线程 kVecBytes 宽度驱动全 Warp 32 线程协同合并搬运 kBytes 字节\ntemplate <int64_t kBytes, int64_t kVecBytes>\nstruct CopyTrait {\n  static_assert(kBytes % kVecBytes == 0 && kBytes > 0);\n  using vec_t = AlignedStorage<uint8_t, kVecBytes>;        // 对齐的原始字节块类型\n  static constexpr int64_t kLoopBytes = sizeof(vec_t) * kWarpThreads; // 单轮整 Warp 搬运字节数\n  static constexpr int64_t kLoopCount = kBytes / kLoopBytes;          // 完整无分支满载轮数\n  static constexpr int64_t kTailBytes = kBytes - kLoopCount * kLoopBytes; // 尾部剩余字节\n  static constexpr int64_t kTailVecs = kTailBytes / sizeof(vec_t);    // 尾部活跃线程数\n\n  template <typename F>\n  SGL_DEVICE static void for_each(F&& f) {\n    // 创建束级访问器：内部封装 ptr[lane_id + i * 32]，保证相邻 Lane 必访相邻连续地址\n    const auto mem = tile::Memory<vec_t>::warp();\n#pragma unroll\n    for (int64_t i = 0; i < kLoopCount; ++i) {\n      f(mem, i);  // 满载主循环：全束 32 线程 100% 对齐合并，零分支判断\n    }\n    if constexpr (kTailVecs > 0) {\n      // 尾部掩码保护：仅前 kTailVecs 条线程活跃，硬件只为活跃线程发射对应 32B 扇区事务\n      if (mem.in_bound(kBytes / sizeof(vec_t), kLoopCount)) { f(mem, kLoopCount); }\n    }\n  }\n};\n\n// 编译期最优合并位宽决策函数（如 WARP_UNIFORM_16B 传入 -16）\ntemplate <int64_t kBytes, int64_t kMaxVecBytes>\nSGL_DEVICE_HOST static constexpr int64_t get_vec_bytes() {\n  if constexpr (kMaxVecBytes < 0) {  // 束均匀合并模式\n    if constexpr (kBytes % (4 * device::kWarpThreads) != 0) {\n      return std::gcd(kBytes, 4);    // 不足 128B 整倍时，优先保证至少 4B 级合并\n    } else {\n      // 已满足 128B 合并底线：全束 32 线程均分后取最大合法向量字节宽度\n      return std::gcd(kBytes / device::kWarpThreads, -kMaxVecBytes);\n    }\n  } else {\n    return std::gcd(kBytes, kMaxVecBytes);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片3：绕过 DMA 的连续合并直写",
+        "title": "copy.cu：copy_to_gpu_no_ce_kernel —— 参数常量区配合连续合并写的低延迟小拷贝",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/copy.cu",
+        "lines": "L7-L46",
+        "explain_html": "<p><strong>解决的硬件瓶颈</strong>：在大模型推理控制流中，经常需要把几十个整数（如 <code>N = 32, 64, 72</code> 个元数据索引）从 CPU 拷贝至 GPU。若调用常规 <code>cudaMemcpyAsync</code>，会触发硬件 DMA Copy Engine（拷贝引擎）的同步与启动开销，延迟偏高。</p><p><strong>核心设计逻辑</strong>：SGLang 巧妙地将小数组打包为定长结构体 <code>InputArray&lt;N&gt;</code> 并按值作为核函数参数传入（硬件自动经由内核启动参数常量区随核指令下发，无需 DMA 引擎！）。设备端启动 1 个包含 <code>N</code> 条线程的 Block，让 <code>idx = threadIdx.x</code> 紧邻递增地把 <code>input_array.values[idx]</code> 写入连续全局数组 <code>output[idx]</code>。当 <code>N = 32</code> 或 <code>64</code> 时，每个 Warp 的 32 条线程恰好触发 4 个满载 32B 扇区合并写（100% 写合并利用率），极速完成小元数据下发。</p>",
+        "code": "// 定长结构体封装小整数数组，按值传参直接走核函数参数区（免 DMA Copy Engine 开销）\ntemplate <int N>\nstruct InputArray {\n  int values[N];  // N 取 32 / 64 / 72，总大小 <= 288 字节，远小于参数常量区上限\n};\n\n// 连续合并写核函数：每条线程负责一个连续 4B 整数，整 Warp 触发完美 128B 合并写\ntemplate <int N>\n__global__ void copy_to_gpu_no_ce_kernel(const InputArray<N> input_array, int* output) {\n  // 一维连续全局索引：相邻 lane_id 严格对应相邻的 4 字节整型地址\n  int idx = threadIdx.x + blockIdx.x * blockDim.x;\n  if (idx < N) {\n    // 合并写：Warp 0 (idx 0..31) 写入 128B 对齐连续区，仅消耗 4 个 32B 扇区（100% 合并）\n    output[idx] = input_array.values[idx];\n  }\n}\n\n// 主机启动端（节选）：严格校验 1-D 连续内存后按值拷贝并单块极速发射\n// TORCH_CHECK(output.is_contiguous(), \"output contiguous\"); // 保证最内层步长为 1\n// dim3 grid(1); dim3 block(N);\n// copy_to_gpu_no_ce_kernel<<<grid, block, 0, stream>>>(input_array, output.data_ptr<int>());"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在现代 NVIDIA GPU 上，L2 与片外 HBM 显存之间进行全局数据搬运的最小物理事务粒度是 32 字节对齐扇区（Sector），4 个连续扇区构成 1 条 128 字节缓存行。",
+        "ans": "T",
+        "ok": "判断正确！32B 扇区是最小独立传输事务单位，每条 128B 缓存行由 4 个 32B 扇区组成。",
+        "bad": "判断错误。现代 GPU 内存子系统确以 32 字节对齐扇区为最小传输事务单位，4 个连续扇区拼成 1 条 128 字节缓存行。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "只要同一线程束内 32 条线程读取的 32 个 FP32 元素不是按照线程编号 0 到 31 严格从小到大顺序排列（例如完全逆序读取同一 128 字节对齐块），硬件合并器就无法合并，会退化为 32 次独立内存事务。",
+        "ans": "F",
+        "ok": "判断正确！这是经典概念雷区：合并单元只按 32B 扇区地址集合去重，不要求线程号与地址严格递增，逆序或任意束内乱序读同一 128B 对齐块仍仅触发 4 个扇区（100% 合并）。",
+        "bad": "判断错误。合并访存不要求束内顺序单调递增！只要 32 条线程访问的地址整体覆盖相同的 4 个 32B 扇区，硬件即可 100% 合并为 4 次扇区事务。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "一个线程束内 32 条线程连续读取 32 个 FP32（共 128 字节），但起始地址向后错位偏移了 4 字节（未 32 字节对齐），按 32B 扇区事务核算，共触发 5 个扇区，有效带宽利用率降为 80%。",
+        "ans": "T",
+        "ok": "判断正确！字节区间 [4, 131] 覆盖扇区 0 至扇区 4 共 5 个 32B 扇区（160 字节），有效带宽利用率 = 128 / 160 = 80%。",
+        "bad": "判断错误。起始偏移 +4B 使区间变为 [4, 131]，跨越 0, 1, 2, 3, 4 共 5 个 32B 扇区，总传输 160B，有效率精确为 128 / 160 = 80%。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "对于按行优先（Row-Major）存储的 1024 × 1024 FP32 矩阵，让同一个线程束内的 32 条线程去读取同一列中连续 32 行的数据，比读取同一行中连续 32 列的数据具有更高的全局内存带宽利用率。",
+        "ans": "F",
+        "ok": "判断正确！行优先矩阵同一列相邻行元素相距 1024 × 4 = 4096 字节（远超 32B），按列读会撕裂成 32 个扇区（有效率仅 12.5%），而按行读仅需 4 个扇区（100%）。",
+        "bad": "判断错误。行优先存储下同一行内列号相邻步长为 1（100% 合并），按列读取同一列相邻行步长为 1024 元素（4096B），会惨跌至 32 扇区 12.5% 利用率。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "若一个粒子数组采用结构体数组（AoS）存放，每个结构体包含 8 个 FP32 字段（共 32 字节），当某个核函数仅读取每个粒子的第 1 个字段时，将布局改为数组结构体（SoA）理论上可将有效显存读带宽提升至原来的 8 倍。",
+        "ans": "T",
+        "ok": "判断正确！AoS 下相邻线程相距 32B，触发 32 扇区（1024B，有效率 12.5%）；改 SoA 后紧邻 4B，仅触发 4 扇区（128B，有效率 100%），有效带宽直提 8 倍！",
+        "bad": "判断错误。32B 结构体单字段读取使每线程独占 1 个 32B 扇区（利用率 12.5%），改 SoA 后恢复 100% 利用率，理论有效带宽提升 100% / 12.5% = 8 倍。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在全局内存非对齐写或部分线程屏蔽写操作中，硬件借助 32 位字节使能掩码精确覆盖目标字节，因此哪怕 32 条线程大跨步分散写往 32 个不同扇区，也不会降低写带宽效率。",
+        "ans": "F",
+        "ok": "判断正确！字节使能掩码只是避免了读-改-写并保障部分写正确性，但分散写往 32 个不同扇区仍需发射 32 次扇区写事务，写通道带宽效率同样严重暴跌！",
+        "bad": "判断错误。字节掩码保证的是正确性与免读改写，并不能凭空把 32 个分散扇区合并成 4 个；非合并写同样造成 32 次独立扇区事务的严重带宽浪费。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某线程束中仅有 0 号线程满足条件，向全局内存中地址为 0x201C 的位置发起一次 4 字节 FP32 读取（假设 L1/L2 均未命中），内存控制器至少需要从 HBM 搬运多少字节？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4 字节（精确按线程请求字节搬运）"
+          },
+          {
+            "v": "B",
+            "t": "B. 16 字节（按半扇区粒度搬运）"
+          },
+          {
+            "v": "C",
+            "t": "C. 32 字节（按最小对齐扇区事务粒度搬运整个 [0x2000, 0x201F] 扇区）"
+          },
+          {
+            "v": "D",
+            "t": "D. 512 字节（按完整内存页搬运）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "回答正确！32 字节对齐扇区是不可再分的最小物理事务粒度；0x201C 至 0x201F 落在 [0x2000, 0x201F] 扇区内，必须搬回完整 32 字节。",
+        "bad": "回答有误。最小物理传输事务是 32 字节对齐扇区，0x201C..0x201F 归属 [0x2000, 0x201F] 这一完整 32B 扇区，因此至少搬运 32 字节。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "已知某线程束 32 条线程同时从全局内存读取 32 个 FP32（每元素 4 字节），起始地址 128 字节对齐，但相邻线程地址步长 Stride = 2 个 FP32（即每隔 1 个元素读 1 个）。本次加载共触发多少个 32B 扇区，有效带宽利用率是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4 个扇区，100%"
+          },
+          {
+            "v": "B",
+            "t": "B. 8 个扇区，50%"
+          },
+          {
+            "v": "C",
+            "t": "C. 16 个扇区，25%"
+          },
+          {
+            "v": "D",
+            "t": "D. 32 个扇区，12.5%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！相邻线程间隔 8B，32 条线程跨度 256B（覆盖 8 个 32B 扇区），每扇区用 4 个 FP32（16B），有效率 = 128 / 256 = 50%。",
+        "bad": "回答有误。Stride=2 个 FP32 即间距 8B，每 32B 扇区落入 32/8 = 4 条线程，32 线程共占 32/4 = 8 个扇区（256B），有效率 = 128 / 256 = 50%。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在行优先存储的二维张量 A[M][N]（其中 M = 4096, N = 4096, FP32）上启动二维线程块（宽 32 × 高 8）。以下哪种坐标映射方式能使每个线程束实现 100% 合并访存？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 让线程块内最内层连续编号（0..31）映射为列号 c，外层编号（0..7）映射为行号 r"
+          },
+          {
+            "v": "B",
+            "t": "B. 让线程块内最内层连续编号（0..31）映射为行号 r，外层编号（0..7）映射为列号 c"
+          },
+          {
+            "v": "C",
+            "t": "C. 让同一线程束内的 32 条线程沿着主对角线读取 A[k][k]"
+          },
+          {
+            "v": "D",
+            "t": "D. 两种坐标映射性能完全相同，因为 GPU 显存是二维硬件矩阵"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！行优先下元素 A[r][c] 与 A[r][c+1] 在线性显存中紧邻（步长 1），因此最内层连续变化的束内线程编号必须绑定到列号 c。",
+        "bad": "回答有误。显存在物理上是一维线性空间！行优先张量的最内层连续维是列号 c，必须把束内连续线程号映射到列号 c 才能实现 100% 合并。"
+      },
+      {
+        "id": "mc4",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的 FP16（每元素 2 字节）跨步加载示意，全束 32 条线程共触发的 32B 扇区数以及有效带宽利用率分别是：",
+        "svg": "<svg viewBox=\"0 0 800 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"788\" height=\"163\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"400\" y=\"28\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"var(--foreground)\">某 Warp 32 线程同时读取 FP16（2 字节/元素）张量时的内存地址分布示意</text>\n  <text x=\"400\" y=\"50\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">基址 0x1000（128B 对齐），每线程读取 1 个 FP16（2B），相邻线程地址跨步为 16 字节（即 Stride = 8 个 FP16）</text>\n\n  <rect x=\"28\" y=\"68\" width=\"168\" height=\"58\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"112\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">扇区 0（0x1000..101F）</text>\n  <text x=\"112\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0(+0B), T1(+16B)</text>\n\n  <rect x=\"208\" y=\"68\" width=\"168\" height=\"58\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"292\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">扇区 1（0x1020..103F）</text>\n  <text x=\"292\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T2(+32B), T3(+48B)</text>\n\n  <text x=\"478\" y=\"102\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">... 依此类推至 T31 ...</text>\n\n  <rect x=\"594\" y=\"68\" width=\"178\" height=\"58\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"683\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">扇区 15（0x11E0..11FF）</text>\n  <text x=\"683\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T30(+480B), T31(+496B)</text>\n\n  <text x=\"400\" y=\"152\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">请计算：本次访存共触发多少个 32B 扇区？有效带宽利用率是多少？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 16 个扇区，有效带宽利用率 25%"
+          },
+          {
+            "v": "B",
+            "t": "B. 16 个扇区，有效带宽利用率 12.5%"
+          },
+          {
+            "v": "C",
+            "t": "C. 32 个扇区，有效带宽利用率 6.25%"
+          },
+          {
+            "v": "D",
+            "t": "D. 8 个扇区，有效带宽利用率 25%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！细心陷阱：元素是 FP16（2B），有效总字节 = 32 × 2B = 64B！相邻线程间距 16B，每 32B 扇区落 2 条线程（仅用 4B），共触发 16 个扇区（512B），有效率 = 64 / 512 = 12.5%！",
+        "bad": "回答有误，掉进了 FP16 有效字节陷阱！32 线程各读 2B，有效数据仅 64B（非 128B）；每扇区落 2 线程共 16 扇区（512B），故有效率 = 64 ÷ 512 = 12.5%。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于结构体数组（AoS）与数组结构体（SoA）在 GPU 算子开发中的对比与权衡，以下说法正确的有：（全选对得分）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当核函数仅访问复合对象的单个或少数字段时，SoA 能将同类字段紧凑排列，消除跨步浪费，显著提高有效带宽利用率"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 16 字节四字段 AoS 布局下仅读取单个 4 字节字段，每个 32B 扇区仅有 8 字节有效，有效利用率跌至 25%"
+          },
+          {
+            "v": "C",
+            "t": "C. 若核函数每次必然同时消费全部 4 个连续 FP32 字段（共 16 字节），AoS 布局有利于使用单条 128-bit 向量化加载一次取全"
+          },
+          {
+            "v": "D",
+            "t": "D. 无论任何访问模式，AoS 永远比 SoA 慢至少 4 倍，在 GPU 上绝对禁止使用 AoS"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B 准确揭示了单字段访问下 SoA 压倒性优势及定量核算，C 则体现了资深工程师的辩证权衡思维（全字段绑定消费时 16B AoS 可走单条 128-bit 向量加载）。D 过于绝对故错。",
+        "bad": "未全选对。正确答案是 A、B、C。当算法总是同时消费全部 4 个连续 4B 字段时，16B 对齐的 AoS 可通过 128-bit 向量化加载实现高效合并，因此 D 的绝对化表述错误。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在大语言模型推理的分页 KV Cache 写入算子中，为在页表目标槽位号随机跳跃的前提下依然跑满显存写带宽，以下哪些工程设计是正确且关键的？（全选对得分）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将一个或多个完整线程束（32 线程的整数倍）整体指派给同一个 Token，协作读写该 Token 连续的 K/V 行"
+          },
+          {
+            "v": "B",
+            "t": "B. 在主机端启动核函数前，强制校验输入张量与 Cache 张量最内层维度步长严格等于 1 且满足对齐约束"
+          },
+          {
+            "v": "C",
+            "t": "C. 同一线程束内 32 条线程共用该 Token 查到的唯一物理槽位号，使行内写入严格落在对齐连续的 32B 扇区上"
+          },
+          {
+            "v": "D",
+            "t": "D. 让同一线程束内的 32 条线程分别负责 32 个不同 Token 的第 0 个字节，以最大化并发 Token 数"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 完整复现了 SGLang kvcache.cuh 的“行间散射、行内整 Warp 合并”黄金设计；D 恰恰会引发 32 扇区全散射写入灾难。",
+        "bad": "未全选对。正确答案是 A、B、C。若采用 D 方案，同一 Warp 的 32 条线程将写往 32 个互不相邻的随机页表槽位，写合并彻底崩溃。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在现代 NVIDIA GPU 内存子系统中，一条完整的 L1/L2 缓存行大小为 128 字节，它在物理上由（空1）个连续的（空2）字节对齐扇区（Sector）构成。",
+        "blanks": [
+          {
+            "ph": "空1：填写整数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4个",
+              "四",
+              "四个"
+            ]
+          },
+          {
+            "ph": "空2：扇区字节大小",
+            "std": "32",
+            "accept": [
+              "32",
+              "32b",
+              "32字节"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "某线程束 32 条线程连续读取 32 个 FP32（有效数据 128 字节），但因为存在跨步，硬件最终触发了 16 个独立的 32B 扇区事务，则本次访存实际搬运了（空1）字节数据，有效带宽利用率为（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：填写字节数",
+            "std": "512",
+            "accept": [
+              "512",
+              "512b",
+              "512字节"
+            ]
+          },
+          {
+            "ph": "空2：填写百分比",
+            "std": "25%",
+            "accept": [
+              "25%",
+              "0.25",
+              "1/4",
+              "25"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "全束 32 条线程各自读取 1 个 FP32（4 字节），若起始地址 128 字节对齐且相邻线程步长 Stride = 8 个 FP32（即间距 32 字节），则硬件会触发（空1）个 32B 扇区事务，有效带宽利用率跌至（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：扇区数",
+            "std": "32",
+            "accept": [
+              "32",
+              "32个"
+            ]
+          },
+          {
+            "ph": "空2：百分比",
+            "std": "12.5%",
+            "accept": [
+              "12.5%",
+              "0.125",
+              "1/8",
+              "12.5"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在按行优先（Row-Major）存储的二维矩阵上设计访存映射时，应当把同一线程束内连续递增的线程编号映射到步长为 1 的最内层（空1）维度；如果错误地将其映射到（空2）维度，将会触发跨步为矩阵宽度的非合并灾难。",
+        "blanks": [
+          {
+            "ph": "空1：行或列",
+            "std": "列（列号）",
+            "accept": [
+              "列",
+              "列号",
+              "列维",
+              "列维度",
+              "col",
+              "column"
+            ]
+          },
+          {
+            "ph": "空2：行或列",
+            "std": "行（行号）",
+            "accept": [
+              "行",
+              "行号",
+              "行维",
+              "行维度",
+              "row"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 GPU 并行计算中，将同一对象的多个字段打包在一起顺序排列称为（空1）（英文缩写），而将所有对象的同一字段拆开并紧凑连续存放称为（空2）（英文缩写），后者在单字段扫描时能够实现 100% 合并访存。",
+        "blanks": [
+          {
+            "ph": "空1：三字母缩写",
+            "std": "AoS（结构体数组）",
+            "accept": [
+              "aos",
+              "结构体数组",
+              "arrayofstructures"
+            ]
+          },
+          {
+            "ph": "空2：三字母缩写",
+            "std": "SoA（数组结构体）",
+            "accept": [
+              "soa",
+              "数组结构体",
+              "structureofarrays"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "当线程束仅修改某 32 字节扇区中的部分字节时，硬件写事务会附带 32 位（空1）以精确控制覆盖字节、免除读-改-写；而在分页 KV Cache 写入算子中，通过让整条（空2）协作写入同一 Token 连续行的策略，化解了页表槽位随机跳跃带来的写合并难题。",
+        "blanks": [
+          {
+            "ph": "空1：硬件控制掩码名",
+            "std": "字节使能掩码（Byte-Enable Mask）",
+            "accept": [
+              "字节使能掩码",
+              "字节掩码",
+              "写掩码",
+              "byte-enablemask",
+              "byteenablemask",
+              "bytemask",
+              "writemask"
+            ]
+          },
+          {
+            "ph": "空2：协作执行单元",
+            "std": "线程束（Warp）",
+            "accept": [
+              "线程束",
+              "warp",
+              "整warp",
+              "整个线程束"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "五种场景扇区事务综合手算与乱序辨析",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某线程束（32 条活跃线程）从全局内存加载单精度浮点数（FP32，4 字节/元素），数组基址为 0x0000（128 字节对齐）。请逐一计算以下四种情形分别触发的 32B 扇区数量、总传输字节数以及有效带宽利用率，并简要说明原因：\n（1）第 t 号线程（t = 0..31）读取第 (31 - t) 号元素（完全逆序）；\n（2）第 t 号线程读取第 (t + 2) 号元素（整体向后错位 +8 字节）；\n（3）第 t 号线程读取第 (4 × t) 号元素（Stride = 4）；\n（4）仅偶数号线程（t = 0, 2, 4, ..., 30，共 16 条活跃线程）读取第 t 号元素，奇数号线程被分支屏蔽。",
+        "svg": null,
+        "demo": "（1）完全逆序读取：32 条线程访问的地址区间仍严丝合缝覆盖 [0, 127]，合并器按 32B 扇区集合去重后仍是扇区 0, 1, 2, 3 共 4 个扇区，传输 128B，有效带宽利用率 = 128 / 128 = 100%（合并访存不要求顺序递增）。\n（2）错位 +8 字节：访问字节区间为 [8, 135]。按 floor(addr/32) 划分，覆盖扇区 0([0..31])、扇区 1([32..63])、扇区 2([64..95])、扇区 3([96..127]) 及扇区 4([128..159]) 共 5 个扇区，传输 5 × 32 = 160B，有效带宽利用率 = 128 / 160 = 80%。\n（3）Stride = 4：相邻线程地址间距为 4 × 4B = 16B，每个 32B 扇区仅落入 2 条线程（8B 有用），故 32 条线程横跨 32 / 2 = 16 个扇区，传输 16 × 32 = 512B，有效带宽利用率 = 128 / 512 = 25%。\n（4）仅 16 条偶数线程活跃读第 t 号元素：有效数据为 16 × 4B = 64B。偶数线程地址为 0, 8, 16, 24, ..., 120B，仍均匀分布在扇区 0, 1, 2, 3 全部 4 个扇区内，因此触发 4 个扇区（128B），有效带宽利用率 = 64 / 128 = 50%。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】第（1）问准确得出 4 扇区、128B、100%，并点明合并器只按扇区集合去重不要求递增顺序。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】第（2）问准确标出 [8, 135] 跨 5 扇区（0~4 号）、160B、有效率 80%。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】第（3）问准确算出间距 16B、每扇区 2 线程、共 16 扇区（512B）、有效率 25%。"
+          },
+          {
+            "id": "es1_r4",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】第（4）问准确算出有效字节 64B、覆盖全部 4 个扇区（128B）、有效率 50%。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "FP16 矩阵按列扫描灾难定量诊断与修复",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "在大模型注意力前处理中，有一个形状为 2048 行 × 1024 列、按行优先（Row-Major）存储的半精度浮点（FP16，2 字节/元素）张量。某实习生编写了一个对每列求均值的核函数，采用“1 条线程束的 32 条线程同时处理同一列的相邻 32 行”的方式读取数据。\n（1）计算相邻两条线程所读取元素的字节地址间距，并据此推导单个线程束每次加载触发的 32B 扇区数、总传输字节数以及有效带宽利用率；\n（2）假设该 GPU 片外 HBM 理论峰值带宽为 3,200 GB/s，若不考虑 L2 缓存命中，上述非合并访问导致该核函数的有效数据吞吐理论天花板暴跌至多少 GB/s？\n（3）在不改变原始矩阵行优先内存存储格式的前提下，如何重构线程映射与计算顺序，使全局读取恢复 100% 合并？",
+        "svg": null,
+        "demo": "（1）行优先存储下，同一列相邻两行相距 1024 个 FP16，字节间距 = 1024 × 2 字节 = 2,048 字节（远超 32 字节）。因此线程束内 32 条线程各自落入 32 个互不重叠的 32B 扇区！每次加载有效数据仅为 32 × 2B = 64 字节，实际搬运 32 × 32B = 1,024 字节，有效带宽利用率 = 64 ÷ 1,024 = 6.25%（高达 93.75% 带宽被浪费！）。\n（2）理论有效吞吐天花板 = 3,200 GB/s × 6.25% = 200 GB/s，仅为硬件峰值的十六分之一！\n（3）不改动原内存布局的重构方案：改用“按行切片合并读取 + 块内局部累加”策略。让同一个线程束内的 32 条线程严格绑定到同一行内连续的 32 个列号（相邻线程间隔 2B，每次读取连续 64B 恰好落入 2 个满载 32B 扇区，利用率 100%！），每条线程沿纵向循环累加自己所负责列号的部分和（保留在寄存器中），循环结束后再汇总各线程块结果；或先按块以行合并方式读入共享内存转置后再按列规约。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确算出字节间距 2,048B、触发 32 扇区（1,024B）、有效数据 64B 与有效带宽利用率 6.25%。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】正确算得有效吞吐天花板 3,200 × 6.25% = 200 GB/s（仅为峰值 1/16）。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】提出不改原布局的合并重构方案：将束内连续线程绑到最内层连续列号（按行合并扫入、每线程纵向寄存器累加对应列，或借助共享内存块转置），实现 100% 合并读。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "AoS 到 SoA 布局重构收益核算与辩证选型",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K5"
+        ],
+        "prompt": "某推理系统的采样候选池存储了 1,048,576 个候选结构条目，每个条目定义为 24 字节结构体，包含 6 个 4 字节字段：token_id, logit, prob, prefix_sum, penalty, flag。\n（1）在原 AoS（结构体数组）布局下，某个核函数仅需扫描全部条目的 logit 字段以求最大值。请估算单个线程束（32 线程）访问 32 个连续条目的 logit 时，字节总跨度是多少？大约触发多少个 32B 扇区？有效带宽利用率约为多少？（精确推导）\n（2）将其重构为 SoA（6 个独立连续数组）后，单束读取 32 个 logit 的扇区数与有效带宽利用率变为多少？总读流量缩减了多少倍？\n（3）请辩证分析：在什么业务访问模式下，反而应当保留紧凑的 AoS（例如补齐或设计为 16 字节 4 字段结构体）而不盲目拆分 SoA？",
+        "svg": null,
+        "demo": "（1）AoS 24 字节跨步精算：设起始地址 0 对齐，第 t 号线程访问地址为 24×t 字节（取 [24t, 24t+3]）。32 条线程覆盖的字节跨度约为 32 × 24 = 768 字节，共涵盖 768 ÷ 32 = 24 个连续的 32B 扇区。验证每个扇区是否都被命中：由于 gcd(24, 32) = 8，每 4 个线程前进 96B = 3 个扇区，观察前 4 个线程地址 0B(扇区0), 24B(扇区0), 48B(扇区1), 72B(扇区2)——可见每 3 个连续 32B 扇区均全部被命中（扇区0 含 2 线程，扇区1、2 各含 1 线程）！因此 8 组 × 3 扇区 = 精确触发 24 个 32B 扇区，实际搬运 24 × 32 = 768 字节！有效数据为 128B，有效带宽利用率 = 128 ÷ 768 = 16.67%（即 1/6）。\n（2）重构为 SoA 后：全部 logit 连续紧邻存放（步长 4B），单束仅触发 4 个 32B 扇区（128B），有效带宽利用率飙升至 100%，总显存读流量从 768B 缩减至 128B，直接缩减 6 倍！\n（3）辩证保留 AoS 的条件：如果核心算子每次访存几乎必然同时读写某 4 个紧邻字段（如共 16 字节的 4 元向量，且按 16 字节对齐），保留 AoS 可让每条线程通过单条 128-bit 向量加载指令一次搬完 4 个字段，反而比拆成 4 个 SoA 数组发射 4 条加载指令（并维护 4 组基址指针、增加寄存器占用与 TLB 压力）更具指令吞吐与局部性优势。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 5,
+            "label": "【5分】精确推导出 24B 步长下每 4 线程跨 3 扇区且全部命中，32 线程触发 24 扇区（768B），有效利用率 128/768 ≈ 16.67%（1/6）。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】准确得出 SoA 后为 4 扇区（128B）、100% 利用率、总流量缩减 6 倍。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】给出合理辩证边界：当全字段总是同时消费且宽度匹配 128-bit 对齐时，AoS 有利于单条宽向量指令加载并减少基址寄存器/TLB 开销。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "大模型分页 KV Cache 写入算子架构设计与合并证明",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "在大语言模型推理引擎（如 SGLang）中，每个新生成的 Token 产生一条长度为 2,048 字节（1,024 个 BF16）的 Key 向量，需根据动态页表数组 indices[batch_size] 写入物理显存池 k_cache[max_slots, 1024] 中对应的随机物理槽位。请完成以下工程设计：\n（1）说明若采用朴素方案“每条线程搬运 1 个 Token 内的全部 1,024 个元素（同一 Warp 的 32 条线程处理 32 个不同 Token）”，在读取源张量和写入 k_cache 时分别会发生什么访存灾难，并算出读/写有效带宽利用率；\n（2）设计一个满足 100% 合并读写的“行间散射、行内整 Warp 合并”线程映射方案（明确 Warp 与 Token 的对应关系、每条线程循环步进公式及槽位号读取方式）；\n（3）若后续要将单行长度改为非 128 字节整数倍的特殊模型头维，在主机端与设备端应分别设置哪些校验与掩码防线以保障正确性与合并底线？",
+        "svg": null,
+        "demo": "（1）朴素方案灾难分析：同一 Warp 的 32 条线程同时处理 32 个不同 Token 的第 j 个 BF16（2 字节）。读源张量时，相邻线程地址相距整整一行（2,048B >> 32B）；写物理池时，32 条线程跳往 32 个互不相连的随机槽位（间距同样远超 32B）。因此无论是读还是写，每条指令均撕裂为 32 个独立 32B 扇区（1,024B），而有效数据仅 32 × 2B = 64B，读/写有效带宽利用率双双暴跌至 64 / 1,024 = 6.25%！\n（2）工业级“行间散射、行内整 Warp 合并”设计：令 1 个完整 Warp（32 条线程，或 kNumSplit 个 Warp 均分该行）整体负责同一个 Token（item_id）。第一步，全 Warp 32 线程读取同一个 indices[item_id] 槽位号（仅 1 次极小广播）；第二步，定位源行首与目标槽位行首，束内第 lane 号线程（0..31）以 32 线程为步幅沿行内连续元素循环读写（例如按每次 4B/16B 连续推进，第 i 轮访问位置 lane + i × 32）。由于每轮 32 条线程均落在同一行的紧邻连续字节上，无论页表槽位号在行间如何随机跳跃，单条读/写指令均实现 100% 32B 扇区合并。\n（3）防线设计：主机启动前强制校验源张量与 Cache 最内层步长严格为 1 且基址/行步长满足对齐约束；设备端在编译期按单行字节与 128B 的整除关系自动下调至合法向量粒度（如回退 4B 或 2B），并对最后不足一轮 32 线程的尾部采用边界条件掩码保护，借助硬件字节使能掩码与活跃线程扇区裁剪避免越界并守住最高合并率。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准诊断朴素方案下源读跨距 2,048B、目标写 32 槽随机散射，读写双双触发 32 扇区（1,024B），有效率仅 64/1024 = 6.25%。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】完整设计“整 Warp/多 Warp 负责单 Token + 全束广播读唯一槽位号 + 束内 32 线程按 lane + i×32 沿行内连续合并读写”方案。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】给出主机端 stride=1/对齐预校验 + 设备端编译期位宽自适应回退 + 尾部掩码保护（结合字节使能掩码）防线。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：32B 扇区万能手算四步法与错位/乱序精解（对应 Q1–Q3、Q7–Q8、Q10、Q13–Q15、Q19）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解一：扇区事务万能手算四步法（以 FP16 跨步 16B 与 FP32 错位 +8B 为例）</text>\n\n  <!-- Step boxes -->\n  <rect x=\"24\" y=\"50\" width=\"184\" height=\"72\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.1\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"72\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">第 1 步：算有效字节</text>\n  <text x=\"116\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">B_eff = 活跃线程数 × 单项字节</text>\n  <text x=\"116\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：32 × 2B = 64B</text>\n\n  <line x1=\"208\" y1=\"86\" x2=\"232\" y2=\"86\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"50\" width=\"184\" height=\"72\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.1\" stroke=\"var(--warning)\"/>\n  <text x=\"328\" y=\"72\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">第 2 步：求扇区编号</text>\n  <text x=\"328\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">s(t) = floor(addr(t) / 32)</text>\n  <text x=\"328\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按 32B 边界分组统计</text>\n\n  <line x1=\"420\" y1=\"86\" x2=\"444\" y2=\"86\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"448\" y=\"50\" width=\"176\" height=\"72\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.1\" stroke=\"var(--error)\"/>\n  <text x=\"536\" y=\"72\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">第 3 步：去重数扇区</text>\n  <text x=\"536\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">N_sec = 独立扇区集合大小</text>\n  <text x=\"536\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">传输量 = N_sec × 32B</text>\n\n  <line x1=\"624\" y1=\"86\" x2=\"648\" y2=\"86\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"652\" y=\"50\" width=\"164\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"734\" y=\"72\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">第 4 步：算有效率</text>\n  <text x=\"734\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">η = B_eff / (32 × N_sec)</text>\n  <text x=\"734\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">直接衡量真实吞吐</text>\n\n  <!-- Worked example summary bar -->\n  <rect x=\"24\" y=\"138\" width=\"792\" height=\"70\" rx=\"6\" fill=\"var(--code-bg)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"160\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--foreground)\">真题速核①（Q10 看图单选）：32 线程各读 2B FP16 → B_eff = 64B；间距 16B 每扇区落 2 线程 → N_sec = 16（512B）→ η = 64/512 = 12.5%！</text>\n  <text x=\"420\" y=\"186\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">真题速核②（FP32 错位 +8B）：区间 [8, 135] → 覆盖扇区 0([0..31]) 至 扇区 4([128..159]) 共 5 扇区（160B）→ η = 128/160 = 80%！</text>\n</svg>",
+      "svg_caption": "图解一：32B 扇区事务四步手算法及典型真题（FP16 跨步 16B、FP32 错位 +8B）速核面板。",
+      "body_html": "<p><strong>万能口诀</strong>：拿到任何合并访存精算题，严格走四步：<strong>①算有效字节 B_eff（切记看清是 FP32 的 4B 还是 FP16 的 2B！）→ ②用 floor(addr / 32) 算每条活跃线程的扇区号 → ③对扇区集合去重得 N_sec → ④有效率 η = B_eff / (32 × N_sec)</strong>。</p><ul><li><strong>高频易错坑点 1（Q10 看图单选）</strong>：很多同学一看到“16 个扇区”就惯性选 25%，却忘了题干元素是 <strong>FP16（2 字节）</strong>！有效数据仅 32 × 2 = 64 字节，64 ÷ (16 × 32) = <strong>12.5%</strong>，因此选 B！</li><li><strong>高频易错坑点 2（Q2 与 Q19 第 1 问）</strong>：束内逆序或任意置换读取同一 128B 对齐块，由于扇区集合去重结果依然是 {0, 1, 2, 3} 共 4 个扇区，合并利用率稳稳保持 <strong>100%</strong>，绝不会退化！</li><li><strong>高频易错坑点 3（Q19 第 4 问分支掩码）</strong>：仅 16 条偶数线程活跃时，B_eff = 64B，但它们隔一取一仍落遍全部 4 个扇区（128B），故有效率为 <strong>50%</strong>。</li></ul>"
+    },
+    {
+      "title": "专题二：AoS vs SoA 跨步衰减规律与非 2 的幂步长精算（对应 Q5、Q11、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"199\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解二：AoS 结构体宽度与有效带宽利用率衰减曲线（单取 4B 字段）</text>\n\n  <!-- Bar chart -->\n  <line x1=\"80\" y1=\"168\" x2=\"780\" y2=\"168\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <line x1=\"80\" y1=\"54\" x2=\"80\" y2=\"168\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n\n  <!-- Bar 1: SoA / 4B -> 100% -->\n  <rect x=\"120\" y=\"64\" width=\"90\" height=\"104\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.25\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"165\" y=\"58\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">100%（4扇区）</text>\n  <text x=\"165\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SoA / 4B 连续</text>\n\n  <!-- Bar 2: 8B AoS -> 50% -->\n  <rect x=\"270\" y=\"116\" width=\"90\" height=\"52\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"315\" y=\"109\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">50%（8扇区）</text>\n  <text x=\"315\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AoS 8B（2字段）</text>\n\n  <!-- Bar 3: 16B AoS -> 25% -->\n  <rect x=\"420\" y=\"142\" width=\"90\" height=\"26\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.28\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"465\" y=\"135\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">25%（16扇区）</text>\n  <text x=\"465\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AoS 16B（4字段）</text>\n\n  <!-- Bar 4: 32B+ AoS -> 12.5% -->\n  <rect x=\"570\" y=\"155\" width=\"160\" height=\"13\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.35\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"650\" y=\"148\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">12.5% 封底（32扇区）</text>\n  <text x=\"650\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AoS &gt;= 32B（&gt;=8字段）</text>\n</svg>",
+      "svg_caption": "图解二：AoS 单字段读取随结构体宽度增加的有效带宽衰减柱状图（32B 即触底 12.5%）。",
+      "body_html": "<p><strong>AoS 衰减直觉</strong>：当只读取结构体中 1 个 4 字节字段时，结构体每翻倍（4B → 8B → 16B → 32B），单个 32B 扇区内能装下的有用字段数减半（8 → 4 → 2 → 1），扇区数翻倍（4 → 8 → 16 → 32），有效带宽依次腰斩为 <strong>100% → 50% → 25% → 12.5%</strong>。</p><p><strong>Q21（24 字节非 2 的幂结构体）高阶技巧</strong>：步长 24B 既不是 16B 也不是 32B，切忌凭感觉拍脑袋！列出前 4 条线程偏移 0B(S0), 24B(S0), 48B(S1), 72B(S2) 即可发现每 4 条线程恰好严密覆盖连续的 3 个扇区，因此 32 线程精准触发 8 × 3 = <strong>24 个扇区（768B）</strong>，有效率为 128/768 = <strong>16.67%（1/6）</strong>；改 SoA 后只需 4 扇区（128B），流量直接省 <strong>6 倍</strong>！同时别忘了第 3 问的辩证采分点：全字段绑定消费的 16B 结构体反适合 AoS 走单条 128-bit 宽加载。</p>"
+    },
+    {
+      "title": "专题三：二维行优先映射铁律与 KV Cache 整 Warp 合并架构（对应 Q4、Q6、Q9、Q12、Q16、Q18、Q20、Q22）",
+      "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解三：KV Cache“行间散射、行内合并”工程架构（对应 Q22 压轴设计）</text>\n\n  <!-- Left: Input contiguous tokens -->\n  <rect x=\"26\" y=\"54\" width=\"210\" height=\"134\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"131\" y=\"76\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">新生成 Token 的 K/V 行</text>\n  <rect x=\"42\" y=\"90\" width=\"178\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"131\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Token 0（整 Warp 0 读）</text>\n  <rect x=\"42\" y=\"122\" width=\"178\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"131\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Token 1（整 Warp 1 读）</text>\n  <text x=\"131\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每行连续 2048B（100%合并读）</text>\n\n  <!-- Middle: Page table index -->\n  <rect x=\"282\" y=\"68\" width=\"170\" height=\"106\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"367\" y=\"92\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">物理槽位索引表</text>\n  <text x=\"367\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Token 0 → 槽位 #512</text>\n  <text x=\"367\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Token 1 → 槽位 #19</text>\n  <text x=\"367\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">行间随机跳转！</text>\n\n  <line x1=\"236\" y1=\"120\" x2=\"278\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"452\" y1=\"100\" x2=\"500\" y2=\"148\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"452\" y1=\"140\" x2=\"500\" y2=\"96\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Right: Paged KV Cache -->\n  <rect x=\"506\" y=\"54\" width=\"308\" height=\"134\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"660\" y=\"76\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">物理 KV Cache 池（每槽行内 100% 写合并）</text>\n  <rect x=\"522\" y=\"88\" width=\"276\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"660\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">槽位 #19：Warp 1 的 32 线程连续对齐写</text>\n  <rect x=\"522\" y=\"128\" width=\"276\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"660\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">槽位 #512：Warp 0 的 32 线程连续对齐写</text>\n  <text x=\"660\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">关键：同一 Warp 只负责同一行，绝不跨随机槽位！</text>\n</svg>",
+      "svg_caption": "图解三：大模型分页 KV Cache“行间按页表随机散射、行内由整 Warp 连续合并读写”架构解析图。",
+      "body_html": "<p><strong>二维矩阵映射铁律复盘（Q4、Q9、Q16、Q20）</strong>：行优先矩阵中，列号是步长为 1 的最内层连续维。Q20 中 2048×1024 FP16 矩阵按列分给同一 Warp 时，相邻线程相距 1024×2 = 2048B，撕裂为 32 扇区（1024B），而有效数据仅 64B，有效率惨跌至 <strong>6.25%</strong>，3,200 GB/s 旗舰卡直接沦落为 <strong>200 GB/s</strong>！修复时切记把束内连续线程绑到列号，沿行合并读取并在寄存器内纵向累加每列部分和。</p><p><strong>KV Cache 工程压轴题采分说明（Q12、Q18、Q22）</strong>：面对分页 KV Cache 目标槽位号随机跳跃这一看似“必然非合并”的难题，SGLang 的破局核心在于<strong>抬升单行协作粒度——把完整 Warp（32 线程）而非单条线程指派给同一个 Token</strong>。审阅 Q22 自评时，务必核对三项核心采分点：①精准算出朴素方案读写双 6.25% 灾难（4 分）；②给出整 Warp 负责单 Token、全束广播槽位号、束内按 lane + i×32 连续推进的完整机制（5 分）；③补齐主机 stride=1 预校验、编译期位宽自适应回退与尾部掩码+字节使能掩码防线（3 分）。</p>"
+    }
+  ]
+}

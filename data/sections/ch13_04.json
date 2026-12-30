@@ -1,0 +1,949 @@
+{
+  "id": "ch13_04",
+  "chapter": 13,
+  "section": "13.4",
+  "title": "CUDA Stream 并发队列、Host 启动开销与 CUDA Graph 算子设计约束",
+  "subtitle": "打通底层算子与推理引擎执行调度层的最后一公里：吃透 Hyper-Q 多流并发、主机启动开销墙、CUDA Graph 四大硬约束、Buffer Registry 与延迟 IPC 回填。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "第 1 章 1.1 GPU 硬件命令调度",
+    "第 13 章 13.1 CUDA IPC 跨进程映射",
+    "第 13 章 13.2 Custom AllReduce"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "CUDA Stream 并发队列（Hyper-Q）与跨流同步机制",
+      "summary": "理解流内严格 FIFO、跨流硬件多队列并发消除虚假依赖的原理，掌握传统默认流隐式全局同步陷阱及非阻塞流配合事件（Event）的细粒度重叠。"
+    },
+    {
+      "id": "K2",
+      "name": "主机端核函数启动开销（Host Launch Overhead）与 CPU-Bound 诊断",
+      "summary": "掌握 Decode 阶段微秒级小核遭遇 Python/框架/驱动三层派发开销形成 CPU-Bound 气泡的定量诊断模型，理解“单核优化失效”的系统根因。"
+    },
+    {
+      "id": "K3",
+      "name": "CUDA Graph 静态图捕获、实例化与极速重放机制",
+      "summary": "理解流捕获录制有向无环图（DAG）、一次实例化驻留调度器与单次重放把数百次核启动开销压降数百倍的执行原理。"
+    },
+    {
+      "id": "K4",
+      "name": "CUDA Graph 对算子设计的四大硬约束与多卡延迟 IPC 回填",
+      "summary": "牢记禁止 Host-Device 同步、固定显存地址、静态 Grid/SMEM 元数据下沉与多卡 IPC 占位指针延迟回填四大铁律，写出天生 Graph-Safe 的生产算子。"
+    },
+    {
+      "id": "K5",
+      "name": "固定地址注册表（Buffer Registry）与五类尾部填充策略",
+      "summary": "精通离散分桶捕获与重放前三阶段固定槽位更新（尾部安全复位 → 分组批量拷贝 → 后处理钩子），掌握五种 PaddingPolicy 防越界与防污染 KV 的工程实践。"
+    },
+    {
+      "id": "K6",
+      "name": "Decode/Prefill 双阶段图模式（Full vs Breakable）与回退边界",
+      "summary": "理解 SGLang 为 Decode 与 Prefill 分设全图（FULL）与可中断分段图（BREAKABLE）的工程权衡，以及最大上下文/最大请求数越界安全回退 Eager 策略。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、异步执行流与硬件多队列",
+      "title": "CUDA Stream 并发队列（Hyper-Q）、虚假依赖与 Event 细粒度重叠",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在前面的章节中，我们把单个核函数的计算、共享内存和跨卡通信打磨到了硬件极限。然而，当上百个核函数串联成完整的大模型推理前向传播时，决定端到端速度的不仅有每个算子跑得多快，更有<strong>CPU 主机如何向 GPU 喂送任务、以及多个独立任务如何在片上重叠执行</strong>。</p>\n<p>CUDA 用<strong>执行流（CUDA Stream）</strong>来抽象设备端的异步任务队列。它的语义极其简洁却充满微架构玄机：<strong>同一个流内的所有操作（核函数、显存拷贝、事件记录）严格遵循先进先出（FIFO）顺序执行；不同流之间的操作在硬件资源允许的前提下可以真正并行执行</strong>（例如计算流正在用 Tensor Core 跑矩阵乘法的同时，独立通信流经 NVLink 推送上一分片的 AllReduce，拷贝引擎 DMA 则异步搬运 KV Cache）。</p>\n<p>为了把软件层面的多流并发真正落地到物理芯片上，现代 GPU（Kepler 之后演进至今的 <strong>Hyper-Q</strong> 硬件前端）在硬件命令分发器中维护了数十条彼此独立的<strong>硬件工作队列（Hardware Work Queues）</strong>。当应用创建的活跃流数量不超过硬件队列数时，每条软件流独占一条硬件通道；但一旦创建的并发流数超出硬件队列上限（通常为 32 条），多条软件流会被哈希映射到同一条底层硬件队列上，此时即使软件上属于不同流、逻辑上毫无先后关系，排在后面的流也会被迫等待同硬件队列里前面的任务，形成经典的<strong>虚假依赖（False Dependency）</strong>！</p>\n<p>另一个在工程调试中屡见不鲜的并发杀手是<strong>传统默认流（Legacy Default Stream，即 0 号流）的隐式全局栅栏语义</strong>：任何向传统默认流提交的核函数，在启动前都会强制等待<strong>同一设备上所有非显式声明为“非阻塞（Non-Blocking）”的其他流</strong>全部执行完毕，且在该默认流核函数完成前会卡住其他所有阻塞流！因此，工业级推理引擎在创建计算流、通信流与拷贝流时，一律显式开启非阻塞标志（Non-Blocking），并绝不使用粗暴的全局设备同步，而是借助轻量级<strong>事件（CUDA Event）</strong>在流间打点：发送流记录事件（Record），消费流异步等待该事件（Wait），完全在 GPU 硬件前端完成无 CPU 介入的精准跨流握手。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、微秒级小核的发射墙",
+      "title": "Host 启动开销剖析与 CUDA Graph 静态图重放的降维打击",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>多流异步重叠很好地解决了大算子之间的并行问题，却对大模型 <strong>Decode 阶段最致命的系统瓶颈——主机端启动开销（Host Launch Overhead）</strong> 束手无策！</p>\n<p>让我们算一笔震撼人心的真实时间账：在标准 Eager（逐算子动态派发）模式下，CPU 每发射一个 GPU 核函数，都必须完整走完一条漫长的软件链路——Python 解释器动态查找与张量元数据校验（~4~6 μs）→ PyTorch C++ 分发器（Dispatcher）与类型路由（~3~5 μs）→ CUDA 运行时/驱动层参数打包并写入 PCIe 环形命令缓冲（~2~4 μs）。三层叠加下来，<strong>单次核函数的主机派发总耗时高达 10~15 微秒</strong>！</p>\n<p>在 Prefill 大算子阶段，单个矩阵乘法核函数本身在 GPU 上要跑 300~1,000 微秒，CPU 提前 12 微秒把后续几个核塞进命令队列后，GPU 永远有活干，启动开销被完美隐藏。可到了小批量 Decode 阶段，80 层 Transformer 的单步前向往往包含 <strong>500~800 个极轻量的微秒级小核</strong>（RMSNorm、RoPE、小批量 GEMV、Custom AllReduce、PagedAttention 等），其中大量小核在 GPU 上仅执行 <strong>3~6 微秒</strong>就干完了！于是出现了极其讽刺的画面：<strong>CPU 拼尽全力每 12 微秒才能递出一张任务单，GPU 4 微秒就干完然后白白空转 8 微秒等下一张单子！</strong>整步 600 个核光 CPU 派发就锁死了 <code>600 × 12 μs = 7.2 毫秒</code>，哪怕你把全部 CUDA 核函数都重构优化快了一倍，端到端延迟依然纹丝不动——这就是大名鼎鼎的 <strong>CPU-Bound 发射墙（Launch Overhead Wall）</strong>。</p>\n<p><strong>CUDA Graph（静态执行图）</strong>正是专为粉碎这堵发射墙而生的架构大杀器！它的生命周期分为三大阶段：</p>\n<ol>\n<li><strong>流捕获（Stream Capture）</strong>：运行时将目标执行流切换为捕获态，正常跑一遍前向传播代码；但此时 GPU <strong>并不会真正执行任何算子</strong>，驱动程序仅仅默默录制下流中发射的每一个核函数节点、参数快照、拷贝操作，以及跨流之间的所有 Event 依赖边，编织成一张完整的静态<strong>有向无环图（DAG）</strong>。</li>\n<li><strong>实例化（Instantiate）</strong>：驱动对录制好的 DAG 做拓扑分析、参数校验与硬件命令包预编译，一次性把整张图的数百个核函数指令描述符打包驻留至 GPU 调度器侧，生成可直接启动的<strong>可执行图对象（GraphExec）</strong>。</li>\n<li><strong>重放（Replay）</strong>：后续每一次真实的 Decode 推理迭代，CPU 无需再逐一走 Python 与 PyTorch 分发，只需发起<strong>一次极轻量的图启动调用（耗时仅约 15~25 微秒）</strong>，GPU 硬件调度器就会按照预编译好的 DAG 依赖关系，以纳秒级间隔把几百个核函数连珠炮般无缝推进 SM 满载运行！原本 7.2 毫秒的主机派发墙瞬间坍塌为 0.02 毫秒，提速超过 <strong>300 倍</strong>，让 GPU 重新回到纯硬件计算/访存极限！</li>\n</ol>",
+      "svg": "<svg viewBox=\"0 0 860 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"304\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">Eager 逐核派发气泡 vs 多 Stream 并发 vs CUDA Graph 一次提交满载对比</text>\n\n  <rect x=\"24\" y=\"48\" width=\"812\" height=\"80\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.06\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"36\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">模式 1：Eager 逐核派发（Decode CPU-Bound 严重气泡）</text>\n  <text x=\"36\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">CPU 派发：</text>\n  <rect x=\"116\" y=\"78\" width=\"90\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.7\"/>\n  <text x=\"161\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发核1(12μs)</text>\n  <rect x=\"210\" y=\"78\" width=\"90\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.7\"/>\n  <text x=\"255\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发核2(12μs)</text>\n  <rect x=\"304\" y=\"78\" width=\"90\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.7\"/>\n  <text x=\"349\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发核3(12μs)</text>\n  <rect x=\"398\" y=\"78\" width=\"90\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.7\"/>\n  <text x=\"443\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发核4(12μs)</text>\n  <text x=\"36\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">GPU 执行：</text>\n  <rect x=\"206\" y=\"103\" width=\"38\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.8\"/>\n  <text x=\"225\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K1</text>\n  <text x=\"272\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">气泡</text>\n  <rect x=\"300\" y=\"103\" width=\"42\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.8\"/>\n  <text x=\"321\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K2</text>\n  <text x=\"368\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">气泡</text>\n  <rect x=\"394\" y=\"103\" width=\"36\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.8\"/>\n  <text x=\"412\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K3</text>\n  <text x=\"462\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">气泡</text>\n  <rect x=\"488\" y=\"103\" width=\"40\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.8\"/>\n  <text x=\"508\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K4</text>\n  <text x=\"680\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">GPU 利用率不足 40%！</text>\n\n  <rect x=\"24\" y=\"138\" width=\"812\" height=\"76\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.06\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"36\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">模式 2：多 CUDA Stream + Event 跨流重叠（Hyper-Q 独立硬件队列）</text>\n  <text x=\"36\" y=\"180\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">计算流 S1：</text>\n  <rect x=\"116\" y=\"166\" width=\"150\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.75\"/>\n  <text x=\"191\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">GEMM 分块 A</text>\n  <circle cx=\"274\" cy=\"175\" r=\"5\" fill=\"var(--warning)\"/>\n  <rect x=\"286\" y=\"166\" width=\"150\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.75\"/>\n  <text x=\"361\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">GEMM 分块 B (并发)</text>\n  <text x=\"36\" y=\"204\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">通信流 S2：</text>\n  <line x1=\"274\" y1=\"181\" x2=\"286\" y2=\"195\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"286\" y=\"191\" width=\"144\" height=\"18\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.75\"/>\n  <text x=\"358\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AllReduce A (掩盖)</text>\n  <text x=\"640\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Event 精准同步无阻塞，计算与通信并行</text>\n\n  <rect x=\"24\" y=\"224\" width=\"812\" height=\"76\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"36\" y=\"244\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">模式 3：CUDA Graph 静态图重放（1 次极轻提交，硬件连发零气泡）</text>\n  <text x=\"36\" y=\"266\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">CPU 派发：</text>\n  <rect x=\"116\" y=\"252\" width=\"130\" height=\"18\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.8\"/>\n  <text x=\"181\" y=\"265\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">GraphLaunch (~15μs)</text>\n  <text x=\"36\" y=\"290\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">GPU 执行：</text>\n  <rect x=\"250\" y=\"276\" width=\"42\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.85\"/>\n  <text x=\"271\" y=\"289\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K1</text>\n  <rect x=\"294\" y=\"276\" width=\"46\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.85\"/>\n  <text x=\"317\" y=\"289\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K2</text>\n  <rect x=\"342\" y=\"276\" width=\"40\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.85\"/>\n  <text x=\"362\" y=\"289\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K3</text>\n  <rect x=\"384\" y=\"276\" width=\"44\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.85\"/>\n  <text x=\"406\" y=\"289\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">K4</text>\n  <rect x=\"430\" y=\"276\" width=\"110\" height=\"18\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.85\"/>\n  <text x=\"485\" y=\"289\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">... 连续百余核</text>\n  <text x=\"688\" y=\"288\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">彻底消灭 CPU 派发气泡！</text>\n</svg>",
+      "svg_caption": "图 1：Eager 逐核派发 CPU-Bound 气泡、多 Stream 跨流并发与 CUDA Graph 一次提交满载重放对比甘特图"
+    },
+    {
+      "badge": "三、面向静态图的算子编写铁律",
+      "title": "CUDA Graph 对算子设计的四大硬约束与多卡延迟 IPC 回填破局",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>CUDA Graph 的极致性能并非免费午餐——由于整张执行图的结构、节点地址与网格尺寸在捕获完成后就被彻底冻结，写出来的任何自定义算子只要触犯以下<strong>四大硬约束</strong>之一，轻则捕获阶段直接报错崩溃，重则重放阶段读到错乱旧数据甚至触发静默非法访存：</p>\n<p><strong>硬约束一：严禁捕获期内任何 Host-Device 同步或数据依赖型 CPU 控制流。</strong>在流捕获模式下，核函数并未真实执行，输出显存里根本没有有效结果！因此算子及其 Python 封装层绝对禁止调用任何会把 GPU 数值同步拉回 CPU 的操作（例如将单元素张量取回主机做 Python 条件判断、调用输出长度依赖数据内容的动态筛选算子如非零索引查找，或调用阻塞式显存拷贝）。一切依赖实际数据值的条件分支，都必须彻底下沉到 GPU 核函数内部通过线程掩码与谓词判定消化掉。</p>\n<p><strong>硬约束二：严禁在图内动态申请/释放显存或变更输入输出地址。</strong>图内每个核函数节点记录的都是捕获瞬间固化下来的<strong>绝对设备虚拟地址（指针值）</strong>。如果重放时外部传入了一个新分配的张量，图内核函数根本浑然不觉，依然会去读捕获时绑定的旧地址！因此，所有跨图边界传入传出的张量必须托管在预分配好的<strong>静态固定地址缓冲区</strong>中，每次重放前把新数据原位拷进这些固定槽位，重放后再从固定输出槽位读出结果。</p>\n<p><strong>硬约束三：网格维度（Grid）、块维度（Block）与动态共享内存大小静态固化，动态形状元数据下沉设备端。</strong>在真实推理中，每一轮 Decode 的每个请求上下文长度（<code>seq_lens</code>）都在动态增长，而图的 Grid 大小已经锁死。优秀的高性能算子（如第 10 章 PagedAttention、第 12 章 Fused MoE）必须将动态变化的序列长度、页表偏移、有效 Token 计数等全部打包存放在<strong>设备端固定地址的元数据张量</strong>中，核函数按照分桶上限启动固定的最大 Grid，再由各线程块在设备端读取真实长度元数据，对超出实际有效范围的多余线程块或填充行执行安全早退（Early Return）或零权重屏蔽。</p>\n<p><strong>硬约束四：多卡跨进程通信算子的“捕获期地址未决”难题与延迟 IPC 回填机制。</strong>请思考一个极高阶的真实系统难题：13.2 节的 Custom AllReduce 需要知道所有 8 张卡输入张量的跨进程 IPC 指针列表。但在执行 CUDA Graph 捕获的那一刻，各卡刚刚通过内存池拿到本次前向路径的中间激活指针，尚未与对端交换 IPC 句柄（而且捕获期内绝对禁止做跨进程同步交换！）。SGLang/vLLM 给出了一套堪称教科书级别的<strong>两段式延迟回填解法</strong>：① 在捕获态下（检测到流处于捕获活跃状态），<code>CustomAllreduce</code> 并不查注册表，而是从一段预先分配在设备端的固定指针表数组 <code>d_rank_data_base</code> 中顺序切出一个空白占位槽位 <code>RankData[k]</code> 作为核函数参数固化进图，同时在主机端向量 <code>graph_unreg_buffers</code> 里记下本次捕获用到的本卡输入地址；② 等整张 CUDA Graph 捕获彻底结束后，各卡再统一导出这些已记录地址对应的 <code>(基址 IPC 句柄, 字节偏移)</code>，在 Python 层执行一次跨进程全收集交换，打开对端句柄重建全部 8 张卡的真实指针，然后用一次主机到设备拷贝直接填进刚才占好位的设备端 <code>RankData[k]</code> 内存里！后续重放时，图内核函数参数无需任何改动，只需按固化好的 <code>RankData[k]</code> 间接解引用，便自然读到了全部 8 张卡的真实 IPC 地址！</p>",
+      "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"844\" height=\"264\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">CUDA Graph 固定地址注册表三阶段填充与多卡通信延迟 IPC 回填闭环</text>\n\n  <rect x=\"24\" y=\"54\" width=\"406\" height=\"202\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"227\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Buffer Registry 静态槽位三阶段更新（每次 Replay 前）</text>\n\n  <rect x=\"40\" y=\"90\" width=\"374\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"52\" y=\"108\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">阶段 1：尾部填充安全复位 (raw_n &lt; padded_n)</text>\n  <text x=\"52\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">input_ids/positions 归零、seq_lens 填哨兵值，杜绝越界读</text>\n\n  <rect x=\"40\" y=\"144\" width=\"374\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"52\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">阶段 2：按数据类型分组批量拷贝 (_grouped_foreach_copy_)</text>\n  <text x=\"52\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">把几十个动态小张量一次拷入静态固定地址的 [:raw_n] 前缀</text>\n\n  <rect x=\"40\" y=\"198\" width=\"374\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"52\" y=\"216\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">阶段 3：计算后处理钩子 (post_fill) + 重放静态图</text>\n  <text x=\"52\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">更新全局 token 计数等衍生缓冲 → 单次 replay() 直接读静态地址</text>\n\n  <rect x=\"448\" y=\"54\" width=\"388\" height=\"202\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"642\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">破解多卡图捕获地址未决：延迟 IPC 指针表回填</text>\n\n  <rect x=\"464\" y=\"92\" width=\"356\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"476\" y=\"110\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. 捕获期 (cudaStreamIsCapturing == Active)</text>\n  <text x=\"476\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">占位设备端 RankData[k] 槽位作固定核参数，记下本地输入 ptr</text>\n\n  <line x1=\"642\" y1=\"134\" x2=\"642\" y2=\"148\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"464\" y=\"150\" width=\"356\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"476\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. 捕获结束后（跨进程全收集 IPC 元数据）</text>\n  <text x=\"476\" y=\"186\" font-size=\"12\" fill=\"var(--foreground)\">各卡导出 (基址句柄, offset) 并在 Python 侧 All-Gather 交换</text>\n\n  <line x1=\"642\" y1=\"192\" x2=\"642\" y2=\"206\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"464\" y=\"208\" width=\"356\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"642\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 打开句柄并把全部对端真实指针一次回填进 RankData[k]！</text>\n  <text x=\"642\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">图重放时间接解引用已填好的 RankData[k]，参数零修改！</text>\n</svg>",
+      "svg_caption": "图 2：CUDA Graph 固定地址缓冲区注册表（三阶段填充）与多卡 CustomAllreduce 捕获后延迟 IPC 回填闭环"
+    },
+    {
+      "badge": "四、固定槽位治理与防越界艺术",
+      "title": "离散分桶捕获、Buffer Registry 三阶段填充与五类尾部填充策略",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>为了在“图捕获的静态形状硬约束”与“在线请求批量大小随时动态变化”之间架起桥梁，生产级推理引擎采用<strong>离散批量分桶（Discrete Batch Bucketing）</strong>策略：服务启动时，预先针对一组离散批量桶（例如 <code>bs = 1, 2, 4, 8, 16, 24, 32, 48, 64, ...</code>）分别捕获对应的静态图，并且所有分桶共享同一套按最大批量 <code>max_bs</code> 预分配的底层物理显存槽位（只需对同一固定槽位取前缀切片 <code>[:padded_bs]</code> 即可保证捕获期与重放期的首地址完全一致）。当实际到达一批 <code>raw_bs = 5</code> 个请求时，调度器向上选取最近的捕获桶 <code>padded_bs = 8</code>，将 <code>[0:5]</code> 填写真实数据，把 <code>[5:8]</code> 标记为填充尾（Padding Tail）。</p>\n<p>在 SGLang 的 <code>CudaGraphBufferRegistry</code> 架构中，为了彻底消灭手工维护几十个静态缓冲张量带来的错漏与越界隐患，所有前向批次（ForwardBatch）共享字段被抽象为声明式的<strong>图槽位（GraphSlot）</strong>，在每次图重放前统一执行<strong>三阶段更新流水线</strong>：</p>\n<ol>\n<li><strong>阶段一：尾部安全复位（Reset Padding Tail）</strong>。这是防止静默越界崩溃的核心生命线！当 <code>raw_n &lt; padded_n</code> 时，填充尾 <code>[raw_n:padded_n]</code> 里可能残留着上一轮更大批量乃至上一轮 Prefill 写下的脏数值！根据每个字段在核函数中的访存语义，注册表定义了严密的<strong>五类填充策略（PaddingPolicy）</strong>：\n  <ul>\n    <li><strong>归零策略（ZERO）</strong>：强制将填充尾清零。典型代表包括 <code>input_ids</code>（图内词嵌入查表会跑满全部填充行，若残留越界的多模态哈希值会立刻触发非法访存）、<code>positions</code> 与 <code>mrope_positions</code>（部分验证路径内核会读取填充尾位置索引，残留超大值曾引发真实生产级非法访存故障），以及 <code>out_cache_loc</code> / <code>req_pool_indices</code>（将填充行指向 0 号哑槽位，防止哑注意力写坏其他活跃请求的 KV Cache）。</li>\n    <li><strong>哨兵值填充（FILL_SENTINEL）</strong>：用预定义安全哨兵值复位尾部，例如 <code>seq_lens</code> 填入安全序列长度哨兵，确保注意力核函数正确跳过或安全处理填充请求。</li>\n    <li><strong>仅初始化填一次（FILL_ONCE）</strong>：仅在首次分配时全缓冲区填一次默认值，每步重放只覆写有效前缀、永不重复清尾（如特定编码器长度字段）。</li>\n    <li><strong>保留原尾 / 仅拷贝有效前缀（KEEP_PAD / FOREACH_COPY）</strong>：跳过尾部清零以节省一次内核开销，但要求调用方严格证明所有图内算子绝不会读取填充尾区域。</li>\n  </ul>\n</li>\n<li><strong>阶段二：分组批量设备拷贝（Grouped Foreach Copy）</strong>。如果把 20 个不同字段逐一调用单独的拷贝核函数搬进静态槽位，光图前拷贝就会付出 20 次核启动开销！注册表将所有同数据类型的源/目标张量对打包合并，通过一次 <code>_grouped_foreach_copy_</code>（或融合小字段拷贝核 <code>small_field_copy</code>）一口气完成全部槽位前缀更新，且若发现源张量与目标槽位已是同一个物理视图（<code>same_tensor_view</code>），则直接零开销跳过！</li>\n<li><strong>阶段三：后处理计算钩子（Post-Fill Hooks）</strong>。针对并非直接拷贝而是需要按当前有效批量与填充批量动态推算的衍生元数据槽位（例如全局 Token 计数、非填充 Token 计数转换等），在批量拷贝完成后集中触发钩子写回静态地址，紧接着即可全速启动静态图重放。</li>\n</ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、全图与分段图的系统权衡",
+      "title": "Decode 全图（FULL）vs Prefill 可中断分段图（BREAKABLE）与动态回退边界",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>CUDA Graph 虽然在 Decode 阶段所向披靡，但直接套用到 <strong>Prefill（首字预填充）</strong> 阶段却会面临全新的工程挑战：Prefill 每次到达的聚合 Token 数、请求数、前缀缓存命中结构以及最长上下文长度变化剧烈，且单个注意力/矩阵乘核函数本身计算量较大，CPU 发射墙占比不像 Decode 那么极端；更关键的是，很多高级稀疏/分页注意力后端需要在每步动态生成运行计划（Plan）或存在与上下文长度强耦合的辅助元数据，硬套全图要么带来严重的尾部填充算力浪费，要么因动态注意力计划难以完整纳入单图。</p>\n<p>为此，现代推理引擎（如 SGLang 的 <code>CudaGraphConfig</code> 配置体系）摒弃了“一刀切全局开关”，转而为 <strong>Decode</strong> 与 <strong>Prefill</strong> 两个阶段分别提供三种精细化的图后端策略：</p>\n<table class=\"tb-table\">\n<thead>\n<tr><th>图后端模式</th><th>核心执行机制</th><th>典型默认阶段与优势</th><th>工程代价与适用边界</th></tr>\n</thead>\n<tbody>\n<tr><td>全图捕获（FULL）</td><td>将整轮模型前向（含注意力与通信）录制成单一连续静态图</td><td><strong>Decode 默认模式</strong>；主机开销压至极致（单次提交），零图间切换</td><td>Prefill 启用需按 token 桶与固定最大请求槽位（<code>full_prefill_max_req</code>）填充，存在一定尾部计算浪费</td></tr>\n<tr><td>可中断分段图（BREAKABLE）</td><td>在难以静态化的动态注意力/控制点处切分，把其余线性投影/Norm/MoE/通信段各自录成子图</td><td><strong>Prefill 默认模式（CUDA）</strong>；兼顾大幅削减发射开销与兼容复杂动态注意力计划</td><td>相邻分段子图间存在少量主机提交衔接，图数量多于全图模式</td></tr>\n<tr><td>关闭图模式（DISABLED）</td><td>全部走标准 Eager 动态派发执行</td><td>调试定位、极低内存预算或非兼容硬件平台</td><td>Decode 小批量下直接暴露 CPU-Bound 发射墙</td></tr>\n</tbody>\n</table>\n<p>更重要的是，无论是 FULL 还是 BREAKABLE，生产系统都必须设立清晰的<strong>越界安全回退防线（Eager Fallback）</strong>：当在线流量偶尔涌入超长上下文请求（超过预设 <code>max_context_size</code> 或 <code>max_seq_len</code>），或者单批并发请求数突破全图固化的请求槽上限（<code>full_prefill_max_req</code>）时，调度器不会强行扩容重捕或崩溃，而是平滑地将这一异常大批量无缝回退至 Eager 模式执行（大批量本身处于计算受限区，Eager 发射开销占比微乎其微）。至此，从物理互连总线、底层 PTX 内存序、计算通信单核融合，一直到最上层的异步流与静态图调度，我们完整打通了多卡大模型高性能算子的全栈工程闭环。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "从 Eager CPU-Bound 到 CUDA Graph 全图多卡重放推演沙盘",
+    "subtitle": "追踪一个 80 层 8 卡大模型 Decode 推理步如何通过多流并发、静态图四大约束适配、Buffer Registry 分桶与延迟 IPC 回填实现百倍发射加速",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "Eager 逐核派发暴露严重 CPU-Bound 发射墙",
+        "desc": "80 层 Decode 单步需发射约 600 个微秒级小核，每核 Python+PyTorch+驱动派发耗 12 μs，而 GPU 平均仅执行 5 μs。主机端 7.2 ms 派发完全锁死性能，GPU 大量空转。",
+        "metrics": [
+          {
+            "label": "单核主机派发",
+            "value": "~12 μs",
+            "tone": "warning"
+          },
+          {
+            "label": "单核 GPU 执行",
+            "value": "~5 μs",
+            "tone": "primary"
+          },
+          {
+            "label": "600 核总耗时",
+            "value": "~7.2 ms (CPU-Bound)",
+            "tone": "warning"
+          },
+          {
+            "label": "SM 活跃占比",
+            "value": "仅 ~42%",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：陷入典型 CPU-Bound 气泡，继续单点优化 CUDA 核函数收益几乎归零。",
+        "points": [
+          "当单核主机派发时间大于 GPU 纯执行时间时，GPU 命令队列被抽空，每次执行完都陷入等待气泡。",
+          "要打破发射墙，必须消除每步重复的 Python/C++ 分发与逐核驱动提交。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"624\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">步 1：Eager 模式下的 CPU-Bound 核函数启动瓶颈</text>\n  <rect x=\"34\" y=\"60\" width=\"126\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"97\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Python 调度</text>\n  <text x=\"97\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">~5 μs/核</text>\n  <line x1=\"162\" y1=\"82\" x2=\"186\" y2=\"82\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"188\" y=\"60\" width=\"136\" height=\"44\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"256\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">PyTorch C++ 分发</text>\n  <text x=\"256\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">~4 μs/核</text>\n  <line x1=\"326\" y1=\"82\" x2=\"350\" y2=\"82\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"352\" y=\"60\" width=\"132\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.2\" stroke=\"var(--error)\"/>\n  <text x=\"418\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA 驱动入队</text>\n  <text x=\"418\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">~3 μs/核</text>\n  <line x1=\"486\" y1=\"82\" x2=\"508\" y2=\"82\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"510\" y=\"60\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"558\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 干活</text>\n  <text x=\"558\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">仅 4 μs!</text>\n\n  <rect x=\"34\" y=\"130\" width=\"572\" height=\"80\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"320\" y=\"156\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">80 层 Decode 约 600 个小核：主机派发 600×12μs = 7.2 ms！</text>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GPU 纯计算总耗时仅 3.0 ms，超过一半时间 GPU 在干等 CPU 发指令</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">哪怕把算子优化快一倍，CPU 派发墙不拆，端到端延迟纹丝不动</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "多 CUDA Stream（Hyper-Q）与 Event 跨流异步重叠",
+        "desc": "显式创建非阻塞计算流、通信流与拷贝流，分别映射到独立硬件队列，避开传统默认流的隐式全局同步；利用轻量 Event 在流间精准握手，实现计算与通信/拷贝并发重叠。",
+        "metrics": [
+          {
+            "label": "硬件并发支撑",
+            "value": "Hyper-Q 独立队列",
+            "tone": "primary"
+          },
+          {
+            "label": "流类型配置",
+            "value": "Non-Blocking 非阻塞",
+            "tone": "success"
+          },
+          {
+            "label": "跨流同步原语",
+            "value": "GPU 侧 Event Wait",
+            "tone": "success"
+          },
+          {
+            "label": "遗留瓶颈",
+            "value": "逐核 CPU 派发仍在",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：独立大任务已实现硬件并发重叠，但数百个微秒级小核的主机发射开销尚未消除。",
+        "points": [
+          "切忌向传统默认流（Stream 0）提交任务，否则将触发跨阻塞流的隐式全局栅栏导致并发坍塌。",
+          "并发流数超过硬件队列上限时会发生哈希碰撞产生虚假依赖（False Dependency）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"624\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步 2：多 CUDA Stream + Hyper-Q 硬件工作队列并发与 Event 同步</text>\n  <rect x=\"32\" y=\"54\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">软件非阻塞 Stream A</text>\n  <rect x=\"32\" y=\"112\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"115\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">软件非阻塞 Stream B</text>\n\n  <line x1=\"200\" y1=\"76\" x2=\"254\" y2=\"76\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"200\" y1=\"134\" x2=\"254\" y2=\"134\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"256\" y=\"50\" width=\"164\" height=\"110\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"338\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Hyper-Q 硬件多队列</text>\n  <rect x=\"272\" y=\"84\" width=\"132\" height=\"24\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\"/>\n  <text x=\"338\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">独立硬件队列 Q0</text>\n  <rect x=\"272\" y=\"120\" width=\"132\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\"/>\n  <text x=\"338\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">独立硬件队列 Q1</text>\n\n  <line x1=\"422\" y1=\"105\" x2=\"462\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"464\" y=\"54\" width=\"144\" height=\"102\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.1\" stroke=\"var(--success)\"/>\n  <text x=\"536\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SM 池 + 拷贝引擎</text>\n  <text x=\"536\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跨流无虚假依赖</text>\n  <text x=\"536\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">用 Event 细粒度握手</text>\n  <text x=\"536\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">远离 Legacy 默认流</text>\n\n  <rect x=\"32\" y=\"176\" width=\"576\" height=\"40\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多流消除了计算与通信/拷贝间的串行等待，但每个微秒级小核依然需要 CPU 逐一派发！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "进入 CUDA Graph 捕获态：通过四大硬约束检验",
+        "desc": "针对离散分桶开启流捕获录制 DAG：全链路零 .item() 等 Host-Device 同步、所有张量绑定固定槽位、动态序列长度下沉至设备端缓冲区；CustomAllreduce 检测到捕获态后占位 RankData[k] 并在捕获后统一交换 IPC 句柄回填。",
+        "metrics": [
+          {
+            "label": "Host-Device 同步",
+            "value": "0 次（严格禁止）",
+            "tone": "success"
+          },
+          {
+            "label": "核参数指针",
+            "value": "静态固定地址槽位",
+            "tone": "primary"
+          },
+          {
+            "label": "多卡 IPC 处理",
+            "value": "占位 + 图后延迟回填",
+            "tone": "success"
+          },
+          {
+            "label": "产出物",
+            "value": "预编译可执行 DAG",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：整轮 600 个算子与跨卡通信节点已被冻结为一张可直接重放的静态图。",
+        "points": [
+          "捕获期间核函数并未真正运行，任何试图读取 GPU 数值影响 CPU 分支的代码都会直接导致捕获失败。",
+          "CustomAllreduce 通过间接解引用设备端 RankData[k]，无需修改图内固化的核函数参数即可接入真实 IPC 地址。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"624\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">步 3：CUDA Graph 静态图捕获与四大硬约束检验</text>\n\n  <rect x=\"30\" y=\"52\" width=\"280\" height=\"72\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.1\" stroke=\"var(--primary)\"/>\n  <text x=\"170\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">约束 ① 零 Host-Device 同步</text>\n  <text x=\"42\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">严禁 .item() / nonzero / 同步拷贝</text>\n  <text x=\"42\" y=\"114\" font-size=\"12\" fill=\"var(--muted-foreground)\">防止动态分支破坏静态 DAG 拓扑</text>\n\n  <rect x=\"330\" y=\"52\" width=\"280\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.1\" stroke=\"var(--success)\"/>\n  <text x=\"470\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">约束 ② 固定显存地址不重分配</text>\n  <text x=\"342\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">所有输入输出必须绑定静态槽位</text>\n  <text x=\"342\" y=\"114\" font-size=\"12\" fill=\"var(--muted-foreground)\">捕获态固化全部核参数指针</text>\n\n  <rect x=\"30\" y=\"138\" width=\"280\" height=\"74\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.1\" stroke=\"var(--warning)\"/>\n  <text x=\"170\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">约束 ③ 静态 Grid / SMEM 尺寸</text>\n  <text x=\"42\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">动态长度下沉至设备端元数据缓冲</text>\n  <text x=\"42\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">核内按需读取真实 seq_lens 截断</text>\n\n  <rect x=\"330\" y=\"138\" width=\"280\" height=\"74\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"470\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">约束 ④ 跨卡 IPC 占位 + 延迟回填</text>\n  <text x=\"342\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">捕获期占位 RankData[k] 指针槽</text>\n  <text x=\"342\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">图录完交换句柄一次回填对端地址</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "重放前 Buffer Registry 分桶更新与尾部安全复位",
+        "desc": "本步实际请求 raw_bs = 5，命中 padded_bs = 8 静态图。注册表先按 PaddingPolicy 安全复位 [5:8] 尾部（input_ids/positions/cache_loc 归零、seq_lens 填哨兵），再用单次分组拷贝把新数据搬入 [0:5] 固定槽位并触发衍生钩子。",
+        "metrics": [
+          {
+            "label": "实际 / 分桶批量",
+            "value": "raw=5 → padded=8",
+            "tone": "primary"
+          },
+          {
+            "label": "尾部防越界策略",
+            "value": "ZERO / FILL_SENTINEL",
+            "tone": "success"
+          },
+          {
+            "label": "图前拷贝优化",
+            "value": "grouped_foreach 合并",
+            "tone": "success"
+          },
+          {
+            "label": "同视图快速跳过",
+            "value": "same_tensor_view 免拷",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：静态槽位数据安全更新完毕，彻底杜绝残留尾部脏数据引发越界或破坏他人 KV Cache。",
+        "points": [
+          "若不将填充尾的 positions 和 input_ids 归零，图内运行的词嵌入或验证核函数读到上轮超大残留值会立刻触发非法访存。",
+          "将所有同类型小字段打包为一次分组拷贝，大幅压低图重放前的准备延迟。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"624\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">步 4：重放前 Buffer Registry 分桶填充与尾部安全复位</text>\n\n  <rect x=\"30\" y=\"56\" width=\"580\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"44\" y=\"76\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">固定槽位静态显存（已捕获分桶 padded_bs = 8，本步实际 raw_bs = 5）</text>\n  <rect x=\"44\" y=\"84\" width=\"340\" height=\"22\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.28\" stroke=\"var(--success)\"/>\n  <text x=\"214\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">有效前缀 [0:5] ← 分组批量 D2D 拷贝</text>\n  <rect x=\"388\" y=\"84\" width=\"208\" height=\"22\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.28\" stroke=\"var(--warning)\"/>\n  <text x=\"492\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">填充尾 [5:8] ← 按策略清零/填哨兵</text>\n\n  <rect x=\"30\" y=\"130\" width=\"282\" height=\"84\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\"/>\n  <text x=\"171\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">若不复位填充尾 [5:8] 的灾难</text>\n  <text x=\"42\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• positions 残留上次超大值触发越界崩溃</text>\n  <text x=\"42\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">• out_cache_loc 误覆写其他活跃请求 KV！</text>\n\n  <rect x=\"328\" y=\"130\" width=\"282\" height=\"84\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\"/>\n  <text x=\"469\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">五类填充策略精准治理</text>\n  <text x=\"340\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• input_ids / positions / cache_loc → ZERO</text>\n  <text x=\"340\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">• seq_lens → FILL_SENTINEL 哨兵值</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "单次图重放满载零气泡 + 双阶段配置治理",
+        "desc": "CPU 仅需一次 ~20 μs 的图重放调用即一口气发射 600 个核函数，GPU 连续满载 3.0 ms 完成整步推理（提速超 2.3 倍！）；同时推理引擎为 Decode 默认配置 FULL 全图、为 Prefill 配置 BREAKABLE 分段图并设越界 Eager 回退。",
+        "metrics": [
+          {
+            "label": "主机提交耗时",
+            "value": "7.2 ms → ~0.02 ms",
+            "tone": "success"
+          },
+          {
+            "label": "单步 Decode 耗时",
+            "value": "7.2 ms → ~3.05 ms",
+            "tone": "success"
+          },
+          {
+            "label": "SM 满载利用率",
+            "value": "42% → ＞96%",
+            "tone": "success"
+          },
+          {
+            "label": "双阶段默认后端",
+            "value": "Decode FULL / Prefill BCG",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：发射墙彻底粉碎，算子底层优化与多卡融合红利 100% 转化为端到端推理吞吐！",
+        "points": [
+          "全图模式适合发射墙最严重的 Decode，而可中断分段图与越界 Eager 回退让 Prefill 兼得灵活性与性能。",
+          "配合 13.3 节计算-通信融合与 PDL，实现从底层硬件到系统调度的全链路协同极致。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"624\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"320\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">步 5：单次图重放零气泡执行 + Decode/Prefill 双模式协同</text>\n\n  <rect x=\"28\" y=\"54\" width=\"282\" height=\"104\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"169\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Decode 阶段：默认 FULL 全图重放</text>\n  <text x=\"40\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 600 个核合并为 1 次 GraphLaunch</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 主机开销 7.2 ms → 0.02 ms (压降 300×)</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">• 含 CustomAllreduce 端到端全图无断点</text>\n\n  <rect x=\"330\" y=\"54\" width=\"282\" height=\"104\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.1\" stroke=\"var(--primary)\"/>\n  <text x=\"471\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefill 阶段：BREAKABLE / 分桶 FULL</text>\n  <text x=\"342\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 默认 BREAKABLE 避开动态注意力计划</text>\n  <text x=\"342\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• FULL 按 token 桶捕获 + 固定请求槽位</text>\n  <text x=\"342\" y=\"144\" font-size=\"12\" fill=\"var(--warning)\">• 超 max_context_size/max_seq_len 回退 Eager</text>\n\n  <rect x=\"28\" y=\"174\" width=\"584\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算子级微优化 + 多卡融合通信 + CUDA Graph 全图零气泡 = 大模型推理终极吞吐延迟比！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面我们将 CUDA Graph 固定地址注册表与五类尾部填充策略、Decode/Prefill 双阶段图配置体系，以及 CustomAllreduce 捕获期延迟 IPC 指针回填机制，逐一映射到 SGLang 真实生产源码中。",
+    "dictionary": [
+      {
+        "concept": "五类填充尾安全复位策略枚举",
+        "symbol": "PaddingPolicy (KEEP_PAD/FILL_SENTINEL/ZERO/FOREACH_COPY/FILL_ONCE)",
+        "file": "python/sglang/srt/model_executor/cuda_graph_buffer_registry.py",
+        "note": "精准治理 raw_n < padded_n 时的尾部残留数据，防范 Embedding/验证越界及 KV 槽污染。"
+      },
+      {
+        "concept": "静态地址槽位描述符与前缀视图缓存",
+        "symbol": "GraphSlot / reset_padding / slice_for",
+        "file": "python/sglang/srt/model_executor/cuda_graph_buffer_registry.py",
+        "note": "声明每个 ForwardBatch 字段的形状、切片轴、填充策略及后处理钩子。"
+      },
+      {
+        "concept": "三阶段图缓冲注册表与批量分组拷贝",
+        "symbol": "CudaGraphBufferRegistry::fill_from / _grouped_foreach_copy_",
+        "file": "python/sglang/srt/model_executor/cuda_graph_buffer_registry.py",
+        "note": "执行“尾部复位 → 按类型分组批量 D2D 拷贝 → 后处理钩子”，确保捕获与重放地址恒定。"
+      },
+      {
+        "concept": "双阶段图配置（FULL / BREAKABLE / DISABLED）",
+        "symbol": "CudaGraphConfig / PhaseConfig / Backend",
+        "file": "python/sglang/srt/model_executor/cuda_graph_config.py",
+        "note": "为 Decode 与 Prefill 分设图后端与桶上限，超 max_context_size/max_seq_len 自动回退 Eager。"
+      },
+      {
+        "concept": "图捕获态检测与设备端指针槽占位",
+        "symbol": "cudaStreamIsCapturing / graph_unreg_buffers_",
+        "file": "python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh",
+        "note": "捕获期从预分配设备表切出固定占位槽作核参数，避免图内执行非法跨进程同步。"
+      },
+      {
+        "concept": "捕获后 IPC 句柄批量导出与设备指针回填",
+        "symbol": "get_graph_buffer_ipc_meta / register_graph_buffers",
+        "file": "python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh",
+        "note": "图录完后导出基址句柄并全收集，打开对端句柄后一次拷入占位 RankData 数组供重放解引用。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片1：固定地址注册表与尾部治理",
+        "title": "CudaGraphBufferRegistry：五类 PaddingPolicy 与三阶段 fill_from 流水线",
+        "file": "python/sglang/srt/model_executor/cuda_graph_buffer_registry.py",
+        "lines": "L111-L138, L291-L324, L450-L555",
+        "explain_html": "<p><strong>解决的系统瓶颈：</strong>CUDA Graph 要求每次重放的输入/元数据张量具有完全固定的显存地址，且当实际批量 <code>raw_n</code> 小于分桶容量 <code>padded_n</code> 时，尾部残留的旧数据极易导致越界访问或写坏其他请求的 KV Cache；同时逐字段拷贝会引入大量图前发射开销。</p><p><strong>核心执行逻辑：</strong>① <code>PaddingPolicy</code> 枚举将尾部复位细分为五类，如 <code>input_ids</code>/<code>positions</code>/<code>out_cache_loc</code> 走 <code>ZERO</code> 归零，<code>seq_lens</code> 走 <code>FILL_SENTINEL</code> 填哨兵值；② <code>fill_from</code> 按严密三阶段执行：阶段 1 仅在发生填充时按槽位策略执行 <code>reset_padding</code>；阶段 2 遍历全部启用槽位，用 <code>same_tensor_view</code> 跳过已是原视图的零拷贝字段，其余全部收集进 <code>gpu_dsts/gpu_srcs</code> 交由 <code>_grouped_foreach_copy_</code> 一次批量拷入固定槽位前缀；阶段 3 统一触发 <code>post_fill</code> 钩子更新全局计算衍生缓冲。</p>",
+        "code": "# 五类尾部填充治理策略：按算子访存契约精准控制 [raw_n:padded_n] 填充尾\nclass PaddingPolicy(Enum):\n    KEEP_PAD = \"keep_pad\"           # 保持原尾不动（调用方保证图内绝不读尾部）\n    FILL_SENTINEL = \"fill_sentinel\" # 填安全哨兵值（如 seq_lens 填入 seq_len_fill_value）\n    ZERO = \"zero\"                   # 强制清零（input_ids/positions/out_cache_loc 防越界与写坏 KV）\n    FOREACH_COPY = \"foreach_copy\"   # 仅拷贝有效前缀 raw_n，尾部沿用历史值\n    FILL_ONCE = \"fill_once\"         # 仅在首次分配时填一次默认值，每步不再重置\n\n# 每次图重放前的三阶段固定地址槽位更新流水线\ndef fill_from(self, forward_batch, *, raw_bs, padded_bs, raw_num_tokens, padded_num_tokens,\n              pp_proxy_tensors=None, skip_slots=frozenset()) -> None:\n    ctx = FillContext(raw_bs=raw_bs, padded_bs=padded_bs,\n                      raw_num_tokens=raw_num_tokens, padded_num_tokens=padded_num_tokens,\n                      pp_proxy_tensors=pp_proxy_tensors)\n    # 阶段 1：仅当发生批量或 Token 填充时，按策略安全复位每个槽位的 [raw_n:padded_n] 尾部\n    if not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get() or raw_bs < padded_bs or raw_num_tokens < padded_num_tokens:\n        for slot in self._slots.values():\n            if not slot.enabled or slot.buffer is None or slot.name in skip_slots:\n                continue\n            slot.reset_padding(slot._raw_n(raw_bs, raw_num_tokens), slot._padded_n(padded_bs, padded_num_tokens))\n\n    # 阶段 2：收集所有启用槽位的 (静态目标前缀, 动态源张量) 对，合并为单次分组批量拷贝\n    gpu_dsts, gpu_srcs, cpu_dsts, cpu_srcs = [], [], [], []\n    for slot in self._slots.values():\n        if not slot.enabled or slot.buffer is None or not slot.copy_from_fb or slot.name in skip_slots:\n            continue\n        src = slot.source_fn(forward_batch, ctx) if slot.source_fn is not None else getattr(forward_batch, slot.name, None)\n        if src is None or not isinstance(src, torch.Tensor):\n            continue\n        dst = slot.buffer[: src.shape[0]] if slot.source_fn is not None else slot.head(slot._raw_n(raw_bs, raw_num_tokens))\n        if same_tensor_view(dst, src):\n            continue  # 已是同一物理存储视图，直接零开销跳过\n        (cpu_dsts if dst.device.type == \"cpu\" else gpu_dsts).append(dst)\n        (cpu_srcs if dst.device.type == \"cpu\" else gpu_srcs).append(src)\n    if gpu_dsts:\n        _grouped_foreach_copy_(gpu_dsts, gpu_srcs)  # 合并发射大幅降低图前拷贝启动开销\n    for dst, src in zip(cpu_dsts, cpu_srcs):\n        dst.copy_(src)\n\n    # 阶段 3：执行计算衍生槽位（如全局 token 统计）的后处理写入钩子\n    for slot in self._slots.values():\n        if slot.enabled and slot.buffer is not None and slot.post_fill is not None and slot.name not in skip_slots:\n            slot.post_fill(slot.buffer, forward_batch, ctx)"
+      },
+      {
+        "tab_label": "卡片2：双阶段 CUDA Graph 策略配置",
+        "title": "CudaGraphConfig：Decode FULL vs Prefill BREAKABLE 与回退阈值",
+        "file": "python/sglang/srt/model_executor/cuda_graph_config.py",
+        "lines": "L32-L155",
+        "explain_html": "<p><strong>解决的工程权衡：</strong>Decode（极端 CPU-Bound、形状规整）与 Prefill（序列长度高度动态、计算较重）对静态图的需求截然不同，统一强制全图或全局关闭都无法兼顾两阶段吞吐与延迟。</p><p><strong>核心执行逻辑：</strong>① <code>Backend</code> 定义了 <code>FULL</code>（整轮全图）、<code>BREAKABLE</code>（动态注意力处分段捕获）与 <code>DISABLED</code> 三类后端；② <code>CudaGraphConfig</code> 默认给 Decode 启用 <code>Backend.FULL</code> 彻底消灭逐字发射气泡，给 CUDA 平台上的 Prefill 默认启用 <code>Backend.BREAKABLE</code> 兼顾动态注意力计划；③ <code>PhaseConfig</code> 为 Prefill 精细设置了 <code>max_context_size</code>、<code>full_prefill_max_req</code>（固定请求槽位数，未满槽作零长哨兵）和 <code>max_seq_len</code> 等边界阈值，一旦在线请求超出阈值则平滑回退至 Eager 模式执行。</p>",
+        "code": "# 推理前向的两大执行阶段与三类 CUDA Graph 捕获后端\nclass Phase:\n    DECODE = \"decode\"\n    PREFILL = \"prefill\"\n    ALL = (DECODE, PREFILL)\n\nclass Backend:\n    FULL = \"full\"             # 全图捕获：单次提交零断点，Decode 最佳\n    BREAKABLE = \"breakable\"   # 可中断分段图：绕过动态注意力计划，CUDA Prefill 默认\n    DISABLED = \"disabled\"     # 关闭静态图，纯 Eager 动态执行\n    ALL = (FULL, BREAKABLE, DISABLED)\n\n@dataclass\nclass PhaseConfig:\n    backend: str = Backend.DISABLED\n    max_bs: Optional[int] = None               # 允许捕获的最大离散分桶上限\n    bs: Optional[List[int]] = None             # 离散分桶列表（Prefill 下代表聚合 Token 桶）\n    max_context_size: Optional[int] = None     # 上下文元数据最大固化长度；超限自动回退 Eager\n    full_prefill_max_req: Optional[int] = None # Full Prefill 图固化的最大请求槽位（空闲槽作零长哨兵）\n    full_prefill_prefix_chunk_tokens: Optional[int] = None # 缓存前缀定容分块（支持 1/2/4/8/16 变体）\n    max_seq_len: Optional[int] = None          # 单序列最长上限；更长请求自动回退 Eager 避免过度填充\n\n@dataclass\nclass CudaGraphConfig:\n    # 生产默认配置：Decode 默认全图（粉碎发射墙），Prefill 在 CUDA 下默认分段图\n    decode: PhaseConfig = field(default_factory=lambda: PhaseConfig(backend=Backend.FULL))\n    prefill: PhaseConfig = field(default_factory=lambda: PhaseConfig(backend=default_prefill_backend()))"
+      },
+      {
+        "tab_label": "卡片3：多卡通信捕获期延迟 IPC 回填",
+        "title": "CustomAllreduce：破解 CUDA Graph 捕获期对端指针未决难题",
+        "file": "python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh",
+        "lines": "L602-L669, L698-L711",
+        "explain_html": "<p><strong>解决的核心难题：</strong>CUDA Graph 捕获期间禁止跨进程同步通信，因此 CustomAllreduce 在录制核函数参数时还拿不到其他 7 张 GPU 对应的 IPC 远端指针；但图一旦录制完毕，核函数实参又已被彻底冻结。</p><p><strong>核心执行逻辑：</strong>① 在 <code>allreduce</code> 发射入口调用 <code>cudaStreamIsCapturing</code> 探测当前流是否处于图捕获态；② 若正在捕获，则从预分配在设备端的 <code>d_rank_data_base_</code> 指针表数组中按序取出空占位槽 <code>ptrs = d_rank_data_base_ + graph_unreg_buffers_.size()</code> 传给核函数并固化进图，同时将本地输入地址压入 <code>graph_unreg_buffers_</code>；③ 整张图捕获结束后，调用 <code>get_graph_buffer_ipc_meta</code> 查出每个输入地址的底层分配基址并导出 <code>(64B 句柄, 偏移量)</code>，经 Python 跨进程全收集；④ 最后调用 <code>register_graph_buffers</code> 打开全部对端句柄、加上偏移重建完整 <code>RankData</code> 表，并用一次 H2D 拷贝原位回填到刚才占位的 <code>d_rank_data_base_</code> 显存中（刻意不去重，兼容不同 Rank 分配器复用模式差异）！重放时核函数按固化指针间接读取，丝滑实现全图内多卡通信！</p>",
+        "code": "// 1. allreduce 发射入口：探测流是否处于 CUDA Graph 捕获态\nRankData* ptrs;\ncudaStreamCaptureStatus status;\nCHECK_CUDA_SUCCESS(cudaStreamIsCapturing(stream, &status));\nif (status == cudaStreamCaptureStatusActive) {\n  // 捕获期：尚不知对端指针，顺序切出一个设备端 RankData 占位槽作为固化核参数！\n  ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();\n  graph_unreg_buffers_.push_back(input); // 暂存本卡本地输入地址，留待捕获结束后导出 IPC\n} else {\n  // Eager 非捕获期：直接查已注册指针映射表\n  auto it = buffers_.find(input);\n  ptrs = it->second;\n}\n\n// 2. 图捕获完成后调用：为捕获期记下的所有未注册缓冲区批量查询基址、导出 IPC 句柄与偏移\nstd::pair<std::string, std::vector<int64_t>> get_graph_buffer_ipc_meta() {\n  auto num_buffers = graph_unreg_buffers_.size();\n  auto handle_sz = sizeof(cudaIpcMemHandle_t);\n  std::string handles(handle_sz * num_buffers, static_cast<char>(0));\n  std::vector<int64_t> offsets(num_buffers);\n  for (int i = 0; i < num_buffers; i++) {\n    auto ptr = graph_unreg_buffers_[i];\n    void* base_ptr;\n    // 必须查询底层分配范围起点，对基址导出句柄并保存相对字节偏移\n    cuPointerGetAttribute(&base_ptr, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, (CUdeviceptr)ptr);\n    CHECK_CUDA_SUCCESS(cudaIpcGetMemHandle((cudaIpcMemHandle_t*)&handles[i * handle_sz], base_ptr));\n    offsets[i] = ((char*)ptr) - ((char*)base_ptr);\n  }\n  return std::make_pair(handles, offsets);\n}\n\n// 3. Python 跨进程全收集完毕后：打开对端句柄，一次性回填到先前占位的设备端 RankData 表！\nvoid register_graph_buffers(const std::vector<std::string>& handles,\n                            const std::vector<std::vector<int64_t>>& offsets) {\n  auto num_buffers = graph_unreg_buffers_.size();\n  check_rank_data_capacity(num_buffers);\n  std::vector<RankData> rank_data(num_buffers);\n  for (int i = 0; i < num_buffers; i++) {\n    for (int j = 0; j < world_size_; j++) {\n      if (j != rank_) {\n        char* handle = open_ipc_handle(&handles[j][i * sizeof(cudaIpcMemHandle_t)]);\n        rank_data[i].ptrs[j] = handle + offsets[j][i]; // 映射基址 + 字节偏移还原对端指针\n      } else {\n        rank_data[i].ptrs[j] = graph_unreg_buffers_[i];\n      }\n    }\n  }\n  // 将完整对端指针表回填到捕获期固化的占位设备地址中，图重放无需修改任何核参数！\n  CHECK_CUDA_SUCCESS(cudaMemcpy(d_rank_data_base_, rank_data.data(),\n                                sizeof(RankData) * num_buffers, cudaMemcpyHostToDevice));\n  d_rank_data_base_ += num_buffers;\n  graph_unreg_buffers_.clear();\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在同一设备上创建两个普通的（阻塞型）CUDA Stream 后，如果向传统默认流（Stream 0）提交了一个核函数，默认流的核函数会自动与另外两个普通流并发执行，不会产生任何同步阻塞。",
+        "ans": "F",
+        "ok": "判断准确！传统默认流（Legacy Default Stream 0）具有隐式全局同步语义：启动前会强等同一设备上所有阻塞流清空，执行完毕前也会卡住所有阻塞流！生产代码应显式使用非阻塞流并避免向默认流提交任务。",
+        "bad": "踩入经典默认流陷阱！Stream 0 在启动前后都会与同设备的所有普通阻塞流隐式同步，彻底破坏多流并发。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在大模型 Decode 小批量推理中，如果单步发射 600 个核函数、平均每核主机派发需 12 μs 而 GPU 纯执行仅需 5 μs，则此时端到端延迟完全受限于 CPU 派发速度（CPU-Bound），哪怕把全部 GPU 核函数优化提速 2 倍，端到端耗时也几乎不会缩短。",
+        "ans": "T",
+        "ok": "正确！此时端到端时间被 600 × 12 μs = 7.2 ms 的主机派发墙牢牢锁死，GPU 算得再快只是拉长了每次执行后的空闲气泡，必须引入算子融合或 CUDA Graph 削减核启动次数。",
+        "bad": "该判断完全正确！CPU-Bound 场景下 GPU 大部分时间都在等 CPU 发指令，单纯加速 GPU 核内部计算无法突破主机派发墙。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在执行 CUDA Graph 流捕获（Stream Capture）的过程中，流里提交的每一个核函数都会立即在 GPU 上真实运算完毕并把结果写进输出显存，同时驱动顺便把它们录成静态图。",
+        "ans": "F",
+        "ok": "判断准确！流捕获阶段 GPU 并不会真正执行任何核函数，驱动程序仅录制节点、参数快照与依赖边构建 DAG；直到图实例化并调用重放（Replay）时，核函数才会在 GPU 上真正运行！",
+        "bad": "概念误区！捕获期只录 DAG 不真实计算，这也是为什么捕获期严禁把“输出张量”拷回主机做条件判断的根本原因。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "为了使手写跨卡 CustomAllreduce 支持 CUDA Graph 全图捕获，核函数在捕获期可以直接从预分配的设备端指针表数组中切出一个占位槽作为固化参数，待整张图捕获结束后再跨进程交换 IPC 句柄并将真实对端指针回填进该占位槽。",
+        "ans": "T",
+        "ok": "正确！这就是 SGLang/vLLM 破解捕获期对端 IPC 地址未决难题的经典“间接指针表占位 + 捕获后延迟回填”设计，既不破坏捕获期零同步铁律，又无需在重放时修改固化核参数。",
+        "bad": "该设计完全正确，正是 custom_all_reduce.cuh 中 graph_unreg_buffers_ 与 register_graph_buffers 的核心实现。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在使用 CUDA Graph 离散分桶重放时（例如实际批量 raw_bs = 5 命中 padded_bs = 8 的静态图），只需把前 5 行的真实数据拷进固定槽位即可，[5:8] 的填充尾可以放心地留着上次推理的旧数据不做任何处理。",
+        "ans": "F",
+        "ok": "判断准确！填充尾若残留历史脏数据（例如上次遗留的超大位置索引或他人请求的 KV Cache 槽号），图内全量执行的词嵌入、验证核或注意力写入会立刻引发非法访存崩溃或静默覆写活跃请求的 KV 数据！必须按 PaddingPolicy 精准归零或填哨兵。",
+        "bad": "严重生产事故隐患！input_ids、positions、out_cache_loc 等槽位的填充尾必须归零（ZERO），seq_lens 必须填哨兵值（FILL_SENTINEL）。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的双阶段图配置中，Decode 阶段默认采用全图捕获（FULL）以彻底消灭发射墙，而 CUDA 平台上的 Prefill 阶段默认采用可中断分段图（BREAKABLE），并且当在线请求超出 max_context_size 或 max_seq_len 时会自动回退至 Eager 模式。",
+        "ans": "T",
+        "ok": "正确！Decode 计算轻、发射墙最重故默认 FULL；Prefill 动态序列长度与复杂注意力计划多故默认 BREAKABLE，超长/超大批次自然计算受限，平滑回退 Eager 既安全又无性能损失。",
+        "bad": "该描述与 cuda_graph_config.py 的生产默认策略完全一致。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的多流调度异常现象：工程师原本希望 Stream 1（Kernel A、C）与 Stream 2（Kernel B、D）全程并发运行，却发现中间向传统默认流（Stream 0）提交了一个小核函数 K_mid 后，并发度彻底断成三截。造成该现象的直接原因及标准修复方案是？",
+        "svg": "<svg viewBox=\"0 0 600 170\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"158\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"300\" y=\"28\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">某工程师创建了 Stream 1 与 Stream 2，但在中间误向传统默认流（Stream 0）提交了 K_mid</text>\n  <text x=\"20\" y=\"62\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Stream 1：</text>\n  <rect x=\"96\" y=\"46\" width=\"120\" height=\"24\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"156\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Kernel A</text>\n  <rect x=\"356\" y=\"46\" width=\"120\" height=\"24\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"416\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Kernel C</text>\n\n  <text x=\"20\" y=\"100\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">默认流 0：</text>\n  <rect x=\"226\" y=\"84\" width=\"120\" height=\"24\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.2\" stroke=\"var(--error)\"/>\n  <text x=\"286\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Kernel K_mid</text>\n\n  <text x=\"20\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Stream 2：</text>\n  <rect x=\"96\" y=\"122\" width=\"120\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"156\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Kernel B</text>\n  <rect x=\"356\" y=\"122\" width=\"120\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\"/>\n  <text x=\"416\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Kernel D</text>\n\n  <line x1=\"220\" y1=\"42\" x2=\"220\" y2=\"152\" stroke=\"var(--error)\" stroke-width=\"1.8\" stroke-dasharray=\"4,3\"/>\n  <line x1=\"352\" y1=\"42\" x2=\"352\" y2=\"152\" stroke=\"var(--error)\" stroke-width=\"1.8\" stroke-dasharray=\"4,3\"/>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 硬件不支持超过 2 个流同时执行；必须把所有核合并成一个核"
+          },
+          {
+            "v": "B",
+            "t": "B. 传统默认流具有隐式全局阻塞语义，启动前强等 A/B 完成、结束前卡死 C/D；修复方法为将所有流设为非阻塞流，并改用显式自定义非阻塞流提交 K_mid"
+          },
+          {
+            "v": "C",
+            "t": "C. K_mid 触发了共享内存 Bank 冲突导致全卡锁死；增加共享内存 Padding 即可"
+          },
+          {
+            "v": "D",
+            "t": "D. CUDA Event 写反了方向；把 Record 改成 Wait 即可"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "诊断精准！图上清晰展示了 Legacy 默认流 0 前后拉起两道隐式全卡同步红线，强制 A/B 结束后才跑 K_mid，K_mid 结束后才放行 C/D。彻底摒弃默认流并全员采用非阻塞流即可解开死结。",
+        "bad": "回顾 K1 传统默认流陷阱：向默认流 0 提交任务会自动与所有普通阻塞流隐式同步，导致并发被拦腰斩断。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "某 70B 模型 Decode 推理单步需要启动 500 个小核函数，平均单核主机派发耗时 14 μs，平均单核 GPU 纯执行耗时 6 μs。现开启 CUDA Graph 全图重放（单次 GraphLaunch 耗时 20 μs，图前 Buffer Registry 分组拷贝与复位耗时 30 μs）。估算开启全图重放后，单步推理总耗时与端到端加速比最接近？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从 7.00 ms 降至 3.05 ms，加速约 2.30 倍"
+          },
+          {
+            "v": "B",
+            "t": "B. 从 3.00 ms 降至 0.05 ms，加速约 60 倍"
+          },
+          {
+            "v": "C",
+            "t": "C. 从 10.00 ms 降至 7.05 ms，加速约 1.42 倍"
+          },
+          {
+            "v": "D",
+            "t": "D. 耗时维持 7.00 ms 不变，因为总计算量没变"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "定量核算无误！Eager 模式下因 14 μs > 6 μs 彻底 CPU-Bound，单步耗时 ≈ 500 × 14 μs = 7.00 ms（尾核多加 6 μs 可忽略）；开启 CUDA Graph 后主机总开销仅 20 + 30 = 50 μs，GPU 连续无气泡执行 500 × 6 μs = 3.00 ms，总计约 3.05 ms，端到端提速 7.00 / 3.05 ≈ 2.30 倍！",
+        "bad": "Eager 耗时受 CPU 派发墙支配：500 × 14 μs = 7.00 ms；CUDA Graph 耗时 = 30 + 20 + 500 × 6 = 3,050 μs = 3.05 ms；加速比 7.00 / 3.05 ≈ 2.30×。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】以下四段算子或其 Python 封装代码的行为中，哪些在 CUDA Graph 流捕获（Stream Capture）期间会直接违反硬约束导致捕获失败或重放严重错误？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在前向函数里写 if mask.sum().item() > 0: 分支决定是否启动稀疏计算核"
+          },
+          {
+            "v": "B",
+            "t": "B. 调用 torch.nonzero(flags) 动态生成长度取决于张量内容的索引数组并作为下个核的 Grid 大小"
+          },
+          {
+            "v": "C",
+            "t": "C. 核函数启动固定最大 Grid，并在核内部读取固定地址设备缓冲区 seq_lens[blockIdx.x] 对超界块执行早退"
+          },
+          {
+            "v": "D",
+            "t": "D. 在流捕获态内调用阻塞式的同步 Host-Device 内存拷贝把设备端计数拉回 CPU"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "全对！A（.item() 同步拉回主机）、B（nonzero 触发同步且形状动态）、D（同步拷贝）均触犯 CUDA Graph 红线；C 正是合规的“固定最大 Grid + 设备端元数据早退”典范写法！",
+        "bad": "请逐项排查：C 是完全兼容 CUDA Graph 的正确写法，而 A、B、D 均引入了捕获期禁止的 Host-Device 同步或动态形状控制流。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 SGLang 的 CudaGraphBufferRegistry 固定显存注册表设计，以下哪些陈述是准确无误的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. input_ids、positions 与 out_cache_loc 的填充尾必须采用 ZERO 策略归零，防止图内词嵌入、验证核或注意力写入触发非法访存或污染活跃请求的 KV Cache"
+          },
+          {
+            "v": "B",
+            "t": "B. 注册表将所有启用的 GPU 槽位 (dst, src) 收集起来通过 _grouped_foreach_copy_ 合并分组拷贝，减少图前拷贝的核函数启动次数"
+          },
+          {
+            "v": "C",
+            "t": "C. 若某槽位的动态源张量经 same_tensor_view 校验与目标静态槽位已是完全相同的物理存储视图，则直接零开销跳过本次拷贝"
+          },
+          {
+            "v": "D",
+            "t": "D. 每次重放不同批量时，注册表都会先释放旧的静态缓冲区，再重新向 PyTorch 申请刚好等于当前 padded_bs 大小的新显存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 精准涵盖尾部安全治理、分组批量拷贝优化与同视图免拷贝剪枝；D 完全背离固定地址初衷，注册表在初始化按 max_bs/max_num_tokens 一次性分配固定底层存储，每步仅取稳定首地址的前缀切片！",
+        "bad": "警惕 D 项：释放再重分配必然改变 data_ptr 彻底破坏 CUDA Graph 固化指针！A、B、C 均为真实源码设计。"
+      },
+      {
+        "id": "mc5",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 CustomAllreduce 的 register_graph_buffers 中，SGLang 注释特别说明：捕获期记录下的未注册输入缓冲区地址（graph_unreg_buffers_）刻意不做地址去重，即便本卡分配器复用了相同地址也会再次占一个新槽位。这样设计的深层分布式原因是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. C++ 标准库不支持对指针数组进行去重排序"
+          },
+          {
+            "v": "B",
+            "t": "B. 不同 GPU 进程之间的内存池分配模式可能存在细微差异（例如 Rank 1 两次 AllReduce 复用了同一本地地址，但 Rank 2 拿到了两个不同地址），若单边去重会导致各卡槽位错位"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 IPC 句柄不支持引用计数，重复打开会立刻崩溃"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了故意多占显存提高 GPU 显存占用率指标"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "太透彻了！各卡是独立操作系统进程，内存池复用次序未必 100% 同步：Rank 1 两次通信碰巧同址但 Rank 2 异址，若各自在本地去重就会导致两张卡记录的缓冲槽位数量和下标彻底错乱！保留顺序一一对应，靠底层句柄去重缓存控制映射开销，堪称分布式工程神来之笔。",
+        "bad": "回看卡片 3 与源码注释：Rank 1 可能复用同一地址而 Rank 2 分到不同地址，单边去重会导致跨进程 All-Gather 槽位下标失配！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 CudaGraphConfig 中，为什么 Prefill 阶段若启用全图模式（Backend.FULL）需要额外配置 full_prefill_max_req 与 max_seq_len 等边界参数，且在 CUDA 平台默认仍优先选择可中断分段图（Backend.BREAKABLE）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 Prefill 阶段完全不支持任何矩阵乘法算子放入 CUDA Graph"
+          },
+          {
+            "v": "B",
+            "t": "B. Prefill 请求数、序列长度与前缀缓存结构高度动态，全图需要按固定请求槽与 Token 桶填充（可能引入计算浪费且需防超长序列越界），分段图可在动态注意力处切开、兼顾灵活与减发射开销"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 FULL 模式只能运行在单卡上，不支持张量并行通信"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 BREAKABLE 模式能把 GPU 核心主频自动超频 50%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准透彻！Prefill 面临动态请求数、动态上下文长度和前缀缓存命中变化，全图需要固化最大请求槽位与 Token 桶（超限须回退 Eager），而 BREAKABLE 把计算规整的线性层/Norm/MoE/通信收入子图、在动态注意力规划处切开，是极佳的默认工程折中。",
+        "bad": "A、C、D 均与事实不符；B 准确道出了 Prefill 高度动态形状下 FULL 填充代价与 BREAKABLE 灵活性的核心权衡。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "现代 GPU 硬件前端通过【空1】架构提供多条独立硬件工作队列以消除不同软件流之间的【空2】（英文可写 False Dependency），并配合非阻塞流与 CUDA Event 实现跨流精准异步重叠。",
+        "blanks": [
+          {
+            "ph": "空1：硬件多队列架构名，如 Hyper-Q",
+            "std": "Hyper-Q",
+            "accept": [
+              "Hyper-Q",
+              "hyper-q",
+              "HyperQ",
+              "多硬件队列"
+            ]
+          },
+          {
+            "ph": "空2：中文或英文术语",
+            "std": "虚假依赖（False Dependency）",
+            "accept": [
+              "虚假依赖",
+              "False Dependency",
+              "false dependency",
+              "假依赖",
+              "虚假依赖（False Dependency）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 Decode 阶段，当单核的【空1】耗时显著高于 GPU 纯执行耗时时，执行时间线上会出现大片 SM 空转气泡，整个推理步退化为典型的【空2】受限（填硬件瓶颈域，如 CPU-Bound）。",
+        "blanks": [
+          {
+            "ph": "空1：主机侧瓶颈耗时名",
+            "std": "主机启动开销（Host Launch Overhead）",
+            "accept": [
+              "主机启动",
+              "主机启动开销",
+              "启动开销",
+              "派发",
+              "主机派发",
+              "核函数启动",
+              "Host Launch Overhead",
+              "CPU派发",
+              "发射开销"
+            ]
+          },
+          {
+            "ph": "空2：CPU / CPU-Bound",
+            "std": "CPU（CPU-Bound）",
+            "accept": [
+              "CPU",
+              "cpu",
+              "CPU-Bound",
+              "cpu-bound",
+              "主机",
+              "CPU受限",
+              "主机受限",
+              "CPU（CPU-Bound）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "CUDA Graph 的完整生命周期依次包含流捕获（录制【空1】结构）、实例化预编译，以及运行期单次极轻量级的【空2】（英文可写 Replay）提交。",
+        "blanks": [
+          {
+            "ph": "空1：图论拓扑结构名",
+            "std": "有向无环图（DAG）",
+            "accept": [
+              "DAG",
+              "dag",
+              "有向无环图",
+              "有向无环图（DAG）",
+              "依赖图",
+              "静态图"
+            ]
+          },
+          {
+            "ph": "空2：执行期动作名",
+            "std": "重放（Replay）",
+            "accept": [
+              "重放",
+              "Replay",
+              "replay",
+              "图重放",
+              "重放（Replay）",
+              "图启动"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "CUDA Graph 捕获期严禁任何【空1】同步与动态显存重分配；针对多卡 CustomAllreduce 在捕获期尚未拿到对端 IPC 指针的难题，框架先从设备端指针表中分配固定占位槽作为核参数，待图捕获完成后统一交换句柄并执行【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：主机与设备间同步",
+            "std": "Host-Device（主机-设备）",
+            "accept": [
+              "Host-Device",
+              "host-device",
+              "主机-设备",
+              "主机设备",
+              "CPU-GPU",
+              "cpu-gpu",
+              "主机与设备",
+              "Host-Device（主机-设备）"
+            ]
+          },
+          {
+            "ph": "空2：捕获后的补全动作",
+            "std": "延迟回填（注册回填）",
+            "accept": [
+              "延迟回填",
+              "回填",
+              "延迟注册",
+              "指针回填",
+              "地址回填",
+              "IPC回填",
+              "延迟回填（注册回填）",
+              "register_graph_buffers"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 CudaGraphBufferRegistry 中，当实际批量小于捕获桶大小（raw_n < padded_n）时，out_cache_loc 与 positions 等槽位必须采用【空1】填充策略防止越界或破坏他人 KV Cache；而在阶段二搬运有效前缀时，通过将同类型槽位合并为一次【空2】大幅降低图前拷贝启动次数。",
+        "blanks": [
+          {
+            "ph": "空1：PaddingPolicy 策略名",
+            "std": "ZERO（归零）",
+            "accept": [
+              "ZERO",
+              "zero",
+              "归零",
+              "清零",
+              "ZERO（归零）",
+              "PaddingPolicy.ZERO"
+            ]
+          },
+          {
+            "ph": "空2：合并拷贝方法",
+            "std": "分组批量拷贝（_grouped_foreach_copy_）",
+            "accept": [
+              "分组拷贝",
+              "分组批量拷贝",
+              "批量拷贝",
+              "foreach拷贝",
+              "_grouped_foreach_copy_",
+              "foreach_copy_",
+              "分组批量拷贝（_grouped_foreach_copy_）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 SGLang 的双阶段图架构中，Decode 阶段默认选用【空1】全图后端彻底粉碎发射墙，而 CUDA 平台上的 Prefill 阶段默认选用【空2】分段图后端，以绕开动态注意力计划并减少填充浪费。",
+        "blanks": [
+          {
+            "ph": "空1：FULL / 全图",
+            "std": "FULL（全图）",
+            "accept": [
+              "FULL",
+              "full",
+              "全图",
+              "Backend.FULL",
+              "FULL（全图）"
+            ]
+          },
+          {
+            "ph": "空2：BREAKABLE / 可中断分段图",
+            "std": "BREAKABLE（可中断分段图）",
+            "accept": [
+              "BREAKABLE",
+              "breakable",
+              "分段图",
+              "可中断分段图",
+              "BCG",
+              "Backend.BREAKABLE",
+              "BREAKABLE（可中断分段图）"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Decode CPU-Bound 发射墙诊断与 CUDA Graph 收益定量核算",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某在线推理团队对一个 64 层 Transformer 模型（Batch=2 Decode）做了两个月底层核函数调优，把全模型 480 个核函数的 GPU 累计纯执行时间从 3.6 ms 压降到了 2.4 ms（平均单核 5 μs），但实测端到端单步延迟却几乎一直卡在 6.2 ms 毫无起色！经 Nsight Systems 剖析发现，每核主机端派发平均耗时 13 μs。(1) 请定量解释为何两个月的底层核函数优化在端到端完全失效；(2) 若仅引入多 CUDA Stream 能否根本解决该问题？为什么？(3) 若全面启用 CUDA Graph（单次重放 25 μs，图前注册表更新 35 μs），请计算启用前后的端到端耗时、GPU 有效利用率与实际加速比。",
+        "svg": null,
+        "demo": "【示范答卷】\n(1) 底层算子优化端到端失效的定量诊断：\n- 480 个核函数在 Eager 模式下，光主机端逐核派发就需要 480 × 13 μs = 6.24 ms！\n- 优化前 GPU 纯算 3.6 ms（平均 7.5 μs/核 < 13 μs），优化后降至 2.4 ms（平均 5 μs/核 < 13 μs），前后均处于严重的 CPU-Bound 发射墙之下：每核干完 5 μs 后 GPU 就被迫空转 8 μs 等 CPU 递下一张指令单。所以算子内部再怎么快，只是把 GPU 空闲气泡从 5.5 μs 拉长到 8 μs，总耗时被死死锁在 ~6.24 ms！\n(2) 仅靠多 CUDA Stream 无法根治：\n- 多 CUDA Stream 可以让原本串行且独立的大任务（如计算与通信/拷贝）在硬件上重叠，但每一个提交到任何流上的核函数依然要经过 CPU 端 Python → PyTorch → 驱动的 13 μs 派发链路！6.24 ms 的主机发射墙丝毫未减，因此无法解决微秒级小核的 CPU-Bound 问题。\n(3) 启用 CUDA Graph 后的定量收益：\n- 启用前（Eager）：总耗时 ≈ 6.24 ms，GPU 有效利用率 = 2.4 / 6.24 ≈ 38.5%。\n- 启用后（CUDA Graph）：主机总开销骤降至 25 + 35 = 60 μs = 0.06 ms；GPU 按预编译 DAG 无气泡连发执行 2.4 ms，端到端总耗时 ≈ 2.46 ms！\n- GPU 有效利用率飙升至 2.4 / 2.46 ≈ 97.6%；端到端实际加速比 = 6.24 / 2.46 ≈ 2.54 倍！此时此前两个月的算子底层优化红利才真正 100% 兑现出来。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】精准算出主机派发总耗时 480×13μs = 6.24 ms > GPU 纯执行 2.4 ms，点明 CPU-Bound 发射墙导致算子优化变气泡"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】清晰指出多 Stream 仅解决设备端并发重叠，不减少 CPU 逐核发射次数，故无法破除发射墙"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确算出 Graph 重放总耗时 ~2.46 ms、GPU 利用率由 ~38.5% 升至 ~97.6% 及 ~2.54× 端到端加速比"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "将自定义 MoE 路由+通信算子改造为 CUDA Graph 兼容核的工程方案",
+        "pts": 14,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某团队手写了一个 MoE 动态路由与跨卡通信复合模块，在 Eager 模式下运行完美，但一开启 CUDA Graph 全图捕获就连环报错。经代码审查发现该模块存在以下四个典型写法：① 路由后调用 torch.nonzero 统计每个专家分到的真实 Token 数并回传 CPU 计算 Grouped GEMM 的 Grid 大小；② 每次前向在函数内部 torch.empty 新申请一个输出激活张量返回；③ 调用跨卡 CustomAllreduce 前在捕获流上直接执行跨进程 IPC 句柄交换；④ 遇到当前批次无 Token 路由到某专家时，用 Python if count.item() == 0: 跳过发射。请逐条指出违反了 CUDA Graph 的哪一条硬约束，并给出完整的可落地工程改造方案。",
+        "svg": null,
+        "demo": "【示范答卷】\n1. 违例①（nonzero 动态统计回传 CPU 决定 Grid）：\n- 违反硬约束一（禁止 Host-Device 同步）与硬约束三（Grid 维度必须捕获期静态固化）。\n- 改造方案：彻底移除 nonzero 与 CPU 动态算 Grid；改用静态最大上界（或持久化固定 SM 数 Grid），在设备端通过前缀扫描/分桶核（衔接第 4 章、第 12 章）把每个专家的真实 Token 计数与偏移表写入预分配的固定设备端元数据缓冲区，由 Grouped GEMM 核函数在设备端读取偏移表并跳过多余 Tile。\n2. 违例②（每次前向 torch.empty 动态分配输出并改变外部指针）：\n- 违反硬约束二（跨图边界输入输出显存地址必须静态固定，图内不可依赖外部动态指针变化）。\n- 改造方案：将跨图输入/输出及持久化元数据纳入固定地址缓冲区注册表（或图专属静态内存池），确保捕获与重放使用完全相同的固定设备地址指针。\n3. 违例③（捕获流上直接做跨进程 IPC 句柄同步交换）：\n- 违反硬约束一与硬约束四（捕获期禁止跨进程同步，且对端捕获态地址此时未决）。\n- 改造方案：参照 CustomAllreduce 两段式延迟回填——捕获期检测 cudaStreamIsCapturing，从预分配设备端 RankData 数组顺序切出空占位槽作固化核参数，并把本卡输入指针压入 graph_unreg_buffers；等整张图捕获结束后，统一导出 (基址句柄, 偏移) 并跨进程 All-Gather，再把重建的完整对端指针表一次性 H2D 拷回先前占位的设备端 RankData 内存。\n4. 违例④（Python if count.item() == 0: 动态分支）：\n- 违反硬约束一（.item() 强制触发 Host-Device 同步，且捕获期核尚未运行无真实数值，更不允许动态改变图拓扑）。\n- 改造方案：删除 Python 侧条件跳过逻辑，无条件在图中录制该算子，将判断下沉到设备端核函数入口——读取设备端计数为 0 时线程块直接早退返回（耗时不足半微秒，零主机同步）。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准定位违例①，给出固定上界/持久化 Grid + 设备端偏移元数据表下沉改造方案"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】精准定位违例②，给出固定地址槽位/静态缓冲注册表方案"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准定位违例③，完整写出捕获态检测 → 占位 RankData 槽 → 图后导出交换 IPC → 回填设备表闭环"
+          },
+          {
+            "id": "es2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】精准定位违例④，将 .item() 动态分支消除并下沉至核内早退返回"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Buffer Registry 尾部脏数据故障复盘与五类填充策略精准治理",
+        "pts": 10,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某大模型推理服务上线 CUDA Graph 离散分桶（bs 桶：1, 2, 4, 8, 16）后，先运行了一批长文本 Prefill 共享输入缓冲池，紧接着跑了一轮 raw_bs = 5（命中 padded_bs = 8 桶）的 Decode 重放。服务立刻出现两起致命线上事故：① 词嵌入与 FlashInfer 验证算子在填充行上触发 Illegal Memory Access（非法显存访问）崩溃；② 另一条正常请求生成的输出文本突然变成乱码，事后排查发现该请求的 KV Cache 页被静默覆写。请结合 CudaGraphBufferRegistry 的机制与 PaddingPolicy 深度复盘两起事故根因，并给出完整修复配置。",
+        "svg": null,
+        "demo": "【示范答卷】\n1. 事故①（非法显存访问崩溃）根因复盘：\n- 共享输入缓冲池（share_pool）在上一轮 Prefill 或更大批量推理时，在 input_ids 与 positions（或 mrope_positions）的第 [5:8] 行留下了超出常规词表范围的多模态哈希值或超大位置编号。\n- 本轮 Decode（raw_bs=5 → padded_bs=8）若未清空 [5:8] 填充尾，全图重放时词嵌入查表和验证计划核函数会按固化好的 8 行全部运行，读到残留的越界 Token ID 或越界位置索引，直接触发 GPU Illegal Memory Access 崩溃！\n2. 事故②（活跃请求 KV Cache 被静默覆写）根因复盘：\n- out_cache_loc 与 req_pool_indices 在 [5:8] 填充尾残留了上一轮已经归还、此刻已被调度器重新分配给另一条活跃请求的 KV Cache 物理槽位索引！\n- 全图重放执行 KV 写入算子时，填充行 [5:8] 的哑 Token 顺着残留的旧 out_cache_loc 把垃圾键值直接覆写进了那个活跃请求的物理 KV 页里，酿成静默乱码事故！\n3. 完整修复配置（对照 build_decode_registry）：\n- input_ids、positions、mrope_positions：配置 PaddingPolicy.ZERO，每当 raw_n < padded_n 强制将填充尾清零，保证查表与位置索引严格落在合法 0 号位置。\n- out_cache_loc、req_pool_indices、mamba_track_*：配置 PaddingPolicy.ZERO，确保所有填充行一律定向到预留的 0 号哑槽位，绝对不触碰任何活跃请求的 KV 页。\n- seq_lens / seq_lens_cpu：配置 PaddingPolicy.FILL_SENTINEL 并填入安全长度哨兵值（seq_len_fill_value），保证注意力算子安全跳过/处理填充行。\n- 性能兜底：阶段一仅在 raw_bs < padded_bs 或 raw_num_tokens < padded_num_tokens 时触发尾部复位，阶段二用 _grouped_foreach_copy_ 一次合并搬运有效前缀并利用 same_tensor_view 跳过同视图拷贝，兼得绝对安全与微秒级图前开销。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准复盘事故①：input_ids/positions 尾部残留上轮越界词表/位置值被图内全量读取导致非法访存"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准复盘事故②：out_cache_loc/req_pool_indices 残留已被复用的物理 KV 槽号导致填充行哑写污染活跃请求"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】给出各核心字段对应的 PaddingPolicy（ZERO vs FILL_SENTINEL）及分组批量拷贝、同视图跳过性能优化"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "端到端多卡大模型推理执行调度架构设计（全章综合）",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K5",
+          "K6"
+        ],
+        "prompt": "请为一台 8 卡 H100（NVSwitch + NVLS）在线大模型推理服务设计完整的执行流与 CUDA Graph 调度方案，同时服务高并发混合流量（既有 Batch=1~64 的超低延迟 Decode，又有 512~32768 Token 的长短混合 Prefill）。请从以下四个方面系统作答：(1) Decode 与 Prefill 阶段分别选用的图后端模式（FULL / BREAKABLE / DISABLED）及离散分桶、越界回退阈值设计；(2) 计算流、通信流与拷贝流的并发组织及避坑原则；(3) Buffer Registry 静态缓冲池在捕获、重放和 Eager 回退间的共享策略；(4) 如何与本章前 3 节的多卡通信算子（Custom AllReduce、AllReduce+RMSNorm 融合）协同达成端到端最优。",
+        "svg": null,
+        "demo": "【示范答卷】\n(1) 双阶段图后端与越界回退设计：\n- Decode 阶段：默认启用 Backend.FULL 全图捕获，配置密集离散批量桶（如 1, 2, 4, 8, 12, 16, 24, 32, 48, 64），将数百核派发压缩至单次 ~20 μs 提交，彻底粉碎 CPU-Bound 发射墙。\n- Prefill 阶段：默认选用 Backend.BREAKABLE 可中断分段图，绕过动态分页/稀疏注意力规划，同时把占核数最多的线性层、Norm、MoE 路由和通信纳入子图；若针对固定长度业务启用 FULL Prefill，则按 Token 桶与固定最大请求槽（full_prefill_max_req）捕获，并设定 max_context_size 与 max_seq_len，一旦长文本或超大请求数越界立即平滑回退 Eager（此时本就计算受限，几乎无发射开销损失）。\n(2) 多 Stream 并发与防坑组织：\n- 全部显式创建非阻塞流（Non-Blocking），绝不向传统默认流 Stream 0 提交任何任务以免隐式全局串行化；控制活跃流数不超过硬件队列上限（防 Hyper-Q 虚假依赖）；通过轻量 GPU Event 实现计算流与 KV 异步拷贝流/多卡通信流的无 CPU 握手。\n(3) Buffer Registry 缓冲共享策略：\n- 通过 share_pool=True 与 bind 机制令注册表与旧有输入缓冲区共用同一套按最大批量预分配的物理存储，确保捕获与重放 data_ptr 恒定不变；每次重放严格执行“尾部安全复位（ZERO/FILL_SENTINEL）→ grouped_foreach 批量拷贝 → post_fill 钩子”三阶段闭环。\n(4) 与多卡通信融合算子的全栈协同：\n- Decode 全图内部优先走 Lamport Push AllReduce + Residual + RMSNorm 单核融合（零 HBM 落地、免入口屏障），并借助 CustomAllreduce 的捕获态占位 + 图后延迟 IPC 回填实现全图零断点多卡通信，同时开启 Hopper PDL 进一步掩盖层间切核气泡；Prefill 大批量则自动切至 NVLS Pull 拉取平面，借 NVSwitch 网内规约压缩 43% 链路流量并释放 SM 算力。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】合理区分 Decode(FULL) 与 Prefill(BREAKABLE/分桶FULL)，并设 max_context_size/max_seq_len 越界回退 Eager"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】规划非阻塞计算/通信/拷贝多流，明确规避默认流 0 全局同步与 Hyper-Q 虚假依赖，用 Event 细粒度同步"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】设计 Buffer Registry 固定物理存储共享与三阶段更新（尾部安全策略 + 分组拷贝）"
+          },
+          {
+            "id": "es4_r4",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】打通全章协同：Decode 全图耦合融合通信核+PDL+延迟 IPC 回填，Prefill 大消息切换 NVLS Pull"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：多 Stream 并发队列、Host 发射墙定量模型与 CUDA Graph 加速（判断 1~3，单选 1~2，填空 1~3，解答 1）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"214\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">题解图示一：CPU-Bound 发射墙定量判据与 CUDA Graph 加速比计算</text>\n\n  <rect x=\"28\" y=\"54\" width=\"380\" height=\"150\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"218\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">Eager 逐核模式（N_k 个小核）</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 单核主机派发耗时 T_launch（常为 10~15 μs）</text>\n  <text x=\"44\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 单核 GPU 纯执行耗时 T_gpu（Decode 常仅 4~8 μs）</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 判定：当 T_launch &gt; T_gpu → 彻底 CPU-Bound！</text>\n  <text x=\"44\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">• 端到端下界 ≈ N_k · T_launch（GPU 气泡占比 1 - T_gpu/T_launch）</text>\n\n  <rect x=\"432\" y=\"54\" width=\"380\" height=\"150\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"622\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA Graph 重放模式（单次提交）</text>\n  <text x=\"448\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 主机仅付出 1 次 GraphLaunch (~15~25 μs)</text>\n  <text x=\"448\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 加上图前极少次分组拷贝 fill_from (~15 μs)</text>\n  <text x=\"448\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 端到端耗时 ≈ T_fill + T_graph_launch + N_k · T_gpu</text>\n  <text x=\"448\" y=\"178\" font-size=\"12\" fill=\"var(--primary)\">• GPU 彻底回到计算/访存受限，算子优化收益 100% 兑现！</text>\n</svg>",
+      "svg_caption": "图解 1：CPU-Bound 发射墙判据（T_launch > T_gpu）与 CUDA Graph 端到端耗时对比模型",
+      "body_html": "<p><strong>核心判据：“单核派发超执行，GPU 满屏皆气泡；单点算子难破局，静态重放一招消。”</strong></p>\n<ul>\n<li><strong>判断 1（✗）、单选 1（B）、填空 1（Hyper-Q；虚假依赖）</strong>：传统默认流（Stream 0）自带隐式全设备阻塞同步属性，会直接将 Stream 1 和 Stream 2 拦腰斩断；必须全员采用非阻塞自定义流，并控制并发流数不超 Hyper-Q 硬件队列上限。</li>\n<li><strong>判断 2（✓）、单选 2（A）、填空 2（主机启动开销；CPU）、解答 1</strong>：单选 2 中 Eager 被 <code>500 × 14 μs = 7.00 ms</code> 锁死，Graph 重放仅需 <code>30 + 20 + 500 × 6 = 3.05 ms</code>（提速 <strong>2.30×</strong>）。解答 1 同理，6.24 ms → 2.46 ms（利用率由 38.5% 飙升至 97.6%）。</li>\n<li><strong>判断 3（✗）、填空 3（有向无环图 DAG；重放）</strong>：切记流捕获期 GPU 不真实运行算子，仅录制 DAG；重放（Replay）阶段才按预编译图高速连发。</li>\n</ul>"
+    },
+    {
+      "title": "专题二：CUDA Graph 四大硬约束与多卡延迟 IPC 指针回填（判断 4，多选 3，单选 5，填空 4，解答 2）",
+      "svg": "<svg viewBox=\"0 0 840 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"224\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">题解图示二：CUDA Graph 四大硬约束违规红线与工业级解耦解法对照</text>\n\n  <rect x=\"24\" y=\"54\" width=\"390\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"36\" y=\"76\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">红线 1：捕获期 Host-Device 同步 / 动态控制流</text>\n  <text x=\"36\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">违例：.item()、torch.nonzero()、同步 cudaMemcpy</text>\n  <text x=\"36\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">正解：全异步计算 + 核内读设备端元信息 + 掩码屏蔽</text>\n\n  <rect x=\"426\" y=\"54\" width=\"390\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"438\" y=\"76\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">红线 2：动态指针地址变化 / 动态池分配</text>\n  <text x=\"438\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">违例：每次迭代传新分配张量进重放图</text>\n  <text x=\"438\" y=\"116\" font-size=\"12\" fill=\"var(--success)\">正解：Buffer Registry 预分配静态槽 + share_pool 同址</text>\n\n  <rect x=\"24\" y=\"138\" width=\"390\" height=\"76\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"36\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">红线 3：动态 Grid / Block / 共享内存大小</text>\n  <text x=\"36\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">违例：按每步变化的实际 seq_len 决定 Grid 大小</text>\n  <text x=\"36\" y=\"200\" font-size=\"12\" fill=\"var(--success)\">正解：按离散分桶上限固定 Grid + 核内读 seq_lens 提前返回</text>\n\n  <rect x=\"426\" y=\"138\" width=\"390\" height=\"76\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"438\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">红线 4：多卡 IPC 对端地址捕获期尚未交换</text>\n  <text x=\"438\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">违例：捕获期强行通信交换句柄触发 Host 同步报错</text>\n  <text x=\"438\" y=\"200\" font-size=\"12\" fill=\"var(--success)\">正解：占位设备端 RankData[k]，图录完再统一交换并回填！</text>\n</svg>",
+      "svg_caption": "图解 2：CUDA Graph 四大违规红线与生产级解耦改造方案（含多卡延迟 IPC 回填）",
+      "body_html": "<p><strong>图安全（Graph-Safe）算子四铁律：零同步、定地址、固网格（元数据下沉）、多卡占位延回填。</strong></p>\n<ul>\n<li><strong>多选 3（ABD）、解答 2</strong>：<code>.item()</code>、<code>torch.nonzero()</code> 和同步拷贝均在捕获期强行触发 Host-Device 同步而崩溃；正确改造是将动态长度/偏移全部下沉到固定设备端元数据张量，由固定最大 Grid 内的线程块自行读取并早退。</li>\n<li><strong>判断 4（✓）、单选 5（B）、填空 4（Host-Device；延迟回填）</strong>：多卡 CustomAllreduce 在捕获期占位 <code>RankData[k]</code> 且<strong>刻意不对本卡复用地址去重</strong>，防止不同 Rank 内存池复用次序差异造成槽位下标失配；图录完后再批量导出句柄、全收集并一次性拷回占位设备内存。</li>\n</ul>"
+    },
+    {
+      "title": "专题三：Buffer Registry 五类填充策略与双阶段图后端架构（判断 5~6，多选 4，单选 6，填空 5~6，解答 3~4）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"214\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">题解图示三：Buffer Registry 五类填充策略与双阶段图后端（FULL vs BREAKABLE）选型</text>\n\n  <rect x=\"28\" y=\"54\" width=\"388\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"222\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">PaddingPolicy 尾部治理核心映射</text>\n  <text x=\"42\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• ZERO：input_ids / positions / out_cache_loc / req_pool</text>\n  <text x=\"42\" y=\"124\" font-size=\"12\" fill=\"var(--error)\">  (防止 Embedding 越界、校验越界与误覆写他人的 KV 槽!)</text>\n  <text x=\"42\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">• FILL_SENTINEL：seq_lens 填安全哨兵值</text>\n  <text x=\"42\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">• FILL_ONCE：初始化填一次永不重置 (encoder_lens)</text>\n  <text x=\"42\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">• KEEP_PAD / FOREACH_COPY：由调用方证明尾部不读</text>\n\n  <rect x=\"432\" y=\"54\" width=\"380\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"622\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Decode vs Prefill 图后端配置权衡</text>\n  <text x=\"446\" y=\"104\" font-size=\"12\" fill=\"var(--success)\">• Decode 默认 FULL：计算轻、发射墙重，全图收益最大</text>\n  <text x=\"446\" y=\"128\" font-size=\"12\" fill=\"var(--primary)\">• Prefill 默认 BREAKABLE：在动态注意力处分段切开</text>\n  <text x=\"446\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• Prefill 可选 FULL：按 token 桶与固定请求槽捕获</text>\n  <text x=\"446\" y=\"178\" font-size=\"12\" fill=\"var(--warning)\">• 越界防线：超出 max_context_size / max_seq_len 或</text>\n  <text x=\"446\" y=\"196\" font-size=\"12\" fill=\"var(--warning)\">  full_prefill_max_req 自动安全回退 Eager 模式</text>\n</svg>",
+      "svg_caption": "图解 3：Buffer Registry 尾部清零/哨兵治理策略与 Decode/Prefill 双阶段图模式权衡",
+      "body_html": "<p><strong>线上防崩溃命门：</strong>凡是图内全量扫描的索引与写址字段，填充尾绝对禁止残留历史脏值！</p>\n<ul>\n<li><strong>判断 5（✗）、多选 4（ABC）、填空 5（ZERO；分组批量拷贝）、解答 3</strong>：<code>input_ids</code> 与 <code>positions</code> 留脏值引发词嵌入/验证越界崩溃，<code>out_cache_loc</code> 与 <code>req_pool_indices</code> 留脏值直接覆写活跃请求的物理 KV 页！必须用 <code>ZERO</code> 归零、<code>seq_lens</code> 用 <code>FILL_SENTINEL</code> 填哨兵，并以 <code>_grouped_foreach_copy_</code> + <code>same_tensor_view</code> 压低图前拷贝开销。</li>\n<li><strong>判断 6（✓）、单选 6（B）、填空 6（FULL；BREAKABLE）、解答 4</strong>：Decode 默认 <code>FULL</code> 全图吃尽红利，Prefill 默认 <code>BREAKABLE</code> 分段绕开动态注意力计划，同时为长序列/大请求设立 <code>max_context_size</code>、<code>max_seq_len</code>、<code>full_prefill_max_req</code> 安全回退 Eager 边界。</li>\n</ul>"
+    }
+  ]
+}

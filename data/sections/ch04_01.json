@@ -1,0 +1,916 @@
+{
+  "id": "ch04_01",
+  "chapter": 4,
+  "section": "4.1",
+  "title": "Warp 洗牌指令（Shuffle）与零共享内存蝶形寄存器通信",
+  "subtitle": "绕过片上共享内存与线程块同步栅栏，直击 SM 内部 32 通道寄存器交叉开关，掌握四大洗牌拓扑、5 轮异或蝶形全规约、子束隔离与硬件单指令规约加速。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.3 SIMT 锁步执行、独立线程调度（ITS）与分支发散代价",
+    "3.2 共享内存 Bank 冲突与同步栅栏"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "寄存器直连交叉开关与零共享内存通信优势",
+      "summary": "理解线程束内洗牌（Shuffle）通过 SM 专用硬件互连网络直接交换 32 位寄存器的机理，定量对比其相较共享内存绕道路径在延迟、容量与同步开销上的全面胜出。"
+    },
+    {
+      "id": "K2",
+      "name": "四大洗牌通信拓扑与越界钳位语义",
+      "summary": "精准掌握索引广播（Broadcast）、向上移位（Up）、向下移位（Down）和按位异或（XOR）四类源道号映射公式，牢记上下移位越界时“保留自身原值而非填零”的硬件行为。"
+    },
+    {
+      "id": "K3",
+      "name": "5 轮异或蝶形全规约（Butterfly All-Reduce）",
+      "summary": "吃透 32 线程经掩码 16→8→4→2→1 五轮异或交换后全体线程同步持有全局规约结果的数学原理，以及相比向下移位单向树规约省去额外广播的工程优势。"
+    },
+    {
+      "id": "K4",
+      "name": "子束逻辑宽度切分（Sub-Warp Width）与位域区间规约",
+      "summary": "掌握宽度为 2 的幂次（2/4/8/16/32）的逻辑分区边界隔离机制，以及通过起止位域区间实现连续分组规约与等跨步分组规约的统一模型。"
+    },
+    {
+      "id": "K5",
+      "name": "独立线程调度（ITS）下的活跃成员掩码铁律",
+      "summary": "厘清 Volta 架构引入独立线程调度后为何强制使用带成员掩码的同步洗牌原语，彻底规避条件早退与掩码不匹配引发的死锁和未定义读取。"
+    },
+    {
+      "id": "K6",
+      "name": "Ampere / Blackwell 硬件单指令规约加速演进",
+      "summary": "了解 SM80 起的 32 位整型单指令硬件规约单元与 SM100 的 FP32 最大/最小值硬件直通机制，理解软件 5 轮洗牌与硬件单指令规约的自动派发边界。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、通信路径革命",
+      "title": "为什么不再用共享内存做束内交换？SM 内部寄存器直连交叉开关微架构",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在第 3 章中，我们学会了用片上共享内存（SMEM）实现线程块（CTA）内部成百上千条线程的高速数据共享。然而，在归一化（RMSNorm / LayerNorm）、安全 Softmax 找最大值与求和、以及混合专家（MoE）路由排序等大模型高频核心算子中，最频繁发生的其实是<strong>同一个线程束（Warp）内部 32 条线程之间的小粒度标量汇总与数据交换</strong>。如果为这短短 32 个浮点数的通信去借道共享内存，硬件必须付出沉重的三段式代价：</p><ol><li><strong>写回片上内存：</strong>32 条线程将私有寄存器中的标量写入共享内存数组，消耗 1 条片上存储指令（约 20~30 周期延迟）及至少 128 字节共享内存容量；</li><li><strong>全局栅栏停顿：</strong>插入线程块级同步栅栏，迫使同一线程块内其余无关的线程束也停下等待，产生显著的流水线气泡与调度开销；</li><li><strong>读出并易撞 Bank：</strong>线程从共享内存跨步读取伙伴数据，稍有不慎便触发多路 Bank 冲突（例如按步长 2、4、8 缩减时频繁撞体），再次拉高访存周期。</li></ol><p>为了彻底终结这一浪费，NVIDIA 自 Kepler 架构起在每个流多处理器（SM）的执行子分区内部专门铺设了一条<strong>32 通道寄存器直连数据通路（Shuffle 交叉开关网络）</strong>。在同一线程束内部，一条线程可以直接从同一线程束另一条线程的 32 位物理寄存器中把数值“抓取”到自己的目标寄存器中，全程<strong>不触碰任何共享内存字节、不触发任何 Bank 冲突、也无需阻塞线程块内其他线程束</strong>！</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>对比维度</th><th>传统共享内存（SMEM）中转通信</th><th>线程束洗牌（Warp Shuffle）寄存器直连</th></tr></thead><tbody><tr><td>硬件物理载体</td><td>SM 统一片上 SRAM（需经过地址计算与 32-Bank 交叉开关）</td><td>线程束寄存器文件内部专用互连直通网络</td></tr><tr><td>共享内存容量消耗</td><td>每线程束至少占用 128 字节（压缩单 SM 活跃块占用率）</td><td><strong>0 字节（完全零共享内存占用）</strong></td></tr><tr><td>通信与同步开销</td><td>写内存 + 块级同步栅栏 + 读内存（累计约 40~60 周期）</td><td>单条硬件洗牌指令自带束内汇聚语义（约 2~4 周期）</td></tr><tr><td>Bank 冲突风险</td><td>跨步读极易引发 2-Way 至 32-Way 冲突</td><td><strong>绝对零 Bank 冲突</strong>（根本不经过 SRAM 存储体）</td></tr><tr><td>作用域边界</td><td>整个线程块内所有线程束（最多 1024 线程）</td><td>严格限定在单个线程束内部（32 线程，跨束仍需 SMEM）</td></tr></tbody></table></div><div class='tb-callout tint-primary'><strong>架构黄金分工法则：</strong>“束内全走寄存器洗牌，跨束再用极小共享内存汇合。”正是这一分层哲学，让现代大模型算子仅凭区区 32~128 字节共享内存即可完成上千线程的极速块级规约。</div>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、四大拓扑原语",
+      "title": "广播、上移、下移与异或：四大洗牌拓扑映射公式与越界钳位行为",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>记同一线程束内各线程的道号（Lane ID）为 <strong>L ∈ {0, 1, ..., 31}</strong>，当前每条道在私有寄存器中持有的输入值为 <strong>v<sub>L</sub></strong>。GPU 硬件为洗牌指令提供了四种极简却覆盖全部并行通信模式的源道号路由规则，每条指令均在单拍发射中同时为 32 条线程计算出各自的源道号 <strong>src</strong>，并将 <strong>v<sub>src</sub></strong> 送入本道返回寄存器：</p><ul><li><strong>1. 索引广播（Indexed / Broadcast）：</strong>每条道显式指定自己想读取的目标道号 <code>src</code>（不同道甚至可以各自指定不同的源道号，实现任意 32 元素置换）。最常见用法是全部 32 道指定同一个源道号（如 <code>src = 0</code>），硬件在单指令内将 0 号道的数值向全体 32 道同时多播，常用于将规约结果或枢轴阈值瞬间分发给整个线程束。</li><li><strong>2. 向上移位（Shift Up · 步长 δ）：</strong>高编号道向低编号道读取，源道号公式为 <code>src = L − δ</code>，数据沿道号递增方向“向右/向上平移”δ 格。<strong>极易踩坑的硬件细节：</strong>当 <code>L &lt; δ</code> 发生下溢越界时，硬件<strong>并不会返回 0，而是静默钳位并返回本道自身的旧值 v<sub>L</sub></strong>！因此，在使用向上移位构建正向并行前缀和（Inclusive Scan）时，外层必须显式判断 <code>L ≥ δ</code> 才执行累加，否则前 δ 条道会把自身数值错误地翻倍相加！</li><li><strong>3. 向下移位（Shift Down · 步长 δ）：</strong>低编号道向高编号道读取，源道号公式为 <code>src = L + δ</code>，数据沿道号递减方向“向左/向下平移”δ 格。同样地，当 <code>L + δ ≥ 宽度</code> 发生上溢越界时，硬件<strong>保留本道自身旧值 v<sub>L</sub> 而非填 0</strong>。向下移位常用于树形单向规约（每轮步长减半，最终仅道 0 持有完整规约总和）或反向后缀扫描。</li><li><strong>4. 按位异或蝶形（Butterfly XOR · 掩码 m）：</strong>源道号由道号与位掩码做按位异或得到，即 <code>src = L ⊕ m</code>。因为异或运算满足自反律 <code>(L ⊕ m) ⊕ m = L</code>，所以每条道都与唯一伙伴构成<strong>完全对称的双向互换对</strong>：当掩码 <code>m</code> 小于逻辑宽度时，<strong>所有 32 条道的源道号永远落在合法范围内，绝无越界与浪费</strong>！</li></ul><p>需要注意，原生洗牌指令的单次硬件通道宽度为 <strong>32 比特（4 字节）</strong>。如果待传输的是 64 位双精度浮点（FP64）或 64 位整型，编译器会自动把 64 位拆成高低两个 32 位寄存器，连续发射两条洗牌指令再重新拼装；而对于两个紧邻打包的 16 位半精度数（如 32 位打包双半精度），则恰好一条洗牌指令即可一次性同步传输两个数值，带宽直接翻倍。</p>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">线程束四大洗牌（Shuffle）通信拓扑与越界钳位语义总览（以 8 道子束为例）</text>\n\n  <!-- 1. Broadcast -->\n  <rect x=\"20\" y=\"38\" width=\"392\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"34\" y=\"58\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 索引广播（Broadcast · 源道号 = 2）</text>\n  <text x=\"398\" y=\"58\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">一对多全员分发</text>\n  <!-- Top row src -->\n  <rect x=\"34\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"53\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0</text>\n  <rect x=\"78\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"97\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1</text>\n  <rect x=\"122\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--primary)\" stroke=\"var(--primary)\"/><text x=\"141\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L2</text>\n  <rect x=\"166\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"185\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L3</text>\n  <rect x=\"210\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"229\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L4</text>\n  <rect x=\"254\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"273\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L5</text>\n  <rect x=\"298\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"317\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6</text>\n  <rect x=\"342\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"361\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7</text>\n  <!-- Arrows from L2 -->\n  <line x1=\"141\" y1=\"90\" x2=\"53\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"97\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"141\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"185\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"229\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"273\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"317\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"141\" y1=\"90\" x2=\"361\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.3\" marker-end=\"url(#arr-p)\"/>\n  <!-- Bottom row dst -->\n  <rect x=\"34\" y=\"122\" width=\"346\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1\"/>\n  <text x=\"207\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">所有道 L0..L7 单周期同步获得 L2 的寄存器值（支持任意置换）</text>\n\n  <!-- 2. Up Shift -->\n  <rect x=\"428\" y=\"38\" width=\"392\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"442\" y=\"58\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">2. 向上移位（Shift Up · 步长 δ = 2）</text>\n  <text x=\"806\" y=\"58\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">源 = 本道 − δ</text>\n  <rect x=\"442\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"461\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L0</text>\n  <rect x=\"486\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"505\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L1</text>\n  <rect x=\"530\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"549\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L2</text>\n  <rect x=\"574\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"593\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L3</text>\n  <rect x=\"618\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"637\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L4</text>\n  <rect x=\"662\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"681\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L5</text>\n  <rect x=\"706\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"725\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6</text>\n  <rect x=\"750\" y=\"68\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"769\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7</text>\n  <!-- Arrows shifted right by 2 -->\n  <line x1=\"461\" y1=\"90\" x2=\"549\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"505\" y1=\"90\" x2=\"593\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"549\" y1=\"90\" x2=\"637\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"593\" y1=\"90\" x2=\"681\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"637\" y1=\"90\" x2=\"725\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"681\" y1=\"90\" x2=\"769\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"1.4\" marker-end=\"url(#arr-s)\"/>\n  <!-- Clamped lanes L0, L1 -->\n  <line x1=\"461\" y1=\"90\" x2=\"461\" y2=\"117\" stroke=\"var(--warning)\" stroke-width=\"1.4\" stroke-dasharray=\"3 2\"/>\n  <line x1=\"505\" y1=\"90\" x2=\"505\" y2=\"117\" stroke=\"var(--warning)\" stroke-width=\"1.4\" stroke-dasharray=\"3 2\"/>\n  <rect x=\"442\" y=\"122\" width=\"346\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1\"/>\n  <text x=\"615\" y=\"139\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L0,L1 下溢保留自身旧值（非 0！）· 专用于正向扫描</text>\n\n  <!-- 3. Down Shift -->\n  <rect x=\"20\" y=\"174\" width=\"392\" height=\"126\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"34\" y=\"194\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">3. 向下移位（Shift Down · 步长 δ = 2）</text>\n  <text x=\"398\" y=\"194\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">源 = 本道 + δ</text>\n  <rect x=\"34\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"53\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0</text>\n  <rect x=\"78\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"97\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1</text>\n  <rect x=\"122\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"141\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L2</text>\n  <rect x=\"166\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"185\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L3</text>\n  <rect x=\"210\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"229\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L4</text>\n  <rect x=\"254\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"273\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L5</text>\n  <rect x=\"298\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/><text x=\"317\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L6</text>\n  <rect x=\"342\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/><text x=\"361\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L7</text>\n  <!-- Arrows shifted left by 2 -->\n  <line x1=\"141\" y1=\"226\" x2=\"53\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"185\" y1=\"226\" x2=\"97\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"229\" y1=\"226\" x2=\"141\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"273\" y1=\"226\" x2=\"185\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"317\" y1=\"226\" x2=\"229\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"361\" y1=\"226\" x2=\"273\" y2=\"253\" stroke=\"var(--warning)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"317\" y1=\"226\" x2=\"317\" y2=\"253\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"3 2\"/>\n  <line x1=\"361\" y1=\"226\" x2=\"361\" y2=\"253\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"3 2\"/>\n  <rect x=\"34\" y=\"258\" width=\"346\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1\"/>\n  <text x=\"207\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L6,L7 上溢保留自身旧值 · 单向树规约最终汇入 L0</text>\n\n  <!-- 4. XOR Butterfly -->\n  <rect x=\"428\" y=\"174\" width=\"392\" height=\"126\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"442\" y=\"194\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">4. 按位异或蝶形（XOR · 掩码 m = 2）</text>\n  <text x=\"806\" y=\"194\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">源 = 本道 ⊕ m</text>\n  <rect x=\"442\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"461\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L0</text>\n  <rect x=\"486\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"505\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L1</text>\n  <rect x=\"530\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"549\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L2</text>\n  <rect x=\"574\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"593\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L3</text>\n  <rect x=\"618\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"637\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L4</text>\n  <rect x=\"662\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"681\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L5</text>\n  <rect x=\"706\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"725\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L6</text>\n  <rect x=\"750\" y=\"204\" width=\"38\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"769\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L7</text>\n  <!-- Symmetric butterfly pairs: 0<->2, 1<->3, 4<->6, 5<->7 -->\n  <line x1=\"461\" y1=\"226\" x2=\"549\" y2=\"253\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <line x1=\"549\" y1=\"226\" x2=\"461\" y2=\"253\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <line x1=\"505\" y1=\"226\" x2=\"593\" y2=\"253\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <line x1=\"593\" y1=\"226\" x2=\"505\" y2=\"253\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <line x1=\"637\" y1=\"226\" x2=\"725\" y2=\"253\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <line x1=\"725\" y1=\"226\" x2=\"637\" y2=\"253\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <line x1=\"681\" y1=\"226\" x2=\"769\" y2=\"253\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <line x1=\"769\" y1=\"226\" x2=\"681\" y2=\"253\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <rect x=\"442\" y=\"258\" width=\"346\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1\"/>\n  <text x=\"615\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">完全对称双向互换（0↔2, 1↔3, 4↔6, 5↔7），无越界浪费</text>\n</svg>",
+      "svg_caption": "图 1：线程束四大洗牌通信拓扑（Broadcast / Shift Up / Shift Down / Butterfly XOR）的数据路由与越界自留语义"
+    },
+    {
+      "badge": "三、蝶形全规约机理",
+      "title": "5 轮异或蝶形全规约（Butterfly All-Reduce）的数学完备性与零广播红利",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在 GPU 并行规约中，为什么工业界库函数（包括 SGLang 核心库）几乎清一色选用<strong>按位异或蝶形（XOR）</strong>而非向下移位（Down）来实现线程束级求和或求最大值？答案藏在<strong>超立方体（Hypercube）比特翻转完备性</strong>与<strong>规约后置依赖</strong>之中。</p><p>将 32 条线程的道号写成 5 位二进制数 <code>(b₄ b₃ b₂ b₁ b₀)₂</code>，它恰好对应一个五维超立方体的 32 个顶点。执行 5 轮异或蝶形规约，掩码依次取 <strong>16 (10000₂) → 8 (01000₂) → 4 (00100₂) → 2 (00010₂) → 1 (00001₂)</strong>：</p><ul><li><strong>第 1 轮（掩码 16）：</strong>翻转最高位 <code>b₄</code>，任意道 <code>L</code> 与 <code>L ⊕ 16</code> 互换并累加。完成后，每条道都持有“高 1 位覆盖全部 2 种取值、其余 4 位固定”的 <strong>2 元素局部和</strong>；</li><li><strong>第 2 轮（掩码 8）：</strong>翻转次高位 <code>b₃</code>，配对的两道在 <code>b₄</code> 上已覆满、在 <code>b₃</code> 上互补。累加后每条道都持有覆盖 <code>(b₄, b₃)</code> 全部 4 种组合的 <strong>4 元素局部和</strong>；</li><li><strong>第 3 轮（掩码 4）与第 4 轮（掩码 2）：</strong>分别把覆盖域扩大至 8 元素与 16 元素，全程无任何重复累加、也无任何元素遗漏；</li><li><strong>第 5 轮（掩码 1）：</strong>翻转最低位 <code>b₀</code>，相邻奇偶道将各自持有的 16 项偶道总和与 16 项奇道总和合并。此刻，<strong>全部 32 条道同时、对称地持有完全一致的 32 元素总和</strong>！</li></ul><p>对比之下，若采用向下移位（步长 16 → 8 → 4 → 2 → 1）做单向树规约，第 5 轮结束后只有 <strong>0 号道（Lane 0）</strong>拿到准确结果，其余 31 条道里存的是半成品甚至重复累加的脏值。在大模型 Softmax（每条线程都要减去全局最大值再除以全局指数和）或 RMSNorm（每条线程都要乘以全局方差倒数平方根）中，后续步骤需要<strong>所有 32 条线程立即用到最终规约值</strong>：向下移位必须额外追加第 6 条广播指令，平白多出 20% 的洗牌指令与一拍依赖延迟；而异或蝶形天然就是<strong>全规约（All-Reduce）</strong>，仅用 5 条洗牌指令一步到位！此外，因为加法/取最值满足交换律与结合律，掩码按降序 <code>16→8→4→2→1</code> 或升序 <code>1→2→4→8→16</code> 遍历完全等价，这为任意区间子集规约奠定了数学基石。</p>",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"295\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">按位异或蝶形全规约（Butterfly All-Reduce）对折演化网络（8 道缩略图 → 32 道仅需 5 轮）</text>\n\n  <!-- Left stage labels -->\n  <text x=\"20\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">初始寄存器</text>\n  <text x=\"20\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 1 轮 (⊕4)</text>\n  <text x=\"20\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 2 轮 (⊕2)</text>\n  <text x=\"20\" y=\"256\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 3 轮 (⊕1)</text>\n\n  <!-- Columns x centers: 145, 225, 305, 385, 465, 545, 625, 705 -->\n  <!-- Row 0: Initial values a0..a7 -->\n  <rect x=\"113\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"145\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L0: a0</text>\n  <rect x=\"193\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"225\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L1: a1</text>\n  <rect x=\"273\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"305\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L2: a2</text>\n  <rect x=\"353\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"385\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L3: a3</text>\n  <rect x=\"433\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"465\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L4: a4</text>\n  <rect x=\"513\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"545\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L5: a5</text>\n  <rect x=\"593\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"625\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L6: a6</text>\n  <rect x=\"673\" y=\"46\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"705\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L7: a7</text>\n\n  <!-- Stage 1 connections (XOR 4): 0<->4, 1<->5, 2<->6, 3<->7 -->\n  <line x1=\"145\" y1=\"72\" x2=\"465\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.75\"/>\n  <line x1=\"465\" y1=\"72\" x2=\"145\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.75\"/>\n  <line x1=\"225\" y1=\"72\" x2=\"545\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.55\"/>\n  <line x1=\"545\" y1=\"72\" x2=\"225\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.55\"/>\n  <line x1=\"305\" y1=\"72\" x2=\"625\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.55\"/>\n  <line x1=\"625\" y1=\"72\" x2=\"305\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.55\"/>\n  <line x1=\"385\" y1=\"72\" x2=\"705\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.75\"/>\n  <line x1=\"705\" y1=\"72\" x2=\"385\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"1.3\" opacity=\"0.75\"/>\n\n  <!-- Row 1: after XOR 4 -->\n  <rect x=\"113\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"145\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a0+a4</text>\n  <rect x=\"193\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"225\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a1+a5</text>\n  <rect x=\"273\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"305\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a2+a6</text>\n  <rect x=\"353\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"385\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a3+a7</text>\n  <rect x=\"433\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"465\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a0+a4</text>\n  <rect x=\"513\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"545\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a1+a5</text>\n  <rect x=\"593\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"625\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a2+a6</text>\n  <rect x=\"673\" y=\"110\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"705\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">a3+a7</text>\n\n  <!-- Stage 2 connections (XOR 2): 0<->2, 1<->3, 4<->6, 5<->7 -->\n  <line x1=\"145\" y1=\"136\" x2=\"305\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"305\" y1=\"136\" x2=\"145\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"225\" y1=\"136\" x2=\"385\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"385\" y1=\"136\" x2=\"225\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"465\" y1=\"136\" x2=\"625\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"625\" y1=\"136\" x2=\"465\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"545\" y1=\"136\" x2=\"705\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <line x1=\"705\" y1=\"136\" x2=\"545\" y2=\"174\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n\n  <!-- Row 2: after XOR 2 -->\n  <rect x=\"113\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"145\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">偶项和</text>\n  <rect x=\"193\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"225\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">奇项和</text>\n  <rect x=\"273\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"305\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">偶项和</text>\n  <rect x=\"353\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"385\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">奇项和</text>\n  <rect x=\"433\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"465\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">偶项和</text>\n  <rect x=\"513\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"545\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">奇项和</text>\n  <rect x=\"593\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"625\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">偶项和</text>\n  <rect x=\"673\" y=\"174\" width=\"64\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"705\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">奇项和</text>\n\n  <!-- Stage 3 connections (XOR 1): 0<->1, 2<->3, 4<->5, 6<->7 -->\n  <line x1=\"145\" y1=\"200\" x2=\"225\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"225\" y1=\"200\" x2=\"145\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"305\" y1=\"200\" x2=\"385\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"385\" y1=\"200\" x2=\"305\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"465\" y1=\"200\" x2=\"545\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"545\" y1=\"200\" x2=\"465\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"625\" y1=\"200\" x2=\"705\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"705\" y1=\"200\" x2=\"625\" y2=\"238\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n\n  <!-- Row 3: final All-Reduce -->\n  <rect x=\"113\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"145\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"193\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"225\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"273\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"305\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"353\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"385\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"433\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"465\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"513\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"545\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"593\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"625\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n  <rect x=\"673\" y=\"238\" width=\"64\" height=\"28\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/><text x=\"705\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">Σ(0..7)</text>\n\n  <!-- Right callout -->\n  <rect x=\"748\" y=\"46\" width=\"76\" height=\"220\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1\"/>\n  <text x=\"786\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">32 线程</text>\n  <text x=\"786\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">5 轮掩码</text>\n  <text x=\"786\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = 16</text>\n  <text x=\"786\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = 8</text>\n  <text x=\"786\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = 4</text>\n  <text x=\"786\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = 2</text>\n  <text x=\"786\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m = 1</text>\n  <text x=\"786\" y=\"234\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">免广播</text>\n  <text x=\"786\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全员同步</text>\n</svg>",
+      "svg_caption": "图 2：按位异或蝶形全规约网络（8 道 3 轮缩略演进与 32 道 5 轮掩码序列），终轮全体道对称持有完整总和"
+    },
+    {
+      "badge": "四、子束分区与位域规约",
+      "title": "子束逻辑宽度切分（Sub-Warp Width）与任意位域分组规约模型",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>并非所有算子的规约粒度都是整整 32 个元素。例如，小头维度注意力（Head Dim = 64，每线程 4 元素仅需 16 线程）、MoE 门控路由（8 专家或 16 专家聚合）、或低维矩阵向量乘中，我们经常希望把一个 32 线程的物理线程束逻辑切分成 <strong>2 组（每组 16 线程）、4 组（每组 8 线程）或 8 组（每组 4 线程）</strong>独立并行执行规约或扫描，彻底避免多组数据互相污染。</p><p>GPU 洗牌硬件原生提供了一个编译期常量的<strong>逻辑宽度参数 W ∈ {2, 4, 8, 16, 32}</strong>（必须是 2 的整数次幂）。当设定宽度 <code>W</code> 时，硬件会把 32 条物理道严格划为 <code>32 / W</code> 个互不相干的连续逻辑子束，并在子束边界竖起“硬隔离墙”：</p><ul><li><strong>索引广播：</strong>指定的源道号 <code>src</code> 被解释为<strong>子束内相对道号（0 至 W−1）</strong>，硬件自动加上本子束的基址偏移 <code>⌊L / W⌋ × W</code>，因此每个子束各自广播自己的代表道；</li><li><strong>向上/向下移位：</strong>越界钳位严格限制在各自子束内部，例如当 <code>W = 4</code>、<code>δ = 1</code> 向上移位时，第 4 号物理道（第二子束的段内 0 号道）向下减 1 触发本段下溢，直接保留自身旧值而绝不会越界窃取第 3 号道的值！</li><li><strong>按位异或蝶形：</strong>只要异或掩码 <code>m &lt; W</code>，翻转的比特位全落在低 <code>log₂(W)</code> 位以内，高位的子束编号天然保持不变，从而严格锁定在子束内部交换。</li></ul><p>更进一步，SGLang 核心库将洗牌规约抽象为通用的<strong>双边界位域规约模型 <code>[lo, hi)</code></strong>：只要选定两个 2 的幂次边界（较小者 <code>lo</code> 与较大者 <code>hi</code>），异或掩码仅翻转 <code>[log₂(lo), log₂(hi))</code> 这一段比特位。由此可以一举统一两种看似迥异的高频需求：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>配置模式（以 32 线程束为例）</th><th>翻转比特位范围</th><th>异或掩码序列</th><th>形成独立规约的道号分组集合</th><th>典型大模型算子场景</th></tr></thead><tbody><tr><td>整束全规约（32 → 1）</td><td>位 4, 3, 2, 1, 0</td><td>16, 8, 4, 2, 1</td><td>1 组：{0..31}</td><td>行级 RMSNorm、整束 Softmax</td></tr><tr><td>连续子束规约（8 → 1）</td><td>位 2, 1, 0</td><td>4, 2, 1</td><td>4 组：{0..7}, {8..15}, {16..23}, {24..31}</td><td>单线程束并发处理 4 行短向量/4 个 QK 头</td></tr><tr><td>跨步同偏移规约（32 → 8）</td><td>位 4, 3</td><td>16, 8</td><td>8 组：{0,8,16,24}, {1,9,17,25}, ..., {7,15,23,31}</td><td>二维矩阵分块按列折叠归并（4 组跨步求和）</td></tr><tr><td>奇偶两两配对（2 → 1）</td><td>仅位 0</td><td>1</td><td>16 组：{0,1}, {2,3}, ..., {30,31}</td><td>FP16/BF16 相邻实虚部或复数旋转配对</td></tr></tbody></table></div><div class='tb-callout tint-warning'><strong>工程防错红线：</strong>当使用子束宽度 <code>W &lt; 32</code> 执行移位扫描时，洗牌指令本身是段内隔离的，但软件外层判断是否累加的条件（如“相对道号 ≥ 偏移量”）必须使用<strong>段内相对道号（道号 mod W）</strong>而非整束道号（道号 mod 32）！否则第 2 个及以后的所有子束都会因为整束道号恒大于偏移量而误把边界自留值重复累加，导致难以察觉的静默数值灾难。</div>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、掩码铁律与硬件加速",
+      "title": "独立线程调度（ITS）下的活跃成员掩码规范与 Ampere / Blackwell 单指令硬件规约",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>回顾第 1 章 1.3 节：在 Pascal 及更早期的 GPU 架构中，同一线程束的 32 条线程共享唯一一个程序计数器（PC），硬件强迫它们锁步前移，因此早期的无掩码洗牌原语默认所有活跃线程天然处于同一条指令上。然而，自 <strong>Volta（SM70）架构引入独立线程调度（Independent Thread Scheduling，ITS）</strong>以来，每一条线程都拥有了独立的程序计数器与调用栈。如果一个线程束先经历了条件分支发散，即使分支结束后硬件也<strong>不再保证</strong>不同路径的线程会在进入洗牌指令前自动重聚！</p><p>为此，CUDA 9.0 起全面废弃无掩码洗牌，强制要求所有线程束原语传入一个 32 位无符号整数——<strong>活跃成员掩码（Active Member Mask）</strong>，其第 <code>i</code> 个比特位为 1 表示第 <code>i</code> 号道承诺参与本次同步洗牌。在执行洗牌前，硬件先依据该掩码把所有承诺参与的线程强制汇聚（Converge）到同一指令点，再打开寄存器交叉开关完成数据交换。开发者必须严守以下三条“生死红线”：</p><ol><li><strong>全员履约律（防死锁）：</strong>掩码中每一个置 1 的比特位对应的线程，都<strong>必须</strong>在控制流上真正抵达这条洗牌指令。如果代码先写了“越界线程直接返回”，紧接着有效线程却用全 1 掩码（十六进制 <code>0xFFFFFFFF</code>）发起洗牌，硬件汇聚屏障将无限期苦等已经退出的越界线程，引发不可恢复的 <strong>GPU 永久死锁（Hang）</strong>！</li><li><strong>读源合法律（防脏数据）：</strong>任何参与线程计算出的目标源道号，其对应位在掩码中也必须是 1；若试图从掩码位为 0 的未参与线程读取寄存器，硬件返回的是<strong>完全未定义的随机垃圾值</strong>。</li><li><strong>幺元填充最佳实践：</strong>面对长度非 32 整数倍的尾部数据，工业界最安全、性能最高的标准范式绝非“让越界线程提前退出再动态算掩码”，而是<strong>让整束 32 条线程全部留在主干控制流中</strong>——有效道加载真实数据，越界道直接向寄存器填入当前规约运算的<strong>数学幺元（Identity Element：求和填 0、求最大值填 −∞、求最小值填 +∞）</strong>，然后全员使用全 1 掩码痛快执行零发散洗牌，最后仅让有效道写回结果。</li></ol><p>进入现代大模型 GPU 世代，NVIDIA 进一步在硬件微架构里为全束规约装上了“涡轮增压器”——<strong>单指令线程束硬件规约单元（PTX <code>redux.sync</code> 指令家族）</strong>，直接取代原本需要串行 5 轮的 5 条洗牌 + 5 条算术指令（合计 10 条指令的依赖链）：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>硬件代际（计算能力）</th><th>硬件单指令规约支持范围</th><th>相比传统 5 轮洗牌蝶形的收益</th></tr></thead><tbody><tr><td>Volta / Turing (SM70~SM75)</td><td>无硬件单指令规约，全部回退至 5 轮异或洗牌</td><td>基准（5 条洗牌 + 5 条 ALU = 10 条依赖指令）</td></tr><tr><td>Ampere / Hopper (SM80~SM90)</td><td>支持 <strong>32 位有符号/无符号整型</strong>的求和、最大、最小、按位与/或/异或单指令规约</td><td>1 条指令完成 32 道整型规约，指令数与延迟大幅缩减，且支持任意非全 1 成员掩码</td></tr><tr><td>Blackwell (SM100)</td><td>新增 <strong>32 位单精度浮点（FP32）</strong>的 <strong>最大/最小值</strong>硬件单指令规约（含 NaN 传播选项）</td><td>在 Softmax、FlashAttention 找行最大值时直接以 1 条硬件指令取代 5 轮浮点洗牌比较！</td></tr></tbody></table></div><p>值得注意的是，<strong>FP32 浮点求和</strong>至今仍普遍采用软件 5 轮异或洗牌而非硬件单指令规约，根本原因在于浮点加法<strong>不满足严格结合律</strong>，需要确定性的软件规约树顺序来保障数值精度与批量可复现性。生产级算子库（如 SGLang 的线程束工具头文件）会在编译期通过架构宏与类型特征静态分派：命中整束 32 位整型或 Blackwell 浮点最值时直通硬件单指令，其余所有场景无缝降级为完全展开的异或洗牌蝶形循环，兼顾跨代可移植性与硬件极限吞吐。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "零共享内存异或蝶形全规约与子束边界动态推演沙盘",
+    "subtitle": "5 步交互式演示 8 线程子束（映射 32 线程 5 轮原理）如何在私有寄存器内完成对称全规约，并检验子束隔离墙与活跃掩码安全边界。",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "私有寄存器初始装载（零共享内存申请）",
+        "desc": "8 条连续线程道（L0 至 L7）各自持有从全局内存合并读入的局部标量 [3, 1, 4, 2, 5, 0, 2, 3]。传统方案需先写入 32 字节共享内存并全块同步；洗牌方案直接就地启动寄存器直连网络。",
+        "metrics": [
+          {
+            "label": "当前已用洗牌轮数",
+            "value": "0 / 3 轮",
+            "tone": "primary"
+          },
+          {
+            "label": "共享内存消耗",
+            "value": "0 字节",
+            "tone": "success"
+          },
+          {
+            "label": "Bank 冲突风险",
+            "value": "0 路（无 SRAM）",
+            "tone": "success"
+          },
+          {
+            "label": "活跃线程占比",
+            "value": "8 / 8 (100%)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：数据全部常驻私有寄存器，目标总和 = 20，活跃成员掩码全置 1。",
+        "points": [
+          "所有待规约数据留在物理寄存器文件中，省去片上 SRAM 容量与写指令延迟。",
+          "32 线程完整线程束对应 5 轮（log₂32 = 5），本沙盘用 8 线程 3 轮精准浓缩同一蝶形拓扑。",
+          "活跃成员掩码确保全部 8 条道均在同步汇聚点就绪，不存在提前退出的悬空道。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：初始寄存器状态（数据全部驻留私有寄存器，零共享内存申请）</text>\n  <text x=\"420\" y=\"52\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">8 条连续线程道构成测试子束（总和目标 = 3+1+4+2+5+0+2+3 = 20），活跃成员掩码全置 1</text>\n  <rect x=\"46\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"86\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L0</text><text x=\"86\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">3</text><rect x=\"140\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"180\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L1</text><text x=\"180\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">1</text><rect x=\"234\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"274\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L2</text><text x=\"274\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">4</text><rect x=\"328\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"368\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L3</text><text x=\"368\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">2</text><rect x=\"422\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"462\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L4</text><text x=\"462\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">5</text><rect x=\"516\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"556\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L5</text><text x=\"556\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">0</text><rect x=\"610\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"650\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L6</text><text x=\"650\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">2</text><rect x=\"704\" y=\"86\" width=\"80\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"744\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">道 L7</text><text x=\"744\" y=\"132\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">3</text>\n  <rect x=\"46\" y=\"164\" width=\"738\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"415\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SM 内部洗牌交叉开关通道待命 · 无需向共享内存写入，彻底绕开 Bank 冲突与块级同步</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "首轮异或交换（掩码 m = 4）：前后半区对称对折",
+        "desc": "所有线程同步以异或掩码 4 发起洗牌，源道号为本道异或 4。L0 与 L4、L1 与 L5、L2 与 L6、L3 与 L7 经由 SM 交叉开关瞬间双向互换寄存器值并就地累加。",
+        "metrics": [
+          {
+            "label": "当前已用洗牌轮数",
+            "value": "1 / 3 轮",
+            "tone": "primary"
+          },
+          {
+            "label": "本轮异或掩码",
+            "value": "m = 4 (100₂)",
+            "tone": "warning"
+          },
+          {
+            "label": "每道涵盖元素数",
+            "value": "2 个元素",
+            "tone": "primary"
+          },
+          {
+            "label": "活跃线程利用率",
+            "value": "100% 全员工作",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行完毕：L0/L4=8，L1/L5=1，L2/L6=6，L3/L7=5；高比特位 b₂ 已完成全域折叠。",
+        "points": [
+          "不同于向下移位导致后半区（L4..L7）产出无效脏值，异或交换让配对双方获得完全对称的合法局部和。",
+          "整条洗牌加一条加法仅耗约 2~4 周期，无需插入任何线程块级同步栅栏。",
+          "在 32 线程完整束中，这一步对应首轮掩码 16（L0..L15 与 L16..L31 互换累加）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：首轮异或蝶形交换（掩码 m = 4：L0↔L4, L1↔L5, L2↔L6, L3↔L7）</text>\n  <rect x=\"46\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"86\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0: 3</text><rect x=\"46\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"86\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L0 新值</text><text x=\"86\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">8</text><rect x=\"140\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"180\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1: 1</text><rect x=\"140\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"180\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L1 新值</text><text x=\"180\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">1</text><rect x=\"234\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"274\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L2: 4</text><rect x=\"234\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"274\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L2 新值</text><text x=\"274\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><rect x=\"328\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"368\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L3: 2</text><rect x=\"328\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"368\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L3 新值</text><text x=\"368\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">5</text><rect x=\"422\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"462\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L4: 5</text><rect x=\"422\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"462\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L4 新值</text><text x=\"462\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">8</text><rect x=\"516\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"556\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L5: 0</text><rect x=\"516\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"556\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L5 新值</text><text x=\"556\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">1</text><rect x=\"610\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"650\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6: 2</text><rect x=\"610\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"650\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L6 新值</text><text x=\"650\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><rect x=\"704\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"744\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7: 3</text><rect x=\"704\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"744\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L7 新值</text><text x=\"744\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">5</text><line x1=\"86\" y1=\"82\" x2=\"462\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"462\" y1=\"82\" x2=\"86\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"180\" y1=\"82\" x2=\"556\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"556\" y1=\"82\" x2=\"180\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"274\" y1=\"82\" x2=\"650\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"650\" y1=\"82\" x2=\"274\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"368\" y1=\"82\" x2=\"744\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/><line x1=\"744\" y1=\"82\" x2=\"368\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"420\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前后半区对称叠加：L0/L4 均得 3+5=8，L2/L6 均得 4+2=6，所有 8 条线程 100% 满载参与无空闲</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "次轮异或交换（掩码 m = 2）：跨步 2 双向聚合四元组",
+        "desc": "掩码右移减半至 2，每条道读取本道异或 2 的伙伴值（L0↔L2、L1↔L3、L4↔L6、L5↔L7）。此时所有偶数道凝聚出全部 4 个偶号初始值之和 14，奇数道凝聚出 4 个奇号初始值之和 6。",
+        "metrics": [
+          {
+            "label": "当前已用洗牌轮数",
+            "value": "2 / 3 轮",
+            "tone": "primary"
+          },
+          {
+            "label": "本轮异或掩码",
+            "value": "m = 2 (010₂)",
+            "tone": "warning"
+          },
+          {
+            "label": "每道涵盖元素数",
+            "value": "4 个元素",
+            "tone": "primary"
+          },
+          {
+            "label": "共享内存访问次数",
+            "value": "仍为 0 次",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行完毕：偶道组 [L0,L2,L4,L6]=14，奇道组 [L1,L3,L5,L7]=6，距终值仅差一步。",
+        "points": [
+          "翻转中间比特位 b₁ 后，每道覆盖 (b₂, b₁) 全部 4 种二进制组合，既无遗漏也无重复叠加。",
+          "所有配对源道号严格落在 [0, 7] 内部，不存在任何越界钳位逻辑分支。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：次轮异或蝶形交换（掩码 m = 2：跨步 2 双向对折，凝聚 4 元素局部和）</text>\n  <rect x=\"46\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"86\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0: 8</text><rect x=\"46\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"86\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">偶组和</text><text x=\"86\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">14</text><rect x=\"140\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"180\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1: 1</text><rect x=\"140\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/><text x=\"180\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">奇组和</text><text x=\"180\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><rect x=\"234\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"274\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L2: 6</text><rect x=\"234\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"274\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">偶组和</text><text x=\"274\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">14</text><rect x=\"328\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"368\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L3: 5</text><rect x=\"328\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/><text x=\"368\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">奇组和</text><text x=\"368\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><rect x=\"422\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"462\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L4: 8</text><rect x=\"422\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"462\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">偶组和</text><text x=\"462\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">14</text><rect x=\"516\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"556\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L5: 1</text><rect x=\"516\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/><text x=\"556\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">奇组和</text><text x=\"556\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><rect x=\"610\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"650\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6: 6</text><rect x=\"610\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"650\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">偶组和</text><text x=\"650\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">14</text><rect x=\"704\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"744\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7: 5</text><rect x=\"704\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/><text x=\"744\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">奇组和</text><text x=\"744\" y=\"174\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">6</text><line x1=\"86\" y1=\"82\" x2=\"274\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"274\" y1=\"82\" x2=\"86\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"180\" y1=\"82\" x2=\"368\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"368\" y1=\"82\" x2=\"180\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"462\" y1=\"82\" x2=\"650\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"650\" y1=\"82\" x2=\"462\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"556\" y1=\"82\" x2=\"744\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/><line x1=\"744\" y1=\"82\" x2=\"556\" y2=\"136\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"420\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">偶道（L0,L2,L4,L6）均持 8+6=14，奇道（L1,L3,L5,L7）均持 1+5=6，距离全局总和仅剩最后 1 步</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "终轮异或交换（掩码 m = 1）：奇偶融合，全体同步得总和 20",
+        "desc": "掩码再减半至 1，相邻奇偶道（L0↔L1、L2↔L3、L4↔L5、L6↔L7）互换偶组和 14 与奇组和 6 并相加。指令落地的同一周期，全部 8 条道同时持有精确全局总和 20！",
+        "metrics": [
+          {
+            "label": "总计洗牌轮数",
+            "value": "3 / 3 轮完成",
+            "tone": "success"
+          },
+          {
+            "label": "持有准确总和道数",
+            "value": "8 / 8（全员同步）",
+            "tone": "success"
+          },
+          {
+            "label": "额外广播指令",
+            "value": "0 条（免广播）",
+            "tone": "success"
+          },
+          {
+            "label": "全局总和结果",
+            "value": "20",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "蝶形全规约大功告成：全体线程寄存器同步就绪为 20，可直接无缝衔接归一化缩放！",
+        "points": [
+          "若改用向下移位（Down），此时仅 L0 为 20，其余 7 道为残缺值，必须多发 1 条广播指令才能全员共享。",
+          "32 线程整束全规约仅需 5 轮（m=16,8,4,2,1），若是 SM80+ 32 位整型更能压缩为 1 条硬件单指令规约。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：终轮异或蝶形交换（掩码 m = 1：奇偶融合，全体 8 道同步持有总和 20）</text>\n  <rect x=\"46\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"86\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0: 14</text><rect x=\"46\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"86\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L0 终值</text><text x=\"86\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"140\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"180\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1: 6</text><rect x=\"140\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"180\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L1 终值</text><text x=\"180\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"234\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"274\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L2: 14</text><rect x=\"234\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"274\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L2 终值</text><text x=\"274\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"328\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"368\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L3: 6</text><rect x=\"328\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"368\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L3 终值</text><text x=\"368\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"422\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"462\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L4: 14</text><rect x=\"422\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"462\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L4 终值</text><text x=\"462\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"516\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"556\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L5: 6</text><rect x=\"516\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"556\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L5 终值</text><text x=\"556\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"610\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"650\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6: 14</text><rect x=\"610\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"650\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L6 终值</text><text x=\"650\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><rect x=\"704\" y=\"46\" width=\"80\" height=\"36\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"744\" y=\"69\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7: 6</text><rect x=\"704\" y=\"138\" width=\"80\" height=\"44\" rx=\"5\" fill=\"var(--success)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"744\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L7 终值</text><text x=\"744\" y=\"175\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary-foreground)\">20</text><line x1=\"86\" y1=\"82\" x2=\"180\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"180\" y1=\"82\" x2=\"86\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"274\" y1=\"82\" x2=\"368\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"368\" y1=\"82\" x2=\"274\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"462\" y1=\"82\" x2=\"556\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"556\" y1=\"82\" x2=\"462\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"650\" y1=\"82\" x2=\"744\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/><line x1=\"744\" y1=\"82\" x2=\"650\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.7\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"420\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">All-Reduce 一步到位：所有线程立即拿到 14+6=20，直接进入下一步归一化，省去广播指令！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "子束宽度 W = 4 隔离墙与独立线程调度掩码排雷",
+        "desc": "若仅希望分别对 L0..L3 与 L4..L7 独立求和，只需将逻辑宽度设为 W = 4（异或掩码仅跑 m = 2, 1），硬件自然在 L3 与 L4 之间筑起隔离墙，两组各得 10 互不串扰；同时务必杜绝条件早退破坏活跃成员掩码。",
+        "metrics": [
+          {
+            "label": "逻辑子束宽度 W",
+            "value": "4（划为 2 独立组）",
+            "tone": "primary"
+          },
+          {
+            "label": "子束内规约轮数",
+            "value": "仅 2 轮 (m=2,1)",
+            "tone": "success"
+          },
+          {
+            "label": "两组独立结果",
+            "value": "组0=10 ｜ 组1=10",
+            "tone": "success"
+          },
+          {
+            "label": "条件早退 + 全1掩码",
+            "value": "高危死锁雷区！",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "安全收官：用幺元（0 或 −∞）填充越界道 + 全 1 掩码，兼得零发散与零死锁。",
+        "points": [
+          "子束宽度 W 必须为 2 的幂次，硬件按段自动隔离广播源道号、移位边界与异或域。",
+          "在 Volta+ 独立线程调度架构上，宁可让越界线程携幺元（如 0）一起参与洗牌，绝不在洗牌前让部分道提前退出。",
+          "若子束用于正向移位扫描，外层判断必须采用段内相对道号（道号 mod W），谨防跨段静默错误。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：子束逻辑分区（宽度 W = 4 隔离墙）与活跃成员掩码收敛安全检验</text>\n\n  <!-- Sub-warp 0 -->\n  <rect x=\"28\" y=\"42\" width=\"376\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"216\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">逻辑子束 0（L0..L3，宽度 W = 4）· 独立全规约</text>\n  <rect x=\"44\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"82\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L0 (3)</text><text x=\"82\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">→ 10</text>\n  <rect x=\"132\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"170\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1 (1)</text><text x=\"170\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">→ 10</text>\n  <rect x=\"220\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"258\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L2 (4)</text><text x=\"258\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">→ 10</text>\n  <rect x=\"308\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"346\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L3 (2)</text><text x=\"346\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">→ 10</text>\n\n  <!-- Isolation Wall -->\n  <line x1=\"420\" y1=\"38\" x2=\"420\" y2=\"140\" stroke=\"var(--error)\" stroke-width=\"2.5\" stroke-dasharray=\"5 3\"/>\n\n  <!-- Sub-warp 1 -->\n  <rect x=\"436\" y=\"42\" width=\"376\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"624\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">逻辑子束 1（L4..L7，宽度 W = 4）· 独立全规约</text>\n  <rect x=\"452\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"490\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L4 (5)</text><text x=\"490\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">→ 10</text>\n  <rect x=\"540\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"578\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L5 (0)</text><text x=\"578\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">→ 10</text>\n  <rect x=\"628\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"666\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L6 (2)</text><text x=\"666\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">→ 10</text>\n  <rect x=\"716\" y=\"74\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"754\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L7 (3)</text><text x=\"754\" y=\"110\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">→ 10</text>\n\n  <!-- Mask rule bottom bar -->\n  <rect x=\"28\" y=\"150\" width=\"784\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">活跃成员掩码（Active Mask）铁律：掩码中置 1 的每一条线程都必须真正执行到该洗牌指令</text>\n  <text x=\"420\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若用全 1 掩码却提前让部分线程条件返回，Volta+ 独立线程调度将因等待缺失成员而永久死锁（或读出垃圾值）！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "至此，你已经完全脱离代码吃透了寄存器直连交叉开关、四大洗牌拓扑、5 轮异或蝶形全规约、子束位域分区与单指令硬件规约加速。下面我们将全部核心概念逐一锚定到 SGLang 生产级 CUDA JIT 内核库的真实头文件中。",
+    "dictionary": [
+      {
+        "concept": "全活跃 32 线程掩码与束宽常量",
+        "symbol": "device::warp::kFullMask / kFullWidth",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "CUDA 平台自动定义为 0xffffffffu 与 32u；ROCm/HIP 平台无缝切换为 64 位掩码与 64 宽波前"
+      },
+      {
+        "concept": "通用位域区间蝶形规约模板",
+        "symbol": "device::warp::reduce<OP, kStart, kFinish>",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "编译期根据架构自动分派硬件单指令规约（SM80 整型 / SM100 浮点最值）或全展开异或洗牌循环"
+      },
+      {
+        "concept": "硬件单指令规约指令",
+        "symbol": "__reduce_add_sync / redux.sync.max.f32",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "单条硬件指令取代 5 轮洗牌+算术依赖链；SM80 支持 32 位整型，SM100 扩展至 FP32 最值"
+      },
+      {
+        "concept": "段内相对移位扫描封装",
+        "symbol": "device::warp::inclusive_reduce / __shfl_up_sync",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "利用向上/向下移位实现正反向扫描，特别强调传入段内相对道号防跨段污染"
+      },
+      {
+        "concept": "逻辑子束单道广播",
+        "symbol": "device::warp::broadcast / __shfl_sync",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "按 kWidth 将 32 线程分区，将每段内 src_lane 号道的寄存器值单拍多播至同段全员"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：warp::reduce（硬件直通 + 异或蝶形）",
+        "title": "SGLang 通用线程束规约：编译期硬件单指令派发与任意位域异或蝶形",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "lines": "L73-L132",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>不同 GPU 架构对线程束规约的硬件加速能力迥异，同时算子既需要 32 线程整束规约，也需要连续子束（如 8→1）或跨步子集（如 32→8）规约。手写重复洗牌极易出错且无法自动吃满新卡特性。</p><p><strong>核心设计逻辑：</strong>该模板以 <code>kStart</code> 和 <code>kFinish</code> 两个 2 的幂次参数划定位域区间。首先在编译期（<code>if constexpr</code>，零运行时分支开销）判定是否命中整束全规约：在 SM80+ 上若为 32 位整型则直接发射 <code>__reduce_*_sync</code> 硬件单指令；在 SM100（Blackwell）上若为 FP32 求最大/最小值则内联 PTX <code>redux.sync.max/min.f32</code>。其余所有情况（如 FP32 求和或局部子束规约）均落入 <code>#pragma unroll</code> 全展开的 <code>__shfl_xor_sync</code> 蝶形循环，支持降序与升序双向遍历，零共享内存开销。</p>",
+        "code": "// 通用线程束规约模板：OP 为 SUM/MAX/MIN，kStart 与 kFinish 界定翻转的道号比特位区间\ntemplate <ReductionOp OP, uint32_t kStart = kWarpThreads, uint32_t kFinish = 1, typename T>\nSGL_DEVICE T reduce(T value, mask_t active_mask = kFullMask) {\n  // 编译期硬性校验：起止宽度必须为 2 的幂次且不超过硬件束宽（32）\n  static_assert(host::is_pow2(kStart) && host::is_pow2(kFinish));\n  static_assert(kStart <= kFullWidth && kFinish <= kFullWidth);\n  using Trait = ReductionTrait<OP, T>;\n\n#ifdef SGL_CUDA_ARCH\n  // 判定是否为覆盖全部 32 线程的整束规约（<32,1> 或 <1,32> 均满足）\n  constexpr bool kFullReduction = (kStart == 1 && kFinish == kFullWidth) || (kStart == kFullWidth && kFinish == 1);\n  if constexpr (kFullReduction) {\n#if SGL_CUDA_ARCH >= 800\n    // Ampere (SM80+) 硬件捷径：32 位以内整型直接走单指令 redux.sync\n    if constexpr (std::is_integral_v<T> && sizeof(T) <= 4) {\n      if constexpr (OP == ReductionOp::SUM)      return __reduce_add_sync(active_mask, value);\n      else if constexpr (OP == ReductionOp::MAX) return __reduce_max_sync(active_mask, value);\n      else if constexpr (OP == ReductionOp::MIN) return __reduce_min_sync(active_mask, value);\n    }\n#endif\n#if SGL_CUDA_ARCH >= 1000 && SGL_CUDA_ARCH < 1100\n    // Blackwell (SM100) 硬件捷径：FP32 最值直接内联 PTX redux.sync.max/min.f32\n    if constexpr (std::is_same_v<T, float>) {\n      if constexpr (OP == ReductionOp::MAX) {\n        float result;\n        asm volatile(\"redux.sync.max.f32 %0, %1, %2;\" : \"=f\"(result) : \"f\"(value), \"r\"(active_mask));\n        return result;\n      } else if constexpr (OP == ReductionOp::MIN) {\n        float result;\n        asm volatile(\"redux.sync.min.f32 %0, %1, %2;\" : \"=f\"(result) : \"f\"(value), \"r\"(active_mask));\n        return result;\n      }\n    }\n#endif\n  }\n#endif\n\n  // 通用零共享内存蝶形主路径：编译期完全展开，无循环控制开销\n  if constexpr (kStart > kFinish) {\n#pragma unroll\n    for (uint32_t mask = kStart / 2; mask >= kFinish; mask >>= 1) {\n      // 每次异或翻转 1 个比特位，末参 kStart 设定逻辑分区宽度\n      value = Trait::reduce(value, __shfl_xor_sync(active_mask, value, mask, kStart));\n    }\n  } else {\n#pragma unroll\n    for (uint32_t mask = kStart; mask <= kFinish / 2; mask <<= 1) {\n      // 升序蝶形与降序蝶形遍历完全相同的道号子集\n      value = Trait::reduce(value, __shfl_xor_sync(active_mask, value, mask, kFinish));\n    }\n  }\n  return value; // 终轮结束：组内全部参与道对称持有最终规约值，无需广播\n}"
+      },
+      {
+        "tab_label": "卡片 2：inclusive_reduce & broadcast",
+        "title": "子束段内移位扫描（Up / Down）越界防御与子束广播封装",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "lines": "L179-L224",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>使用 <code>__shfl_up_sync</code> 与 <code>__shfl_down_sync</code> 执行段内前缀/后缀扫描时，越界道会保留自身旧值而非返回 0。一旦将 32 线程束按 <code>kWidth</code> 逻辑拆分为多个独立小段（例如每 8 线程一组），若误用整束道号（0..31）代替段内相对道号（0..kWidth−1）去写条件谓词，就会引发第 2 段之后的静默数值错乱。</p><p><strong>核心设计逻辑：</strong><code>inclusive_reduce</code> 将默认参数设为 <code>get_lane_id&lt;kWidth&gt;()</code>（自动对 <code>kWidth</code> 取模），强制保证谓词 <code>lane_id &gt;= offset</code>（正向）与 <code>lane_id &lt; kStart - offset</code>（反向）严格按段内相对索引裁决，完美杜绝越界自留值被误加；下方的 <code>broadcast</code> 则直接封装 <code>__shfl_sync</code>，让每个逻辑子束独立广播各自段内第 <code>src_lane</code> 道的值。</p>",
+        "code": "// 子束段内包含式扫描：kStart < kFinish 时正向扫描（Up），反之反向扫描（Down）\ntemplate <ReductionOp OP, uint32_t kWidth = kWarpThreads, uint32_t kStart = 1, uint32_t kFinish = kWidth, typename T>\nSGL_DEVICE T inclusive_reduce(\n    T val,\n    uint32_t lane_id = get_lane_id<kWidth>(), // 关键！默认取段内相对道号 threadIdx.x % kWidth\n    mask_t active_mask = kFullMask) {\n  static_assert(host::is_pow2(kStart) && host::is_pow2(kFinish));\n  static_assert(kStart <= kWidth && kFinish <= kWidth && kWidth <= kFullWidth);\n  using Trait = ReductionTrait<OP, T>;\n\n  if constexpr (kStart < kFinish) {\n#pragma unroll\n    for (uint32_t offset = kStart; offset < kFinish; offset *= 2) {\n      // 向上移位：逻辑宽度 kWidth 在段边界竖起硬隔离墙，下溢道返回自身旧值\n      const auto n = __shfl_up_sync(active_mask, val, offset, kWidth);\n      // 必须用段内相对 lane_id 拦截下溢道，防止把自身旧值重复累加！\n      if (lane_id >= offset) val = Trait::reduce(val, n);\n    }\n  } else {\n#pragma unroll\n    for (uint32_t offset = kFinish; offset < kStart; offset *= 2) {\n      // 向下移位：实现从高道向低道的反向后缀累加\n      const auto n = __shfl_down_sync(active_mask, val, offset, kWidth);\n      if (lane_id < kStart - offset) val = Trait::reduce(val, n);\n    }\n  }\n  return val;\n}\n\n// 子束广播：每段独立将段内 src_lane（0..kWidth-1）的值单指令多播给同段全员\ntemplate <uint32_t kWidth = kWarpThreads, typename T>\nSGL_DEVICE T broadcast(T value, uint32_t src_lane, mask_t active_mask = kFullMask) {\n  static_assert(host::is_pow2(kWidth) && kWidth <= kFullWidth);\n  return __shfl_sync(active_mask, value, src_lane, kWidth);\n}"
+      },
+      {
+        "tab_label": "卡片 3：单 Token MoE 洗牌广播排名",
+        "title": "工业实战：单线程束零共享内存利用 __shfl_sync 完成 MoE 专家 ID 极速排序",
+        "file": "python/sglang/kernels/jit/csrc/moe/align_single_token.cuh",
+        "lines": "L31-L58",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>大模型 Decode 阶段单 Token（M = 1）进入混合专家层时，传统通用对齐核函数需要先后启动两个核函数并申请动态共享内存直方图，总耗时约 4.4 微秒，核启动与共享内存同步开销反客为主。</p><p><strong>核心设计逻辑：</strong>该单线程束专核仅启动 1 个 Block 共 32 条线程（0 字节共享内存！）。每条有效道 <code>lane &lt; topk</code> 各自加载 1 个选中专家号 <code>my_id</code>，越界道填充哨兵 <code>INT32_MAX</code> 确保全员留在主干路径且不干扰排序。随后 32 道同步循环 <code>j = 0..topk-1</code>，每次通过 <code>__shfl_sync(0xffffffff, my_id, j)</code> 把第 <code>j</code> 道的专家号广播给全体线程，各道在寄存器中直接计数比自己小的个数即可零冲突算出自己的最终升序排名 <code>rank</code>，将端到端延迟骤降至 ~1.5 微秒！</p>",
+        "code": "// 单 Token (M=1) MoE 极速对齐专核：仅启动 1 个 Warp（32 线程），零共享内存\ntemplate <bool kUsePDL, bool kWriteInactivePrefixCount = false>\n__global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_constant__ params) {\n  const uint32_t lane = threadIdx.x;  // 全核仅 32 线程，threadIdx.x 即道号 0..31\n  const uint32_t topk = params.topk;  // 例如 topk = 8（<= 32）\n  const uint32_t bs = params.block_size;\n\n  // 铁律示范：越界道绝不提前 return，而是填入哨兵 INT32_MAX 保持全 32 道收敛！\n  int32_t my_id = (lane < topk) ? params.topk_ids[lane] : INT32_MAX;\n\n  // 零共享内存寄存器内排名：通过 topk 次索引广播，全员并行统计比自己小的专家数\n  uint32_t rank = 0;\n  for (uint32_t j = 0; j < topk; ++j) {\n    // 全 1 掩码安全合法：所有 32 道都执行到了此处，单指令将第 j 道的 my_id 广播放给全束\n    int32_t other = __shfl_sync(0xffffffff, my_id, j);\n    // 严格升序比较，遇相等则按道号破平局保证唯一性\n    if (other < my_id || (other == my_id && j < lane)) {\n      rank++;\n    }\n  }\n\n  // 仅有效道按算出的排位直接写回排序后的专家映射与首槽位，彻底省去原子计数与前缀和\n  if (lane < topk) {\n    params.expert_ids[rank] = my_id;\n    params.sorted_ids[rank * bs] = static_cast<int32_t>(lane);\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "线程束洗牌（Warp Shuffle）指令可以直接在属于不同线程束（例如 Warp 0 与 Warp 1）的线程之间通过 SM 内部寄存器交叉开关直接交换标量数据，无需借助共享内存。",
+        "ans": "F",
+        "ok": "判断准确！洗牌交叉开关的物理作用域严格限定在单个 32 线程的线程束内部；一旦跨线程束（哪怕在同一个线程块内），就必须经过片上共享内存与线程块级同步栅栏中转。",
+        "bad": "注意作用域边界！洗牌原语只能在“同一个线程束（32 线程）”内部直连交换寄存器，跨线程束通信必须借道共享内存。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "执行向上移位洗牌（Shift Up，步长 δ = 4）时，对于道号为 0、1、2、3 的下溢越界线程，GPU 硬件会自动向它们的返回寄存器填入数值 0，因此可以直接做累加而无需条件判断。",
+        "ans": "F",
+        "ok": "排雷成功！上下移位越界时硬件绝不填 0，而是静默钳位并保留本道自身的旧值！若直接累加会导致前 δ 条道把自身原值翻倍，酿成静默计算错误。",
+        "bad": "经典硬件陷阱！向上/向下移位洗牌越界时返回的是“本道自身旧值”而非 0，外层必须判断相对道号边界后再执行累加。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "对 32 线程的完整线程束依次使用异或掩码 16、8、4、2、1 执行 5 轮按位异或蝶形规约求和后，全部 32 条线程的寄存器中都会同步持有完全相同的 32 元素总和，无需额外广播。",
+        "ans": "T",
+        "ok": "完全正确！异或蝶形是天然的对称全规约（All-Reduce），5 轮分别翻转道号的 5 个二进制位，终轮结束全体 32 道同时拿到完整总和。",
+        "bad": "实际正确！按位异或双向配对使每道覆盖范围每轮翻倍（1→2→4→8→16→32），第 5 轮结束所有 32 道均持有最终总和，无需再广播。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在设置逻辑子束宽度为 8 时，若依次以异或掩码 16、8 执行两轮蝶形交换（即仅翻转高两位），则物理道号 {0, 8, 16, 24} 这 4 条等跨步线程会组成独立小组完成局部规约。",
+        "ans": "F",
+        "ok": "极度敏锐！若要翻转第 4 位与第 3 位（掩码 16 和 8）实现 {0, 8, 16, 24} 跨步规约，洗牌指令的逻辑宽度参数必须设为 32，而不是 8！设为 8 会被子束硬边界拦截。",
+        "bad": "审题细节陷阱！跨步子集 {0, 8, 16, 24} 跨越了多个 8 线程段，其异或掩码 16、8 均大于等于 8，必须以总宽度 32（即 kStart=32, kFinish=8）执行洗牌。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 Volta 及更新架构（支持独立线程调度 ITS）上，如果线程束前 20 条道进入规约分支、后 12 条道已提前返回退出，此时前 20 条道若传入全 1 成员掩码调用同步洗牌指令，将面临永久死锁或未定义行为风险。",
+        "ans": "T",
+        "ok": "判断准确！全 1 掩码向硬件承诺全部 32 道都会抵达该洗牌汇聚点；后 12 道已退出永不抵达，同步原语的硬件屏障将无限期等待或读取非法源道。",
+        "bad": "完全正确！成员掩码中每一个置 1 的比特位都对应一条必须抵达该指令的线程，违背此契约在 ITS 架构上极易引发死锁或垃圾数据。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "从 Ampere（SM80）架构开始，GPU 提供了单指令硬件线程束规约原语（redux.sync），使得 32 位整型和 32 位单精度浮点（FP32）的整束求和均可在 Ampere 上以单条硬件指令完成。",
+        "ans": "F",
+        "ok": "考据精准！Ampere（SM80）的硬件单指令规约仅支持 32 位整型（求和/最值/位运算）；FP32 浮点仅在 Blackwell（SM100）才新增了最大/最小值硬件规约，而 FP32 求和仍需走软件洗牌树！",
+        "bad": "注意代际与类型边界！SM80 的硬件规约仅限 32 位整型；FP32 最大/最小直到 SM100 才硬件化，且 FP32 求和因非结合性一般仍走 5 轮异或洗牌。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在一个包含 256 条线程（8 个线程束）的线程块中，若要计算这 256 个 FP32 数值的全局总和，采用“先束内洗牌、后极小共享内存跨束规约”相比纯共享内存 256 元素树形规约，其最核心的硬件收益体现在哪一项？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 彻底不需要任何共享内存和线程块同步栅栏，全块 256 线程单凭洗牌即可直接互通"
+          },
+          {
+            "v": "B",
+            "t": "B. 将片上共享内存占用从 1024 字节骤降至仅 32 字节（8 个 FP32），并将块级同步次数缩减至仅 1 次，同时彻底消除束内 Bank 冲突"
+          },
+          {
+            "v": "C",
+            "t": "C. 能够把每个线程的全局内存读取带宽放大 32 倍，绕过 L2 缓存直达寄存器"
+          },
+          {
+            "v": "D",
+            "t": "D. 洗牌指令比共享内存多消耗一倍的寄存器数量，专门用来提高单个 SM 的寄存器溢出率"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答精准！8 个线程束先在寄存器内完成零 SMEM 蝶形规约，只需每个线程束的 0 号道写出 1 个局部和（共 8 × 4B = 32 字节），经 1 次块级同步后再由 0 号线程束洗牌收尾，收益巨大。",
+        "bad": "请选 B！跨线程束仍需极小共享内存（8 个槽位 = 32 字节）与 1 次块同步，A 错误；洗牌不改变全局访存带宽，C 错误；洗牌反而是减少访存并提升效率，D 错误。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的 8 道初始值与子束宽度 W = 4 的配置，执行一次步长 δ = 2 的「向上移位（Shift Up）」洗牌指令后，8 条道（L0 至 L7）各自返回的新值依次为哪一项？",
+        "svg": "<svg viewBox=\"0 0 840 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"165\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图识态：某子束宽度 W = 4 的 8 道初始值与洗牌操作配置示意</text>\n  <rect x=\"34\" y=\"42\" width=\"370\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"219\" y=\"61\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 0（段内相对道号 0..3）</text>\n  <rect x=\"48\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"86\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L0 = 10</text>\n  <rect x=\"136\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"174\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L1 = 20</text>\n  <rect x=\"224\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"262\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L2 = 30</text>\n  <rect x=\"312\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"350\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L3 = 40</text>\n\n  <line x1=\"420\" y1=\"38\" x2=\"420\" y2=\"120\" stroke=\"var(--warning)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/>\n\n  <rect x=\"436\" y=\"42\" width=\"370\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"621\" y=\"61\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子束 1（段内相对道号 0..3）</text>\n  <rect x=\"450\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"488\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L4 = 50</text>\n  <rect x=\"538\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"576\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L5 = 60</text>\n  <rect x=\"626\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"664\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L6 = 70</text>\n  <rect x=\"714\" y=\"72\" width=\"76\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"752\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L7 = 80</text>\n\n  <text x=\"420\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">操作指令：以子束宽度 W = 4、步长 δ = 2 执行一次「向上移位（Shift Up）」洗牌</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. [0, 0, 10, 20, 0, 0, 50, 60]"
+          },
+          {
+            "v": "B",
+            "t": "B. [10, 20, 10, 20, 30, 40, 50, 60]"
+          },
+          {
+            "v": "C",
+            "t": "C. [10, 20, 10, 20, 50, 60, 50, 60]"
+          },
+          {
+            "v": "D",
+            "t": "D. [30, 40, 30, 40, 70, 80, 70, 80]"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "看图识态满分！W=4 将 L0..L3 与 L4..L7 彻底隔离：两段的段内 0、1 号道（即 L0,L1 与 L4,L5）减 2 下溢保留自身旧值 10,20 和 50,60；段内 2、3 号道（L2,L3 与 L6,L7）读取前移 2 格的 10,20 和 50,60，结果严格为 C！",
+        "bad": "正确答案是 C！A 错把下溢当填 0；B 忘记了 W=4 的隔离墙让 L4/L5 跨墙读了 L2/L3；D 混淆成了向下移位（Down）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）关于 32 线程完整线程束的「按位异或蝶形全规约（XOR）」与「向下移位单向规约（Down）」，下列说法正确的有哪些？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 5 轮常规全束求和中，两种方案都需要执行 5 条洗牌指令，但只有异或蝶形在结束后令全部 32 条道同时拥有完整总和"
+          },
+          {
+            "v": "B",
+            "t": "B. 若下游算子（如 Softmax 分母归一化）需要全体 32 条道立即读取规约结果，采用向下移位方案必须再额外执行 1 条索引广播洗牌指令"
+          },
+          {
+            "v": "C",
+            "t": "C. 在忽略浮点舍入微小差异的前提下，异或掩码按降序（16→8→4→2→1）或升序（1→2→4→8→16）遍历都能覆盖全部 32 道且不重复累加"
+          },
+          {
+            "v": "D",
+            "t": "D. 异或蝶形因为所有道都在计算，其指令发射总周期数是向下移位方案的 2 倍"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！SIMT 锁步执行下，无论参与计算的有效道是 1 条还是 32 条，单条洗牌指令的发射与执行吞吐完全相同，因此异或蝶形不仅不更慢，反而因省去尾部广播而更快！",
+        "bad": "正确答案为 A、B、C！SIMT 下 32 条道同拍发射，向下移位让高编号道空转并不能节省任何执行周期，故 D 错误。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的通用位域规约抽象中，若要在 32 线程束内按“每隔 4 条道取 1 个元素”组成 4 个独立的 8 元素跨步分组（即 {0,4,8,12,16,20,24,28}、{1,5,...,29}、{2,6,...,30}、{3,7,...,31}）各自求和，应当翻转道号的哪几个二进制比特位（对应的异或掩码序列）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 翻转低 2 位（掩码 2, 1），逻辑宽度设为 4"
+          },
+          {
+            "v": "B",
+            "t": "B. 翻转低 3 位（掩码 4, 2, 1），逻辑宽度设为 8"
+          },
+          {
+            "v": "C",
+            "t": "C. 翻转高 3 位（掩码 16, 8, 4），逻辑宽度设为 32"
+          },
+          {
+            "v": "D",
+            "t": "D. 翻转全部 5 位（掩码 16, 8, 4, 2, 1），逻辑宽度设为 32"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "位域洞察力满分！同组内各道号对 4 取模余数相同，说明低 2 位（位 1 和位 0）必须固定不变；而高 3 位（位 4、位 3、位 2，即掩码 16、8、4）取遍全部 2³=8 种组合，且逻辑宽度设为 32 允许高位翻转。",
+        "bad": "应选 C！组内步长为 4 表示低 2 位不变、高 3 位遍历全部 8 种组合，故需翻转位 4、3、2（掩码 16, 8, 4），对应模板参数 <32, 4>。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在一个处理长度 N = 19 的短向量求和核函数中（由单个 32 线程的线程束负责），以下哪些编写方式在 Volta 及更新架构上既严格正确、又完全杜绝独立线程调度死锁？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 全部 32 条道都不提前退出：道号 < 19 加载数据，道号 ≥ 19 填 0.0f，全员用全 1 掩码执行 5 轮异或蝶形求和"
+          },
+          {
+            "v": "B",
+            "t": "B. 道号 ≥ 19 的线程直接 return 退出，道号 0..18 的线程用全 1 掩码（0xFFFFFFFF）执行 5 轮异或蝶形求和"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅令道号 < 19 的线程进入分支，先计算精准的当前活跃掩码（低 19 位为 1、高 13 位为 0），再用该精确掩码配合安全的边界处理归约"
+          },
+          {
+            "v": "D",
+            "t": "D. 道号 0..18 填入有效数据且道号 19..31 填入未初始化局部变量，直接全 1 掩码求和后再把后 13 道的值减掉"
+          }
+        ],
+        "ans": [
+          "A",
+          "C"
+        ],
+        "ok": "工程规范滴水不漏！A 是工业界最推荐的“全员幺元填充 + 全 1 掩码”范式（零发散、兼容硬件规约）；C 使用精确匹配的活跃掩码也不会死锁（注意配合读源合法或单指令规约）。B 必触发 ITS 死锁/未定义读取，D 引入未初始化 NaN 污染。",
+        "bad": "正确答案是 A 和 C！B 违背全员履约律会死锁；D 的未初始化局部变量可能包含 NaN 或 Inf，一旦累加就不可逆地污染总和。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Blackwell（SM100）GPU 上，利用 SGLang 线程束库对 32 个数值执行整束全规约，以下哪一种“数据类型 + 规约操作”组合依然必须走 5 轮异或洗牌循环，而无法直通单条硬件规约指令？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 32 位有符号整型（INT32）整束求和"
+          },
+          {
+            "v": "B",
+            "t": "B. 32 位单精度浮点（FP32）整束求最大值"
+          },
+          {
+            "v": "C",
+            "t": "C. 32 位单精度浮点（FP32）整束求和"
+          },
+          {
+            "v": "D",
+            "t": "D. 32 位无符号整型（UINT32）整束求最小值"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准无误！SM80+ 支持 INT32/UINT32 的求和/最大/最小硬件规约，SM100 进一步新增了 FP32 最大/最小值硬件指令；唯有 FP32 浮点求和仍走 5 轮软件异或洗牌。",
+        "bad": "应选 C！Blackwell（SM100）新增的是 FP32 的 max/min 单指令硬件规约，FP32 浮点求和并不在硬件单指令之列，仍由 5 轮洗牌完成。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "GPU 线程束洗牌指令原生单次通道宽度为【空1】比特（即 4 字节）；若要传输一个 64 位双精度浮点（FP64）变量，编译器会自动将其拆分为高低两部分，至少发射【空2】条原生洗牌指令再重新拼装。",
+        "blanks": [
+          {
+            "ph": "空1：原生比特宽度（填数字）",
+            "std": "32",
+            "accept": [
+              "32",
+              "32位",
+              "32bit",
+              "32-bit",
+              "32 比特"
+            ]
+          },
+          {
+            "ph": "空2：FP64 拆分后指令数（填数字）",
+            "std": "2",
+            "accept": [
+              "2",
+              "两",
+              "2条",
+              "两条"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在一个逻辑宽度为 32 的完整线程束中，执行步长 δ = 6 的向上移位洗牌（Shift Up）时，道号为 11 的线程将从道号【空1】读取数值；而道号为 4 的线程因发生下溢越界，硬件将返回道号【空2】自身的旧值。",
+        "blanks": [
+          {
+            "ph": "空1：道 11 读取的源道号",
+            "std": "5",
+            "accept": [
+              "5",
+              "L5",
+              "道5",
+              "第5号道",
+              "5号道"
+            ]
+          },
+          {
+            "ph": "空2：道 4 下溢返回的源道号",
+            "std": "4",
+            "accept": [
+              "4",
+              "L4",
+              "道4",
+              "第4号道",
+              "4号道",
+              "自身",
+              "自己"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "对 32 条线程执行完整异或蝶形全规约共需【空1】轮洗牌；若在某一轮以掩码 m = 8 执行异或洗牌，道号为 13（二进制 01101₂）的线程会与道号为【空2】的线程双向互换寄存器值。",
+        "blanks": [
+          {
+            "ph": "空1：32 线程规约总轮数",
+            "std": "5",
+            "accept": [
+              "5",
+              "五",
+              "5轮",
+              "五轮"
+            ]
+          },
+          {
+            "ph": "空2：13 异或 8 的伙伴道号",
+            "std": "5",
+            "accept": [
+              "5",
+              "L5",
+              "道5",
+              "00101"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "若把一个 32 线程束按子束逻辑宽度 W = 8 划分为 4 个独立子束分别做全规约，则每个子束内部只需执行【空1】轮异或蝶形洗牌（掩码依次为 4、2、1）；若对这 4 个子束做正向向上移位扫描，外层判断是否累加必须采用道号对【空2】取模得到的段内相对道号。",
+        "blanks": [
+          {
+            "ph": "空1：W=8 子束规约轮数",
+            "std": "3",
+            "accept": [
+              "3",
+              "三",
+              "3轮",
+              "三轮"
+            ]
+          },
+          {
+            "ph": "空2：取模除数（段宽）",
+            "std": "8",
+            "accept": [
+              "8",
+              "W",
+              "kWidth",
+              "8（即W）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "为了规避 Volta 及以上架构独立线程调度引发的死锁，在处理尾部不足 32 元素的数据时，推荐让所有 32 条道保持收敛执行，仅向越界道填入规约运算的数学幺元：求总和时应填入【空1】，求最大值时应填入【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：求和运算的数学幺元",
+            "std": "0",
+            "accept": [
+              "0",
+              "0.0",
+              "0.0f",
+              "零"
+            ]
+          },
+          {
+            "ph": "空2：求最大值的数学幺元",
+            "std": "-∞",
+            "accept": [
+              "-∞",
+              "−∞",
+              "-inf",
+              "-INFINITY",
+              "负无穷",
+              "负无穷大",
+              "-FLT_MAX"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 Ampere（SM80）架构中，对 32 个 32 位整数执行整束求和可由【空1】条硬件单指令规约完成；而在无该硬件指令的老架构上，完成相同异或蝶形全规约需串行执行 5 条洗牌指令与 5 条加法指令，合计【空2】条指令。",
+        "blanks": [
+          {
+            "ph": "空1：SM80 整型硬件规约指令数",
+            "std": "1",
+            "accept": [
+              "1",
+              "一",
+              "1条",
+              "一条"
+            ]
+          },
+          {
+            "ph": "空2：软件 5 轮蝶形合计指令数",
+            "std": "10",
+            "accept": [
+              "10",
+              "十",
+              "10条",
+              "十条"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "片上通信路径定量对比：共享内存 vs 寄存器洗牌",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K3"
+        ],
+        "prompt": "某大模型 RMSNorm 核函数采用单个线程束（32 线程）负责 1 行隐藏层向量的平方和规约，每个 SM 上并发驻留 32 个线程束。请从（1）共享内存容量消耗、（2）指令与延迟流水线路径、（3）Bank 冲突与块级同步影响三个维度，定量对比“共享内存对折规约”与“异或蝶形寄存器洗牌全规约”的优劣，并说明为何异或蝶形比向下移位更契合 RMSNorm 的下游缩放阶段。",
+        "svg": null,
+        "demo": "（1）共享内存容量：共享内存方案每线程束至少需 32 × 4B = 128 字节，32 个线程束合计 4 KB；洗牌方案共享内存消耗严格为 0 字节，绝不挤占 SMEM 占用率配额。\n（2）延迟与指令路径：共享内存每轮对折需写/同步/读（单轮即达数十周期且多次穿越 SRAM）；异或蝶形 5 轮全程驻留寄存器交叉开关，每轮仅 1 条洗牌 + 1 条加法（单洗牌约 2~4 周期），延迟降低数倍。\n（3）Bank 冲突与同步：共享内存跨步规约容易触发 Bank 冲突且线程块内多个线程束受块级同步栅栏相互拖累；洗牌不经过 SRAM 存储体，0 Bank 冲突且同步仅限于本线程束内部 32 道。\n（4）下游契合度：RMSNorm 算完平方和后，全部 32 条线程都必须立刻读取该总和计算倒数平方根并缩放各自负责的向量元素。异或蝶形第 5 轮结束时全体 32 道同步持有最终总和（All-Reduce），而向下移位仅 L0 持有结果，必须多耗 1 条广播指令。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确给出两方案共享内存容量定量对比（每束 128B / 32 束 4KB vs 0 字节）及延迟优势"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】点明洗牌绕开 SRAM 彻底消除 Bank 冲突，且无需阻塞块内其他线程束的块级同步栅栏"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】结合 RMSNorm 全员需用总和的特性，说明异或蝶形天然 All-Reduce 免去向下移位所需的额外广播指令"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "逻辑子束越界错误诊断与位域分组设计",
+        "pts": 10,
+        "ks": [
+          "K2",
+          "K4"
+        ],
+        "prompt": "某开发者在一个 32 线程束中同时并行处理 4 个独立的 8 元素小向量，打算用子束宽度 W = 8 的向上移位洗牌（步长 δ 依次取 1, 2, 4）计算每个小向量的包含式前缀和。他外层写的累加条件是「如果整束道号（0..31）≥ δ，就把洗牌返回值加到本道」。请指出该实现会在哪些道号上产生什么错误（以第 2 组首元素 L8 为例定量推演），并给出修正方案；同时说明若改做 4 组独立求最大值，最简异或蝶形掩码序列是什么。",
+        "svg": null,
+        "demo": "（1）错误根因剖析：设子束宽度 W = 8 后，硬件将 L8..L15 隔离为第 2 独立子束，L8 的段内相对道号为 0。当 δ = 1、2、4 执行向上移位时，L8 均发生本段下溢越界，硬件钳位返回 L8 自身当前值（非 0）。\n（2）定量推演（设 L8 初始值为 x）：由于外层错用整束道号 8 判断，8 ≥ 1、8 ≥ 2、8 ≥ 4 全部成立！第 1 轮 L8 变成 x+x=2x，第 2 轮变成 2x+2x=4x，第 3 轮变成 4x+4x=8x！最终第 2、3、4 组（L8..L31）全部被指数级错误放大污染。\n（3）修正方案：外层判断必须改用段内相对道号 `lane_in_seg = 整束道号 mod 8`，仅当 `lane_in_seg ≥ δ` 时才执行累加，彻底拦住下溢自留值。\n（4）独立求最大值：采用逻辑宽度 W = 8，异或蝶形掩码仅需 3 轮 `m = 4 → 2 → 1`（翻转低 3 位），零越界、零条件分支且各组全员同步得到本组最大值。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确指出向上移位在段边界下溢时返回自身旧值而非 0 的硬件语义"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】定量推出 L8 经过 3 轮误累加后值变为 8x，并明确修正为使用段内相对道号（mod 8）做条件判断"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】给出 4 组 8 元素独立最值的正确异或掩码序列（4, 2, 1，宽度 W = 8）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "复杂位域矩阵转置规约推演与硬件加速边界",
+        "pts": 14,
+        "ks": [
+          "K3",
+          "K4",
+          "K6"
+        ],
+        "prompt": "一个 32 线程束按行主序协同持有一个 4 行 × 8 列的 FP32 矩阵局部块（道号 L 持有第 ⌊L/8⌋ 行、第 L mod 8 列的元素，例如 L0..L7 为第 0 行，L8..L15 为第 1 行，依此类推）。（1）若要同时求出全部 4 行的各自「行总和」，请给出异或掩码序列、逻辑宽度与最终持有结果的道号；（2）若要同时求出全部 8 列的各自「列最大值」，不经过共享内存转置，请直接给出跨步异或掩码序列、逻辑宽度与道号分组集合；（3）如果把矩阵数据类型换成 INT32 且运行在 Ampere（SM80）上，第（1）问和第（2）问能否直接用一条硬件单指令规约（redux.sync）完成？请逐一说明理由。",
+        "svg": null,
+        "demo": "（1）4 行各自求和：每行 8 个连续道号（低 3 位变化，高 2 位行号固定）。设置逻辑宽度 W = 8，执行 3 轮异或蝶形求和，掩码依次为 m = 4 → 2 → 1。完成后，第 r 行的全部 8 条道（8r 至 8r+7）同时持有第 r 行的行总和。\n（2）8 列各自求最大值：同一列的 4 个元素分布在不同行但列号（L mod 8）相同，即低 3 位固定、高 2 位（位 4 和位 3）变化。设置逻辑宽度 W = 32（跨子束），执行仅 2 轮异或蝶形求最大，掩码依次为 m = 16 → 8。形成 8 个独立分组 {c, c+8, c+16, c+24}（c = 0..7），完成后同列 4 条道同时持有该列最大值，完全免去共享内存转置！\n（3）SM80 硬件单指令规约可行性判定：不能直接用单条全 1 掩码 redux.sync！因为硬件 `redux.sync` 仅支持把“单个成员掩码内所有置 1 的道”合并成唯一 1 个标量结果，无法在单指令内自动把 32 道切分成 4 个或 8 个互不干扰的并行子组分别输出。强行按组循环发 4 次/8 次不同掩码反而比 3 轮/2 轮异或洗牌更慢；只有整束 32 道合为 1 个结果（全束规约）时硬件单指令才具备压倒性优势。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】第（1）问准确给出宽度 8、掩码 4→2→1，并说明每行 8 道对称持有结果"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】第（2）问准确识别低 3 位固定、高 2 位翻转，给出宽度 32、掩码 16→8 及 8 个跨步分组集合"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】第（3）问精准剖析硬件单指令规约只能对单一掩码产出一个标量，无法单指令并行切分多组，因此局部/跨步多组规约仍必须走软件洗牌"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "独立线程调度（ITS）死锁事故复盘与无发散重构",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "某团队将一段在旧款 Pascal GPU 上运行正常的稀疏注意力最大值核函数迁移至 H100（Hopper）后，偶发 GPU 永久挂死（Hang）且在个别输入长度非 32 倍数时输出 NaN。代码逻辑如下：每束 32 线程处理长度动态变化的稀疏候选列表（长度 L 可能小于 32），代码先写「若道号 ≥ L 则直接退出核函数」，接着剩余有效道用全 1 掩码执行 5 轮异或洗牌求最大浮点分数。请：（1）从 Volta+ 独立线程调度（ITS）与成员掩码硬件契约角度，透彻解释为何在旧卡侥幸通过而在 H100 上必然死锁或出 NaN；（2）给出兼顾 H100 与 Blackwell（SM100）硬件单指令规约的工业级重构方案（含边界值填充、全员收敛及写回控制）。",
+        "svg": null,
+        "demo": "（1）事故双根因剖析：\n① 永久死锁根因：Pascal 架构无独立线程调度，整束共享单一 PC；而 Hopper（SM90）拥有独立线程调度（ITS），同步洗牌指令依据全 1 掩码（0xFFFFFFFF）在硬件汇聚屏障处强制等待全部 32 条道抵达。当 L < 32 时，道号 L..31 已提前 return 离开控制流永远不会到达洗牌指令，导致有效道 0..L-1 无限期死锁挂起。\n② 即使某些编译器路径未挂死而强行发射，有效道执行异或（如道 0 读道 16）会从未参与洗牌的退出道寄存器中抓取未定义垃圾比特（极易落入 IEEE-754 NaN 编码区间），进而将整束最大值毒化为 NaN。\n（2）工业级重构方案：\n① 废除提前 return，让整束 32 条线程全部留在同一无分支主干执行路径中；\n② 寄存器条件装载：道号 < L 读取真实候选分数，道号 ≥ L 统一填入求最大值运算的数学幺元 −∞（负无穷，既不影响任何有限分数也不会引入 NaN）；\n③ 全体 32 道以全 1 掩码发起整束规约：在 Hopper 上自动展开 5 轮零发散异或洗牌，迁移至 Blackwell（SM100）时可直接由编译期分派无缝切换为单条 `redux.sync.max.f32` 硬件加速指令；\n④ 规约完毕后，仅由道 0（或有效道 `lane < L`）将最终最大值写回全局内存或用于下游归一化。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰对比旧架构锁步单 PC 与 Volta/Hopper ITS 独立 PC，阐明全 1 掩码屏障苦等退出道引发永久死锁的机理"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】指出读取非活跃/已退出道寄存器的未定义垃圾值导致 NaN 污染，并提出“全员不早退 + 越界填 −∞ 幺元”方案"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】说明重构后全 1 掩码整束求最大不仅在 Hopper 上零发散，更能无缝直通 Blackwell（SM100）单指令浮点最值硬件加速"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：四大洗牌拓扑、子束隔离墙与越界自留精解（Q1, Q2, Q7, Q8, Q13, Q14, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"230\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：子束宽度 W = 4 向上移位（δ = 2）边界钳位与广播隔离逐道核对图</text>\n\n  <!-- Subwarp 0 -->\n  <rect x=\"26\" y=\"42\" width=\"380\" height=\"128\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"216\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子束 0（L0..L3 · 严格以 L0 为下界墙）</text>\n  <text x=\"74\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L0: 0−2&lt;0 留自身</text>\n  <text x=\"166\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L1: 1−2&lt;0 留自身</text>\n  <text x=\"262\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">L2 ← L0 (10)</text>\n  <text x=\"356\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">L3 ← L1 (20)</text>\n  <rect x=\"42\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"75\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">10</text>\n  <rect x=\"134\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"167\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">20</text>\n  <rect x=\"228\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"261\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">10</text>\n  <rect x=\"322\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"355\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">20</text>\n\n  <!-- Hard Wall -->\n  <line x1=\"420\" y1=\"38\" x2=\"420\" y2=\"175\" stroke=\"var(--error)\" stroke-width=\"2.5\" stroke-dasharray=\"5 3\"/>\n\n  <!-- Subwarp 1 -->\n  <rect x=\"434\" y=\"42\" width=\"380\" height=\"128\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"624\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子束 1（L4..L7 · 严格以 L4 为下界墙，绝不跨墙读 L2/L3）</text>\n  <text x=\"482\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L4: 0−2&lt;0 留自身</text>\n  <text x=\"574\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L5: 1−2&lt;0 留自身</text>\n  <text x=\"670\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">L6 ← L4 (50)</text>\n  <text x=\"764\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">L7 ← L5 (60)</text>\n  <rect x=\"450\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"483\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">50</text>\n  <rect x=\"542\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"575\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">60</text>\n  <rect x=\"636\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"669\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">50</text>\n  <rect x=\"730\" y=\"106\" width=\"66\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"763\" y=\"133\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">60</text>\n\n  <text x=\"420\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">核心易错点：L4 与 L5 在段内相对道号为 0 和 1，减 2 下溢后保留自身 50、60（既非 0，也绝不读取 L2=30 / L3=40）！</text>\n</svg>",
+      "svg_caption": "图解 1：子束宽度 W = 4 向上移位（δ = 2）硬件隔离边界与下溢自留行为逐道核对",
+      "body_html": "<p><strong>客观题速查：</strong>Q1(F)、Q2(F)、Q7(B)、Q8(C)、Q13(32 / 2)、Q14(5 / 4)。</p><p><strong>核心避坑口诀：</strong>“洗牌不出束，移位不填零，子束建硬墙，谓词要取模。”</p><ul><li><strong>Q8 逐道核对：</strong>如上图所示，逻辑宽度 W = 4 将 8 道硬切为 [L0..L3] 与 [L4..L7] 两段。向上移位步长 δ = 2 时，每段的段内 0、1 号道下溢并<strong>保留自身旧值</strong>（绝不填 0，也不跨墙读取前一段的 L2/L3），因此 L0..L7 依次输出 [10, 20, 10, 20, 50, 60, 50, 60]，锁定 C。</li><li><strong>Q13 与 Q14 核对：</strong>原生单次洗牌通道为 32 位，64 位 FP64 自动拆为 2 条洗牌指令；向上移位 <code>src = L − δ</code>，道 11 读 11 − 6 = 5，道 4 因 4 − 6 &lt; 0 下溢保留自身（道 4）。</li><li><strong>Q20 阅卷讲评：</strong>本题重点考察能否将“下溢自留”与“段内相对道号”贯通。若用整束道号 8 去做判断，L8 在 3 轮中都会满足条件并把自身数值翻倍 3 次变成 <code>8x</code>，这是实际开发多子束并行扫描时最隐蔽的 Bug 之一，必须采用 <code>道号 mod W</code> 拦截。</li></ul>"
+    },
+    {
+      "title": "专题二：5 轮异或蝶形全规约、任意位域分组与单指令硬件规约（Q3, Q4, Q6, Q9, Q10, Q12, Q15, Q16, Q18, Q19, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：32 线程「异或蝶形全规约」vs「向下移位单向规约」5 轮状态双轨对比</text>\n\n  <!-- Track A: Down -->\n  <rect x=\"24\" y=\"42\" width=\"792\" height=\"86\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"63\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">轨 A：向下移位单向树规约（步长 16 → 8 → 4 → 2 → 1）</text>\n  <rect x=\"40\" y=\"74\" width=\"110\" height=\"42\" rx=\"4\" fill=\"var(--success)\"/><text x=\"95\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L0：总和 Σ</text><text x=\"95\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">仅此一道准确</text>\n  <rect x=\"162\" y=\"74\" width=\"180\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"252\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L1..L31：仅含残缺/重复局部值</text>\n  <line x1=\"348\" y1=\"95\" x2=\"398\" y2=\"95\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"406\" y=\"74\" width=\"210\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"511\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">若需全员使用（如 Softmax）</text><text x=\"511\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">必须追加第 6 条广播指令！</text>\n  <rect x=\"628\" y=\"74\" width=\"174\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/><text x=\"715\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">合计：5 洗牌 + 1 广播</text>\n\n  <!-- Track B: XOR -->\n  <rect x=\"24\" y=\"142\" width=\"792\" height=\"86\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"40\" y=\"163\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">轨 B：按位异或蝶形全规约（掩码 16 → 8 → 4 → 2 → 1）</text>\n  <rect x=\"40\" y=\"174\" width=\"302\" height=\"42\" rx=\"4\" fill=\"var(--success)\"/><text x=\"191\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">L0, L1, L2, · · · , L31：全部 32 道同为总和 Σ</text><text x=\"191\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">每一轮异或翻转不同比特位，5 轮精确遍历全部 2⁵=32 道</text>\n  <line x1=\"348\" y1=\"195\" x2=\"398\" y2=\"195\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"406\" y=\"174\" width=\"210\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"511\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">天然 All-Reduce 零广播</text><text x=\"511\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">且支持反向/任意位域子集规约</text>\n  <rect x=\"628\" y=\"174\" width=\"174\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"715\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合计：仅 5 洗牌指令</text>\n</svg>",
+      "svg_caption": "图解 2：32 线程「异或蝶形全规约」vs「向下移位单向规约」5 轮状态与广播开销对比",
+      "body_html": "<p><strong>客观题速查：</strong>Q3(T)、Q4(F)、Q6(F)、Q9(A,B,C)、Q10(C)、Q12(C)、Q15(5 / 5)、Q16(3 / 8)、Q18(1 / 10)。</p><ul><li><strong>异或超立方体本质（Q3, Q9, Q15）：</strong>32 道号对应 5 个二进制位，13 = <code>01101₂</code>，与掩码 8 = <code>01000₂</code> 按位异或后翻转第 3 位得到 <code>00101₂ = 5</code>。5 轮依次翻转 5 位，终轮结束全体 32 道同得总和，天然省去向下移位必附的第 6 条广播指令（见图解 2）。</li><li><strong>位域区间心法（Q4, Q10, Q16, Q21）：</strong>牢记“哪个比特位在组内变化，就异或翻转哪几位；逻辑宽度必须严格大于最大掩码”。Q10 组内步长为 4，说明低 2 位固定、高 3 位（16, 8, 4）全变，逻辑宽度设为 32；Q21 中 4×8 矩阵求列最值同理，低 3 位列号不变、高 2 位行号（掩码 16, 8）翻转，宽度设为 32，完全免去共享内存转置！</li><li><strong>硬件单指令加速边界（Q6, Q12, Q18, Q21）：</strong>SM80 仅硬件化 32 位整型规约；SM100 新增 FP32 最大/最小值硬件规约；FP32 求和及“单指令并行切分多子组规约”均仍需走软件异或洗牌循环。</li></ul>"
+    },
+    {
+      "title": "专题三：Volta+ 独立线程调度（ITS）成员掩码铁律与死锁排雷（Q5, Q11, Q17, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"235\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：Volta+ 独立线程调度（ITS）下洗牌成员掩码不匹配导致的死锁 vs 正确掩码解法</text>\n\n  <!-- Wrong Case -->\n  <rect x=\"24\" y=\"42\" width=\"386\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"217\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 错误：提前退出后仍传入全 1 掩码</text>\n  <rect x=\"40\" y=\"76\" width=\"166\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"123\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L0..L19（有效范围）</text><text x=\"123\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">抵达洗牌指令并等待</text>\n  <rect x=\"224\" y=\"76\" width=\"170\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"3 2\"/><text x=\"309\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L20..L31（越界提前退出）</text><text x=\"309\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已跳出分支，永不抵达</text>\n  <line x1=\"123\" y1=\"120\" x2=\"123\" y2=\"146\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"40\" y=\"150\" width=\"354\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"217\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">硬件汇聚屏障苦等第 20..31 位抵达 → 永久挂死</text>\n  <text x=\"217\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">或即使未挂死，读取未参与道也触发未定义垃圾值！</text>\n\n  <!-- Right Case -->\n  <rect x=\"430\" y=\"42\" width=\"386\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"623\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 正解：全员不早退 + 越界道填充幺元（如 0 或 −∞）</text>\n  <rect x=\"446\" y=\"76\" width=\"166\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"529\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L0..L19（有效范围）</text><text x=\"529\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">载入真实数据 val[i]</text>\n  <rect x=\"630\" y=\"76\" width=\"170\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"715\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L20..L31（越界补幺元）</text><text x=\"715\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">求和填 0 / 求最大填 −∞</text>\n  <line x1=\"529\" y1=\"120\" x2=\"623\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"715\" y1=\"120\" x2=\"623\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"446\" y=\"150\" width=\"354\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全部 32 道与全 1 掩码完美匹配，零发散无死锁</text>\n  <text x=\"623\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">亦兼容硬件单指令规约加速，规约完成后再屏蔽越界写回</text>\n</svg>",
+      "svg_caption": "图解 3：Volta/Hopper 独立线程调度下提前退出导致的汇聚屏障永久死锁 vs 幺元填充全员收敛正解",
+      "body_html": "<p><strong>客观题速查：</strong>Q5(T)、Q11(A,C)、Q17(0 / -∞)。</p><ul><li><strong>死锁与 NaN 溯源（Q5, Q11, Q22）：</strong>从 Volta 开始，线程束不再靠单一 PC 强锁步。如图解 3 左栏所示，一旦越界线程提前退出而有效线程仍传入全 1 掩码，硬件同步屏障将永远等待已退出的位；即便跳过等待，读回未参与道寄存器里的随机比特极易变成 NaN 毒化全局。</li><li><strong>工业黄金范式（Q17, Q22）：</strong>如图解 3 右栏所示，永远让 32 条线程全员留在主干路径，越界道按运算类型填入数学幺元（求和填 <code>0</code>、求最大填 <code>-∞</code>、求最小填 <code>+∞</code>、求积填 <code>1</code>），全员以全 1 掩码痛快完成规约，既绝对杜绝死锁与发散，又能直接命中 Ampere/Blackwell 硬件单指令规约加速通道。</li></ul>"
+    },
+    {
+      "title": "专题四：全卷解答题采分核对总览（Q19~Q22 满分 46 分）",
+      "svg": null,
+      "svg_caption": "",
+      "body_html": "<p>请对照下方四道解答题的阅卷核心得分锚点，回到第四大题逐项勾选你的自评采分框：</p><ul><li><strong>Q19（10 分）：</strong>答出 SMEM 定量容量（128B/束 vs 0B）与低延迟得 3 分；答出免 Bank 冲突与免跨束栅栏阻塞得 3 分；结合 RMSNorm 下游全员缩放说明异或免广播优势得 4 分。</li><li><strong>Q20（10 分）：</strong>点出上移下溢自留原值（非 0）得 3 分；推出 L8 经 3 轮变 8x 并修正为 mod 8 得 4 分；给出宽度 8 掩码 4→2→1 得 3 分。</li><li><strong>Q21（14 分）：</strong>行求和（宽 8，掩码 4→2→1）得 4 分；列最值跨步规约（宽 32，掩码 16→8，8 组跨步集合）得 5 分；精准解释 <code>redux.sync</code> 单指令仅产单标量、无法一次切分多子组得 5 分。</li><li><strong>Q22（12 分）：</strong>阐明 ITS 独立 PC + 全 1 掩码苦等退出道死锁得 4 分；指出未定义垃圾值致 NaN 及提出全员不早退+填 −∞ 幺元得 4 分；串联 Blackwell SM100 浮点最值硬件单指令收益得 4 分。</li></ul>"
+    }
+  ]
+}

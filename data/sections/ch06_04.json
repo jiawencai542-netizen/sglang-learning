@@ -1,0 +1,909 @@
+{
+  "id": "ch06_04",
+  "chapter": 6,
+  "section": "6.4",
+  "title": "双缓冲流水线与 Ampere 异步拷贝指令（cp.async）",
+  "subtitle": "击碎单缓冲滑动窗口 400~800 拍全局延迟暴露的最后枷锁，掌握双缓冲/多级环形流水线（Prologue/Mainloop/Epilogue）、Ampere cp.async 绕过寄存器直达共享内存硬件通路、mbarrier 奇偶相位协议与 Little's Law 级数精算。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "6.3 寄存器分块外积微核（Outer Product）与指令级并行编排",
+    "3.3 线程块同步栅栏、内存一致性模型与异步屏障",
+    "2.4 L1/L2 缓存策略修饰符与驻留控制"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "单缓冲串行延迟暴露与双缓冲乒乓重叠原理",
+      "summary": "定量剖析单缓冲总耗时 T_load + T_comp 的硬件空转机理，掌握双缓冲乒乓槽将主循环耗时压至 max(T_load, T_comp) 的三段式结构。"
+    },
+    {
+      "id": "K2",
+      "name": "传统 LDG→RF→STS 痛点 vs Ampere cp.async 直通通路",
+      "summary": "对比传统两段式搬运对寄存器与发射槽的双重压榨，透彻理解 cp.async 绕过寄存器文件直达共享内存的硬件机制。"
+    },
+    {
+      "id": "K3",
+      "name": "cp.async 缓存修饰符（.cg vs .ca）与 L2 逐出提示",
+      "summary": "辨析 16B 专属绕 L1 的 .cg 与支持 4/8/16B 缓存 L1 的 .ca 语义差异，掌握配合 L2 evict_first 保护复用激活的缓存流控策略。"
+    },
+    {
+      "id": "K4",
+      "name": "异步拷贝组提交与滑动等待原语（commit_group / wait_group N）",
+      "summary": "精通 FIFO 拷贝组队列及 wait_group N（允许最多 N 组在途）在 S 级环形流水线稳态（N = S−1）与尾声排空（N = 0）中的精确配置。"
+    },
+    {
+      "id": "K5",
+      "name": "硬件异步屏障（mbarrier）与奇偶相位翻转协议",
+      "summary": "掌握 cp.async.mbarrier.arrive.noinc 自动跟踪异步落地、full_bar/empty_bar 双屏障及 1-bit 奇偶相位翻转（Parity Wait）解耦同步范式。"
+    },
+    {
+      "id": "K6",
+      "name": "多级流水线深度（Stage 数）与 Little's Law 配额权衡",
+      "summary": "运用 Little's Law 推导完全掩盖 HBM 延迟的最小级数 S = ⌈L_HBM/T_comp⌉ + 1，并与单 SM 共享内存容量及并发 CTA 数联合求解最优深度。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、串行停顿痛点与双缓冲三段式",
+      "title": "片上算力已拉满，为何实测仍掉速 30%？用双缓冲乒乓流水线隐藏 600 拍 HBM 长延迟",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>经过前三节的层层雕琢，我们的 128×128 + 8×8 外积微核已经让 HBM 算术强度达到 32 FLOP/Byte、SMEM 算术强度达到 2.0 FLOP/Byte、计算指令发射占比达到 94.1%。但当我们用 Nsight Compute（NCU）剖析单缓冲版本时，仍然会看到一大片刺眼的 <strong>Long Scoreboard Stall（长记分牌停顿）</strong>——算力被卡在 60%~70% 峰值附近迟迟上不去！</p><p>病根在时间轴上一目了然：单缓冲架构只有 1 份共享内存槽位 <code>SMEM[0]</code>，因此每一轮 K 维滑动窗口都被两道同步栅栏切成互不重叠的两截——<strong>先花 400~800 周期等待 HBM 数据搬进共享内存（此时 CUDA Core 全部干等空转），再花 500 周期狂飙 FFMA 外积计算（此时 HBM 内存控制器彻底歇菜闲置）</strong>！每轮耗时是两者的严厉之和 <code>T<sub>单缓冲</sub> = T<sub>load</sub> + T<sub>comp</sub></code>。哪怕总算术强度早已越过脊点，只要搬运与计算不能在时间上<strong>并行重叠（Overlap）</strong>，算力利用率就永远被拉低至 <code>T<sub>comp</sub> / (T<sub>load</sub> + T<sub>comp</sub>)</code>！</p><p>经典的硬件加速破局之道就是<strong>双缓冲乒乓流水线（Double Buffering / Ping-Pong Pipeline）</strong>：将片上共享内存容量翻倍，开辟两套物理地址完全独立的缓冲区槽位——<strong>槽位 0（Ping）与槽位 1（Pong）</strong>，把主循环重排为标准的三段式软件流水线：</p><ol><li><strong>序幕（Prologue，冷启动填管）：</strong>在进入主循环之前，预先启动第 <code>p = 0</code> 轮的全局数据加载，装入槽位 0 并等待其落盘就绪。</li><li><strong>主循环（Mainloop，乒乓双轨重叠）：</strong>在第 <code>p</code> 轮迭代中（假设当前就绪数据在槽位 <code>s = p mod 2</code>），<strong>首先立即异步发射下一轮 <code>p + 1</code> 的全局加载指向另一空槽位 <code>next = (p + 1) mod 2</code></strong>；紧接着毫不等待地直接消费槽位 <code>s</code> 的就绪数据，执行全部 <code>B<sub>K</sub> × 64</code> 条外积 FFMA！因为读写落在完全不同的物理内存槽位，不再存在 WAR 覆写风险，加载指令在 HBM 漫长的几百拍传输途中，CUDA Core 全速燃烧算力，单轮耗时从 <code>T<sub>load</sub> + T<sub>comp</sub></code> 骤降为 <strong><code>max(T<sub>load</sub>, T<sub>comp</sub>)</code></strong>！只要计算时间大于等于加载时间，HBM 延迟就被 100% 隐藏！</li><li><strong>尾声（Epilogue，排空收尾）：</strong>跳出主循环后，停止发射新的全局加载，消费并计算最后一个已装入槽位的数据块，最终写回全局输出矩阵 C。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">单缓冲串行停顿 vs 双缓冲乒乓流水线（Prologue / Mainloop / Epilogue）时序甘特图</text>\n\n  <!-- Single Buffer -->\n  <rect x=\"18\" y=\"42\" width=\"804\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"34\" y=\"63\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 单缓冲同步执行：总耗时 = Σ(T_load + T_comp) —— 加载时算核干等，计算时显存空转！</text>\n\n  <rect x=\"34\" y=\"76\" width=\"118\" height=\"42\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"93\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Load k=0</text>\n  <text x=\"93\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">算核闲置</text>\n\n  <rect x=\"156\" y=\"76\" width=\"136\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"224\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k=0</text>\n  <text x=\"224\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">HBM 闲置</text>\n\n  <rect x=\"296\" y=\"76\" width=\"118\" height=\"42\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"355\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Load k=1</text>\n  <text x=\"355\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">算核闲置</text>\n\n  <rect x=\"418\" y=\"76\" width=\"136\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"486\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k=1</text>\n  <text x=\"486\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">HBM 闲置</text>\n\n  <rect x=\"558\" y=\"76\" width=\"118\" height=\"42\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"617\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Load k=2</text>\n  <text x=\"617\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">算核闲置</text>\n\n  <rect x=\"680\" y=\"76\" width=\"128\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"744\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k=2</text>\n  <text x=\"744\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">3 轮耗时极长</text>\n\n  <!-- Double Buffer -->\n  <rect x=\"18\" y=\"148\" width=\"804\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"169\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 双缓冲乒乓流水线（Slot 0 / Slot 1 交替）：主循环单轮耗时 = max(T_load, T_comp)！</text>\n\n  <text x=\"72\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">访存引擎</text>\n  <text x=\"72\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">计算管线</text>\n\n  <!-- Memory lane -->\n  <rect x=\"116\" y=\"180\" width=\"120\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"176\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">序幕: Load k=0→S0</text>\n\n  <rect x=\"242\" y=\"180\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.24\" stroke=\"var(--warning)\"/>\n  <text x=\"310\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">异步 Load k=1→S1</text>\n\n  <rect x=\"384\" y=\"180\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"452\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">异步 Load k=2→S0</text>\n\n  <rect x=\"526\" y=\"180\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"594\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（访存结束）</text>\n\n  <!-- Compute lane -->\n  <rect x=\"116\" y=\"220\" width=\"120\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"176\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">冷启动等待</text>\n\n  <rect x=\"242\" y=\"220\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.24\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"310\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k=0 (读 S0)</text>\n\n  <rect x=\"384\" y=\"220\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.24\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"452\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k=1 (读 S1)</text>\n\n  <rect x=\"526\" y=\"220\" width=\"136\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.28\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"594\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">尾声 Comp k=2(S0)</text>\n\n  <rect x=\"674\" y=\"180\" width=\"136\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"742\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HBM 延迟被完全</text>\n  <text x=\"742\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">掩盖在计算阴影内</text>\n  <text x=\"742\" y=\"244\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">吞吐立涨 35%~60%</text>\n</svg>",
+      "svg_caption": "图 1：单缓冲串行停顿（T_load + T_comp）vs 双缓冲乒乓流水线（max(T_load, T_comp)）全时序重叠对比"
+    },
+    {
+      "badge": "二、硬件直通革命：Ampere cp.async",
+      "title": "绕过寄存器直达共享内存！为什么 Ampere cp.async 彻底终结了 LDG → RF → STS 时代？",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>在 NVIDIA Volta（V100）和 Turing（T4/RTX20）架构时代，软件工程师为了实现双缓冲预取，不得不走一条极其别扭的“曲线救国”路线：由于硬件没有“从全局显存直接拷贝到共享内存”的指令，所有数据搬运都必须拆成两段——先发全局加载（<code>LDG</code>）把数据拉进线程的<strong>私有通用寄存器文件（RF）</strong>，等本轮计算结束后再发共享内存存储（<code>STS</code>）把寄存器里的数据倒进共享内存！</p><p>这条 <code>HBM → L2 → L1 → RF → SMEM</code> 的传统迂回路线存在<strong>三大硬伤</strong>：① <strong>惨重压榨寄存器配额</strong>——为了在计算期间暂存下一轮预取的数据，每条线程被迫白白多扣押 8~16 个中转寄存器，极易把原本 120 寄存器的 8×8 微核顶破 128 红线，令单 SM 并发 CTA 数从 2 块腰斩为 1 块！② <strong>占据双倍指令发射槽与寄存器堆端口</strong>——既要发 <code>LDG</code> 又要发 <code>STS</code>，还消耗写寄存器与读寄存器的宝贵端口带宽；③ <strong>污染 L1 缓存</strong>——只流经一次的大矩阵分块挤占了宝贵的 L1 数据缓存。</p><p>从 <strong>NVIDIA Ampere（SM80，A100）架构</strong>开始，GPU 硬件迎来了一项里程碑式的微架构变革——<strong>异步拷贝指令（Asynchronous Copy，PTX 助记符 <code>cp.async</code>）</strong>！它在 SM 的内存单元中开辟了一条专用的硬件直通通道：线程只需发射一条非阻塞的 <code>cp.async</code> 指令，随后立刻转身去狂发 FFMA；底层硬件引擎则自动在后台把数据从片外内存直接搬运写入片上共享内存目标地址，<strong>全程完全绕过通用寄存器文件（零中转寄存器消耗，零 STS 指令！）</strong>。</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th><code>cp.async</code> 缓存修饰符</th><th>硬件支持的字节粒度</th><th>片上数据路径（是否经 L1）</th><th>核心适用场景与工程选型</th></tr></thead><tbody><tr><td><strong><code>.cg</code>（Cache Global）</strong></td><td><strong>仅支持 16 字节（128-bit）</strong></td><td>HBM → L2 → <strong>绕过 L1 与 RF</strong> → SMEM</td><td><strong>大模型 GEMM 绝对主力！</strong>数据已由 CTA 缓存于共享内存，绕过 L1 既降低延迟又避免冲刷 L1；可叠加 <code>.L2::cache_hint</code> 与 <code>evict_first</code> 策略，防止只读一次的庞大权重把 L2 中跨 CTA 复用的激活挤出。</td></tr><tr><td><strong><code>.ca</code>（Cache All）</strong></td><td>支持 <strong>4 字节、8 字节、16 字节</strong></td><td>HBM → L2 → L1 → <strong>绕过 RF</strong> → SMEM</td><td>适用于非 16 字节对齐的窄维度尾部加载（4B/8B 标量或半向量回退），或同一 SM 上多个 CTA 频繁重读的极小热点索引表。</td></tr></tbody></table></div><p>此外，<code>cp.async</code> 还原生内置了<strong>硬件越界零填充支持（<code>src-size</code> 参数）</strong>：当末尾非对齐窗口中部分字节越界时，硬件拷贝引擎自动把超出有效字节数的共享内存尾部清零，连软件层的 <code>if/else</code> 填零分支与指令都一并省去！</p>",
+      "svg": "<svg viewBox=\"0 0 840 265\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"265\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">硬件数据通路革命：传统两段式搬运（LDG → RF → STS）vs Ampere 异步直通（cp.async.cg）</text>\n\n  <!-- Top: Traditional path -->\n  <rect x=\"20\" y=\"44\" width=\"800\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"36\" y=\"65\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 传统同步路径（Volta / Turing）：绕道通用寄存器文件 + 冲刷 L1，耗费宝贵寄存器与双倍指令槽！</text>\n\n  <rect x=\"38\" y=\"80\" width=\"110\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"93\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HBM / L2</text>\n  <line x1=\"148\" y1=\"101\" x2=\"188\" y2=\"101\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"190\" y=\"80\" width=\"110\" height=\"42\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"245\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L1 缓存 (污染)</text>\n  <line x1=\"300\" y1=\"101\" x2=\"346\" y2=\"101\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"323\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">LDG</text>\n\n  <rect x=\"348\" y=\"80\" width=\"166\" height=\"42\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.2\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"431\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">通用寄存器文件 RF</text>\n  <text x=\"431\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">多占 8~16 Reg/线程！</text>\n  <line x1=\"514\" y1=\"101\" x2=\"562\" y2=\"101\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"538\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">STS</text>\n\n  <rect x=\"564\" y=\"80\" width=\"120\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"624\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">共享内存 SMEM</text>\n\n  <rect x=\"698\" y=\"80\" width=\"110\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"753\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2 条指令 +</text>\n  <text x=\"753\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">易爆并发悬崖</text>\n\n  <!-- Bottom: cp.async.cg path -->\n  <rect x=\"20\" y=\"150\" width=\"800\" height=\"100\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"36\" y=\"171\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ Ampere cp.async.cg（16B）：硬件直通引擎绕过寄存器文件与 L1，单条非阻塞指令直达 SMEM！</text>\n\n  <rect x=\"38\" y=\"188\" width=\"146\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"111\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">HBM / L2 (.cg)</text>\n  <text x=\"111\" y=\"225\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">+ evict_first 提示</text>\n\n  <!-- Bypass bridge -->\n  <line x1=\"184\" y1=\"211\" x2=\"560\" y2=\"211\" stroke=\"var(--success)\" stroke-width=\"3\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"234\" y=\"184\" width=\"276\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"372\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">硬件异步拷贝直通管道（0 中转寄存器 · 绕过 L1）</text>\n  <text x=\"372\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">线程即刻执行 FFMA，DMA 后台落盘触发 wait_group / mbarrier</text>\n\n  <rect x=\"564\" y=\"188\" width=\"120\" height=\"46\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"624\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">共享内存 SMEM</text>\n  <text x=\"624\" y=\"225\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">16B 直接写入</text>\n\n  <rect x=\"698\" y=\"188\" width=\"110\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"753\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1 条非阻塞指令</text>\n  <text x=\"753\" y=\"225\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">省出 16 寄存器!</text>\n</svg>",
+      "svg_caption": "图 2：传统同步两段式路径（LDG→L1→RF→STS）与 Ampere 硬件直通 cp.async.cg（L2 直达 SMEM 零寄存器占用）架构对比"
+    },
+    {
+      "badge": "三、异步完成同步：Commit/Wait 组与 mbarrier",
+      "title": "怎么知道后台拷贝落地了？精通 wait_group N 滑动队列与 mbarrier 奇偶相位协议",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>发射非阻塞的 <code>cp.async</code> 后，线程已经跑去干别的活了。那么，当消费者准备读取槽位 <code>s</code> 的共享内存时，如何精准地只等待“槽位 <code>s</code> 那一批拷贝落地”，而<strong>绝不误等后面刚刚发射的槽位 <code>s+1</code>、<code>s+2</code></strong>（否则流水线瞬间退化为串行同步）？GPU 硬件提供了两代精妙的异步完成同步机制：</p><ul><li><strong>第一代机制：每线程 FIFO 组提交与滑动等待（<code>commit_group</code> + <code>wait_group N</code>）。</strong>每当线程发射完一整轮窗口所需的若干条 <code>cp.async</code> 后，执行 <code>cp.async.commit_group</code>，将这批拷贝打包为一个逻辑组压入该线程的硬件 FIFO 队列。紧接着需要消费最早那一批数据时，执行 <strong><code>cp.async.wait_group N</code></strong>——其精确硬件语义是：<strong>阻塞当前线程，直到 FIFO 队列中“尚未完成的组数”小于或等于 N（即允许最新的 N 组继续在后台异步飞行）</strong>！请牢记稳态黄金公式：在 <strong>S 级环形流水线</strong>中，每轮先发射并提交最新第 <code>S</code> 个在途组（此刻队列共有 S 组在途），为了恰好只等最早那 1 组落地、同时让其余 <code>S − 1</code> 组继续并发飞行，必须调用 <strong><code>cp.async.wait_group (S − 1)</code></strong>（随后配合一次线程块同步确保块内所有线程都落盘可见）！而在尾声排空最后一批数据时，则依次递减 <code>N</code> 直至调用 <code>wait_group 0</code>（或 <code>cp.async.wait_all</code>，无需 commit 即可等清全部在途拷贝）。</li><li><strong>第二代机制（现代工业主流）：硬件异步屏障 <code>mbarrier</code> 与奇偶相位翻转（Parity Wait）。</strong>虽然 <code>wait_group</code> 很简洁，但它只能跟踪“本线程自己发射的拷贝”，所以每次 <code>wait_group</code> 后仍得靠全块同步栅栏汇合全 CTA；一旦部分 Warp 专司加载、另一部分 Warp 专司计算（即 Warp 专业化），全块同步栅栏就会强行拖垮解耦流水线！为此，Ampere 引入、Hopper/Blackwell 全面发扬了驻留在共享内存中的 64-bit 硬件同步对象 <strong><code>mbarrier</code></strong>：<ul><li><strong>双屏障闭环：</strong>为环形队列的每个槽位 <code>stage</code> 配备一对屏障——<strong>满屏障（<code>full_bar[stage]</code>，通知消费者数据已就绪）</strong>与<strong>空屏障（<code>empty_bar[stage]</code>，通知生产者槽位已读完可覆写）</strong>；</li><li><strong>无自增异步到达（<code>cp.async.mbarrier.arrive.noinc</code>）：</strong>生产者发完本槽位 <code>cp.async</code> 后发射该指令，硬件会自动盯住这批在途拷贝，<strong>等到它们全部真实写入共享内存后，自动把 <code>full_bar[stage]</code> 的待到达计数器减 1</strong>（<code>.noinc</code> 表示只算入预先 <code>mbar_init</code> 设定的计数而不额外增加计数）；</li><li><strong>1-bit 奇偶相位翻转（Parity Wait）：</strong>每当一个 <code>mbarrier</code> 收集齐全部到达计数，它的内部 1-bit 相位自动从 <code>0 → 1</code>（下一圈再从 <code>1 → 0</code>）翻转！消费者只需调用 <code>mbar_wait_parity(full_bar[stage], phase)</code>（其中 <code>phase = (kb / S) &amp; 1</code>，每绕完环形缓冲一圈自动翻转 1 次），等待期间还可使用 <code>suspend</code> 提示进入低功耗硬件休眠免于空转轮询；一旦通过等待，指令自带的 <code>.acquire.cta</code> 内存序即保证所有拷贝写入立即可见！</li></ul></li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、多级深度定量权衡：Little's Law",
+      "title": "双缓冲（S=2）够用吗？用 Little's Law 精算最小流水线级数 S 与片上容量悬崖",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>既然双缓冲（<code>S = 2</code>）已经能让加载和计算并发重叠，为什么 CUTLASS 3.x 和 SGLang 的高性能 GEMM 核函数（如 <code>lmhead_mma.cuh</code>）常常不满足于 2 级，而是开启 <strong>3 级、4 级甚至 5 级环形流水线（Multi-Stage Pipeline）</strong>呢？秘密藏在排队论与计算机体系结构的基石——<strong>利特尔法则（Little's Law）</strong>之中！</p><p>假设一次全局显存 HBM 异步拷贝从发射到数据落地共享内存的往返物理延迟为 <strong>L<sub>HBM</sub></strong>（现代 GPU 上通常高达 <strong>400~800 个时钟周期</strong>），而单轮窗口在片上执行外积计算的纯算术耗时为 <strong>T<sub>comp</sub></strong>（例如随着 B<sub>K</sub> 缩小或引入 Tensor Core，T<sub>comp</sub> 可能只有 200~300 周期！）。在 S 级环形流水线中，除去当前正在供计算消费的 1 个槽位外，最多允许同时有 <strong><code>S − 1</code></strong> 个槽位的全局加载在途飞行。要让最早发射的那批数据在经过 <code>S − 1</code> 轮计算后刚好准点抵达、实现<strong>零停顿完全掩盖延迟</strong>，必须满足不等式：</p><div class='tb-callout tint-primary'><strong>多级流水线零停顿最小深度公式（Little's Law 推论）：</strong><br/>(S − 1) · T<sub>comp</sub> ≥ L<sub>HBM</sub>  ⇒  <strong>S<sub>min</sub> = ⌈ L<sub>HBM</sub> / T<sub>comp</sub> ⌉ + 1</strong><br/>实例：若 L<sub>HBM</sub> = 600 拍，单轮计算 T<sub>comp</sub> = 250 拍：<br/>• 双缓冲（S = 2）：仅 1 轮在途，最多掩盖 250 拍 → 依然暴露 350 拍停顿！<br/>• 三缓冲（S = 3）：2 轮在途，掩盖 500 拍 → 残余 100 拍停顿；<br/>• <strong>四级流水线（S = 4）</strong>：3 轮在途，累计 750 拍 ≥ 600 拍 → <strong>HBM 长延迟彻底清零！</strong></div><p>然而，流水线深度 S 绝非越大越好，它会受到<strong>三大反作用力</strong>的严酷夹击：</p><ol><li><strong>共享内存容量线性膨胀与并发块数悬崖：</strong>若单级共享内存占用为 <code>M<sub>stage</sub></code>（如 128×128, B<sub>K</sub>=16 FP32 单级 = 16 KB），则 S 级流水线需要 <code>S × 16 KB</code>！在 A100（单 SM 164 KB）上欲维持 2 CTA/SM，每块 SMEM 不可超过 82 KB，因此 <code>S ≤ ⌊82 / 16⌋ = 5</code>；若盲目开到 6 级（96 KB），并发 CTA 骤降为 1，跨块掩盖能力瞬间减半！</li><li><strong>短 K 维的冷启动与排空损耗：</strong>若矩阵总维度 K 很小（如总共只有 4 个 K 窗口），却开了 4 级流水线，Prologue 填管阶段尚未热身完毕就已经触底，白白浪费共享内存与额外地址寄存器。</li><li><strong>额外指令与寄存器压力：</strong>在 <code>mbarrier</code> 多级架构下，维护环形指针与多组基址虽极省寄存器，但仍须确保总寄存器数牢牢锁在 128 并发红线之内。因此，工业界在 FP32 CUDA Core SGEMM 上常以 <strong>S = 2~3</strong> 为甜蜜点，在算力暴涨、T<sub>comp</sub> 极短的 Tensor Core GEMM 上则普遍推进至 <strong>S = 3~5</strong>！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "3 级 cp.async 环形异步流水线硬件状态机推演沙盘（S = 3）",
+    "subtitle": "步步追踪 Prologue 预填管 → wait_group 1 精准放行 → 环形槽位轮转 → mbarrier 奇偶相位解耦 → Epilogue 排空",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "序幕（Prologue）：连续预发射前 S−1=2 级 cp.async",
+        "desc": "进入主循环前，CTA 连续向 Slot 0（k=0）与 Slot 1（k=1）发射 16B cp.async.cg 异步拷贝，并分别调用 commit_group 打包成 2 组在途请求，Slot 2 留空待命。",
+        "metrics": [
+          {
+            "label": "在途拷贝组数",
+            "value": "2 组 (Slot 0, Slot 1)",
+            "tone": "primary"
+          },
+          {
+            "label": "中转寄存器消耗",
+            "value": "0 个 (绕过 RF！)",
+            "tone": "success"
+          },
+          {
+            "label": "L1 缓存污染",
+            "value": "0 (.cg 绕过 L1)",
+            "tone": "success"
+          },
+          {
+            "label": "当前流水线阶段",
+            "value": "Prologue 冷启动填管",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：两条满载的异步内存流已在后台奔赴 SMEM，线程组零寄存器压力准备切入主循环！",
+        "points": [
+          "连续预发射 S−1=2 组异步拷贝，让 HBM 内存控制器立刻处于高内存级并行（MLP）满载状态。",
+          "使用 cp.async.cg 16B 拷贝同时绕过通用寄存器与 L1 缓存，不挤占任何 8×8 外积微核的寄存器预算。",
+          "Slot 2 刻意保持空闲，专门用于主循环第 0 拍一边算 Slot 0、一边抢先发射 k=2。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">第 1 步：序幕（Prologue）—— 预发射前 S−1=2 级异步拷贝填满管道</text>\n  <rect x=\"24\" y=\"48\" width=\"492\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">3 级共享内存环形缓冲槽位（Slot 0 / Slot 1 / Slot 2）</text>\n\n  <rect x=\"42\" y=\"88\" width=\"142\" height=\"86\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"113\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Slot 0 (k=0)</text>\n  <text x=\"113\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">cp.async 飞行中</text>\n  <text x=\"113\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">commit_group #0</text>\n\n  <rect x=\"199\" y=\"88\" width=\"142\" height=\"86\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"270\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Slot 1 (k=1)</text>\n  <text x=\"270\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">cp.async 飞行中</text>\n  <text x=\"270\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">commit_group #1</text>\n\n  <rect x=\"356\" y=\"88\" width=\"142\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"427\" y=\"122\" text-anchor=\"middle\" font-size=\"13\" fill=\"var(--muted-foreground)\">Slot 2 (空闲)</text>\n  <text x=\"427\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">留给主循环 k=2</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">序幕不耗中转寄存器，连续发射 2 组在途请求，马上拉高 HBM 内存级并行度！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "主循环第 0 轮：wait_group 1 放行 Slot 0，同步发射 k=2",
+        "desc": "先调用 cp.async.wait_group 1（允许最新的 Slot 1 继续飞，仅等最早的 Slot 0 落地）并完成块内同步；随即发射 k=2 至空槽 Slot 2（commit_group），立刻全速消费 Slot 0 执行 8×8 外积 FFMA！",
+        "metrics": [
+          {
+            "label": "阻塞等待条件",
+            "value": "wait_group 1 (仅等 S0)",
+            "tone": "success"
+          },
+          {
+            "label": "计算中在途组",
+            "value": "2 组 (Slot 1 & Slot 2)",
+            "tone": "success"
+          },
+          {
+            "label": "重叠掩盖窗口",
+            "value": "2 × T_comp 掩盖 HBM",
+            "tone": "primary"
+          },
+          {
+            "label": "数据冒险状态",
+            "value": "0 RAW / 0 WAR",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：Slot 0 全速燃烧 CUDA Core，同时 Slot 1 与 Slot 2 两批数据正在后台无声汇入 SMEM！",
+        "points": [
+          "切记不可用 wait_group 0，否则会把正在飞的 Slot 1 也强行等完，瞬间破坏流水线重叠！",
+          "若在发射 k=2 之后才等待，此时队列有 3 组，对应参数应写 wait_group 2（通式 N = 在途数 − 1）。",
+          "Slot 0 仅读、Slot 2 仅写，物理地址完全隔离，单缓冲末尾的 WAR 覆写威胁迎刃而解。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">第 2 步：主循环开始 —— wait_group 1 精准放行 Slot 0，Slot 1 继续飞！</text>\n  <rect x=\"24\" y=\"48\" width=\"492\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">执行 cp.async.wait_group 1 + 块内同步：仅等最老 1 组落地！</text>\n\n  <rect x=\"42\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"113\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Slot 0 (k=0)</text>\n  <text x=\"113\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">已落地就绪 ✓</text>\n  <text x=\"113\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全速执行 8×8 FFMA</text>\n\n  <rect x=\"199\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"270\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Slot 1 (k=1)</text>\n  <text x=\"270\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">仍在后台飞行中</text>\n  <text x=\"270\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">与计算完全重叠！</text>\n\n  <rect x=\"356\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"427\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Slot 2 (k=2)</text>\n  <text x=\"427\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">立即异步发射！</text>\n  <text x=\"427\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">commit_group #2</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">关键优势：计算 k=0 时，k=1 与 k=2 同时在途（2×T_comp 掩盖长达 600 拍 HBM 延迟）！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "稳态环形轮转：槽位按 (k % 3) 乒乓复用，满载零停顿",
+        "desc": "k=0 算完后，Slot 0 数据已被全 CTA 消费完毕，安全回收为第 k=3 轮的写入目标；Slot 1 经 wait_group 放行供计算，Slot 2 继续在途，环形缓冲永续高速运转。",
+        "metrics": [
+          {
+            "label": "当前计算槽位",
+            "value": "Slot 1 (k=1 稳态计算)",
+            "tone": "success"
+          },
+          {
+            "label": "回收写入槽位",
+            "value": "Slot 0 (安全装入 k=3)",
+            "tone": "primary"
+          },
+          {
+            "label": "单轮有效耗时",
+            "value": "max(T_load, T_comp)",
+            "tone": "success"
+          },
+          {
+            "label": "Long Scoreboard 停顿",
+            "value": "大幅清零 (HBM 隐藏)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：稳态满载！HBM 异步引擎、SMEM 交叉开关与 CUDA Core 三大部件 100% 并行咬合！",
+        "points": [
+          "由于 Slot 0 在上一轮同步之后已彻底退出消费，本轮将 k=3 写回 Slot 0 绝对安全无覆写风险。",
+          "配合 6.3 节的寄存器级双缓冲（LDS.128 预取），形成“HBM→SMEM”与“SMEM→RF”两级嵌套流水线！",
+          "权重拷贝可叠加 L2::evict_first 策略提示，防止单次流过的权重把 L2 中热点激活挤出缓存。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">第 3 步：稳态环形轮转 —— 槽位索引 (k % 3) 乒乓切换，零 WAR 堵死</text>\n  <rect x=\"24\" y=\"48\" width=\"492\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">进入第 k=1 轮消费：Slot 0 释放待复用，Slot 1 供计算，Slot 2 继续飞</text>\n\n  <rect x=\"42\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"113\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Slot 0 (→k=3)</text>\n  <text x=\"113\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">k=0 已读完释放</text>\n  <text x=\"113\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">异步发射 k=3 覆写</text>\n\n  <rect x=\"199\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"270\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Slot 1 (k=1)</text>\n  <text x=\"270\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">wait_group 放行 ✓</text>\n  <text x=\"270\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全速执行 8×8 FFMA</text>\n\n  <rect x=\"356\" y=\"88\" width=\"142\" height=\"92\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"427\" y=\"112\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Slot 2 (k=2)</text>\n  <text x=\"427\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">后台持续飞行中</text>\n  <text x=\"427\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">即将于下轮就绪</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">环形队列中，生产者与消费者错开至少 1~2 个物理槽位，永远不打架！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "mbarrier 硬件异步屏障协议：奇偶相位翻转与生产者/消费者解耦",
+        "desc": "在工业级高吞吐核函数（如 SGLang lmhead_mma）中，进一步以共享内存 mbarrier 取代全块同步：生产者发 cp.async.mbarrier.arrive.noinc 触发 full_bar，消费者按相位 (kb / S) & 1 等待，读完发 empty_bar 归还槽位。",
+        "metrics": [
+          {
+            "label": "同步硬件原语",
+            "value": "full_bar + empty_bar",
+            "tone": "primary"
+          },
+          {
+            "label": "相位翻转规律",
+            "value": "parity = (kb / S) &amp; 1",
+            "tone": "warning"
+          },
+          {
+            "label": "全块同步开销",
+            "value": "主循环内 0 次 __syncthreads",
+            "tone": "success"
+          },
+          {
+            "label": "架构演进价值",
+            "value": "直通 Hopper TMA/WGMMA",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：生产者 Warp 与消费者 Warp 完全松耦合运行，各自按槽位奇偶相位独立推进！",
+        "points": [
+          "cp.async.mbarrier.arrive.noinc 由硬件自动保证在全部异步拷贝落盘 SMEM 后才递减到达计数。",
+          "消费者的 mbar_wait_parity 隐含 acquire.cta 语义，通过等待即可直接读取最新共享内存，无需额外栅栏。",
+          "每绕满环形缓冲一圈，1-bit 相位位自动 0↔1 交替，永远不会溢出，严防跨圈错位读写。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">第 4 步：进阶解耦 —— mbarrier 硬件异步屏障与奇偶相位（Parity）翻转</text>\n\n  <rect x=\"24\" y=\"48\" width=\"234\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"141\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">生产者 Warp（专责拷贝）</text>\n  <text x=\"141\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 等 empty_bar[s] (相位 p^1)</text>\n  <text x=\"141\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">2. 发 cp.async.cg + evict_first</text>\n  <text x=\"141\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. cp.async.mbarrier.arrive.noinc</text>\n  <text x=\"141\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件在拷贝写完 SMEM 后自动抵达</text>\n\n  <line x1=\"258\" y1=\"112\" x2=\"282\" y2=\"112\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"282\" y1=\"150\" x2=\"258\" y2=\"150\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"284\" y=\"48\" width=\"232\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"400\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">消费者 Warp（专责计算）</text>\n  <text x=\"400\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1. mbar_wait_parity(full_bar, p)</text>\n  <text x=\"400\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 自动 acquire 内存序 → 全速算</text>\n  <text x=\"400\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">3. 读完后 mbar_arrive(empty_bar)</text>\n  <text x=\"400\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">绕过全块 __syncthreads 卡顿！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">相位翻转规律：每绕完环形队列 1 整圈，奇偶相位位 parity = (kb / S) &amp; 1 自动 0↔1 翻转！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "尾声排空（Epilogue Drain）与 Little's Law 级数选型闭环",
+        "desc": "最后两轮不再发射新的全局加载，依次等待 Slot 倒数第 2 组（wait_group 1）与最后 1 组（wait_group 0 / wait_all）落地算完，最终将寄存器累加器合并写回全局矩阵 C。",
+        "metrics": [
+          {
+            "label": "尾声等待指令",
+            "value": "wait_group 1 → wait_all",
+            "tone": "primary"
+          },
+          {
+            "label": "零停顿深度公式",
+            "value": "S = ⌈L_HBM/T_comp⌉ + 1",
+            "tone": "success"
+          },
+          {
+            "label": "SMEM 容量守卫",
+            "value": "S × M_stage ≤ SMEM/CTA",
+            "tone": "warning"
+          },
+          {
+            "label": "大方阵实测算力",
+            "value": "逼近 88%~93% 硬件峰值",
+            "tone": "success"
+          }
+        ],
+        "status_line": "全链路胜利会师：四级演化完毕，大方阵 SGEMM 达到 CUDA Core 物理极限！",
+        "points": [
+          "尾声必须彻底排空全部 S−1 个在途拷贝组，确保任何尾部边界 K 窗口都被完整累加。",
+          "用 Little's Law 核算所需级数，同时校验 S × 单级 SMEM 不得击穿单 SM 并发 CTA 块数上限。",
+          "当矩阵不再是大方阵而变成 Decode 极小 M 瘦长矩阵时，这些架构又会遇到什么新危机？下节 6.5 揭晓！"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">第 5 步：尾声排空（Epilogue Drain）与 Little's Law 级数选型闭环</text>\n\n  <rect x=\"24\" y=\"48\" width=\"234\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"141\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">排空最后 S−1 = 2 组在途数据</text>\n  <rect x=\"40\" y=\"88\" width=\"202\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"141\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">停发新 cp.async → wait_group 1</text>\n  <rect x=\"40\" y=\"128\" width=\"202\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"141\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">算倒数第 2 轮 → wait_all 算末轮</text>\n  <text x=\"141\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合并写回全局矩阵 C 交付！</text>\n\n  <rect x=\"276\" y=\"48\" width=\"240\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"396\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Little's Law 级数选型准则</text>\n  <text x=\"396\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S_min = ⌈L_HBM / T_comp⌉ + 1</text>\n  <text x=\"396\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同时满足：S × SMEM_stage</text>\n  <text x=\"396\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">≤ SM_SMEM / 目标并发 CTA 数</text>\n  <text x=\"396\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">工业甜蜜点：S = 3 或 4 级！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全链路闭环：全局搬运 + 片上取数 + 算术外积三管齐飞，大方阵 SGEMM 抵近 90%+ 峰值！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "SGLang 将所有底层 PTX 异步拷贝与硬件屏障原语工整地封装在 ptx/async.cuh 与 ptx/barrier.cuh 头文件中，并在工业级生产内核 lmhead_mma.cuh 中完整编排了“多阶段 cp.async.cg + evict_first L2 流控 + mbarrier 奇偶相位双屏障”的极致流水线。让我们逐行精读这三份真实源码。",
+    "dictionary": [
+      {
+        "concept": "16B 绕 L1/RF 异步直通拷贝（及 L2 逐出提示）",
+        "symbol": "ptx::cp_async_16B / cp_async_16B_hint",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "note": "发射 cp.async.cg.shared.global 16 字节直通拷贝，绕过通用寄存器与 L1；带 hint 版本叠加 createpolicy_evict_first 避免大权重污染 L2。"
+      },
+      {
+        "concept": "4B/8B/16B 缓存 L1 异步拷贝与全清等待",
+        "symbol": "ptx::cp_async_ca_4B/8B/16B / cp_async_wait_all",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "note": "提供支持小粒度的 .ca 变体以及尾声排空全部在途拷贝的 cp.async.wait_all 原语。"
+      },
+      {
+        "concept": "异步拷贝自动绑定 mbarrier 到达",
+        "symbol": "ptx::cp_async_mbarrier_arrive_noinc",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "note": "发射 cp.async.mbarrier.arrive.noinc.shared.b64，指示硬件在当前线程先前所有 cp.async 落盘后自动通知屏障。"
+      },
+      {
+        "concept": "mbarrier 初始化、到达与奇偶相位等待",
+        "symbol": "ptx::mbar_init / mbar_arrive / mbar_wait_parity",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "完整封装 64-bit 共享内存异步屏障的生命周期，支持 try_wait.parity 轮询与 suspend 低功耗休眠等待。"
+      },
+      {
+        "concept": "真实工业级多阶段环形异步流水线",
+        "symbol": "lmhead_mma_kernel (kNumStages / full_bar / empty_bar)",
+        "file": "python/sglang/kernels/jit/csrc/gemm/lmhead_mma.cuh",
+        "note": "真实示范 Prologue 预发射 Stage 0、主循环奇偶相位 (kb / kNumStages) & 1 双屏障驱动的多级 cp.async 生产级流水线。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：cp.async PTX 原语族与 L2 策略 (async.cuh)",
+        "title": "绕过寄存器的 16B .cg / .ca 异步拷贝、L2 evict_first 与 mbarrier 联动",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "lines": "L87-L145",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>直接用 C++ 写 <code>smem[i] = gmem[i]</code> 会被编译成 <code>LDG → 寄存器 → STS</code>，既白占宝贵寄存器又阻断异步重叠。本段源码直接内联 PTX 指令，释放 Ampere 及后续架构的 <code>cp.async</code> 硬件直通引擎。</p><p><strong>细节精讲：</strong>① <code>to_shared(dst)</code> 将 64-bit 通用指针转为 32-bit 共享内存窗口偏移（PTX <code>.shared</code> 指令硬要求）；② <code>cp_async_16B</code> 采用 <code>.cg</code>（仅缓存 L2、绕过 L1），专门伺候一次读取的矩阵大块；③ <code>cp_async_16B_hint</code> 搭配 <code>createpolicy_evict_first()</code> 生成的 64-bit 策略描述符，提示 L2 优先逐出只读一次的权重行，保护全卡 CTA 复用的激活矩阵留在 L2；④ <code>cp_async_mbarrier_arrive_noinc</code> 让硬件自动在所有前序拷贝写完共享内存后才敲响 <code>mbarrier</code> 铃声，无需软件干预！</p>",
+        "code": "// ---- cp.async (PTX ISA 9.7.9.24)：绕过通用寄存器文件直达共享内存 ----\n\n// 16 字节异步直通拷贝（.cg 绕过 L1 仅经 L2）：GEMM 单次流式权重/分块拷贝的黄金主力\ntemplate <SmemAddress Addr>\nSGL_DEVICE void cp_async_16B(Addr dst, const void* src) {\n  // to_shared(dst) 将共享内存地址转为 PTX 要求的 32-bit 窗口偏移；\"memory\" 防止编译器乱序重排\n  asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" ::\"r\"(to_shared(dst)), \"l\"(src) : \"memory\");\n}\n\n// .ca 变体（经 L1 与 L2 缓存）：唯一支持 4B 与 8B 窄粒度异步拷贝的形式，兼备 16B 版本\ntemplate <SmemAddress Addr>\nSGL_DEVICE void cp_async_ca_4B(Addr dst, const void* src) {\n  asm volatile(\"cp.async.ca.shared.global [%0], [%1], 4;\" ::\"r\"(to_shared(dst)), \"l\"(src) : \"memory\");\n}\ntemplate <SmemAddress Addr>\nSGL_DEVICE void cp_async_ca_8B(Addr dst, const void* src) {\n  asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8;\" ::\"r\"(to_shared(dst)), \"l\"(src) : \"memory\");\n}\n\n// 带 L2 缓存逐出提示的 16B 异步拷贝：保护 L2 中高复用激活数据不被一次性大权重冲走\ntemplate <SmemAddress Addr>\nSGL_DEVICE void cp_async_16B_hint(Addr dst, const void* src, uint64_t policy) {\n  asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\"\n               ::\"r\"(to_shared(dst)), \"l\"(src), \"l\"(policy) : \"memory\");\n}\n\n// 尾声排空指令：阻塞等待当前线程此前发射的所有 cp.async 全部落盘（无论是否 commit）\nSGL_DEVICE void cp_async_wait_all() {\n  asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n}\n\n// 异步拷贝绑定硬件屏障：当前线程先前所有 cp.async 真实写入 SMEM 后自动到达 bar（.noinc 不增期望值）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void cp_async_mbarrier_arrive_noinc(Bar bar) {\n  asm volatile(\"cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\" ::\"r\"(to_shared(bar)) : \"memory\");\n}\n\n// 构造 L2 优先逐出（evict_first）策略描述符（1.0 表示 100% 流量标为优先逐出）\nSGL_DEVICE uint64_t createpolicy_evict_first() {\n  uint64_t policy;\n  asm volatile(\"createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\" : \"=l\"(policy));\n  return policy;\n}"
+      },
+      {
+        "tab_label": "卡片 2：mbarrier 奇偶相位屏障原语 (barrier.cuh)",
+        "title": "64-bit 共享内存异步屏障的初始化、到达、奇偶相位等待与初始化栅栏",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "lines": "L56-L130",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>传统的全块 <code>__syncthreads()</code> 是一把“一刀切”的大闸，会强行把所有生产者 Warp 和消费者 Warp 同时定身，无法支持精细的多阶段槽位乒乓解耦。<code>mbarrier</code> 把同步粒度缩小到“每个流水线槽位一个独立的 64-bit 状态字”，并用 1-bit 奇偶相位实现无限轮次零溢出复用。</p><p><strong>核心执行细节：</strong>① 调用 <code>mbar_init(bar, count)</code> 设定本阶段需收集的到达线程数，随后必须调用 <code>fence_barrier_init()</code> 确保屏障初始化对异步引擎可见；② 消费者调用 <code>mbar_wait_parity(bar, parity)</code>：其内部是一个紧致的 PTX <code>try_wait.parity</code> 谓词循环（<code>@!p bra WAIT</code>），一旦硬件相位翻转即刻跳出并自带 <code>.acquire.cta</code> 内存可见性保证；③ <code>mbar_wait_parity_suspend</code> 则额外传递休眠提示（默认 10 ms），让等待线程释放 SMEM 轮询带宽，避免把共享内存端口打爆！</p>",
+        "code": "// 初始化共享内存 mbarrier 对象：设定每阶段期望的到达计数 count（新屏障初始相位为 0）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_init(Bar bar, uint32_t count) {\n  asm volatile(\"mbarrier.init.shared.b64 [%0], %1;\" ::\"r\"(to_shared(bar)), \"r\"(count) : \"memory\");\n}\n\n// 主动到达通知（消费者消费完槽位后用于敲响 empty_bar 归还给生产者）\ntemplate <MBarAddress Bar>\nSGL_DEVICE uint64_t mbar_arrive(Bar bar) {\n  uint64_t state;\n  asm volatile(\"mbarrier.arrive.shared.b64 %0, [%1];\" : \"=l\"(state) : \"r\"(to_shared(bar)) : \"memory\");\n  return state;\n}\n\n// 奇偶相位等待：自旋检测屏障是否已完成当前 parity (0 或 1) 阶段，自带 .acquire.cta 内存序\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_wait_parity(Bar bar, uint32_t parity) {\n  asm volatile(\n      \"{\\n\\t.reg .pred p;\\n\\t\"                                         // 声明谓词寄存器 p\n      \"WAIT_%=: mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\\n\\t\" // 若目标相位已完成则置 p=1\n      \"@!p bra WAIT_%=;\\n\\t}\\n\"                                       // 若未完成则跳回继续检测\n      ::\"r\"(to_shared(bar)), \"r\"(parity) : \"memory\");\n}\n\n// 带休眠提示的相位等待：允许硬件挂起等待 Warp 而非高频轰炸共享内存端口\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_wait_parity_suspend(Bar bar, uint32_t parity, uint32_t suspend_ns = 10'000'000u) {\n  asm volatile(\n      \"{\\n\\t.reg .pred p;\\n\\t\"\n      \"WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\\n\\t\"\n      \"@!p bra WAIT_%=;\\n\\t}\\n\"\n      ::\"r\"(to_shared(bar)), \"r\"(parity), \"r\"(suspend_ns) : \"memory\");\n}\n\n// 屏障初始化释放栅栏：使 mbarrier.init 的写入对异步拷贝代理（cp.async/TMA）可见\nSGL_DEVICE void fence_barrier_init() {\n  asm volatile(\"fence.mbarrier_init.release.cluster;\" ::: \"memory\");\n}"
+      },
+      {
+        "tab_label": "卡片 3：工业级多阶段 cp.async 环形流水线 (lmhead_mma.cuh)",
+        "title": "Prologue 抢跑预取 + full_bar/empty_bar 奇偶相位驱动的完整多级流水线",
+        "file": "python/sglang/kernels/jit/csrc/gemm/lmhead_mma.cuh",
+        "lines": "L123-L176, L206-L207",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>大语言模型输出头（LM-Head）面临庞大的词表权重矩阵，单缓冲必然被 HBM 延迟打垮。<code>lmhead_mma_kernel</code> 是 SGLang 中把 <code>cp.async</code>、<code>L2 evict_first</code> 与 <code>mbarrier</code> 环形多级流水线结合到极致的教科书级工业实作！</p><p><strong>精妙执行节奏拆解：</strong>① <strong>极致的 Prologue 抢跑</strong>（L126）：权重加载 Warp 甚至不等 <code>mbar_init</code> 和 <code>__syncthreads()</code>，直接抢先发射 <code>load_w(0)</code> 把 Stage 0 异步拷贝送出去，用初始化时间白嫖掩盖首块 HBM 延迟！② <strong>生产者环形主循环</strong>（L138-L146）：构造 <code>evict_first</code> 保护 L2 中的激活 <code>x</code>；当绕回复用旧槽位（<code>kb &gt;= kNumStages</code>）时，等待上一圈的 <code>empty_bar[stage]</code>（相位 <code>(kb / kNumStages - 1) &amp; 1</code>）确保消费者读完，随后发 <code>cp_async_16B_hint</code> 并敲响 <code>cp_async_mbarrier_arrive_noinc(&amp;full_bar[stage])</code>；③ <strong>消费者环形主循环</strong>（L173-L207）：等待 <code>full_bar[stage]</code> 的当前圈相位 <code>(kb / kNumStages) &amp; 1</code>，计算完毕后由每 Warp 选举 1 条线程（<code>elect_one_lane</code>）敲响 <code>empty_bar[stage]</code> 归还空槽！</p>",
+        "code": "// ---- 阶段 1：Prologue 极致抢跑 + 屏障初始化 ----\nif (warp_id < WARP_MMA_START) {\n  // Stage 0 无需等待任何屏障：直接在屏障初始化之前抢跑发射，让首块 HBM 延迟与初始化完全重叠！\n  load_w(0, std::nullopt);\n} else if (warp_id == WARP_MMA_START) {\n  if (lane_id < kNumStages) {\n    // 初始化每个环形槽位的满屏障（等待全体权重+激活加载线程抵达）与空屏障（等待计算 Warp 抵达）\n    ptx::mbar_init(&smem.full_bar[lane_id], (kNumWLoadWarps + Trait::kNumXLoadWarps) * 32);\n    ptx::mbar_init(&smem.empty_bar[lane_id], kNumMMAWarps);\n  }\n  ptx::fence_barrier_init();  // 建立屏障初始化对异步代理的可见性\n}\n__syncthreads();  // 仅在开局初始化同步 1 次，此后主循环彻底告别全块栅栏！\n\n// ---- 阶段 2：生产者 Warp（专司权重 cp.async 环形供给） ----\nif (warp_id < WARP_MMA_START) {\n  // 权重每个元素仅读 1 次：标记 L2 evict_first 防止挤出全卡共享复用的激活 x\n  const auto policy = ptx::createpolicy_evict_first();\n  ptx::cp_async_mbarrier_arrive_noinc(&smem.full_bar[0]);  // 绑定抢跑的 Stage 0 拷贝至 full_bar[0]\n#pragma unroll 1\n  for (uint32_t kb = 1; kb < Trait::kNumKBlocks; ++kb) {\n    const auto stage = kb % kNumStages;  // 环形槽位索引\n    // 第一圈（kb < kNumStages）槽位本就为空无需等；绕回复用时等待上一圈的 empty_bar 相位！\n    if (kb >= kNumStages) ptx::mbar_wait_parity(&smem.empty_bar[stage], (kb / kNumStages - 1) & 1);\n    load_w(kb, policy);  // 发射本槽位全部 cp.async.cg 16B 拷贝（绕过寄存器直达 SMEM）\n    ptx::cp_async_mbarrier_arrive_noinc(&smem.full_bar[stage]);  // 拷贝落盘后硬件自动唤醒消费者\n  }\n} else if (warp_id < WARP_X_LOAD_START) {\n  // ---- 阶段 3：消费者 Warp（专司计算，按相位消费并归还槽位） ----\n#pragma unroll\n  for (uint32_t kb = 0; kb < Trait::kNumKBlocks; ++kb) {\n    const auto stage = kb % kNumStages;\n    // 按当前圈奇偶相位 (kb / kNumStages) & 1 等待本槽位全部异步拷贝真实落地\n    ptx::mbar_wait_parity(&smem.full_bar[stage], (kb / kNumStages) & 1);\n    // ... 执行本槽位全部计算（省略内部算术循环） ...\n    // 消费完毕且该槽位后续还会被复用时，每 Warp 选 1 条代表线程敲响 empty_bar 归还空槽！\n    if (kb + kNumStages < Trait::kNumKBlocks && warp::elect_one_lane()) ptx::mbar_arrive(&smem.empty_bar[stage]);\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在双缓冲乒乓流水线（Double Buffering）的稳态主循环中，只要片上单轮计算耗时 T_comp 大于或等于单轮全局搬运耗时 T_load，每轮迭代的有效墙钟耗时就可以从串行的 T_load + T_comp 压缩至 T_comp，从而完全隐藏全局访存延迟。",
+        "ans": "T",
+        "ok": "完全正确！双缓冲让当前槽位计算与下一槽位搬运并行重叠，单轮耗时为 max(T_load, T_comp)，当 T_comp ≥ T_load 时延迟完全被计算掩盖。",
+        "bad": "正确结论为真！双缓冲隔离了读写物理槽位，使搬运与计算并发重叠，耗时取 max(T_load, T_comp) 而非两者之和。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "Ampere 架构引入的 cp.async 异步拷贝指令虽然能异步执行，但底层依然需要先把全局内存数据暂存到当前线程的通用寄存器文件中，再由硬件自动执行 STS 指令写入共享内存。",
+        "ans": "F",
+        "ok": "精准击破误区！cp.async 的核心微架构突破正是开辟了完全绕过通用寄存器文件（Bypass RF）的硬件直通通道，零中转寄存器占用！",
+        "bad": "错！LDG → RF → STS 是传统老架构的迂回路线；Ampere 的 cp.async 直接从片外/L2 绕过寄存器文件直达共享内存，彻底释放宝贵寄存器配额！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 PTX 指令规范中，cp.async.cg.shared.global（绕过 L1 仅经 L2 缓存）支持 4 字节、8 字节与 16 字节三种拷贝粒度，而 cp.async.ca 仅支持 16 字节粒度。",
+        "ans": "F",
+        "ok": "概念极其扎实！恰好说反了：.cg（绕过 L1）仅支持 16 字节粒度；而 .ca（缓存 L1）支持 4 字节、8 字节和 16 字节三种粒度！",
+        "bad": "记反了！在 PTX ISA 中，.cg（绕 L1 直通）仅允许 16 字节；4 字节和 8 字节只能使用 .ca（经过 L1 缓存）形式。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "调用 cp.async.wait_group 2 的硬件含义是：强制阻塞等待最新的 2 个异步拷贝组全部写入共享内存完成后，才放行后续指令。",
+        "ans": "F",
+        "ok": "辨析精准！恰好相反：wait_group N 表示【允许最多 N 个最新组继续未完成（在途飞行）】，阻塞等待直到队列里剩余未完成组数 ≤ N！",
+        "bad": "经典易混点！wait_group N 意为“最多保留 N 组继续在后台飞”，即等最老的那些组全部完成、直到剩余在途组数 ≤ N，绝不是等最新的 N 组！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在使用 mbarrier 同步 S 级环形流水线时，由于每个槽位每隔 S 轮就会被重复使用一次，消费者可以通过 1-bit 奇偶相位位 parity = (kb / S) & 1 来精准区分当前圈与上一圈，永不溢出且无需反复重新初始化 mbarrier。",
+        "ans": "T",
+        "ok": "完全正确！1-bit 奇偶相位在每绕完环形缓冲一圈时精确 0↔1 翻转，只要配合 full_bar 和 empty_bar 确保生产与消费最多相差 1 圈，1 bit 就永不歧义且免重新初始化。",
+        "bad": "正确结论为真！mbarrier 硬件原生内置奇偶相位机制，每完成一阶段自动翻转 1 bit，配合 (kb / S) & 1 即可零开销循环复用。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "根据 Little's Law，多级异步流水线的级数 S 越大延迟隐藏效果越好，因此只要矩阵的 K 维足够大，在 GPU 上总是应该把 S 调到能塞进单 SM 全部共享内存的最大值（例如占满单 SM 228 KB，每 SM 仅跑 1 CTA）。",
+        "ans": "F",
+        "ok": "工程权衡清醒！如果盲目堆高 S 把单 SM 塞得只能跑 1 个 CTA（且超出实际隐藏 L_HBM 所需最小深度），不但失去跨 CTA 调度缓冲，还会加大冷启动/排空损失，往往反而降速！",
+        "bad": "错！一旦 S 满足 (S−1)·T_comp ≥ L_HBM，继续增大 S 毫无延迟隐藏收益，反而撑爆 SMEM 压垮并发 CTA 数量导致性能下降。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某 SGEMM 主循环共迭代 100 轮。单轮全局搬运耗时 T_load = 300 拍，单轮片上计算耗时 T_comp = 400 拍。忽略同步与零碎开销，将单缓冲改为双缓冲乒乓流水线后，总耗时从约 70,000 拍降至约多少拍，加速比约为：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 30,400 拍（加速约 2.30 倍）"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 40,300 拍（加速约 1.74 倍）"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 50,000 拍（加速约 1.40 倍）"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 70,000 拍（无明显加速）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "计算极其精准！双缓冲总耗时 = Prologue (300 拍) + 99 轮重叠 max(300,400) + 尾声最后 1 轮计算 (400 拍) = 300 + 100×400 = 40,300 拍！加速比 70000 / 40300 ≈ 1.74×！",
+        "bad": "请分段核算：序幕首块搬运 300 拍 + 100 轮连续计算（前 99 轮同时覆盖了后 99 轮搬运，耗时 100×400 = 40,000 拍），合计 40,300 拍，70000 / 40300 ≈ 1.74×，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的 4 级 cp.async 环形流水线（S = 4）。在主循环稳态中，刚刚发射并提交了最新组 G[k+3]（此刻 FIFO 队列共有 4 组在途）。为确保最老组 G[k] 已落盘可供计算，同时让其余 3 组继续在后台飞行，紧接着应调用哪条指令？",
+        "svg": "<svg viewBox=\"0 0 680 185\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"680\" height=\"185\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"340\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">4 级 cp.async 环形流水线（S = 4）：主循环稳态瞬间的 FIFO 拷贝组队列示意图</text>\n  <rect x=\"26\" y=\"46\" width=\"142\" height=\"76\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.2\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"97\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最老组 G[k]</text>\n  <text x=\"97\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">马上要给计算用</text>\n  <text x=\"97\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">必须确保已落地！</text>\n\n  <rect x=\"184\" y=\"46\" width=\"142\" height=\"76\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"255\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">在途组 G[k+1]</text>\n  <text x=\"255\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">允许继续飞行</text>\n\n  <rect x=\"342\" y=\"46\" width=\"142\" height=\"76\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"413\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">在途组 G[k+2]</text>\n  <text x=\"413\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">允许继续飞行</text>\n\n  <rect x=\"500\" y=\"46\" width=\"154\" height=\"76\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"577\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">刚提交组 G[k+3]</text>\n  <text x=\"577\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">刚刚 commit_group</text>\n\n  <rect x=\"26\" y=\"136\" width=\"628\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"340\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">问题：此刻紧接着应调用 cp.async.wait_group N 中的参数 N = ？才能在放行 G[k] 的同时最大化并发飞行？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. cp.async.wait_group 0（或 cp.async.wait_all）"
+          },
+          {
+            "v": "B",
+            "t": "B. cp.async.wait_group 1"
+          },
+          {
+            "v": "C",
+            "t": "C. cp.async.wait_group 3"
+          },
+          {
+            "v": "D",
+            "t": "D. cp.async.wait_group 4"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "完全正确！队列此刻共 4 组，wait_group 3 表示阻塞至未完成组数 ≤ 3，恰好保证最老那 1 组 G[k] 已经落地，同时保留其余 3 组（G[k+1], G[k+2], G[k+3]）继续并发飞行！",
+        "bad": "记住通式：队列此刻有 S=4 组在途，需要最老的 1 组落地、让其余 S−1=3 组继续飞行，必须调用 wait_group 3（若填 4 则直接不等报 RAW 错，填 0 则全串行），选 C。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 LM-Head 矩阵乘法（`lmhead_mma.cuh`）中，加载词表权重矩阵 W 使用了 `cp.async.cg.shared.global.L2::cache_hint` 并搭配 `createpolicy_evict_first()`，而加载输入激活 X 使用了普通 `cp.async.cg`。这种非对称 L2 缓存策略背后的硬件原理是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 权重 W 的尺寸极大且每个 CTA 仅流式读取一次，标记 evict_first 可防止 W 冲刷掉 L2 中被全卡所有 CTA 反复重读的小激活矩阵 X"
+          },
+          {
+            "v": "B",
+            "t": "B. 硬件规定 cp.async.cg 只能把 evict_first 用在矩阵 W 上，不能用在 X 上"
+          },
+          {
+            "v": "C",
+            "t": "C. evict_first 能让权重 W 绕过共享内存直接进入寄存器文件"
+          },
+          {
+            "v": "D",
+            "t": "D. evict_first 会把权重 W 永久锁定在 L2 缓存中以供下一层使用"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "直击工业调优精髓！LM-Head 词表权重巨大且不同 CTA 各读各的行（零跨 CTA 复用），标记优先逐出能稳稳保护 L2 中被全卡成百上千个 CTA 疯狂复用的输入激活 X！",
+        "bad": "理解 L2 缓存淘汰竞争：大权重每个 CTA 只读一遍，若不标 evict_first，瞬间就会把容量有限的 L2 塞满，挤出全卡所有 CTA 都在高频重读的激活 X，选 A。"
+      },
+      {
+        "id": "mc4",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "某 GPU 的 HBM 异步拷贝延迟 L_HBM = 640 拍，某 GEMM 核函数单轮窗口片上计算耗时 T_comp = 240 拍，每级流水线需占 20 KB 共享内存（单 SM 总 SMEM = 164 KB，目标并发 2 CTA/SM）。综合 Little's Law 延迟隐藏需求与共享内存硬约束，最优的流水线级数 S 应选：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. S = 2（总 SMEM = 40 KB/CTA，已完全隐藏 640 拍延迟）"
+          },
+          {
+            "v": "B",
+            "t": "B. S = 3（总 SMEM = 60 KB/CTA，已完全隐藏 640 拍延迟）"
+          },
+          {
+            "v": "C",
+            "t": "C. S = 4（总 SMEM = 80 KB/CTA ≤ 82 KB，3 轮计算 720 拍 ≥ 640 拍且稳保 2 CTA/SM）"
+          },
+          {
+            "v": "D",
+            "t": "D. S = 6（总 SMEM = 120 KB/CTA，隐藏效果显著优于 S = 4）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "严丝合缝的双约束最优解！① Little's Law：S_min = ⌈640 / 240⌉ + 1 = 3 + 1 = 4 级（S=2 仅掩盖 240 拍，S=3 仅掩盖 480 拍）；② SMEM 约束：2 CTA/SM 要求单块 ≤ 82 KB，4×20 = 80 KB 刚好卡线过关（S=6 会把并发砸成 1 CTA）！",
+        "bad": "两步核验：最小隐藏级数 ⌈640/240⌉ + 1 = 4（掩盖 3×240=720 ≥ 640 拍）；同时 4×20 = 80 KB ≤ 164/2 = 82 KB，完美保住 2 CTA/SM，选 C。"
+      },
+      {
+        "id": "mc5",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】相较于传统基于 LDG → RF → STS 的软件预取双缓冲方案，采用 Ampere cp.async.cg（16B）带来的实质性硬件优势包括：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 数据直接从 L2/HBM 落入共享内存，彻底省去中转通用寄存器，帮助 8×8 外积微核稳稳守住 128 寄存器/线程并发红线"
+          },
+          {
+            "v": "B",
+            "t": "B. 将原本的两条访存指令（LDG + STS）合并为单条非阻塞异步指令，减少指令发射槽与寄存器堆端口竞争"
+          },
+          {
+            "v": "C",
+            "t": "C. 通过 .cg 绕过 L1 数据缓存，避免流式矩阵大块冲刷 L1，且硬件原生支持 src-size 尾部越界零填充"
+          },
+          {
+            "v": "D",
+            "t": "D. 彻底省去了在共享内存中开辟双倍/多倍缓冲槽位的空间开销，单块共享内存也能同时读写"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "掌握极其透彻！A（零中转寄存器）、B（单条指令减发射/端口争用）、C（绕 L1 + 硬件填零）全部精准命中；D 错，无论是否使用 cp.async，只要想让加载与计算重叠，片上共享内存必须开辟 S ≥ 2 份物理缓冲槽位！",
+        "bad": "逐项核查：A、B、C 是 cp.async.cg 的三大硬件红利；但 cp.async 依然需要多份 SMEM 槽位隔离正在读和正在写的窗口（D 错），选 A、B、C。"
+      },
+      {
+        "id": "mc6",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在基于硬件异步屏障 `mbarrier` 编排的多阶段 `cp.async` 环形流水线中，下列设计原则与硬件语义正确的有：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 初始化 mbarrier（mbar_init）后，在进入异步流水线前需调用 fence_barrier_init 并做开局同步，使屏障状态对异步引擎可见"
+          },
+          {
+            "v": "B",
+            "t": "B. 生产者发射完当前槽位的 cp.async 后，调用 cp.async.mbarrier.arrive.noinc，由硬件确保全部前序拷贝真正写完共享内存后才递减到达计数"
+          },
+          {
+            "v": "C",
+            "t": "C. 消费者通过 mbar_wait_parity 等待 full_bar 相位翻转后，默认具备 acquire.cta 内存序保证，可直接安全读取共享内存，消费完后再 arrive empty_bar 归还槽位"
+          },
+          {
+            "v": "D",
+            "t": "D. 使用 mbarrier 后，生产者在第一圈填充空槽位（kb < kNumStages）之前也必须先死等 empty_bar 的相位 0，否则会覆写未消费数据"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "无懈可击！A、B、C 是工业级 mbarrier 环形流水线的三大支柱；D 错误——第一圈（kb < kNumStages）所有槽位初始本就为空，如果生产者去等没人触发的 empty_bar 相位 0 会直接永久死锁（回看 lmhead_mma.cuh L143：`if (kb >= kNumStages) mbar_wait_parity(...)`）！",
+        "bad": "重点复盘 D 的陷阱：第一圈所有槽位初始为空、消费者尚未运行，生产者若等 empty_bar 会直接死锁！因此仅在绕回复用（kb >= kNumStages）时等待 empty_bar（或把 empty_bar 初始相位设为 1），选 A、B、C。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "标准双缓冲乒乓流水线由三段式结构组成：进入主循环前预加载首块的 （空1）（填中文或英文术语）、读写槽位交替重叠的主循环，以及循环结束后排空最后一块计算的 （空2）（填中文或英文术语）。",
+        "blanks": [
+          {
+            "ph": "空1：首段预填充术语",
+            "std": "序幕",
+            "accept": [
+              "序幕",
+              "Prologue",
+              "prologue",
+              "序幕阶段",
+              "冷启动"
+            ]
+          },
+          {
+            "ph": "空2：末段排空术语",
+            "std": "尾声",
+            "accept": [
+              "尾声",
+              "Epilogue",
+              "epilogue",
+              "尾声阶段",
+              "排空",
+              "Drain"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "传统两段式全局到共享内存搬运需经过 LDG → 通用寄存器文件 → STS；而从 NVIDIA （空1） 架构（SM80）起引入的 cp.async 异步拷贝指令，其核心微架构优势是数据完全绕过 （空2），直接由后台硬件引擎从片外送达共享内存。",
+        "blanks": [
+          {
+            "ph": "空1：GPU 架构代号",
+            "std": "Ampere",
+            "accept": [
+              "Ampere",
+              "ampere",
+              "安培",
+              "SM80",
+              "sm80"
+            ]
+          },
+          {
+            "ph": "空2：被绕过的片上部件",
+            "std": "寄存器文件",
+            "accept": [
+              "寄存器文件",
+              "通用寄存器",
+              "寄存器",
+              "RF",
+              "Register File",
+              "通用寄存器文件"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "PTX 异步拷贝指令的 （空1） 缓存修饰符仅支持 16 字节拷贝且数据绕过 L1 仅经 L2 缓存；而若需要对非对齐的 4 字节或 8 字节数据发起异步拷贝，则必须使用经过 L1 缓存的 （空2） 修饰符。",
+        "blanks": [
+          {
+            "ph": "空1：绕 L1 修饰符（含点或不含点）",
+            "std": ".cg",
+            "accept": [
+              ".cg",
+              "cg",
+              "CG",
+              ".CG",
+              "Cache Global"
+            ]
+          },
+          {
+            "ph": "空2：缓存 L1 修饰符",
+            "std": ".ca",
+            "accept": [
+              ".ca",
+              "ca",
+              "CA",
+              ".CA",
+              "Cache All"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 S = 3 级 cp.async 环形流水线中，序幕先发射并 commit 了第 0、1 组。主循环若先发射并 commit 第 k+2 组（使队列共有 3 组在途），紧接着应调用 cp.async.wait_group （空1） 来放行最老组；到了尾声排空全部剩余在途拷贝时，则应调用 wait_group 0 或 （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：稳态 wait_group 参数整数",
+            "std": "2",
+            "accept": [
+              "2",
+              "S-1"
+            ]
+          },
+          {
+            "ph": "空2：全清等待指令名",
+            "std": "cp.async.wait_all",
+            "accept": [
+              "cp.async.wait_all",
+              "wait_all",
+              "cp_async_wait_all"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 `mbarrier` 环形流水线协议中，生产者发射完本槽位 cp.async 后通过 cp.async.mbarrier.arrive.noinc 通知 （空1） 屏障唤醒消费者；消费者处理完第 kb 块（环形深度为 S）需等待的 1-bit 奇偶相位计算公式为 （空2）（如 (kb / S) & 1）。",
+        "blanks": [
+          {
+            "ph": "空1：通知数据就绪的屏障名",
+            "std": "full_bar",
+            "accept": [
+              "full_bar",
+              "满屏障",
+              "full",
+              "full barrier",
+              "Full Barrier"
+            ]
+          },
+          {
+            "ph": "空2：奇偶相位表达式",
+            "std": "(kb / S) & 1",
+            "accept": [
+              "(kb / S) & 1",
+              "(kb/S)&1",
+              "(kb / S) % 2",
+              "(kb/S)%2",
+              "(kb / kNumStages) & 1",
+              "(kb/kNumStages)&1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "已知某 GEMM 核函数单次 HBM 异步搬运延迟 L_HBM = 720 拍，单轮计算耗时 T_comp = 300 拍。按 Little's Law 推算，要 100% 掩盖该延迟所需的最小流水线级数 S_min = ⌈L_HBM / T_comp⌉ + 1 = （空1） 级；若每级占 24 KB 共享内存，则单块 CTA 共需占用 （空2） KB 共享内存。",
+        "blanks": [
+          {
+            "ph": "空1：最小级数整数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4级"
+            ]
+          },
+          {
+            "ph": "空2：单块总 SMEM (KB)",
+            "std": "96",
+            "accept": [
+              "96",
+              "96KB",
+              "96 KB"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "传统双缓冲 vs Ampere cp.async 硬件机理与寄存器悬崖对比",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某团队的 128×128 CTA（256 线程、8×8 寄存器外积）FP32 SGEMM 单缓冲版本占用 118 个寄存器/线程（2 CTA/SM）。为了隐藏 HBM 延迟，两位工程师分别提出了软件双缓冲方案与 Ampere cp.async.cg 方案：\n① 说明单缓冲版本为何会产生严重 Long Scoreboard 停顿，以及双缓冲如何把单轮耗时从 T_load + T_comp 降至 max(T_load, T_comp)；\n② 精确解释为什么在传统 LDG → RF → STS 软件预取方案下，额外增加的 16 个全局预取中转寄存器反而可能令性能倒退；而改用 Ampere cp.async.cg（16B）如何一举解决寄存器、发射槽与 L1 污染三大难题。",
+        "svg": null,
+        "demo": "① 单缓冲停顿与双缓冲重叠机理：\n- 单缓冲仅 1 份共享内存槽位，每轮必须先等 400~800 拍全局数据落地（栅栏 1）才开始计算，算完必须再等（栅栏 2）才敢加载下一轮，加载与计算完全串行，耗时为 T_load + T_comp，CUDA Core 在加载期大面积空转。\n- 双缓冲开辟 2 份物理隔离的槽位（Slot 0/1），在序幕预取第 0 轮后，主循环消费 Slot (p%2) 计算的同时并发向 Slot ((p+1)%2) 加载第 p+1 轮，彻底打破串行，主循环每轮耗时降为 max(T_load, T_comp)，当 T_comp ≥ T_load 时完全隐藏延迟。\n② 传统预取反噬 vs cp.async.cg 破局：\n- 256 线程/CTA 下，单 SM（65,536 寄存器）维持 2 CTA/SM 的生死线是 128 寄存器/线程！单缓冲原占 118 寄存器，若传统软件预取额外暂存 16 个中转寄存器（A、B 各 8 个 FP32），总寄存器飙升至 134 > 128，导致单 SM 驻留 CTA 数直接从 2 腰斩为 1，触发占用率悬崖并伴随双倍指令发射（LDG+STS）及 L1 缓存冲刷！\n- 改用 Ampere cp.async.cg（16B）后：① 数据经硬件直通引擎直接从 L2/HBM 落盘 SMEM，完全绕过通用寄存器文件（0 中转寄存器），总寄存器死守 118 ≤ 128，稳保 2 CTA/SM！② 单条非阻塞指令取代 LDG+STS，节省指令发射槽与寄存器堆写口；③ .cg 绕过 L1 防止污染，还可叠加 L2::evict_first 保护复用的共享数据。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】清晰阐述单缓冲串行 T_load+T_comp 停顿与双缓冲隔离槽位重叠为 max(T_load, T_comp) 的原理。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准算得 118+16=134 > 128 引发 2 CTA→1 CTA 并发腰斩，阐明 cp.async 绕过 RF（0 中转寄存器）与单指令优势。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确指出 .cg 绕过 L1 避免缓存污染（及仅 16B 粒度特性，可叠加 L2 evict_first）。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "4 级 cp.async 环形流水线完整执行时序与 wait_group 编排",
+        "pts": 10,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "请为一个总迭代次数 K_TILES = 32 的 GEMM 主循环，设计一套完整的 4 级（S = 4）cp.async 环形异步流水线（基于 commit_group + wait_group 机制）。请严格按序写出：\n① 序幕（Prologue）阶段发射哪几个窗口、写入哪几个槽位、调用几次 commit_group，以及此刻队列中的在途组数；\n② 稳态主循环（k = 0 .. 28）每一轮中，发射新窗口、commit_group、wait_group N、块内同步与计算消费的精确先后次序及 N 的取值（给出两种等价写法之一并严密论证无 RAW/WAR 竞态）；\n③ 尾声（Epilogue，处理最后 3 轮 k = 29, 30, 31）中每轮对应的 wait_group 参数序列。",
+        "svg": null,
+        "demo": "① 序幕（Prologue）：\n- 连续预发射前 S − 1 = 3 个窗口：k = 0 → Slot 0 并 commit_group；k = 1 → Slot 1 并 commit_group；k = 2 → Slot 2 并 commit_group。\n- 序幕结束时，Slot 3 为空槽，FIFO 队列中共有 3 组在途异步拷贝。\n② 稳态主循环（k = 0 .. 28，共 29 轮，以“先等待后发射”经典结构为例）：\n- 第 1 步：调用 cp.async.wait_group 2（队列当前 3 组，允许最新 2 组继续飞，阻塞至最老组 k 落盘 SMEM）+ 块内同步栅栏（确保全块所有线程对 Slot (k%4) 可见，杜绝 RAW）；\n- 第 2 步：立即向空槽 Slot ((k+3)%4) 异步发射第 k+3 轮的 cp.async 并调用 commit_group（此刻该槽位上一圈的 k−1 轮早已在上一轮算完同步过，绝无 WAR 覆写风险；队列重回 3 组在途）；\n- 第 3 步：全速消费已就绪的 Slot (k%4) 执行外积 FFMA 计算；\n- 第 4 步：块内同步（确保慢 Warp 读完 Slot (k%4)，使该槽位可在下一轮安全回收覆写）。\n（等价写法二：若先发射 k+3 至空槽并 commit 使在途增至 4 组，再立刻调 wait_group 3 + 同步 → 消费 Slot(k%4) → 同步，同样严格成立！）\n③ 尾声排空（Epilogue，k = 29, 30, 31，不再发射新 cp.async）：\n- 处理 k = 29（Slot 1）：队列余 3 组 → 调用 wait_group 2 + 同步 → 计算 k = 29；\n- 处理 k = 30（Slot 2）：队列余 2 组 → 调用 wait_group 1 + 同步 → 计算 k = 30；\n- 处理 k = 31（Slot 3）：队列余 1 组 → 调用 wait_group 0（或 wait_all）+ 同步 → 计算 k = 31 → 写回全局矩阵 C！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】正确规划序幕预发射前 3 轮（k=0,1,2 → Slot 0,1,2）并 3 次 commit_group，留空 Slot 3。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】给出自洽的稳态循环顺序与精确 wait_group 参数（3 组在途配 wait_group 2，或 4 组在途配 wait_group 3），且严密保障无 RAW/WAR。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确写出尾声排空最后 3 轮的递减等待序列（wait_group 2 → 1 → 0 / wait_all）。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "mbarrier 双屏障奇偶相位协议推导与死锁避坑分析",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "参照 SGLang `lmhead_mma.cuh` 的设计范式，一个 CTA 将 8 个 Warp 划分为 4 个生产者 Warp（128 线程，专司 `cp.async` 加载）与 4 个消费者 Warp（专司矩阵计算），采用 S = 3 级共享内存环形缓冲。\n① 写出 `full_bar[0..2]` 与 `empty_bar[0..2]` 各自的 `mbar_init` 初始到达计数（假定消费者采用每 Warp 选举 1 条代表线程归还空槽），并说明为什么初始化后必须执行 `fence_barrier_init()`；\n② 列出从 `kb = 0` 到 `kb = 6` 每一步生产者与消费者各自操作的槽位编号 `stage`、等待的屏障及对应的奇偶相位值（0 或 1）；\n③ 分析两个经典致命 Bug：① 忘记对生产者加 `if (kb >= 3)` 保护而直接等 `empty_bar`；② 错误使用普通 `mbar_arrive` 而不是 `cp.async.mbarrier.arrive.noinc` 通知 `full_bar` —— 分别会造成什么后果？",
+        "svg": null,
+        "demo": "① 屏障初始化计数与栅栏：\n- full_bar[0..2]：每个槽位由全部 4 个生产者 Warp（4×32 = 128 条线程）分别执行 cp.async 并触发 arrive.noinc，因此初始计数 count = 128。\n- empty_bar[0..2]：4 个消费者 Warp 消费完后每 Warp 仅选举 1 条线程（elect_one_lane）调用 mbar_arrive，因此初始计数 count = 4。\n- 必须调用 fence_barrier_init()（加开局同步）：确保泛型代理对共享内存屏障的初始化写入对硬件异步代理（cp.async/TMA）严格可见，防止异步引擎读取到未初始化屏障状态。\n② kb = 0..6 槽位与相位演化表（S = 3）：\n- 第 0 圈（kb = 0, 1, 2）：stage = 0, 1, 2；生产者无需等 empty_bar（直接加载并 arrive full_bar）；消费者等待 full_bar[stage] 的相位 0（(0..2)/3 & 1 = 0），算完后敲响 empty_bar[stage]（使其相位 0→1）。\n- 第 1 圈（kb = 3, 4, 5）：stage = 0, 1, 2；生产者先等 empty_bar[stage] 的相位 0（(3..5)/3 - 1 = 0，确认第 0 圈消费完毕！）再加载并敲 full_bar[stage]（相位 1→0）；消费者等待 full_bar[stage] 的相位 1（(3..5)/3 & 1 = 1），算完再敲 empty_bar[stage]。\n- 第 2 圈起始（kb = 6）：stage = 0；生产者等 empty_bar[0] 相位 1；消费者等 full_bar[0] 相位 0（(6/3) & 1 = 0），完成无缝循环翻转！\n③ 两大经典 Bug 后果剖析：\n- Bug ①（kb < 3 时直接等 empty_bar 相位 0）：开局消费者尚未运行（且消费者正等着生产者先给 full_bar），生产者去等无人敲响的 empty_bar，生产与消费相互循环等待，瞬间造成 CTA 永久死锁（Deadlock）！\n- Bug ②（误用普通 mbar_arrive 替代 cp.async.mbarrier.arrive.noinc）：普通 mbar_arrive 在指令发射后立刻递减屏障计数，完全不等待本线程刚发射的后台 cp.async 拷贝落盘！导致消费者被提前唤醒，读到共享内存中尚未送达的脏数据（严重 RAW 竞态）。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确算出 full_bar 计数 = 128、empty_bar 计数 = 4，并阐明 fence_barrier_init 建立对异步代理的可见性。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精确推导 kb=0..6 跨 3 圈的 stage 槽位号与 full_bar/empty_bar 相位 0/1 翻转轨迹。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准诊断 Bug ① 引发生产/消费循环永久死锁，Bug ② 不等拷贝落盘即提前到达引发 RAW 脏读事故。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "Little's Law 流水线深度、共享内存容量与并发度联合优化实战",
+        "pts": 14,
+        "ks": [
+          "K1",
+          "K2",
+          "K3",
+          "K4",
+          "K6"
+        ],
+        "prompt": "现需在 NVIDIA H100 SXM（单 SM 共享内存 228 KB，寄存器 65,536，HBM 异步搬运延迟 L_HBM = 680 周期）上部署一个 128×128 CTA、256 线程、步长 BK = 16 的 FP32 SGEMM（Asᵀ 带 +4 列 Padding 为 [16][132]，Bs 为 [16][128]）。\n已知单轮窗口（BK = 16）内，每条线程执行 16×64 = 1,024 条 FFMA，考虑到 2 CTA/SM 并发时单 CTA 有效推进速率，单轮计算耗时 T_comp ≈ 320 周期；若降至 1 CTA/SM，T_comp ≈ 220 周期但无跨块容错。\n① 计算单级流水线（1 份 Asᵀ + Bs）的共享内存字节数；\n② 分别基于 2 CTA/SM（T_comp = 320 拍）和 1 CTA/SM（T_comp = 220 拍），用 Little's Law 核算完全隐藏 680 拍 HBM 延迟所需的最小流水线级数 S_min；\n③ 核算在 228 KB 共享内存上限下，2 CTA/SM 模式最多能开几级流水线？该级数能否完全掩盖 680 拍延迟？综合并发度与级数，你会如何定案，并给出配套的 cp.async 缓存修饰符与 wait_group 参数？",
+        "svg": null,
+        "demo": "① 单级共享内存占用精确核算：\n- Asᵀ[16][132] = 16 × 132 × 4 B = 8,448 B。\n- Bs[16][128] = 16 × 128 × 4 B = 8,192 B。\n- 单级总计 M_stage = 8,448 + 8,192 = 16,640 字节（≈ 16.25 KB / Stage）。\n② Little's Law 最小零停顿级数核算：\n- 场景 A（2 CTA/SM，T_comp = 320 拍）：S_min = ⌈680 / 320⌉ + 1 = 3 + 1 = 4 级（3 轮在途累计 3×320 = 960 拍 ≥ 680 拍，留有充足抖动余量）。\n- 场景 B（1 CTA/SM，T_comp = 220 拍）：S_min = ⌈680 / 220⌉ + 1 = 4 + 1 = 5 级（4 轮在途累计 880 拍 ≥ 680 拍）。\n③ 共享内存容量红线校验与最终架构定案：\n- 在 2 CTA/SM 模式下，单 CTA 可支配 SMEM 上限 = 228 KB / 2 = 114 KB = 116,736 B。\n- 最多可容纳级数 = ⌊116,736 / 16,640⌋ = 7 级！\n- 4 级流水线仅消耗 4 × 16,640 = 66,560 字节（65.0 KB/CTA，双 CTA 共占 130 KB << 228 KB）！不仅轻松完全掩盖 680 拍 HBM 延迟，还能稳稳保住 2 CTA/SM 的高并发弹性（远优于降为 1 CTA/SM）！\n④ 配套指令与同步定案：\n- 选定：2 CTA/SM + S = 4 级环形异步流水线。\n- 拷贝指令：对 B 矩阵 16B 连续行直接使用 cp.async.cg.shared.global（16B 绕 L1/RF）；注意 A 若需加载期转置存入 Asᵀ，不能直接用 cp.async 一步跨步转置（因 cp.async 要求源与目的均为连续 16B 块），应改为原位 16B cp.async.cg 直入带 XOR Swizzle 的 As[128][16]（或使用 .cg 搬入后由无冲突 Swizzle 读取），从而彻底保持 0 中转寄存器与 128 寄存器红线！\n- 同步参数：序幕预发射 3 组（Slot 0..2），稳态主循环 3 组在途调用 wait_group 2（或发射新组至 4 组后调用 wait_group 3），尾声依次 2 → 1 → 0 排空。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】精确算出单级 SMEM = 16,640 B（≈16.25 KB），注意计入 Asᵀ 的 +4 列 Padding。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】用 Little's Law 正确算得 2 CTA 需 S_min = 4 级、1 CTA 需 S_min = 5 级，并检验 4 级仅占 65 KB/CTA << 114 KB 上限。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】拍板 2 CTA + 4 级最优方案，准确选用 cp.async.cg（16B 绕 RF/L1）并点出 cp.async 连续块特性与 Swizzle/转置权衡（K3）。"
+          },
+          {
+            "id": "es4_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】给出与之匹配的 Prologue（3 组）、稳态 wait_group（2 或 3）及 Epilogue（2→1→0）完整同步参数。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：双缓冲耗时模型与 wait_group N 队列语义（对应 tf1、tf4、mc1~mc2、fl1、fl4、es2）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：cp.async.wait_group N 参数语义速查（S 级流水线提交新组后应设 N = S − 1）</text>\n\n  <rect x=\"26\" y=\"48\" width=\"242\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"147\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ wait_group 0（过度阻塞）</text>\n  <text x=\"147\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">强迫 G[k], G[k+1], G[k+2], G[k+3]</text>\n  <text x=\"147\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">全部 4 组落地才放行计算！</text>\n  <text x=\"147\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">流水线彻底退化为串行同步</text>\n  <text x=\"147\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">仅适用于尾声最后一步排空！</text>\n\n  <rect x=\"289\" y=\"48\" width=\"242\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"410\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ wait_group 3（4 级稳态最优）</text>\n  <text x=\"410\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">此时队列中共有 4 组在途</text>\n  <text x=\"410\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">等至 ≤ 3 组未完 ⇔ 最老组 G[k] 完成!</text>\n  <text x=\"410\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">放行 G[k] 计算，其余 3 组继续飞</text>\n  <text x=\"410\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">通式：N = 在途总数 − 1 = S − 1</text>\n\n  <rect x=\"552\" y=\"48\" width=\"242\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"673\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">✗ wait_group 4（危险竞态！）</text>\n  <text x=\"673\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">队列当前恰为 4 组，条件 4≤4 立成</text>\n  <text x=\"673\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">一拍不等直接放行去读 G[k]！</text>\n  <text x=\"673\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">G[k] 尚未落盘 → 严重 RAW 灾难</text>\n  <text x=\"673\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">切记：N 必须严格小于当前组数！</text>\n</svg>",
+      "svg_caption": "图解 1：cp.async.wait_group N 参数精辨 —— 为什么 S 级稳态（S 组在途）必须配 N = S − 1",
+      "body_html": "<p><strong>1. 核心计算与易混语义辨析：</strong></p><ul><li><strong>双缓冲总耗时公式（tf1, mc1, fl1）：</strong>共 M 轮迭代，总耗时 = <code>Prologue(T_load) + (M − 1)·max(T_load, T_comp) + Epilogue(T_comp)</code>。代入 mc1（M=100, T_load=300, T_comp=400）得 <code>300 + 99×400 + 400 = 40,300 拍</code>，相对串行 70,000 拍提速 <strong>1.74×</strong>（选 B）。</li><li><strong><code>wait_group N</code> 切忌反向理解（tf4, mc2, fl4, es2）：</strong><code>N</code> 是<strong>“允许继续在后台飞行的最大未完成组数”</strong>！当队列中有 4 组在途时，<code>wait_group 3</code> 阻塞至剩余 ≤3 组，等价于放行最早那 1 组并让其余 3 组继续飞（mc2 选 C）；填 0 会把所有 4 组全等完退化为串行，填 4 则直接不等触发 RAW 事故！</li></ul>"
+    },
+    {
+      "title": "专题二：Little's Law 级数核算与 cp.async 硬件通路（对应 tf2~tf3、tf6、mc3~mc5、fl2~fl3、fl6、es1、es4）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：Little's Law 计算隐藏 HBM 长延迟的最小流水线级数（L_HBM = 600 拍，T_comp = 250 拍）</text>\n\n  <rect x=\"30\" y=\"50\" width=\"760\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"410\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单次 HBM 异步拷贝往返延迟 L_HBM = 600 时钟周期（必须靠足够多轮次的计算去填满）</text>\n\n  <rect x=\"30\" y=\"102\" width=\"250\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"155\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k (250 拍)</text>\n  <rect x=\"284\" y=\"102\" width=\"250\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"409\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k+1 (250 拍)</text>\n  <rect x=\"538\" y=\"102\" width=\"252\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"664\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Comp k+2 (250 拍 → 累计 750 ≥ 600!)</text>\n\n  <rect x=\"30\" y=\"156\" width=\"366\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"213\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">双缓冲 S=2 仅掩盖 1 轮 (250 拍) → 残余 350 拍停顿</text>\n  <text x=\"213\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">三缓冲 S=3 仅掩盖 2 轮 (500 拍) → 仍残余 100 拍停顿</text>\n\n  <rect x=\"414\" y=\"156\" width=\"376\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"602\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最小零停顿级数 S = ⌈600 / 250⌉ + 1 = 3 + 1 = 4 级 ★</text>\n  <text x=\"602\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">（注：1 个正在计算槽 + 3 个在途预取槽 = 4 份 SMEM）</text>\n</svg>",
+      "svg_caption": "图解 2：Little's Law 最小零停顿流水线深度图解（L_HBM = 600 拍，T_comp = 250 拍 → S_min = 4）",
+      "body_html": "<p><strong>1. 硬件指令红线与级数公式：</strong></p><ul><li><strong><code>.cg</code> vs <code>.ca</code> 铁律（tf2, tf3, fl2, fl3）：</strong>Ampere <code>cp.async</code> 完全绕过寄存器文件（tf2 判 F）；其中 <code>.cg</code> 绕过 L1 且<strong>仅支持 16 字节</strong>，<code>.ca</code> 经过 L1 并支持 4B/8B/16B（tf3 判 F）。大权重流式读取应叠加 <code>L2::evict_first</code> 保护 L2 中的热点激活（mc3 选 A）。</li><li><strong>Little's Law 必背公式（mc4, fl6, tf6, es4）：</strong>除去 1 个正在计算的槽位，需 <code>S − 1</code> 个在途计算轮次填满 <code>L_HBM</code>，即 <code>S<sub>min</sub> = ⌈L_HBM / T_comp⌉ + 1</code>。mc4：<code>⌈640/240⌉ + 1 = 4</code> 且 <code>4×20 = 80 KB ≤ 82 KB</code>（选 C）；fl6：<code>⌈720/300⌉ + 1 = 4</code> 级，占 <code>4×24 = 96 KB</code>。</li></ul>"
+    },
+    {
+      "title": "专题三：mbarrier 双屏障奇偶相位协议与死锁排查（对应 tf5、mc6、fl5、es3）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：mbarrier 奇偶相位（Parity）双屏障乒乓协议（以 S=3 环形槽位为例）</text>\n\n  <rect x=\"26\" y=\"48\" width=\"244\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"148\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 0 圈（kb = 0, 1, 2）</text>\n  <text x=\"148\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">stage = kb % 3 = 0, 1, 2</text>\n  <text x=\"148\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">消费等 full_bar 相位 = 0</text>\n  <text x=\"148\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">生产无需等 empty_bar (空槽)</text>\n  <text x=\"148\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">各槽位到达计满后相位自动 0→1</text>\n\n  <line x1=\"272\" y1=\"122\" x2=\"294\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"296\" y=\"48\" width=\"244\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"418\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 1 圈（kb = 3, 4, 5）</text>\n  <text x=\"418\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">复用槽位 stage = 0, 1, 2</text>\n  <text x=\"418\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">生产先等 empty_bar 相位 = 0</text>\n  <text x=\"418\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">消费等 full_bar 相位 = 1</text>\n  <text x=\"418\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">相位位 (kb / 3) &amp; 1 精准防错轮！</text>\n\n  <line x1=\"542\" y1=\"122\" x2=\"564\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"566\" y=\"48\" width=\"228\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"680\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心工程价值</text>\n  <text x=\"680\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 1 bit 相位永不溢出</text>\n  <text x=\"680\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 生产者与消费者解耦</text>\n  <text x=\"680\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• 为第 7 章 Warp 专业化</text>\n  <text x=\"680\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">与 Hopper TMA 铺路！</text>\n</svg>",
+      "svg_caption": "图解 3：S = 3 环形缓冲的 full_bar / empty_bar 奇偶相位跨圈翻转状态机",
+      "body_html": "<p><strong>1. 工业级异步屏障三大要点：</strong></p><ul><li><strong>自动追踪异步落盘（mc6, es3）：</strong>生产者绝不可用普通 <code>mbar_arrive</code> 代替 <code>cp.async.mbarrier.arrive.noinc</code>，否则不等待后台拷贝落地就提前放行消费者，酿成 RAW 惨案！</li><li><strong>开局第一圈免等空槽（mc6 选 ABC, es3 Bug ①）：</strong>在 <code>kb &lt; S</code> 的第一圈中，所有环形槽位初始本就是空的，消费者还在苦等 <code>full_bar</code>；此时生产者绝不能去等 <code>empty_bar</code>，否则双边互相死等永久挂死！</li><li><strong>1-bit 相位位公式（tf5, fl5, es3）：</strong>消费者等 <code>full_bar[kb % S]</code> 的相位 <code>(kb / S) &amp; 1</code>；生产者自第 1 圈起（<code>kb ≥ S</code>）等 <code>empty_bar[kb % S]</code> 的上一圈相位 <code>(kb / S - 1) &amp; 1</code>，永不溢出、零额外初始化开销！</li></ul>"
+    }
+  ]
+}

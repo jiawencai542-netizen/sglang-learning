@@ -1,0 +1,892 @@
+{
+  "id": "ch02_03",
+  "chapter": 2,
+  "section": "2.3",
+  "title": "128-bit 向量化读写（float4）、对齐校验与非对齐尾部回退",
+  "subtitle": "突破标量合并的指令发射瓶颈，精通 128-bit/256-bit 宽位向量加载、16 字节自然对齐四重校验与工业级非对齐回退范式",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.2 浮点数值体系（FP32/FP16/BF16/FP8）",
+    "2.1 寄存器预算与溢出",
+    "2.2 全局内存合并访存与 32B 扇区"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "指令发射瓶颈与宽位向量化机理",
+      "summary": "理解 100% 标量合并为何仍无法打满片外 HBM 带宽，掌握 128-bit（及 Blackwell 256-bit）宽加载削减指令数与放大在途字节的原理。"
+    },
+    {
+      "id": "K2",
+      "name": "向量化数据打包矩阵与 512B 事务",
+      "summary": "熟练计算 FP32/FP16/BF16/FP8 在 128-bit/256-bit 打包下的元素数、指令缩减倍率及单条指令触发的满载 32B 扇区数。"
+    },
+    {
+      "id": "K3",
+      "name": "16 字节自然对齐硬约束与崩溃机制",
+      "summary": "掌握宽位访存的自然对齐硬性硬件条件（基址、行有效字节、行步长字节均需整除 16），明确违反对齐触发硬件异常的后果。"
+    },
+    {
+      "id": "K4",
+      "name": "前导剥离 + 向量主体 + 尾部回退",
+      "summary": "精通任意起点与任意长度张量的三段式切分定量手算，并识别双指针相对错位导致前导剥离失效的边界条件。"
+    },
+    {
+      "id": "K5",
+      "name": "主机预校验升格与连续二维展平技巧",
+      "summary": "掌握工业算子在启动前完成连续二维展平与四重 16B 对齐检验、动态决定升格 128-bit 或安全回退标量路径的无分支工程范式。"
+    },
+    {
+      "id": "K6",
+      "name": "向量化位宽与寄存器预算平衡",
+      "summary": "理解宽位加载成倍放大寄存器占用（128-bit 占 4 寄存器、256-bit 占 8 寄存器）及共享内存 16B 位宽上限的工程权衡。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、为何标量合并仍跑不满显存",
+      "title": "打破“合并就到顶”的幻觉：指令发射瓶颈、LSU 队列拥堵与利特尔法则",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>学完第 2.2 节后，很多工程师都会信心满满地写出一份“100% 合并访存”的半精度（FP16/BF16）或 8 位浮点（FP8）逐元素算子，却在实测性能时大吃一惊：明明每个线程束的有效带宽利用率高达 100%，实际测得的显存吞吐却只有硬件理论峰值的 <strong>50% 至 65%</strong>！剩下的三分之一 HBM 带宽究竟卡在了哪里？</p><p>根源在于：<strong>高显存带宽不仅要求“每字节都不浪费”（合并访存），还要求硬件能在单位时间内发射足够多的在途数据字节（Bytes-in-Flight）</strong>。让我们用定量数据揭示标量合并的隐藏天花板：假设一个线程束 32 条线程每次各自标量读取 1 个 FP16（2 字节）元素，整条加载指令仅能搬回 <strong>32 × 2 = 64 字节</strong>（仅 2 个 32B 扇区）；若是 FP8（1 字节），整条指令更是只搬回区区 <strong>32 字节</strong>（1 个扇区）！为了撑满 H100 高达 3.35 TB/s 的 HBM 带宽（若算上往返延迟约 500 纳秒，根据利特尔法则，全卡任意时刻必须在途保持超过 <strong>1.6 MB 以上</strong>的并发未决显存请求），标量核函数不得不每秒发射海量的加载指令，并附带同样倍数的循环计数器递增、越界比较与 64 位地址偏移计算指令。结果，还没等片外 HBM 通道跑满，SM 内部的线程束指令发射槽与加载存储队列（LSU / MIO 队列）就率先被零碎的标量指令彻底塞爆，导致算子惨遭<strong>指令发射受限（Issue-Bound / MIO-Throttle）</strong>！</p><p>破局之道极其优雅而直接：<strong>向量化内存读写（Vectorized Memory Access）</strong>——让每一条线程不再一次只搬 1 个标量，而是通过单条宽位机器指令，一次打包读写连续的 <strong>128 位（16 字节，即经典的四元单精度浮点 float4 宽度）</strong>数据；在最新的 NVIDIA Blackwell（SM100 及以上）架构中，全局内存硬件指令宽度更进一步拓宽至 <strong>256 位（32 字节）</strong>！凭借 128-bit 宽指令，搬运同样规模的显存张量，访存指令数与配套循环控制指令瞬间砍为原来的 <strong>四分之一（对 FP32）、八分之一（对 FP16/BF16）乃至十六分之一（对 FP8）</strong>，不仅瞬间疏通了 LSU 队列，更让每条在途指令承载的数据量暴增 4 至 16 倍，轻而易举地将 HBM 带宽推至 90% 以上的物理极限。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、向量打包矩阵与 512B 事务剖析",
+      "title": "128-bit 宽位加载的数据打包规格与单 Warp 512B 扇区事务精算",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在机器指令层面，无论是 FP32、FP16、BF16 还是 FP8，GPU 内存加载单元看到的都只是原始的 <strong>16 字节（128 位）连续比特块</strong>，将其一次装入每条线程的 <strong>4 个连续 32 位寄存器</strong>中，随后再在片上寄存器内按对应数据类型解包参与算术运算（例如四组半精度双路融合乘加）。下表完整列出了各主流精度在 128-bit 与 Blackwell 256-bit 下的量化特征：</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>元素类型（单元素字节）</th><th>128-bit 单线程元素数</th><th>相对标量指令缩减率</th><th>128-bit 单束单指令流量</th><th>Blackwell 256-bit 单线程元素数</th></tr></thead><tbody><tr><td><strong>FP32 / INT32（4 B）</strong></td><td>4 个元素</td><td><strong>4× 缩减</strong></td><td>32 × 16B = 512 B（16 扇区）</td><td>8 个元素（8× 缩减）</td></tr><tr><td><strong>FP16 / BF16（2 B）</strong></td><td>8 个元素</td><td><strong>8× 缩减</strong></td><td>32 × 16B = 512 B（16 扇区）</td><td>16 个元素（16× 缩减）</td></tr><tr><td><strong>FP8 / INT8（1 B）</strong></td><td>16 个元素</td><td><strong>16× 缩减</strong></td><td>32 × 16B = 512 B（16 扇区）</td><td>32 个元素（32× 缩减）</td></tr><tr><td><strong>NVFP4 / INT4（0.5 B 打包）</strong></td><td>32 个 4-bit 数值</td><td><strong>32× 缩减</strong></td><td>32 × 16B = 512 B（16 扇区）</td><td>64 个 4-bit 数值</td></tr></tbody></table></div><p>初学者常产生一个经典疑问：“既然 128-bit 加载让一个线程束一次搬回 <strong>32 × 16 字节 = 512 字节</strong>，覆盖了 <strong>16 个 32B 扇区（即 4 条完整的 128B 缓存行）</strong>，为什么扇区数从 4 个涨到 16 个反而是大好事？”关键在于区分<strong>“非合并造成的无效扇区膨胀”</strong>与<strong>“向量化带来的有效载荷扩容”</strong>：在跨步访问时，16 个扇区里装的 512 字节只有 128 字节有用（利用率 25%）；而在 128-bit 对齐向量加载中，0 号至 7 号线程严密填满第 0 条 128B 缓存行（4 扇区），8 号至 15 号线程填满第 1 条，16 号至 23 号填满第 2 条，24 号至 31 号填满第 3 条——<strong>全部 16 个扇区的 512 字节 100% 都是有效数据（利用率依然是满分 100%）</strong>，相当于用仅仅 1 条指令的发射成本，完成了原本 4 条（FP32）或 8 条（FP16）标量指令才能搬完的满载吞吐！</p>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"299\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14.5\" font-weight=\"700\" fill=\"var(--foreground)\">搬运 512 字节（256 个 FP16）：标量合并加载（上） vs 128-bit 向量宽加载（下）</text>\n\n  <!-- Top Track: Scalar FP16 -->\n  <rect x=\"24\" y=\"48\" width=\"792\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.07\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"70\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">路径甲：标量合并加载（每线程每次读 1 个 FP16 = 2B，全 Warp 每次 64B）</text>\n\n  <rect x=\"40\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"77\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #1</text>\n  <rect x=\"120\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"157\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #2</text>\n  <rect x=\"200\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"237\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #3</text>\n  <rect x=\"280\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"317\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #4</text>\n  <rect x=\"360\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"397\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #5</text>\n  <rect x=\"440\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"477\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #6</text>\n  <rect x=\"520\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"557\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #7</text>\n  <rect x=\"600\" y=\"82\" width=\"74\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"637\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指令 #8</text>\n\n  <text x=\"744\" y=\"96\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">8 条加载指令</text>\n  <text x=\"744\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">8× 地址与循环</text>\n  <text x=\"420\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">虽 100% 合并，但每条指令只搬 2 个 32B 扇区（64B），发射队列与地址单元成为隐形瓶颈</text>\n\n  <!-- Bottom Track: Vectorized 128-bit -->\n  <rect x=\"24\" y=\"168\" width=\"792\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.07\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"40\" y=\"190\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">路径乙：128-bit 向量宽加载（每线程一次打包 8 个 FP16 = 16B，全 Warp 一次 512B）</text>\n\n  <rect x=\"40\" y=\"204\" width=\"220\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"150\" y=\"223\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">仅 1 条 128-bit 宽加载指令</text>\n  <text x=\"150\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程落入 4 个连续 32 位寄存器</text>\n\n  <line x1=\"264\" y1=\"226\" x2=\"314\" y2=\"226\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"320\" y=\"204\" width=\"354\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"497\" y=\"223\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">一次性合并发射 16 个连续 32B 扇区（= 4 条 128B 缓存行）</text>\n  <text x=\"497\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0..T7→行0(128B) ｜ T8..T15→行1 ｜ T16..T23→行2 ｜ T24..T31→行3</text>\n\n  <text x=\"744\" y=\"222\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">指令数 ÷ 8</text>\n  <text x=\"744\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">在途字节 × 8</text>\n  <text x=\"420\" y=\"274\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">有效带宽利用率仍为 100%，但指令发射压力骤降 87.5%，轻松打满片外 HBM 峰值！</text>\n</svg>",
+      "svg_caption": "图 1：搬运同样 512 字节 FP16 张量时，标量合并（8 条零碎指令）与 128-bit 宽加载（1 条重型满载指令）的流水线对比。"
+    },
+    {
+      "badge": "三、16 字节自然对齐的硬件红线",
+      "title": "不可逾越的硬件约束：自然对齐（Natural Alignment）与四重校验条件",
+      "k_ids": [
+        "K3",
+        "K5"
+      ],
+      "body_html": "<p>享受 128-bit 向量化红利必须付出一个刚性的前提条件——<strong>严格满足自然对齐（Natural Alignment）</strong>。GPU 硬件访存指令规定：任何单次传输宽度为 W 字节（W ∈ {2, 4, 8, 16, 32}）的全局加载或存储指令，其访问的线性内存首地址必须精确整除 W（即 <strong>字节地址 mod W == 0</strong>）。对于 128-bit（16 字节）宽加载而言，指针字节地址的最低四位二进制必须全为 0（十六进制末位必为 0）；对于 Blackwell 256-bit（32 字节）宽加载，则必须严格整除 32 字节。</p><p>这一点与许多开发者熟悉的 x86 CPU 截然不同：在 x86 处理器上，如果读一个未对齐的 16 字节向量，硬件微码可能会悄悄替你拆成两次访问拼好返回，只是稍微慢一点；而在 NVIDIA GPU 上，只要线程束中哪怕只有 <strong>1 条线程</strong>向非 16 字节对齐地址发射了 128-bit 访存指令，硬件不会做任何隐式拆分，而是直接抛出一场致命的<strong>硬件地址对齐异常（Misaligned Address）</strong>，导致整个核函数乃至 CUDA 上下文瞬间崩溃！</p><p>在实际大模型算子（尤其是处理二维带切片张量、多头注意力投影子视图）中，想要安全无崩溃地启用 128-bit 向量化，必须对以下<strong>四重对齐条件</strong>逐一验明正身：</p><ol><li><strong>条件一：源地址与目标地址基址均满足 16 字节对齐</strong>（常规显存分配器返回的整块首址往往 256 字节对齐，但张量切片偏移后的视图指针极易失去 16B 对齐！）。</li><li><strong>条件二：单行有效字节数整除 16 字节</strong>（例如 BF16 列数必须是 8 的倍数、FP32 列数必须是 4 的倍数；若不整除，则行尾必须做标量回退或显式截断）。</li><li><strong>条件三：二维非连续张量的行步长（Row Stride）字节数必须整除 16 字节</strong>！这是最隐蔽的“第 1 行爆炸”陷阱：假设某 BF16 二维矩阵每行有效列数是 1024（2048 字节，整除 16），但内存池在每行末尾加了 4 个元素（8 字节）的填充，导致行步长变为 1028 元素（2056 字节）。由于 2056 mod 16 = 8 ≠ 0，第 0 行虽能完美对齐，可一旦指针跨到第 1 行，行首地址立刻偏移 +8B，整行 128-bit 访存当场崩溃！</li><li><strong>条件四（高阶加分绝技）：连续二维张量先展平为一维再校验</strong>！反过来，如果一个二维矩阵行有效字节数是 2040B（2040 mod 16 = 8，看似单行不满足 16B 对齐），但它的源与目标行步长恰好等于列数（即内存完全连续无空洞），且总行数例如为 64 行——此时只要在主机校验前把它逻辑展平为 <strong>1 行 × (64 × 2040 = 130,560 字节)</strong>，因为 130,560 完美整除 16，整个张量依然可以毫无压力地全速走 128-bit 向量通道！这一精妙优化正是 SGLang 生产源码的真实写法。</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、非对齐前导剥离与尾部回退范式",
+      "title": "征服任意偏移与任意长度：三段式切分法与主机校验自动回退双范式",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>真实业务场景绝不会总是赏赐给你规整的 16 字节整倍数输入：用户提示词（Prompt）的词元数可能是 1001 个，切片起始指针可能错位了 4 字节，模型隐藏层裁剪后可能出现非 8 倍数维度。工程上处理任意长度与偏移的张量，有两套高度成熟的工业级范式：</p><p><strong>范式一：核内“前导剥离（Prologue）+ 128-bit 对齐主体（Main Loop）+ 尾部标量回退（Epilogue）”三段式架构</strong>。假设有一个包含 N 个连续元素的数组，起始字节地址为 <code>addr</code>（设 <code>addr mod 16 = r ≠ 0</code>）：</p><ul><li><strong>第一段（前导剥离）</strong>：先算出距离下一个 16 字节对齐边界还差 <code>16 - r</code> 字节（要求该字节数能被单元素字节整除，对应 <code>n_head</code> 个标量元素），派前 <code>n_head</code> 条线程以安全标量指令将它们处理完毕，使剩余部分的起始地址严丝合缝地对齐到 16 字节边界。</li><li><strong>第二段（128-bit 对齐主体）</strong>：设剩余元素数为 <code>rem = N - n_head</code>，每个 128-bit 向量打包 <code>V</code> 个元素（FP32 取 4、FP16 取 8），则主体包含 <strong><code>floor(rem / V)</code></strong> 个严格 16B 对齐的宽向量，由全网格线程高速发射 128-bit 宽加载与宽存储吃满带宽（在大张量中占比往往超过 99%）。</li><li><strong>第三段（尾部标量回退）</strong>：最后不足一个完整 128-bit 向量的 <strong><code>rem mod V</code></strong> 个残留元素，安全回退至逐元素标量读写，绝不越界读取多出字节。</li></ul><p><strong>务必警惕双指针相对错位死穴</strong>：当核函数同时涉及“读源数组 + 写目标数组”时，前导剥离能够让读与写同步进入 16 字节对齐主体的<strong>充要条件</strong>是两者的地址对 16 取余完全相等——即 <strong><code>(src_addr mod 16) == (dst_addr mod 16)</code></strong>！如果源指针 <code>mod 16 = 4</code>、目标指针 <code>mod 16 = 8</code>，它们永远错开 4 字节，剥离前导让源对齐了，目标反而歪了！遇到此类双指针相对错位，工业界只能采取两种退路：其一，整段平滑降级至两者共同的最大公约对齐位宽（此处为 4 字节标量，保证 100% 合并且零崩溃）；其二，对超高频大拷贝，在片上寄存器中先做 128-bit 对齐读，再经由相邻元素移位拼接（或共享内存中转）后执行 128-bit 对齐写。</p><p><strong>范式二：主机端预检一键分发（Host-Side Alignment Dispatch）</strong>。对于多字段批量拷贝或极短算子，在核内写三段式分支反而增加指令开销与寄存器占用。更好的工程设计是把上述四重对齐检验与连续二维展平全部前置到 CPU 主机发射阶段：全部满足则直接把元数据升格为 128-bit 宽拷贝模式（元素宽度变为 16B、列数除以相应倍率）；只要有任意一项不满足对齐，就静默保留原 1/2/4/8 字节标量类型安全回退。这样 GPU 核函数主循环内干净利落，零额外分支！</p>",
+      "svg": "<svg viewBox=\"0 0 840 265\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"249\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14.5\" font-weight=\"700\" fill=\"var(--foreground)\">任意起始地址与任意长度张量的“前导剥离 + 128-bit 主体 + 尾部回退”三段式切分</text>\n\n  <!-- Alignment ruler ticks -->\n  <text x=\"64\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">0x1004</text>\n  <text x=\"174\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">0x1010 (16B对齐)</text>\n  <text x=\"662\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">0x2000 (16B对齐)</text>\n  <text x=\"780\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">0x2008</text>\n\n  <line x1=\"174\" y1=\"66\" x2=\"174\" y2=\"164\" stroke=\"var(--primary)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"662\" y1=\"66\" x2=\"662\" y2=\"164\" stroke=\"var(--primary)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>\n\n  <!-- Stage 1: Prologue -->\n  <rect x=\"40\" y=\"76\" width=\"134\" height=\"68\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"107\" y=\"99\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">① 非对齐前导区</text>\n  <text x=\"107\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">12B（3 个 FP32）</text>\n  <text x=\"107\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">标量安全搬运</text>\n\n  <!-- Stage 2: Main 128-bit Vector Body -->\n  <rect x=\"178\" y=\"76\" width=\"480\" height=\"68\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"418\" y=\"99\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"var(--success)\">② 16B 严格对齐主体（占比 99%+）</text>\n  <text x=\"418\" y=\"118\" text-anchor=\"middle\" font-size=\"12.5\" fill=\"var(--foreground)\">全速发射 128-bit 宽加载 / 宽存储（每步 16B = 4×FP32 / 8×FP16）</text>\n  <text x=\"418\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">零对齐异常 · 指令数降至 1/4 ~ 1/16 · 跑满 HBM 带宽</text>\n\n  <!-- Stage 3: Epilogue -->\n  <rect x=\"666\" y=\"76\" width=\"134\" height=\"68\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"733\" y=\"99\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">③ 非整除尾部区</text>\n  <text x=\"733\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8B（2 个 FP32）</text>\n  <text x=\"733\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">标量安全回退</text>\n\n  <!-- Bottom note box -->\n  <rect x=\"40\" y=\"176\" width=\"760\" height=\"64\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"198\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">双指针相对错位警告：仅当 (源地址 mod 16) == (目标地址 mod 16) 时，前导剥离才能让读写同时 16B 对齐！</text>\n  <text x=\"420\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若源地址 mod 16 = 4 而目标地址 mod 16 = 8，两者永不同步对齐 → 必须整段降级至 4B 标量或经由寄存器/共享内存移位拼接。</text>\n</svg>",
+      "svg_caption": "图 2：任意非对齐起点与非整除长度张量的三段式内存切分模型，以及双指针相对错位时的边界警示。"
+    },
+    {
+      "badge": "五、向量化的隐形代价与架构权衡",
+      "title": "寄存器翻倍、占用率权衡与 128-bit / 256-bit / SMEM 上限边界",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>经过前面四个板块的推演，你或许会问：“既然宽位向量化这么神，是不是所有算子都应该无脑把向量宽度拉到最高（例如 Blackwell 上全拉 256-bit），再叠加上 4 倍循环展开？”答案是<strong>绝对不行</strong>！每一项硬件优化都有其守恒代价，过度向量化同样会触发性能反噬：</p><ol><li><strong>单线程寄存器消耗成倍放大</strong>：一次 128-bit 宽加载需要同时占用 <strong>4 个连续的 32 位寄存器</strong>来承接数据；如果是双输入逐元素算子（例如先同时将 A 和 B 两个输入向量读入寄存器、再执行混合精度提升至 FP32 累加），单次 128-bit 加载 8 个 BF16 后展开成 8 个 FP32 计算，瞬间就要吃掉 16 至 24 个寄存器！若在 Blackwell 上进一步盲目拉到 256-bit 宽加载，单条加载就吞掉 <strong>8 个 32 位寄存器</strong>，再叠加多路循环展开预取（如一次发 4 组 256-bit），单线程瞬间飙破 64 乃至 128 个寄存器，不仅直接腰斩理论占用率，更可能踩爆第 2.1 节剖析的寄存器溢出红线（Local Spill）！</li><li><strong>小张量并发度折损（网格过小饥饿 SM）</strong>：向量化让每条线程一次干了 4 倍或 8 倍的活，意味着处理同一块数据所需的总线程数缩小为原来的 1/4 或 1/8。假如一个张量本来只有区区 64 或 256 个整数（例如控制流元数据拷贝），强行做 128-bit 向量化不仅省不了几个周期，反而连填满一个线程束的活跃线程都不够，得不偿失。</li><li><strong>片上共享内存（SMEM）与跨平台位宽天花板</strong>：尽管 Blackwell（SM100+）将全局内存最大向量宽推高至 256-bit（32 字节），但片上共享内存的硬件单次宽读写指令上限迄今仍为 <strong>128-bit（16 字节）</strong>，且 Hopper、Ampere 及 AMD ROCm 平台的全局向量上限同样为 128-bit。因此，在绝大多数跨代通用的工业算子中，<strong>128-bit（16 字节）始终是兼顾带宽极限、寄存器压力、占用率与硬件可移植性的黄金甜点</strong>；仅在对极限显存带宽极其渴求（如 Blackwell 8 TB/s 下的 Decode 单 Token GEMV 权重流式加载）且寄存器预算充裕时，才进一步祭出 256-bit 宽指令。</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "动态推演沙盘：128-bit 向量化提速、16B 对齐排雷与非对齐回退全流程",
+    "subtitle": "5 步交互观察从标量合并瓶颈到 128-bit 满载跃升，再到非对齐异常捕获与安全回退的完整闭环",
+    "steps": [
+      {
+        "badge": "第1步 · 标量瓶颈",
+        "title": "标量合并基准（FP16 逐元素 2B）：合并率 100% 但指令队列拥堵",
+        "desc": "每条线程每次读取 1 个 FP16（2 字节），整 Warp 单条指令仅搬回 64 字节（2 扇区）。虽无任何扇区浪费，但海量零碎访存与地址计算指令提前塞爆了 SM 发射槽与 LSU 队列。",
+        "metrics": [
+          {
+            "label": "扇区合并利用率",
+            "value": "100%（无浪费）",
+            "tone": "primary"
+          },
+          {
+            "label": "单指令全束搬运",
+            "value": "64 B（仅 2 扇区）",
+            "tone": "warning"
+          },
+          {
+            "label": "实测 HBM 带宽",
+            "value": "2.08 TB/s（62%）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：指令发射与 MIO 队列受限 · 片外 HBM 仍有近 40% 物理带宽闲置",
+        "points": [
+          "带宽利用率 100% 只代表没有搬运无用字节，并不保证能跑满物理 HBM 总线。",
+          "小字节精度（FP16/BF16/FP8）若不做向量化打包，指令发射瓶颈尤为突出。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">状态 1：100% 标量合并却跑不满 HBM —— 指令发射与 LSU 队列节流</text>\n  <rect x=\"34\" y=\"54\" width=\"340\" height=\"136\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.1\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"204\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">逐元素 FP16 标量拷贝（每线程 2B）</text>\n  <text x=\"204\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 全 Warp 一条加载指令仅取 64B（2 扇区）</text>\n  <text x=\"204\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 搬运 4 GB 张量需发射 6,710 万次束级加载</text>\n  <text x=\"204\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 配套索引递增、越界比较指令数同步暴增 8 倍</text>\n  <text x=\"204\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">合并率 100%，但实测 HBM 利用率仅 62%！</text>\n\n  <line x1=\"382\" y1=\"122\" x2=\"438\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"446\" y=\"54\" width=\"360\" height=\"136\" rx=\"8\" fill=\"var(--code-bg)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"626\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">硬件流水线饱和度快照</text>\n  <text x=\"466\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">LSU/MIO 访存指令队列</text>\n  <rect x=\"616\" y=\"94\" width=\"168\" height=\"18\" rx=\"3\" fill=\"var(--error)\" fill-opacity=\"0.28\" stroke=\"var(--error)\"/>\n  <text x=\"700\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">98% 拥堵</text>\n\n  <text x=\"466\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">片外 HBM 物理通道</text>\n  <rect x=\"616\" y=\"128\" width=\"168\" height=\"18\" rx=\"3\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <rect x=\"616\" y=\"128\" width=\"104\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.35\"/>\n  <text x=\"700\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">62% 饥饿</text>\n\n  <text x=\"626\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">瓶颈不在合并率，而在每条指令承载的字节过少！</text>\n</svg>"
+      },
+      {
+        "badge": "第2步 · 128-bit 跃迁",
+        "title": "启用 128-bit 向量加载（每线程 8×FP16 = 16B）：指令数直砍 8 倍",
+        "desc": "每条线程用单条 128-bit 宽加载指令一次取回 8 个连续 FP16 装入 4 个 32 位寄存器，全 Warp 单次搬运 512 字节（16 个满载 32B 扇区），LSU 瞬间解压。",
+        "metrics": [
+          {
+            "label": "访存指令缩减",
+            "value": "降至 1/8（÷8）",
+            "tone": "success"
+          },
+          {
+            "label": "单指令全束搬运",
+            "value": "512 B（16 满扇区）",
+            "tone": "success"
+          },
+          {
+            "label": "实测 HBM 带宽",
+            "value": "3.15 TB/s（94%）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：片外 HBM 带宽逼近物理极限 · 利特尔法则所需在途字节轻松满足",
+        "points": [
+          "512 字节严丝合缝覆盖 4 条完整 128B 缓存行，合并有效率仍保持 100%。",
+          "配套的循环增量、越界判断与地址偏移指令同样随之缩减为 1/8。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">状态 2：升级 128-bit 向量宽加载 —— 指令数锐减 8 倍，HBM 瞬间跑满</text>\n\n  <rect x=\"34\" y=\"54\" width=\"356\" height=\"136\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.1\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"212\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">128-bit 向量打包（每线程 8×FP16 = 16B）</text>\n  <text x=\"212\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 全 Warp 一条 LDG.128 直取 512B（16 满载扇区）</text>\n  <text x=\"212\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 地址计算、循环判断与访存发射总数直接 ÷ 8</text>\n  <text x=\"212\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 单次指令在途字节扩大 8 倍，轻松隐藏 500 周期延迟</text>\n  <text x=\"212\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合并率 100% 且 LSU 彻底解压！</text>\n\n  <line x1=\"396\" y1=\"122\" x2=\"444\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"452\" y=\"54\" width=\"354\" height=\"136\" rx=\"8\" fill=\"var(--code-bg)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"629\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">升级后硬件流水线快照</text>\n  <text x=\"470\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">LSU/MIO 访存指令队列</text>\n  <rect x=\"618\" y=\"94\" width=\"168\" height=\"18\" rx=\"3\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <rect x=\"618\" y=\"94\" width=\"52\" height=\"18\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.35\"/>\n  <text x=\"702\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">31% 畅通</text>\n\n  <text x=\"470\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">片外 HBM 物理通道</text>\n  <rect x=\"618\" y=\"128\" width=\"168\" height=\"18\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.3\" stroke=\"var(--success)\"/>\n  <text x=\"702\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">94% 满载</text>\n\n  <text x=\"629\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">实测有效显存吞吐从 2.08 TB/s 跃升至 3.15 TB/s！</text>\n</svg>"
+      },
+      {
+        "badge": "第3步 · 对齐爆雷",
+        "title": "遭遇未校验的非对齐切片/奇数行步长：硬件抛出 Misaligned Address 崩溃",
+        "desc": "上游传入一个起始偏移 +4B 的切片视图，或二维张量行步长为 2056B（非 16 整倍数）。强行发射 128-bit 宽加载后，GPU 硬件立即触发对齐异常中止核函数！",
+        "metrics": [
+          {
+            "label": "地址对 16 取余",
+            "value": "非零（违法！）",
+            "tone": "warning"
+          },
+          {
+            "label": "GPU 硬件行为",
+            "value": "立即抛出对齐异常",
+            "tone": "warning"
+          },
+          {
+            "label": "核函数执行结果",
+            "value": "崩溃中止",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：高危红警 · 任何 128-bit 访存都必须严格满足 addr mod 16 == 0 硬约束",
+        "points": [
+          "二维张量即使第 0 行基址 16B 对齐，只要行步长字节数不能整除 16，第 1 行仍会瞬间崩溃。",
+          "GPU 绝不会像 x86 CPU 那样静默帮你拆成两次对齐加载，必须由程序显式防御。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">状态 3：未做 16 字节对齐校验的致命事故 —— Misaligned Address 崩溃</text>\n\n  <rect x=\"36\" y=\"54\" width=\"366\" height=\"136\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"219\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">三大高危非对齐雷区</text>\n  <text x=\"219\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">雷区 ①：张量切片基址偏移 +2B/+4B（addr % 16 != 0）</text>\n  <text x=\"219\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">雷区 ②：二维矩阵列宽为奇数（如 1025 个 FP16 = 2050B）</text>\n  <text x=\"219\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">→ 第 0 行对齐，但第 1 行行首偏移 +2B 立即崩溃！</text>\n  <text x=\"219\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">雷区 ③：末尾不足 16B 时强读越界踩入非法显存页</text>\n\n  <line x1=\"406\" y1=\"122\" x2=\"452\" y2=\"122\" stroke=\"var(--error)\" stroke-width=\"2.2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"458\" y=\"54\" width=\"348\" height=\"136\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"632\" y=\"88\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">硬件异常中断：CUDA_ERROR_MISALIGNED</text>\n  <text x=\"632\" y=\"118\" text-anchor=\"middle\" font-size=\"12.5\" fill=\"var(--foreground)\">GPU 的 128-bit 宽加载指令强制要求</text>\n  <text x=\"632\" y=\"142\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">目标字节地址必须严格满足 addr mod 16 == 0</text>\n  <text x=\"632\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">绝不会像 x86 CPU 那样静默拆成两次加载补救！</text>\n</svg>"
+      },
+      {
+        "badge": "第4步 · 双轨防御",
+        "title": "落地防御体系：三段式前导/尾部切分 或 主机四重校验自动回退",
+        "desc": "单指针或同余双指针（src%16 == dst%16）可在核内剥离前导标量、主循环走 128-bit、尾部标量回退；多字段或异余双指针则在主机端做四重 16B 校验（含连续二维展平），不满足即一键回退标量。",
+        "metrics": [
+          {
+            "label": "对齐校验覆盖",
+            "value": "基址+行宽+步长全检",
+            "tone": "success"
+          },
+          {
+            "label": "非对齐安全性",
+            "value": "100% 零崩溃",
+            "tone": "success"
+          },
+          {
+            "label": "主体向量化占比",
+            "value": "&gt; 99% 全速通路",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：防御闭环达成 · 无论输入形状与切片偏移如何刁钻，均能兼顾极致速度与绝对稳定",
+        "points": [
+          "连续二维张量（行步长等于列数）可先展平为 1 行再检验总字节是否整除 16，显著提升向量化命中率。",
+          "若源指针与目标指针 mod 16 不等，切忌强走三段式，须降级至最大公约对齐宽度或片上移位拼接。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">状态 4：双轨工业级防护 —— “三段式切分”与“主机全条件校验自动回退”</text>\n\n  <!-- Left: 3-stage inside kernel -->\n  <rect x=\"26\" y=\"50\" width=\"382\" height=\"146\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"217\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">策略甲：核内三段式切分（适合单指针或同余双指针）</text>\n  <rect x=\"42\" y=\"86\" width=\"84\" height=\"44\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"84\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前导标量</text>\n  <text x=\"84\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">补齐 16B</text>\n\n  <rect x=\"132\" y=\"86\" width=\"170\" height=\"44\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"217\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">128-bit 对齐主体</text>\n  <text x=\"217\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全速宽位循环</text>\n\n  <rect x=\"308\" y=\"86\" width=\"84\" height=\"44\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"350\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">尾部标量</text>\n  <text x=\"350\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">处理余数</text>\n  <text x=\"217\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">主体占比 &gt;99%，任意长度安全无崩溃</text>\n  <text x=\"217\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前提：src % 16 == dst % 16</text>\n\n  <!-- Right: Host-side 4-condition check & dispatch -->\n  <rect x=\"430\" y=\"50\" width=\"384\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"622\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">策略乙：主机四重校验一键分发（SGLang 实战范式）</text>\n  <text x=\"622\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① src_ptr % 16 == 0 且 dst_ptr % 16 == 0</text>\n  <text x=\"622\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② row_bytes % 16 == 0（行有效字节整除 16）</text>\n  <text x=\"622\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ 二维时 src_stride_bytes % 16 == 0 且 dst_stride_bytes % 16 == 0</text>\n  <text x=\"622\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全满足 → 升格 128-bit 宽路径；任一不满足 → 无缝回退标量！</text>\n</svg>"
+      },
+      {
+        "badge": "第5步 · 甜点权衡",
+        "title": "位宽与寄存器预算平衡：128-bit 跨代甜点 vs Blackwell 256-bit",
+        "desc": "在复杂融合算子中综合评估每线程寄存器开销：128-bit 单向量占 4 寄存器且兼容共享内存 16B 顶额；Blackwell 256-bit 单向量占 8 寄存器，仅在带宽极限型且寄存器充裕的算子中按需启用。",
+        "metrics": [
+          {
+            "label": "128-bit 寄存器开销",
+            "value": "4 个 32 位寄存器",
+            "tone": "success"
+          },
+          {
+            "label": "256-bit 寄存器开销",
+            "value": "8 个 32 位寄存器",
+            "tone": "primary"
+          },
+          {
+            "label": "共享内存最大位宽",
+            "value": "16 字节（128-bit）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：掌握全套工程权衡法则 · 以零溢出且吃满 HBM 为最终判据选择位宽",
+        "points": [
+          "盲目叠加超宽向量与高循环展开可能耗尽寄存器、打压占用率甚至诱发 Local Spill。",
+          "极小元数据拷贝（如 32/64 个整数）无需强求 128-bit 打包，直接标量满束连续写反更简洁低延迟。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">状态 5：位宽与寄存器预算权衡（128-bit 甜点 vs Blackwell 256-bit 与 SMEM 上限）</text>\n\n  <rect x=\"28\" y=\"54\" width=\"246\" height=\"138\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"151\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">128-bit（16B · 黄金甜点）</text>\n  <text x=\"151\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 全架构通吃（Ampere/Hopper/AMD）</text>\n  <text x=\"151\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 单向量占 4 个 32 位寄存器</text>\n  <text x=\"151\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 匹配共享内存 16B 最大指令宽</text>\n  <text x=\"151\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">绝大多数算子的首选宽度</text>\n\n  <rect x=\"296\" y=\"54\" width=\"248\" height=\"138\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.1\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"420\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">256-bit（32B · Blackwell SM100+）</text>\n  <text x=\"420\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 仅 Blackwell+ 全局内存支持</text>\n  <text x=\"420\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 要求严格 32B 地址与步长对齐</text>\n  <text x=\"420\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 单向量占 8 个 32 位寄存器</text>\n  <text x=\"420\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适合 8 TB/s 极端带宽型 GEMV</text>\n\n  <rect x=\"566\" y=\"54\" width=\"246\" height=\"138\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.1\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"689\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">过度向量化反噬警示</text>\n  <text x=\"689\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 盲目叠加 256-bit + 高循环展开</text>\n  <text x=\"689\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 活跃寄存器暴涨压低占用率</text>\n  <text x=\"689\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 甚至触发 2.1 节 Local Spill！</text>\n  <text x=\"689\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">须以不溢出与高 HBM 吞吐为准</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面把本节学透的 128-bit/256-bit 自然对齐向量封装、四重对齐校验与自动标量回退逻辑，精准对应到 SGLang 真实生产头文件（vec.cuh、small_field_copy.cuh 与 copy.cu）的每一行工程代码上。",
+    "dictionary": [
+      {
+        "concept": "自然对齐向量存储基元",
+        "symbol": "device::AlignedStorage<T, N>",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/vec.cuh",
+        "note": "通过 alignas(sizeof(T) * N) 向编译器声明严格自然对齐，促使单次结构体赋值直接生成 LDG.128/STG.128。"
+      },
+      {
+        "concept": "泛型对齐向量容器",
+        "symbol": "device::AlignedVector<T, N>",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/vec.cuh",
+        "note": "封装编译期 2 的幂长度与架构位宽上限断言（<= kMaxVecBytes），提供安全向量 load/store 与下标解包。"
+      },
+      {
+        "concept": "全局/共享/跨平台最大向量字节常量",
+        "symbol": "LoadStoreBytes / kMaxVecBytes",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/vec.cuh",
+        "note": "显式区分全局内存（Blackwell 32B / 其余 16B）、共享内存上限（MAX_SMEM = 16B）与最小合并宽（4B）。"
+      },
+      {
+        "concept": "连续二维展平 + 16B 四重对齐自动升格器",
+        "symbol": "SmallFieldCopy::vectorize()",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/small_field_copy.cuh",
+        "note": "先将连续二维字段展平为一维，再一次性检查行字节、源/目标基址、行步长字节全 % 16 == 0，通过则升格 kCopy128。"
+      },
+      {
+        "concept": "128-bit 宽拷贝与标量回退统一分发核",
+        "symbol": "small_field_copy_vec_kernel",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/small_field_copy.cuh",
+        "note": "通过 switch(kind) 对已验证对齐的字段执行 uint4 16B 宽读写，未通过者自动走 uint8/16/32/64_t 标量安全回退。"
+      },
+      {
+        "concept": "极小长度定长数组标量直写对照",
+        "symbol": "copy_to_gpu_no_ce_kernel",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/copy.cu",
+        "note": "针对 N=32/64/72 的极小整型数组，单线程 4B 标量直写已足够饱和单/双 Warp，体现不过度设计的权衡。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片1：自然对齐向量容器 vec.cuh",
+        "title": "vec.cuh：AlignedStorage / AlignedVector<T, N> 与架构位宽常量 LoadStoreBytes",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/vec.cuh",
+        "lines": "L52-L136",
+        "explain_html": "<p><strong>解决的硬件瓶颈</strong>：若在核函数中直接循环逐个读取 8 个 <code>bf16_t</code>，编译器往往无法确认指针满足 16 字节对齐，只能保守发射 8 条独立的 16 位标量加载指令，浪费 8 倍指令发射带宽。</p><p><strong>核心设计逻辑</strong>：SGLang 用 <code>alignas(sizeof(T) * N)</code> 打造了底层对齐容器 <code>AlignedStorage</code>，并在此之上封装了 <code>AlignedVector&lt;T, N&gt;</code>。编译期 <code>static_assert</code> 强制校验元素个数 <code>N</code> 为 2 的幂且总字节数不超过当前架构上限 <code>kMaxVecBytes</code>（Hopper/Ampere 为 16 字节，Blackwell SM100+ 为 32 字节）。调用 <code>load(ptr, offset)</code> 时，把 <code>ptr</code> 转为强对齐的 <code>const storage_t*</code> 后一次结构体拷贝，编译器立刻信心十足地生成单条 <code>LDG.128</code>（或 Blackwell <code>LDG.256</code>）！此外 <code>LoadStoreBytes</code> 明确写死了 <code>MAX_SMEM = 16</code>，提醒开发者共享内存最高仅支持 128-bit。</p>",
+        "code": "// 底层自然对齐结构体：通过 C++ alignas 强制对齐到 sizeof(T)*N 字节（如 16B 或 32B）\ntemplate <typename T, std::size_t N>\nstruct alignas(sizeof(T) * N) AlignedStorage {\n  T data[N];\n};\n\n// 生产级通用向量加载/存储封装（例：AlignedVector<fp16_t, 8> 占 16 字节，编译为 LDG.128）\ntemplate <typename T, std::size_t N>\nstruct AlignedVector {\n private:\n  // 编译期硬约束：元素数必须为 2 的幂，且总字节不能超出架构硬件上限（16B 或 Blackwell 32B）\n  static_assert(\n      (N > 0 && (N & (N - 1)) == 0) && sizeof(T) * N <= kMaxVecBytes,\n      \"CUDA vector size exceeds arch limit: max 16B pre-Blackwell, 32B on Blackwell+\");\n  using element_t = typename details::sized_int<T>;      // 映射为等宽无符号整数，规避自定义类构造开销\n  using storage_t = AlignedStorage<element_t, N>;        // 强对齐打包存储类型\n\n public:\n  // 向量化宽加载：要求 ptr + offset 满足 sizeof(storage_t) 自然对齐，否则触发硬件异常\n  SGL_DEVICE void load(const void* ptr, int64_t offset = 0) {\n    m_storage = reinterpret_cast<const storage_t*>(ptr)[offset];  // 编译为单条 LDG.128/256\n  }\n  // 向量化宽存储：一次写回全部 N 个元素（单条 STG.128/256）\n  SGL_DEVICE void store(void* ptr, int64_t offset = 0) const {\n    reinterpret_cast<storage_t*>(ptr)[offset] = m_storage;\n  }\n  // 寄存器内按标量元素类型 T 解包访问（需配合编译期常量下标防 Local Spill）\n  SGL_DEVICE auto operator[](std::size_t idx) -> T& {\n    return reinterpret_cast<T*>(&m_storage)[idx];\n  }\n private:\n  storage_t m_storage;  // 16B 时驻留 4 个 32 位寄存器；32B 时驻留 8 个 32 位寄存器\n};\n\n// 硬件向量位宽上限目录：明确全局内存与共享内存（上限恒 16B）的区别\nstruct LoadStoreBytes {\n  enum type : int64_t {\n    MAX_GMEM = device::kMaxVecBytes,  // Pre-Blackwell: 16B；Blackwell(SM100+): 32B\n    MAX_SMEM = 16,                    // 片上共享内存指令上限恒为 16B（128-bit）\n    MAX_PORTABLE = 16,                // 跨 CUDA/HIP 可移植黄金甜点位宽\n    MIN_COALALESCED = 4,              // 维持 128B 合并的最小推荐单线程字节宽\n  };\n};"
+      },
+      {
+        "tab_label": "卡片2：四重对齐校验与自动回退",
+        "title": "small_field_copy.cuh：连续二维展平、16B 全条件对齐校验与 uint4/标量平滑回退",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/small_field_copy.cuh",
+        "lines": "L120-L148, L183-L203",
+        "explain_html": "<p><strong>解决的硬件瓶颈</strong>：推理引擎每步需批量搬运多达 16 个不同形状、不同数据类型（1B/2B/4B/8B）与不同行步长的状态字段，其中部分字段满足 16 字节对齐，另一些可能存在非对齐切片或奇数步长。</p><p><strong>核心设计逻辑</strong>：请重点品味 <code>SmallFieldCopy::vectorize()</code> 中堪称教科书级的四步防御逻辑：①若字段内存连续（<code>src_row_stride == cols && dst_row_stride == cols</code>），先直接把二维展平为一维单行（<code>cols *= rows; rows = 1</code>），极大提高总字节整除 16 的概率；②跳过涉及类型转换的字段（<code>kind &gt; kCopy64</code>）；③严格校验四项条件——行有效字节 <code>row_bytes % 16 == 0</code>、源/目标基址均 <code>% 16 == 0</code>、以及多行时的源/目标行步长字节均 <code>% 16 == 0</code>；④全部通过则一键升格为 <code>kCopy128</code>（核内走 <code>uint4</code> 16B 宽读写），任一项失败直接 <code>return</code> 保持原标量 <code>kind</code>，实现零崩溃安全回退！</p>",
+        "code": "// 主机端预校验与向量化升格器：校验全过升格为 16B (uint4)，否则安全回退原标量宽度\nstatic void vectorize(SmallFieldCopyVecParams& p, int32_t i, int64_t elem_size) {\n  // 绝技 ①：若二维字段在源和目标侧均紧邻连续无空洞，先展平为 1 行以放宽行宽整除限制\n  if (p.rows[i] > 1 && p.src_row_stride[i] == p.cols[i] && p.dst_row_stride[i] == p.cols[i]) {\n    p.cols[i] *= p.rows[i];\n    p.rows[i] = 1;\n    p.src_row_stride[i] = p.dst_row_stride[i] = p.cols[i];\n  }\n  // 涉及整型位宽转换（int32<->int64）的字段不可直接按 raw 16B 拷贝\n  if (p.kind[i] > kCopy64) return;\n\n  // 绝技 ②：四重 16 字节自然对齐校验（行宽字节、源/目标基址、多行时的双侧行步长字节）\n  const int64_t row_bytes = p.cols[i] * elem_size;\n  const int64_t src_bytes = p.src_row_stride[i] * elem_size;\n  const int64_t dst_bytes = p.dst_row_stride[i] * elem_size;\n  const bool aligned = row_bytes % 16 == 0 &&\n                       reinterpret_cast<uintptr_t>(p.src[i]) % 16 == 0 &&\n                       reinterpret_cast<uintptr_t>(p.dst[i]) % 16 == 0 &&\n                       (p.rows[i] == 1 || (src_bytes % 16 == 0 && dst_bytes % 16 == 0));\n  if (!aligned) return;  // 任一条件不满足：零异常风险，直接安全回退为原标量类型！\n\n  // 全部通过：升格为 kCopy128（uint4 16B 宽指令），将列数与步长统一折算为 16B 向量单位\n  p.kind[i] = kCopy128;\n  p.cols[i] = row_bytes / 16;\n  p.src_row_stride[i] = p.rows[i] == 1 ? p.cols[i] : src_bytes / 16;\n  p.dst_row_stride[i] = p.rows[i] == 1 ? p.cols[i] : dst_bytes / 16;\n}\n\n// 设备端核函数分发片段（small_field_copy_vec_kernel）：按 kind 执行宽读写或标量回退\nswitch (kind) {\n  case kCopy8:   static_cast<uint8_t*>(params.dst[field])[d]  = static_cast<const uint8_t*>(params.src[field])[s];  break;\n  case kCopy16:  static_cast<uint16_t*>(params.dst[field])[d] = static_cast<const uint16_t*>(params.src[field])[s]; break;\n  case kCopy32:  static_cast<uint32_t*>(params.dst[field])[d] = static_cast<const uint32_t*>(params.src[field])[s]; break;\n  case kCopy64:  static_cast<uint64_t*>(params.dst[field])[d] = static_cast<const uint64_t*>(params.src[field])[s]; break;\n  case kCopy128: static_cast<uint4*>(params.dst[field])[d]    = static_cast<const uint4*>(params.src[field])[s];    break; // 128-bit 宽通路！\n}"
+      },
+      {
+        "tab_label": "卡片3：极小张量反例对照 copy.cu",
+        "title": "copy.cu：copy_to_gpu_no_ce_kernel —— 为何仅 32/64/72 个整数时不强行 128-bit 向量化",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/copy.cu",
+        "lines": "L12-L18, L48-L60",
+        "explain_html": "<p><strong>工程权衡对照</strong>：同样是数据拷贝算子，为什么 <code>small_field_copy.cuh</code> 费尽心思把大中字段升格为 <code>uint4</code>（128-bit），而 <code>copy.cu</code> 中的 <code>copy_to_gpu_no_ce_kernel</code> 面对 <code>N = 32, 64, 72</code> 个 <code>int32</code> 却干脆直接用 4 字节标量 <code>output[idx] = input_array.values[idx]</code>？</p><p><strong>核心设计逻辑</strong>：因为当 <code>N = 32</code>（总计仅 128 字节）时，1 个 Warp 32 条线程恰好一条标量 4B 写指令就全部写完（仅 4 个 32B 扇区，总指令数为 1），强行打包成 8 个 <code>int4</code> 反而会让线程束里 24 条线程空转闲置，且在 <code>N = 72</code>（18 个 <code>int4</code>）时还徒增额外寄存器与对齐检查！这印证了本节第五板块的权衡铁律：向量化专为化解大吞吐循环中的指令发射瓶颈而生，极小单次发射拷贝保持全束满活跃标量反而最干净高效。</p>",
+        "code": "// 极小整型数组拷贝核：N 仅为 32 / 64 / 72（总长 128B~288B），无需强行打包 128-bit\ntemplate <int N>\n__global__ void copy_to_gpu_no_ce_kernel(const InputArray<N> input_array, int* output) {\n  int idx = threadIdx.x + blockIdx.x * blockDim.x;\n  if (idx < N) {\n    // 单条 4B 合并写：N=32 时全 Warp 32 线程齐发 1 次即完成全部 128B 拷贝\n    // 若强转 int4，则仅剩 8 条线程干活、24 条线程闲置，毫无吞吐收益\n    output[idx] = input_array.values[idx];\n  }\n}\n\n// 主机分发入口：按预定义的小规模 N 值编译期特化模板实例\nvoid copy_to_gpu_no_ce(const at::Tensor& input, at::Tensor& output) {\n  int N = static_cast<int>(input.numel());\n  if (N == 72)      { copy_to_gpu_no_ce_impl<72>(input, output); }\n  else if (N == 64) { copy_to_gpu_no_ce_impl<64>(input, output); }\n  else if (N == 32) { copy_to_gpu_no_ce_impl<32>(input, output); }\n  else              { TORCH_CHECK(false, \"unexpected N\"); }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "只要一个 FP16 逐元素算子已经做到了 100% 全局内存合并访存，就绝不可能因为单次加载数据量过小而卡在指令发射与加载存储队列（LSU）上，因此 128-bit 向量化对已合并算子没有额外性能收益。",
+        "ans": "F",
+        "ok": "判断正确！FP16 标量合并单条指令全束只搬 64B，极易触发指令发射与 LSU/MIO 队列瓶颈；128-bit 向量化将指令数骤减 8 倍并放大在途字节，对已合并算子仍有巨大提速！",
+        "bad": "判断错误。100% 合并只保证不浪费扇区字节，但在 FP16/FP8 下每条标量指令搬运字节过少，极易遭遇指令发射受限；128-bit 向量化往往能将实测带宽从 60% 拉升至 90%+。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "当一个线程束内 32 条线程全部执行一次 16 字节对齐的 128-bit 向量加载（每线程读取 8 个 BF16）时，该条指令一共搬运 512 字节数据，恰好覆盖 16 个满载的 32B 扇区，有效带宽利用率仍为 100%。",
+        "ans": "T",
+        "ok": "判断正确！32 线程 × 16B = 512B = 16 个连续满载 32B 扇区（4 条完整 128B 缓存行），512 / 512 = 100% 有效利用率。",
+        "bad": "判断错误。32 × 16B = 512B 恰好严密填满 16 个 32B 扇区，没有 1 字节浪费，有效带宽利用率为 100%。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 NVIDIA GPU 上，如果向一个未满足 16 字节对齐（例如地址末位为 0x...04）的全局内存指针强行发射 128-bit 向量加载指令，硬件会自动将其透明拆分成两次加载并正常返回结果，仅损失少量性能。",
+        "ans": "F",
+        "ok": "判断正确！切勿套用 x86 CPU 经验：GPU 严格执行自然对齐硬约束，违反对齐的 128-bit 访存会直接触发 Misaligned Address 硬件异常导致核函数崩溃！",
+        "bad": "判断错误。NVIDIA GPU 不会静默拆分非对齐的 128-bit 向量访存，而是直接抛出致命的硬件地址对齐异常（Misaligned Address）中断执行。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在拷贝算子中，若源数组起始地址对 16 取余等于 4，目标数组起始地址对 16 取余等于 8，则只需用前导标量剥离前 3 个 FP32（12 字节），即可让源数组和目标数组在主循环中同时实现 16 字节对齐。",
+        "ans": "F",
+        "ok": "判断正确！源与目标起始地址相对错位了 4 字节（4 != 8）：剥离 12 字节后，源偏移变为 16（对齐），但目标偏移变为 20（mod 16 = 4，仍未对齐！），双指针无法同时对齐。",
+        "bad": "判断错误。只有当 (src_addr mod 16) == (dst_addr mod 16) 时，前导剥离才能让双侧同步对齐；相对错位时剥离同样字节数后两侧依然错位！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "若一个二维 BF16 张量形状为 64 行 × 1020 列（单行 2040 字节，不能整除 16），但源张量和目标张量在内存中均严格连续无填充（行步长等于列数 1020），且基址均 16B 对齐，则将其展平为 1 行 × 65280 列后总字节数整除 16，可安全启用 128-bit 向量拷贝。",
+        "ans": "T",
+        "ok": "判断正确！连续二维展平后总字节 = 64 × 2040 = 130,560 字节，130,560 ÷ 16 = 8,160 恰好整除！这是 SGLang small_field_copy.cuh 的真实优化绝技。",
+        "bad": "判断错误。当源和目标均完全连续（步长等于列数）时，可先逻辑展平为单行再验证总字节整除 16：64 × 2040 = 130,560B 是 16 的整数倍，完全可以安全走 128-bit！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 NVIDIA Blackwell（SM100+）架构上，无论是全局内存还是片上共享内存（SMEM），其硬件单条向量指令的最大支持位宽都已同步提升到了 256-bit（32 字节）。",
+        "ans": "F",
+        "ok": "判断正确！Blackwell 仅将全局内存最大向量宽提升至 256-bit（32 字节），而片上共享内存（SMEM）单条读写指令的硬件最大位宽仍为 128-bit（16 字节）。",
+        "bad": "判断错误。注意区分全局与共享上限：Blackwell 全局内存支持到 256-bit（32B），但片上共享内存（SMEM）最大向量位宽仍锁定在 128-bit（16B）。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "针对大规模 FP8（每元素 1 字节）张量的逐元素缩放算子，将其从标量 1B 加载升级为 128-bit（16B）对齐向量加载后，核函数的全局加载指令发射次数理论上将缩减为原来的多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1/4"
+          },
+          {
+            "v": "B",
+            "t": "B. 1/8"
+          },
+          {
+            "v": "C",
+            "t": "C. 1/16"
+          },
+          {
+            "v": "D",
+            "t": "D. 1/32"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "回答正确！FP8 每元素仅 1 字节，单次 128-bit（16 字节）加载一次打包 16 个 FP8 元素，因此加载指令发射次数直降为原来的 1/16！",
+        "bad": "回答有误。128-bit = 16 字节，FP8 每元素 1 字节，每条宽加载指令打包 16 / 1 = 16 个元素，故指令数缩减为原来的 1/16。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Blackwell 架构（SM100+）上，一个线程束（32 条线程）执行一条 256-bit（32 字节）对齐全局加载指令，每次搬运的总字节数、覆盖的满载 32B 扇区数，以及每条线程承接该数据所需占用的 32 位寄存器数分别是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 512 字节、16 个扇区、4 个 32 位寄存器"
+          },
+          {
+            "v": "B",
+            "t": "B. 1,024 字节、32 个扇区、8 个 32 位寄存器"
+          },
+          {
+            "v": "C",
+            "t": "C. 1,024 字节、16 个扇区、4 个 32 位寄存器"
+          },
+          {
+            "v": "D",
+            "t": "D. 256 字节、8 个扇区、8 个 32 位寄存器"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！32 线程 × 32B = 1,024B = 32 个满载 32B 扇区；每线程 32B ÷ 4B/寄存器 = 8 个连续 32 位寄存器。",
+        "bad": "回答有误。请按位宽核算：32 线程 × 32B = 1,024B（1024/32 = 32 扇区）；每线程收 32B 数据需 32/4 = 8 个 32 位寄存器。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "现有一段包含 1,027 个连续 FP32 元素的数组，起始字节地址为 0x4008（对 16 取余为 8），源与目标起始偏移相同。采用“前导标量 + 128-bit 主体 + 尾部标量”三段式处理，前导标量元素数、主体 128-bit 向量数、尾部标量元素数依次为：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 前导 2 个、主体 256 个向量（1024 元素）、尾部 1 个"
+          },
+          {
+            "v": "B",
+            "t": "B. 前导 2 个、主体 255 个向量（1020 元素）、尾部 5 个"
+          },
+          {
+            "v": "C",
+            "t": "C. 前导 4 个、主体 255 个向量（1020 元素）、尾部 3 个"
+          },
+          {
+            "v": "D",
+            "t": "D. 前导 1 个、主体 256 个向量（1024 元素）、尾部 2 个"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！0x4008 距下一个 16B 对齐边界 0x4010 差 8B = 2 个 FP32（前导 2 个）；剩余 1027 - 2 = 1025 个元素；1025 ÷ 4 = 256 个完整 128-bit 向量（1024 元素），余 1 个（尾部 1 个）！",
+        "bad": "回答有误。距下一个 16B 边界差 16 - 8 = 8B = 2 个 FP32；剩余 1025 个元素，floor(1025/4) = 256 个向量，1025 mod 4 = 1 个尾部元素。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】观察下图中四组待拷贝的 BF16（2 字节/元素）二维张量配置，按照 SGLang 生产级“连续先展平 + 16 字节四重对齐校验”规则，能够安全升格为 128-bit 宽拷贝（零对齐崩溃风险）的配置有：（全选对得分）",
+        "svg": "<svg viewBox=\"0 0 800 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"788\" height=\"163\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"400\" y=\"28\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"var(--foreground)\">四组待拷贝二维 BF16（2 字节/元素）张量参数配置表（均尝试升级为 128-bit 向量拷贝）</text>\n\n  <rect x=\"24\" y=\"44\" width=\"752\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"86\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">配置编号</text>\n  <text x=\"200\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">基址 src / dst</text>\n  <text x=\"348\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">形状 rows × cols</text>\n  <text x=\"516\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">行步长 stride(元素)</text>\n  <text x=\"686\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">行有效字节 / 步长字节</text>\n\n  <text x=\"86\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">配置 A</text>\n  <text x=\"200\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0x1000 / 0x2000</text>\n  <text x=\"348\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">64 × 1024</text>\n  <text x=\"516\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src=1024, dst=1028</text>\n  <text x=\"686\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2048B / dst步长=2056B</text>\n\n  <text x=\"86\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">配置 B</text>\n  <text x=\"200\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0x1000 / 0x2000</text>\n  <text x=\"348\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">64 × 1024</text>\n  <text x=\"516\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src=1032, dst=1040</text>\n  <text x=\"686\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2048B / 2064B &amp; 2080B</text>\n\n  <text x=\"86\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">配置 C</text>\n  <text x=\"200\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0x1008 / 0x2000</text>\n  <text x=\"348\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1 × 1024</text>\n  <text x=\"516\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src=1024, dst=1024</text>\n  <text x=\"686\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2048B / 单行无跨步</text>\n\n  <text x=\"86\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">配置 D</text>\n  <text x=\"200\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0x1000 / 0x2000</text>\n  <text x=\"348\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">64 × 1020</text>\n  <text x=\"516\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src=1020, dst=1020</text>\n  <text x=\"686\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2040B / 连续可展平为1行</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 配置 A"
+          },
+          {
+            "v": "B",
+            "t": "B. 配置 B"
+          },
+          {
+            "v": "C",
+            "t": "C. 配置 C"
+          },
+          {
+            "v": "D",
+            "t": "D. 配置 D"
+          }
+        ],
+        "ans": [
+          "B",
+          "D"
+        ],
+        "ok": "全对！配置 B 各项基址、行宽(2048B)及双侧步长(2064B/2080B)全整除 16；配置 D 因完全连续，展平为 1×65280 后总字节 130,560 完美整除 16！配置 A 目标步长 2056B 不可整除 16，配置 C 源基址 0x1008 未 16B 对齐，均不可直接升格。",
+        "bad": "未全选对。正确答案是 B 和 D！A 的目标行步长 2056 % 16 = 8（第 1 行必崩）；C 的源基址 0x1008 未 16B 对齐；B 全达标，D 连续展平后 64×2040 = 130,560 % 16 == 0 同样安全通过！"
+      },
+      {
+        "id": "mc5",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了防止 128-bit 向量化访存在多行二维张量核函数中触发 Misaligned Address 硬件异常，下列哪些条件在核函数直接按行发射 128-bit 宽指令（不展平、无前导剥离）时必须同时满足？（全选对得分）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 源指针基址与目标指针基址均满足 16 字节对齐"
+          },
+          {
+            "v": "B",
+            "t": "B. 每一行的有效字节数（列数 × 单元素字节）整除 16 字节（或对行尾显式标量回退）"
+          },
+          {
+            "v": "C",
+            "t": "C. 当行数大于 1 时，源张量与目标张量的行步长字节数均满足 16 字节对齐"
+          },
+          {
+            "v": "D",
+            "t": "D. 张量总行数必须为 32 的整数倍"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！基址、行有效字节与行步长字节是保障二维每行均 16B 对齐的三道硬红线；总行数与单行 16B 对齐无关（如 1 行或 7 行皆可安全 128-bit 访存）。",
+        "bad": "未全选对。正确答案是 A、B、C。二维总行数无需是 32 的倍数（D 无关），关键在于基址、行有效字节以及跨行时的行步长字节全部整除 16。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "关于在 GPU 算子中过度追求向量化宽度（如在寄存器本就紧张的融合算子中叠加 256-bit 宽加载与 4 倍循环展开）可能带来的负面工程代价，以下描述最准确的是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 会把合并访存的有效带宽利用率强制拉低至 25%"
+          },
+          {
+            "v": "B",
+            "t": "B. 单线程承接向量数据所需的活跃寄存器数量暴增，可能大幅压低 SM 占用率，甚至诱发寄存器溢出（Local Spill）反噬性能"
+          },
+          {
+            "v": "C",
+            "t": "C. 会导致 GPU 无法使用 L2 统一缓存，强制绕过片上所有缓存层"
+          },
+          {
+            "v": "D",
+            "t": "D. 会导致线程束大小从 32 条线程动态缩减为 16 条线程"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！256-bit 单向量占 8 个 32 位寄存器，叠加 4 倍展开与中间计算寄存器极易突破预算，拉低占用率甚至触发 Local Spill，与 2.1 节知识完美联动！",
+        "bad": "回答有误。宽位对齐加载合并率仍为 100%，且不会改变 Warp 宽度或禁用 L2；其真正核心代价是成倍放大单线程寄存器占用，压低占用率并诱发寄存器溢出。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "对于 FP16 逐元素算子，即便标量访存已达成 100% 扇区合并，但因单条指令搬运字节过少，仍极易遭遇 SM 内部的（空1）发射瓶颈或 LSU/MIO 队列拥堵；升级为 128-bit 宽位向量加载后，访存指令数可降至原来的（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：瓶颈关键词",
+            "std": "指令（指令发射）",
+            "accept": [
+              "指令",
+              "指令发射",
+              "发射",
+              "issue",
+              "指令发射瓶颈"
+            ]
+          },
+          {
+            "ph": "空2：分数或比例",
+            "std": "1/8（八分之一）",
+            "accept": [
+              "1/8",
+              "八分之一",
+              "12.5%",
+              "0.125",
+              "1/8倍"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "一条标准的 128-bit（16 字节）向量加载指令，单条线程一次可打包读取（空1）个 FP32 元素，或（空2）个 BF16 元素。",
+        "blanks": [
+          {
+            "ph": "空1：整数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4个",
+              "四"
+            ]
+          },
+          {
+            "ph": "空2：整数",
+            "std": "8",
+            "accept": [
+              "8",
+              "8个",
+              "八"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "GPU 对宽位内存访存实施刚性的（空1）约束，即 128-bit 加载的目标地址必须精确整除 16 字节；一旦违反，GPU 不会静默拆分，而是直接触发硬件（空2）异常导致核函数崩溃。",
+        "blanks": [
+          {
+            "ph": "空1：对齐术语",
+            "std": "自然对齐（Natural Alignment / 16字节对齐）",
+            "accept": [
+              "自然对齐",
+              "naturalalignment",
+              "16字节对齐",
+              "16b对齐",
+              "对齐"
+            ]
+          },
+          {
+            "ph": "空2：异常名称",
+            "std": "地址未对齐（Misaligned Address）",
+            "accept": [
+              "misalignedaddress",
+              "misaligned",
+              "地址未对齐",
+              "对齐异常",
+              "地址对齐异常",
+              "未对齐地址",
+              "非法对齐"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在读写双指针的向量化拷贝算子中，仅当源地址与目标地址对 16 取余（空1）时，核内前导标量剥离才能让两侧同步对齐；对于对齐主体末尾不足 16 字节的零头，则必须安全回退为逐元素（空2）处理。",
+        "blanks": [
+          {
+            "ph": "空1：数学关系",
+            "std": "相等（同余）",
+            "accept": [
+              "相等",
+              "同余",
+              "相同",
+              "一致",
+              "一样",
+              "=="
+            ]
+          },
+          {
+            "ph": "空2：处理模式",
+            "std": "标量（标量读写）",
+            "accept": [
+              "标量",
+              "标量读写",
+              "标量回退",
+              "逐元素标量",
+              "scalar"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "面对多字段批量拷贝，工业级算子常在 CPU 主机端先对内存紧邻无空洞的二维字段执行逻辑（空1）为一维单行，再校验四重 16B 对齐条件；若校验失败，则直接保持原位宽实现零分支（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：变换操作",
+            "std": "展平（压平 / Flatten）",
+            "accept": [
+              "展平",
+              "压平",
+              "拉平",
+              "合并",
+              "flatten",
+              "展平为一维"
+            ]
+          },
+          {
+            "ph": "空2：兜底策略",
+            "std": "标量回退（安全降级 / 回退）",
+            "accept": [
+              "回退",
+              "标量回退",
+              "安全回退",
+              "降级",
+              "安全降级",
+              "fallback"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "每条线程执行一次 128-bit 加载会占用（空1）个连续 32 位寄存器；尽管 Blackwell 架构将全局内存向量上限推高至 256-bit（32 字节），但片上共享内存（SMEM）单次访存硬件上限目前仍为（空2）字节。",
+        "blanks": [
+          {
+            "ph": "空1：整数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4个",
+              "四"
+            ]
+          },
+          {
+            "ph": "空2：字节数",
+            "std": "16",
+            "accept": [
+              "16",
+              "16b",
+              "16字节"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "深度辨析：为何 128-bit 触发 16 个扇区却比 4 个扇区的标量合并更快？",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "在一次技术评审中，有位同事质疑：“我们对 FP16 激活函数做 128-bit 向量化后，单条加载指令让一个 Warp 一下子触发了 16 个 32B 扇区事务，而原来标量读取每条指令只触发 2 个 32B 扇区——扇区数暴涨了 8 倍，这不是把合并访存改差了吗？”\n请从有效带宽利用率定义、总搬运数据量、指令发射数与在途字节数（利特尔法则）四个角度，用严谨的定量计算彻底纠正该同事的误解。",
+        "svg": null,
+        "demo": "该同事混淆了“跨步非合并导致的无效扇区膨胀”与“宽位向量化带来的有效载荷扩容”。\n（1）有效带宽利用率对比：原 FP16 标量加载单条指令搬运 32×2B = 64B，占 2 个 32B 扇区，利用率 64/64 = 100%；升级 128-bit 后，每线程打包 8 个 FP16（16B），全 Warp 单条指令搬运 32×16B = 512B，恰好严密填满 16 个连续 32B 扇区（4 条完整 128B 缓存行），利用率仍为 512/512 = 100%，一字节都没浪费！\n（2）总搬运数据量与指令数对比：搬运同样 512B 数据，标量版要连续发射 8 条加载指令 + 8 倍循环索引与地址计算指令（累计仍是 8×2 = 16 个扇区），而 128-bit 版只需发射 1 条加载指令即可全部搬完，总扇区数完全相等，指令发射压力却直接砍掉 87.5%（缩减 8 倍），彻底消除了 LSU/MIO 队列拥堵！\n（3）在途字节数（利特尔法则）：128-bit 单指令一次性送入 512B 在途请求，更容易在 400–600 周期 HBM 延迟窗口内维持 MB 级并发在途字节，从而把 HBM 通道跑满至 90%+。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准核算两种模式下有效载荷与扇区数：标量 64B/2 扇区（100%） vs 128-bit 512B/16 扇区（仍 100%），指出搬运同等 512B 总扇区数完全相同。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】阐明 128-bit 将加载与配套循环/地址计算指令数直接削减 8 倍，解除 SM 指令发射与 LSU/MIO 队列节流瓶颈。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】结合利特尔法则指出单指令 512B 显著扩大并发在途字节数（Bytes-in-Flight），更易隐藏数百周期 HBM 访存延迟。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "三段式对齐切分精算与双指针错位排雷",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "现需对长度为 N = 1,001 个连续单精度浮点数（FP32，每元素 4 字节）的数组执行 <code>y[i] = 2.0f * x[i] + 1.0f</code> 逐元素运算。\n（1）场景一：源指针 <code>x</code> 字节地址为 0x8004，目标指针 <code>y</code> 字节地址为 0xC004。请精确计算“前导剥离 + 128-bit 主体 + 尾部回退”三段式方案中，三段各自处理的 FP32 元素个数与主体 128-bit 向量数量，并验算总和；\n（2）场景二：若输入指针 <code>x</code> 地址仍为 0x8004，但输出指针 <code>y</code> 变为 0xC008。此时能否继续用前导剥离让读写同时发射 128-bit 指令？强行发射会发生什么硬件后果？请给出两种安全且高效的工程替代方案。",
+        "svg": null,
+        "demo": "（1）场景一校验与精算：x 地址 0x8004 mod 16 = 4，y 地址 0xC004 mod 16 = 4，双指针 mod 16 同余，可同步对齐！\n• 前导区（Prologue）：距下一个 16B 对齐地址（0x8010 / 0xC010）相差 16 - 4 = 12 字节 = 3 个 FP32 元素，用标量安全处理前 3 个元素。\n• 主体区（Main Vector Loop）：剩余元素 = 1,001 - 3 = 998 个。每 128-bit 向量打包 4 个 FP32，故主体向量数 = floor(998 / 4) = 249 个 128-bit 向量，共处理 249 × 4 = 996 个 FP32 元素。\n• 尾部区（Epilogue）：998 mod 4 = 2 个 FP32 残留元素，安全回退为标量处理。\n• 闭环验算：3 + 996 + 2 = 1,001 个元素，完全吻合！\n（2）场景二双指针相对错位分析：0x8004 mod 16 = 4，而 0xC008 mod 16 = 8，两者恒差 4 字节，无论剥离多少前导元素，永远不可能使 x 和 y 同时 16B 对齐。若强行向未对齐指针发射 128-bit 指令，GPU 将立即触发 Misaligned Address 硬件异常导致核函数崩溃。\n两种安全工程替代方案：①平滑降级方案——取两指针最大公约对齐位宽（gcd(4, 8, 16) = 4 字节），整段安全回退为 100% 合并的 4B 标量读写（或读端 128-bit 宽加载 + 写端 4B 标量合并写，利用写合并缓冲）；②极致带宽方案——若张量极大，对源指针做 128-bit 对齐宽读入片上寄存器/共享内存，在片上将相邻向量的边界元素移位重组后，再按目标指针的 16B 边界发射 128-bit 对齐宽写。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】场景一准确验证双指针同余，算得前导 3 个 FP32、主体 249 个向量（996 元素）、尾部 2 个 FP32，并完成 3+996+2=1001 验算。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】场景二精准指出 4 != 8 导致永不同步对齐，强行发射必触发 Misaligned Address 硬件异常崩溃。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】给出两种可行工程替代方案（回退至 4B 合并写/读端宽加载+写端标量合并写；或片上寄存器/共享内存移位重组后再 128-bit 对齐写）。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "二维切片张量的主机四重对齐校验算法设计",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K5"
+        ],
+        "prompt": "某大模型推理框架需支持一个通用二维张量切片拷贝算子，输入参数包括源指针 <code>src</code>、目标指针 <code>dst</code>、行数 <code>rows</code>、列数 <code>cols</code>、单元素字节数 <code>elem_size</code>（1/2/4/8B）、以及以元素计的源/目标行步长 <code>src_stride</code> 与 <code>dst_stride</code>。\n（1）请写出在主机启动核函数前判断是否可安全升格为 128-bit（16 字节）宽拷贝的完整逻辑条件（要求先做连续二维展平优化，再做全部对齐判定）；\n（2）针对以下两个真实测试用例，按你的逻辑逐步演示判定结果及原因：\n  • 用例甲：BF16（2B），<code>rows=128, cols=768, src_stride=768, dst_stride=772</code>，基址均 256B 对齐；\n  • 用例乙：FP8（1B），<code>rows=32, cols=100, src_stride=100, dst_stride=100</code>，基址均 256B 对齐。",
+        "svg": null,
+        "demo": "（1）主机端完整判定与升格逻辑：\n步骤一（连续二维展平优化）：若 rows > 1 且 src_stride == cols 且 dst_stride == cols，说明源和目标两块内存均完全连续无空洞，将其逻辑合并为单行：cols = rows * cols，rows = 1，src_stride = dst_stride = cols。\n步骤二（四重 16B 自然对齐校验）：计算 row_bytes = cols * elem_size、src_stride_bytes = src_stride * elem_size、dst_stride_bytes = dst_stride * elem_size，检查以下条件必须同时成立：\n  ① row_bytes % 16 == 0；\n  ② uintptr(src) % 16 == 0 且 uintptr(dst) % 16 == 0；\n  ③ 若展平后仍有 rows > 1，则必须同时满足 src_stride_bytes % 16 == 0 且 dst_stride_bytes % 16 == 0。\n步骤三（分发决策）：全通过则将拷贝宽度升格为 16B（uint4），列数折算为 row_bytes/16，多行步长折算为 stride_bytes/16；任一失败则安全回退原 elem_size 标量路径。\n（2）用例演示：\n• 用例甲（拒绝，回退 2B 标量或降级 8B）：因 dst_stride(772) != cols(768)，不可展平，保留 rows=128。虽然基址对齐且 row_bytes=1536B(%16==0)、src_stride_bytes=1536B(%16==0)，但 dst_stride_bytes = 772 × 2 = 1,544 字节，1544 mod 16 = 8 ≠ 0！因此第 1 行目标行首会错位 8B，严禁 128-bit，必须回退（最多可降级至 8B/64-bit 向量拷贝，因为全部整除 8B！）。\n• 用例乙（通过，成功升格 128-bit！）：虽然单行 row_bytes = 100B（100 % 16 = 4 ≠ 0），但因 src_stride == dst_stride == cols == 100 完全连续，经步骤一展平为 rows=1, cols=3200，总字节 = 3,200B，3200 % 16 == 0 且基址对齐，安全升格为 200 个 128-bit 宽向量！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】完整写出连续二维展平条件（src_stride==cols && dst_stride==cols）及展平后的单行参数更新。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确列出四重 16B 校验条件（row_bytes、双侧基址、rows>1 时的双侧 stride_bytes 均 %16==0）及失败安全回退。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】用例甲精准指出 dst_stride_bytes=1544 %16=8 拒绝 128-bit（2 分）；用例乙通过展平算出 3200B %16==0 升格成功（2 分）。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "跨代架构向量化位宽与寄存器预算综合权衡设计",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K6"
+        ],
+        "prompt": "某大模型推理团队需要为 Ampere（SM80）、Hopper（SM90）与 Blackwell（SM100）三代 GPU 共同维护两类算子：①带宽极度受限的 Decode 阶段 BF16 权重流式 GEMV；②复杂的多步融合算子（残差加 + RMSNorm + SwiGLU + 动态量化，且使用片上共享内存暂存中间规约块）。\n请结合第 2.1 与 2.3 节硬件机理，回答：\n（1）面向三代 GPU，应如何分别为全局内存路径与片上共享内存路径设定编译期最大向量宽度上限？\n（2）在 Blackwell 上为算子①（流式 GEMV）启用 256-bit（32B）全局宽加载时，除硬件架构判断外，还需满足哪些对齐与寄存器预算约束？\n（3）为何对算子②（复杂多步融合算子）反而建议保守锁定在 128-bit（16B）且克制循环展开倍数，而不盲目上 256-bit？",
+        "svg": null,
+        "demo": "（1）跨代向量位宽上限设定：在编译期按目标架构区分——全局内存最大向量宽（kMaxVecBytes）在 Ampere/Hopper 设为 16 字节（128-bit），在 Blackwell（SM100+ 且配套 CUDA 12.9+ 工具链）开放至 32 字节（256-bit）；而片上共享内存（SMEM）的硬件单次指令上限三代均严格锁定为 16 字节（128-bit），不可越限。\n（2）Blackwell 256-bit 启用约束：①对齐门槛翻倍——权重基址、行有效字节及行步长字节必须严格满足 32 字节对齐（addr % 32 == 0）；②寄存器预算核验——每条线程单次 256-bit 加载立刻占用 8 个连续 32 位寄存器（承载 16 个 BF16），若叠加多路预取，需确认单线程活跃寄存器总数不挤垮 SM 占用率且绝不触发 Local Spill；③工具链兼容——低版本 CUDA 需自动回退为相邻两条 128-bit 宽加载。\n（3）复杂融合算子②锁定 128-bit 的原因：该算子本身需要同时维持残差、归一化平方和、门控双分支、量化最大值与缩放系数等海量活跃标量，寄存器已高度紧缺；若强行上 256-bit（每路光原始打包就占 8 寄存器，解包至 FP32 算术更是膨胀至 16 个 FP32 寄存器/路！）并叠加展开，单线程寄存器会瞬间爆表，引发剧烈占用率塌陷与 Local Spill（L1 抖动 + HBM 流量放大），彻底吞噬减少指令数带来的微弱收益；而 128-bit 已将 BF16 访存指令砍掉 8 倍且匹配 SMEM 16B 上限，是最佳工程平衡点。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确区分全局（Pre-Blackwell 16B / Blackwell 32B）与片上共享内存（恒定 16B）两套编译期位宽上限。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】明确 Blackwell 256-bit 需满足 32B 严格对齐、单向量 8 个 32 位寄存器预算（承载 16×BF16）及旧工具链双 128-bit 回退。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】从“解包 FP32 导致寄存器成倍膨胀 → 压垮占用率并诱发 Local Spill”与“128-bit 已砍 8 倍指令且对齐 SMEM”两面论证复杂算子的位宽克制原则。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：128-bit / 256-bit 打包矩阵与指令发射提速机理（对应 Q1–Q2、Q7–Q8、Q13–Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"209\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解一：不同数据类型 128-bit（16B）与 Blackwell 256-bit（32B）向量打包速查矩阵</text>\n\n  <rect x=\"24\" y=\"48\" width=\"792\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">数据类型（字节）</text>\n  <text x=\"268\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">128-bit 打包元素数</text>\n  <text x=\"430\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">指令数缩减倍率</text>\n  <text x=\"596\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全 Warp 单指令搬运</text>\n  <text x=\"740\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">占 32 位寄存器</text>\n\n  <rect x=\"24\" y=\"80\" width=\"792\" height=\"30\" rx=\"3\" fill=\"var(--code-bg)\" stroke=\"var(--card-border)\"/>\n  <text x=\"108\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">FP32（4B）</text>\n  <text x=\"268\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 个元素（float4）</text>\n  <text x=\"430\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4× 缩减</text>\n  <text x=\"596\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">512B（16 个 32B 扇区）</text>\n  <text x=\"740\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 个 / 线程</text>\n\n  <rect x=\"24\" y=\"114\" width=\"792\" height=\"30\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--card-border)\"/>\n  <text x=\"108\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FP16 / BF16（2B）</text>\n  <text x=\"268\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8 个元素（4×half2）</text>\n  <text x=\"430\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8× 缩减</text>\n  <text x=\"596\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">512B（16 个 32B 扇区）</text>\n  <text x=\"740\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 个 / 线程</text>\n\n  <rect x=\"24\" y=\"148\" width=\"792\" height=\"30\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.08\" stroke=\"var(--card-border)\"/>\n  <text x=\"108\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">FP8 / INT8（1B）</text>\n  <text x=\"268\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">16 个元素</text>\n  <text x=\"430\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">16× 缩减</text>\n  <text x=\"596\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">512B（16 个 32B 扇区）</text>\n  <text x=\"740\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 个 / 线程</text>\n\n  <rect x=\"24\" y=\"182\" width=\"792\" height=\"28\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.07\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Blackwell（SM100+）256-bit 宽加载：上述元素数、指令缩减率、搬运量（1024B = 32 扇区）与寄存器占用（8 个）全部翻倍！</text>\n</svg>",
+      "svg_caption": "图解一：四大主流 AI 数据精度在 128-bit 与 Blackwell 256-bit 宽加载下的打包规格与寄存器开销对照。",
+      "body_html": "<p><strong>核心直觉重建</strong>：很多考生在做 Q1 和 Q19 时容易陷入“合并率已经 100% 就到头了”的思维定式。请牢记两笔账：①<strong>扇区合并率</strong>管的是“搬运的数据有没有浪费”；②<strong>向量宽度</strong>管的是“每条指令扛多少有效载荷，会不会把发射槽与 LSU 队列堵死”。</p><ul><li><strong>Q7（单选 1）</strong>：FP8 仅 1 字节，128-bit（16B）一次打包 16 个元素，指令发射数直降为 <strong>1/16</strong>（选 C）。</li><li><strong>Q8（单选 2）</strong>：Blackwell 256-bit（32B）全 Warp 单指令搬运 32×32 = <strong>1,024 字节（32 个满载扇区）</strong>，每线程耗 32÷4 = <strong>8 个 32 位寄存器</strong>（选 B）。</li><li><strong>Q19（解答题 1）采分要点</strong>：必须正面拆穿“16 扇区变差论”——总搬运 512B 无论标量还是向量都需 16 个 32B 扇区，利用率同为 100%，但向量化把 8 条指令合并成 1 条，指令数砍 87.5% 且大幅拉高利特尔法则所需在途字节！</li></ul>"
+    },
+    {
+      "title": "专题二：16 字节四重对齐排雷与连续二维展平绝技（对应 Q3、Q5、Q10–Q11、Q15、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 840 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"204\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解二：Q10 四组配置 16B 对齐逐项排雷（含连续二维展平绝技！）</text>\n\n  <!-- Config A -->\n  <rect x=\"26\" y=\"48\" width=\"186\" height=\"148\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\"/>\n  <text x=\"119\" y=\"70\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">配置 A：淘汰 ✗</text>\n  <text x=\"119\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">dst_stride = 1028×2B</text>\n  <text x=\"119\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">= 2056 B</text>\n  <text x=\"119\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2056 % 16 = 8 != 0</text>\n  <text x=\"119\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">第 1 行写地址错位崩！</text>\n\n  <!-- Config B -->\n  <rect x=\"226\" y=\"48\" width=\"186\" height=\"148\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"319\" y=\"70\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">配置 B：全票通过 ✓</text>\n  <text x=\"319\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">基址均 16B 对齐</text>\n  <text x=\"319\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">行宽 2048B % 16 == 0</text>\n  <text x=\"319\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src步长 2064B % 16 == 0</text>\n  <text x=\"319\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">dst步长 2080B % 16 == 0</text>\n  <text x=\"319\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">每行皆完美 16B 对齐</text>\n\n  <!-- Config C -->\n  <rect x=\"426\" y=\"48\" width=\"186\" height=\"148\" rx=\"7\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\"/>\n  <text x=\"519\" y=\"70\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--error)\">配置 C：淘汰 ✗</text>\n  <text x=\"519\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">src = 0x1008 (%16 = 8)</text>\n  <text x=\"519\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">dst = 0x2000 (%16 = 0)</text>\n  <text x=\"519\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">双指针相对错位 8B！</text>\n  <text x=\"519\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接读 16B 必崩溃</text>\n\n  <!-- Config D -->\n  <rect x=\"626\" y=\"48\" width=\"188\" height=\"148\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"720\" y=\"70\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--success)\">配置 D：展平后通过 ✓</text>\n  <text x=\"720\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单行 2040B % 16 = 8</text>\n  <text x=\"720\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">但行步长 == 列数（连续！）</text>\n  <text x=\"720\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">展平为 1 × 65280</text>\n  <text x=\"720\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总长 130560B % 16 == 0</text>\n  <text x=\"720\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">SGLang 真实展平技巧！</text>\n</svg>",
+      "svg_caption": "图解二：Q10 四组 BF16 二维配置逐项排雷图，重点展示配置 A 的步长爆雷与配置 D 的连续展平通关。",
+      "body_html": "<p><strong>考场排雷三铁律</strong>：① GPU 绝不静默拆分非对齐 128-bit 访存，违者必抛 <strong>Misaligned Address</strong> 崩溃（Q3 判错、Q15）；② 多行二维张量哪怕第 0 行完美对齐，只要行步长字节数不能整除 16，第 1 行必炸——如 Q10 配置 A（2056B % 16 = 8）与 Q21 用例甲（1544B % 16 = 8）；③ <strong>连续二维展平</strong>是 SGLang 真实源码里的点睛之笔——只要源与目标的行步长均等于列数（完全连续无空洞），先展平为单行再看总字节是否整除 16，于是 Q10 配置 D（64×2040 = 130,560B % 16 == 0）与 Q21 用例乙（32×100 = 3,200B % 16 == 0）均化险为夷、全速升格 128-bit！</p>"
+    },
+    {
+      "title": "专题三：三段式对齐切分、双指针错位与位宽寄存器权衡（对应 Q4、Q6、Q9、Q12、Q16、Q18、Q20、Q22）",
+      "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"824\" height=\"199\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"420\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解三：Q20 三段式切分定量手算示意（FP32，N=1001，基址偏移 +4B）</text>\n\n  <rect x=\"34\" y=\"64\" width=\"150\" height=\"72\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"109\" y=\"88\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">① 前导区 Prologue</text>\n  <text x=\"109\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">偏移 +4B → 缺 12B</text>\n  <text x=\"109\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3 个 FP32（标量）</text>\n\n  <line x1=\"184\" y1=\"100\" x2=\"212\" y2=\"100\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"216\" y=\"64\" width=\"384\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"408\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 128-bit 对齐主体（剩 1001 - 3 = 998 个 FP32）</text>\n  <text x=\"408\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">floor(998 / 4) = 249 个 128-bit 向量（涵盖 249 × 4 = 996 个 FP32）</text>\n  <text x=\"408\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">首尾均严格 16B 对齐 · 全速发射 float4 宽指令</text>\n\n  <line x1=\"600\" y1=\"100\" x2=\"628\" y2=\"100\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"632\" y=\"64\" width=\"174\" height=\"72\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"719\" y=\"88\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--warning)\">③ 尾部区 Epilogue</text>\n  <text x=\"719\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">998 mod 4 = 2</text>\n  <text x=\"719\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2 个 FP32（标量）</text>\n\n  <text x=\"420\" y=\"172\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"700\" fill=\"var(--primary)\">验算闭环：3（前导） + 996（249 × 4 主体） + 2（尾部） = 1,001 个元素，一毫不差！</text>\n  <text x=\"420\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（切记：仅当输入与输出两指针 mod 16 同余时有效；若不同余，须降级至 gcd 对齐位宽）</text>\n</svg>",
+      "svg_caption": "图解三：Q20（FP32，N=1,001，偏移 +4B）前导剥离、249 向量主体与尾部标量回退精确切分闭环图。",
+      "body_html": "<p><strong>三段式精算速核</strong>：计算前导剥离元素数时，务必先用 <code>(16 - (addr mod 16)) mod 16</code> 算出距下一个 16B 边界的<strong>字节差</strong>，再除以单元素字节数！</p><ul><li><strong>Q9（单选 3）</strong>：0x4008 缺 8B = <strong>2 个 FP32</strong>；剩 1025 个 → floor(1025/4) = <strong>256 向量</strong>（1024 个），余 <strong>1 个尾部</strong>（选 A）。</li><li><strong>Q20（解答题 2）</strong>：0x8004 缺 12B = <strong>3 个 FP32</strong>；剩 998 个 → <strong>249 向量</strong>（996 个），余 <strong>2 个尾部</strong>（3+996+2=1001）。第二问当源 0x8004（%16=4）与目标 0xC008（%16=8）相对错位时，永远无法同余对齐，必须降级至最大公约对齐位宽（4B）或片上移位重组！</li><li><strong>位宽与寄存器权衡（Q6、Q12、Q18、Q22）</strong>：牢记“全局可上 Blackwell 256-bit（占 8 寄存器、需 32B 对齐），但共享内存恒为 16B（128-bit）”；复杂融合算子解包计算本身极耗寄存器，盲目上 256-bit 会触发 2.1 节的 Local Spill 反噬，故 128-bit 才是跨代黄金甜点。</li></ul>"
+    }
+  ]
+}

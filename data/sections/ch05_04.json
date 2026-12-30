@@ -1,0 +1,894 @@
+{
+  "id": "ch05_04",
+  "chapter": 5,
+  "section": "5.4",
+  "title": "旋转位置编码（RoPE）布局与 Fused QK-Norm + RoPE 融合",
+  "subtitle": "从二维旋转群的相对位置不变性与 YaRN 外推机制出发，全面拆解 GPT-J 奇偶交错与 GPT-NeoX 半段切分两大排布的硬件洗牌/零洗牌映射、预计算缓存 vs 在线递推，以及单核 Fused QK-Norm + Partial RoPE (+ KV Store / FP8) 垂直融合。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "4.1 Warp 洗牌指令（Shuffle）与零共享内存蝶形寄存器通信",
+    "5.2 LayerNorm / RMSNorm、Welford 算法与残差垂直融合"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "RoPE 旋转矩阵群本质与 YaRN 长上下文扩展",
+      "summary": "理解二维正交旋转编码通过 R_mᵀ·R_n = R_{n−m} 在点积中自动涌现相对位置差与保范数特性，掌握频率等比衰减及 YaRN 三段斜坡混合与注意力温度补偿。"
+    },
+    {
+      "id": "K2",
+      "name": "GPT-J 奇偶交错 vs GPT-NeoX 半段切分硬件排布",
+      "summary": "精确区分 Interleave (2k, 2k+1) 零洗牌天然成对与 NeoX (k, k+d_rot/2) 跨半区配对的下标映射，掌握等比递推省 powf 与前半束取反统一无分支旋转式。"
+    },
+    {
+      "id": "K3",
+      "name": "cos_sin_cache 查表 vs 在线 __sincosf 递推权衡",
+      "summary": "从显存占用、L2 缓存广播命中、SFU 指令耗时与动态 YaRN 灵活性四个维度对比预计算查表与在线计算两条工业路线。"
+    },
+    {
+      "id": "K4",
+      "name": "Fused QK-Norm + Partial RoPE 垂直融合与 HBM 账本",
+      "summary": "掌握 Warp-per-Head 原地单核融合（仅覆盖 Q/K 头跳过 V 头、全维 RMSNorm 接前 rotary_dim 维旋转），精算相对分离多核的 2.0× HBM 流量收益。"
+    },
+    {
+      "id": "K5",
+      "name": "NeoX 零洗牌跨步/双指针映射 vs XOR 洗牌对比",
+      "summary": "对比“连续向量 + shfl_xor（受 half_rotary_lanes=2^k 约束）”与“跨半区双基址加载 / 步长 32 映射（完全消灭 Shuffle 且全束干活）”的工程巧思。"
+    },
+    {
+      "id": "K6",
+      "name": "RoPE + KV Cache 融合、多组头与 FP8 精度对齐",
+      "summary": "剖析融合 KV 落库消除 K 二次读、Host 端 k_ptr 负预偏移、多组 GemmaRMSNorm 联合发射，以及从已舍入 BF16 派生 FP8 的严格位对齐准则。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、RoPE 数学本质与 YaRN 扩展",
+      "title": "二维旋转矩阵如何仅靠绝对位置变换就涌现出纯粹的相对位置感知？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>自注意力机制本身对输入序列顺序不敏感，必须注入位置信息。现代几乎全部主流大模型（Llama、Qwen、DeepSeek、Mistral、Gemma、MiniMax）都抛弃了早期加性位置编码，全面采用<strong>旋转位置编码（Rotary Position Embedding, RoPE）</strong>。RoPE 的核心思想极其优雅：把每个注意力头中参与旋转的 <code>d<sub>rot</sub></code> 维向量（必须为偶数）两两配对视为 <code>d<sub>rot</sub> / 2</code> 个二维平面向量 <code>(x, y)</code>，对位于序列绝对位置 <code>m</code> 的第 <code>k</code> 对分量施加旋转角 <code>α<sub>k</sub> = m · θ<sub>k</sub></code> 的二维正交旋转：</p><div class='tb-callout tint-primary'><strong>二维旋转公式与几何频率定义：</strong><br/>• 旋转变换：<code>x' = x · cos(mθ<sub>k</sub>) − y · sin(mθ<sub>k</sub>)</code>，<code>y' = x · sin(mθ<sub>k</sub>) + y · cos(mθ<sub>k</sub>)</code><br/>• 几何等比衰减频率：<code>θ<sub>k</sub> = base<sup>−2k / d<sub>rot</sub></sup></code>（<code>k = 0, 1, …, d<sub>rot</sub>/2 − 1</code>，如 Llama-3 中 <code>base = 500,000</code>）<br/>• <strong>相对位置不变性证明：</strong>记旋转矩阵为 <code>R(α)</code>，因二维旋转群满足正交性 <code>R(mθ)ᵀ = R(−mθ)</code> 与加法同态 <code>R(−mθ) · R(nθ) = R((n−m)θ)</code>，故对位于 <code>m</code> 的 Query 与位于 <code>n</code> 的 Key 各自独立旋转后做点积：<strong><code>⟨R<sub>m</sub> q, R<sub>n</sub> k⟩ = qᵀ R<sub>m</sub>ᵀ R<sub>n</sub> k = qᵀ R<sub>n−m</sub> k</code></strong>！结果只取决于相对距离 <code>n − m</code>，且旋转严格保持向量模长不变（<code>‖R<sub>m</sub> q‖ = ‖q‖</code>），绝不破坏注意力分数尺度！</div><p>当需要把模型上下文窗口从训练长度（如 4K/8K）扩展至 128K 甚至 1M（缩放倍数 <code>factor &gt; 1</code>）时，直接外推会导致低频相位失控，而全维度盲目线性内插（所有频率统一除以 <code>factor</code>）又会挤扁高频局部相对位置分辨力。工业界广泛采用的 <strong>YaRN（Yet another RoPE extensioN）</strong> 方法通过一道线性斜坡函数 <code>ramp = clamp((k − low)/(high − low), 0, 1)</code> 把频率维度精细分为三带：① <strong>高频低维（<code>k ≤ low</code>）</strong>保持原始频率 <code>θ<sub>k</sub></code> 直接外推，死守近邻词序精度；② <strong>低频高维（<code>k ≥ high</code>）</strong>按 <code>θ<sub>k</sub> / factor</code> 线性内插拉长波长；③ <strong>中频过渡带</strong>平滑线性混合二者；最后把旋转结果统一乘以温度补偿系数 <strong><code>attention_factor</code></strong>（约 <code>0.1 · ln(factor) + 1</code>）抑制长序列注意力分布熵增。此外，许多前沿架构（如 GPT-NeoX、MiniMax、DeepSeek MLA）仅对前 <code>rotary_dim &lt; head_dim</code> 维施加旋转（如 <code>head_dim = 128, rotary_dim = 64</code>），后半段保持原样直通，称为<strong>部分旋转位置编码（Partial RoPE）</strong>。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、两大工业排布与三种硬件映射",
+      "title": "GPT-J 奇偶交错 vs GPT-NeoX 半段切分：寄存器零洗牌与跨半束 XOR 洗牌深度对决",
+      "k_ids": [
+        "K2",
+        "K5"
+      ],
+      "body_html": "<p>在数学上，只要固定把哪两个维度配成一对二维向量，所有配对顺序完全同构；但在 GPU 硬件实现里，<strong>不同的内存配对排布直接决定了线程内要不要跨线程通信（Warp Shuffle）以及合并访存的写法！</strong>当前大模型生态并存两大标准排布：</p><ul><li><strong>排布一：GPT-J 奇偶交错排布（Interleave，即非 NeoX 模式）。</strong>将内存中紧邻的偶数维与奇数维 <code>(2k, 2k+1)</code> 配成一对。以 <code>head_dim = 128</code>、1 个 Warp（32 线程）每线程连续负责 4 个元素为例：Lane 0 恰好在自己私有寄存器里手握 <code>(x₀, x₁)</code> 与 <code>(x₂, x₃)</code> 两对完整配对！它<strong>不需要任何跨线程通信（0 次 Shuffle）</strong>，每对共用完全相同的频率 <code>θ<sub>k</sub></code> 与单次硬件同步正余弦计算，立刻原地算出旋转结果；而且跨对遍历时相邻频率满足等比递推 <code>freq<sub>k+1</sub> = freq<sub>k</sub> × base<sup>−2/d<sub>rot</sub></sup></code>，把昂贵的循环内幂运算统统替换为 1 条廉价的浮点乘法！</li><li><strong>排布二：GPT-NeoX 半段切分排布（Half-Split，Llama / Qwen / Mistral / Gemma 绝对主流）。</strong>将旋转区域的前半段与后半段遥遥相对地配成一对：<code>(k, k + d<sub>rot</sub>/2)</code>！这种排布在高阶框架里做半段切片拼接极其顺手，但在底层 GPU 核函数里却衍生出<strong>两种截然不同的硬件映射流派</strong>：</li></ul><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>NeoX 硬件映射流派</th><th>单线程持有元素方式（以 d_head=128, d_rot=64, 32 Lane 为例）</th><th>跨线程通信代价</th><th>工程优势与核心约束</th></tr></thead><tbody><tr><td><strong>流派 A：连续向量 + XOR 洗牌</strong><br/>（如 SGLang 通用 QK-Norm+RoPE）</td><td>Lane <code>t</code> 连续持有 <code>[4t .. 4t+3]</code>；旋转对跨落在 Lane <code>t</code> 与 Lane <code>t ⊕ 8</code> 之间</td><td>需执行跨半束异或洗牌与前半束取反，统一为 <code>e·cos + e2·sin</code></td><td>天然适配宽向量连续读（64/128-bit）；但受硬件异或拓扑硬约束：<strong>半旋转线程数 <code>half_rotary_lanes</code> 必须是 2 的幂</strong>（如 <code>d_rot=96</code> 时 <code>half=12</code> 直接不支持！）</td></tr><tr><td><strong>流派 B：跨半区双加载（零洗牌！）</strong><br/>（如双基址 RoPE 与步长 32 Gemma 融合核）</td><td>每线程同时抓前半与后半对应位置：如双基址同时读左半区与偏移 <code>+d_rot/2</code> 的右半区；或跨步 32 读 <code>lane, lane+32, lane+64, lane+96</code></td><td><strong>严格 0 次 Warp Shuffle！</strong>配对元素双双落入本线程私有寄存器</td><td>不仅彻底消灭跨线程洗牌和 <code>half_lanes=2<sup>k</sup></code> 限制，还让 32 条线程全部满载旋转计算（无后半束闲置），且相邻 Lane 的前半/后半各自依然 100% 连续合并访存！</td></tr></tbody></table></div><p>特别留意流派 A（连续向量 XOR 洗牌）中一个极其精妙的无分支技巧：旋转前半段公式为 <code>x·cos − y·sin</code>（带负号），后半段为 <code>y·cos + x·sin</code>（带正号）。通过异或洗牌拿到对端元素 <code>e2</code> 后，先让前半束线程顺手将对端符号取反（将 <code>e2</code> 变为 <code>−e2</code>），那么全束所有线程最终执行的旋转公式就神奇地统一成了同一条 <strong><code>out = (e · cos + e2 · sin) · attention_factor</code></strong>！同时，构造 32 位活跃掩码时采用“全 1 掩码无符号右移 <code>(32 − rotary_lanes)</code> 位”的写法，巧妙避开了当旋转线程数恰好为 32 时“1 左移 32 位”的未定义行为风险！</p>",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"295\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">RoPE 两大内存排布对决：GPT-J 奇偶交错 vs GPT-NeoX 半段切分（以及两种 NeoX 线程映射对比）</text>\n\n  <!-- Panel 1: Interleave (GPT-J) -->\n  <rect x=\"18\" y=\"42\" width=\"256\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"146\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">① GPT-J 奇偶交错（Interleave）</text>\n  <text x=\"146\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">配对：(0,1), (2,3), ..., (2k, 2k+1)</text>\n  <rect x=\"34\" y=\"96\" width=\"52\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"60\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">x₀ x₁</text>\n  <rect x=\"92\" y=\"96\" width=\"52\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"118\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">x₂ x₃</text>\n  <rect x=\"150\" y=\"96\" width=\"52\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"176\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">x₄ x₅</text>\n  <rect x=\"208\" y=\"96\" width=\"52\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"234\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">x₆ x₇</text>\n  <text x=\"89\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Lane 0 私有寄存器</text>\n  <text x=\"205\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Lane 1 私有</text>\n  <rect x=\"34\" y=\"158\" width=\"224\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"146\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 零跨线程通信（0 Shuffle）</text>\n  <text x=\"146\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">成对元素紧挨在同一线程内</text>\n  <text x=\"146\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同享 1 次 __sincosf 省一半计算</text>\n  <text x=\"146\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">freq *= ratio 递推省去循环 powf</text>\n  <text x=\"146\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">连续合并读，零额外临时数组</text>\n\n  <!-- Panel 2: NeoX Contiguous + Shuffle -->\n  <rect x=\"292\" y=\"42\" width=\"256\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② NeoX 连续映射 + XOR 洗牌</text>\n  <text x=\"420\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">配对：(k, k + d_rot/2)（Llama/Qwen）</text>\n  <rect x=\"308\" y=\"96\" width=\"104\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"360\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">L0: [0..3]</text>\n  <rect x=\"428\" y=\"96\" width=\"104\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"480\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L16: [64..67]</text>\n  <line x1=\"412\" y1=\"108\" x2=\"428\" y2=\"108\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"428\" y1=\"118\" x2=\"412\" y2=\"118\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"420\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">shfl_xor(mask, e, half_lanes)</text>\n  <rect x=\"308\" y=\"158\" width=\"224\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">fused_qknorm_rope.cuh 路线</text>\n  <text x=\"420\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">保持连续向量宽加载（100% 合并）</text>\n  <text x=\"420\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前半束对端取反 → 统一公式：</text>\n  <text x=\"420\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">out = e·cos + e2·sin（无分支！）</text>\n  <text x=\"420\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">约束：half_rotary_lanes 须为 2 的幂</text>\n\n  <!-- Panel 3: NeoX Dual-Pointer / Strided Zero-Shuffle -->\n  <rect x=\"566\" y=\"42\" width=\"256\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"694\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ NeoX 跨半区双加载（0 洗牌！）</text>\n  <text x=\"694\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">rope.cuh / gemma_qknorm_rope 路线</text>\n  <rect x=\"582\" y=\"96\" width=\"106\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"635\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">前半: x[lane]</text>\n  <rect x=\"700\" y=\"96\" width=\"106\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"753\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">后半: y[lane+H]</text>\n  <line x1=\"635\" y1=\"128\" x2=\"675\" y2=\"154\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"753\" y1=\"128\" x2=\"713\" y2=\"154\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"582\" y=\"158\" width=\"224\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"694\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ NeoX 同样彻底消灭 Shuffle！</text>\n  <text x=\"694\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同一线程同时抓前半 x 与后半 y</text>\n  <text x=\"694\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单次查 cos/sin 立刻原地算完两路</text>\n  <text x=\"694\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">相邻线程前半/后半各自连续合并</text>\n  <text x=\"694\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不受 half_lanes=2^k 拓扑限制！</text>\n</svg>",
+      "svg_caption": "图 1：GPT-J 奇偶交错排布与 GPT-NeoX 两种硬件映射（连续 XOR 洗牌 vs 跨半区双加载零洗牌）全景对比"
+    },
+    {
+      "badge": "三、cos_sin_cache 查表 vs 在线计算",
+      "title": "旋转三角函数的两条工程路线：预计算缓存查表 vs 在线等比递推",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>RoPE 每处理一个 Token 的每一个 Q 头与 K 头，都需要该位置 <code>pos</code> 对应的 <code>cos(pos · θ<sub>k</sub>)</code> 与 <code>sin(pos · θ<sub>k</sub>)</code>。在生产级推理引擎里，获取这两个三角函数值存在两条经典路线，各自精准适配不同场景：</p><ul><li><strong>路线一：离线预计算查表（形状为 <code>[max_seq_len, d<sub>rot</sub>]</code>，FP32 存储前一半 cos、后一半 sin）。</strong>这是常规固定上下文大模型推理的绝对主力。算一笔极其划算的缓存账：每个 Token 往往有 32~64 个 Q 头和 8 个 K 头（共 40~72 个头），它们全部共享同一行长度为 <code>d<sub>rot</sub> × 4B</code>（如 <code>128 × 4B = 512</code> 字节）的正余弦缓存行！第一个头读入后，其余几十个头几乎 100% 命中高速 L1/L2 缓存广播，单次读取分摊到每个头微乎其微，却彻底消灭了昂贵的幂运算与正余弦特殊函数单元（SFU）计算！</li><li><strong>路线二：核内在线实时计算。</strong>当模型支持超长百万级上下文（如 1M 上下文 × 128 维 × 4B = 512 MB 预计算表）或推理请求之间存在动态变化的 YaRN 参数（动态缩放倍数、动态基频、动态多模态三维位置）时，静态预计算大表变得笨重甚至不可行。此时在核内实时计算：利用首元素 1 次幂运算加循环内等比公比递推（把多次幂运算化为 1 次浮点乘法），再调用 GPU 硬件融合同步正余弦指令一次性同时算出正弦与余弦。因为 Fused QK-Norm + RoPE 高度访存受限，这些少量寄存器运算可以被隐藏在 HBM 读写延迟之下，做到零表显存占用与极高动态灵活性！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、Fused QK-Norm + RoPE 垂直融合与系统扩展",
+      "title": "Warp-per-Head 单核原地融合账本、KV Cache 落库合一与多组头 FP8 双写",
+      "k_ids": [
+        "K4",
+        "K6"
+      ],
+      "body_html": "<p>为了抑制超大规模 Transformer 训练后期注意力分数（Logits）剧烈震荡导致的 Loss 尖峰，近年来新一代主力大模型（Qwen3、Gemma-2/3、MiniMax、ViT-22B 等）普遍在 QKV 合并线性投影之后引入了<strong>头级 QK-Norm（Head-wise RMSNorm）</strong>：紧接在 RoPE 旋转之前，先分别对每个 Q 头（共享权重 <code>q_weight[d<sub>head</sub>]</code>）与每个 K 头（共享权重 <code>k_weight[d<sub>head</sub>]</code>）执行独立的 <code>d<sub>head</sub></code> 维 RMSNorm，而 V 头保持原样不归一也不旋转。</p><p>从第 5.1/5.2 节反复锤炼的<strong>垂直算子融合第一性原理</strong>来看，QKV 投影的输出是一个紧凑合并大张量 <code>qkv[N, (n<sub>q</sub> + n<sub>k</sub> + n<sub>v</sub>) · d<sub>head</sub>]</code>。如果不做融合：</p><ul><li><strong>拆分多核痛点：</strong>先启 Q-Norm 核（读 Q、写 Q），再启 K-Norm 核（读 K、写 K），再启 RoPE 核（重读 Q 和 K、写回 Q 和 K），最后还要启 KV Cache 写入核（第三次读 K、读 V、写入 Paged KV Cache）。仅仅 QK-Norm + RoPE 两步拆分，就要对所有 Q 和 K 搬运 <strong>2 读 2 写 = 4×(n<sub>q</sub> + n<sub>k</sub>)·d<sub>head</sub>·2B</strong>，再加上多次核启动开销与非连续切片访存惩罚！</li><li><strong>垂直融合单核（Fused QK-Norm + Partial RoPE）：</strong>由于每个注意力头的维度 <code>d<sub>head</sub></code> 恰好是 64、128 或 256，与 GPU 一个线程束（Warp = 32 线程）天作之合！因此单核直接采用 <strong>Warp-per-Head（一束一头）</strong> 调度：总共只发射 <code>N × (n<sub>q</sub> + n<sub>k</sub>)</code> 个 Warp——<strong>V 头压根不分配任何 Warp，零访存零浪费！</strong>每个 Warp 把自己负责的那 1 个 Q 或 K 头一次性合并读入线程私有寄存器，先用零共享内存、零块同步的 5 步线程束蝶形求和规约对<strong>全部 <code>d<sub>head</sub></code> 维</strong>做完 RMSNorm，紧接着让寄存器里新鲜出炉的归一化结果原封不动地穿过 Partial RoPE（仅前 <code>rotary_dim</code> 维旋转，后半维直通），最后合并原地覆写回 QKV 缓冲区！单核将 Q/K 的 HBM 流量直接砍半为 <strong>1 读 1 写 = 2×(n<sub>q</sub> + n<sub>k</sub>)·d<sub>head</sub>·2B（精确 2.0× 理论加速，0 字节共享内存，0 次块同步！）</strong></li></ul><p>在 SGLang 真实生产引擎中，这套融合思路还被推向了三个更深层次的系统级极致：</p><ol><li><strong>RoPE + Paged KV Cache 写入单核融合（<code>rope.cuh</code> 的 <code>fused_rope_store_kernel</code>）：</strong>旋转完 K 头后，与其先写回 HBM 再让下一个核重读一遍搬进 KV Cache，不如趁着旋转后的 K 向量还热乎地躺在寄存器里，当场顺手按页表槽位 <code>out_loc[token_id]</code> 写入 <code>k_cache</code>！同时在同核尾声再派发一段轻量循环，把无需旋转的 V 头也顺道搬进 <code>v_cache</code>，把整个 QKV 后处理链路压缩成 <strong>1 次核发射与接近信息论下界的 HBM 流量</strong>！此外，它在 Host 端提前把 <code>k_ptr</code> 减去 <code>num_qo_heads × head_stride_bytes</code>，使得核内无论是 Q 还是 K 都直接用 <code>head_id × head_stride</code> 寻址，消除了循环内分支减法！</li><li><strong>多组头单核联合调度（<code>fused_gemma_qknorm_rope.cuh</code>）：</strong>像 MiniMax-M3 这样的稀疏索引注意力模型，同一个投影张量里同时并列着主 Q、主 K、稀疏索引 index-Q、index-K 四组各带独立 Norm 权重的头，中间夹着不需碰触的 V 与 index-V。该核把这 4 组的 <code>(weight, group_offset, group_count)</code> 以主机常量标量打包进参数结构（确保 100% 兼容 <strong>CUDA Graph 静态图捕获</strong>！），1 次启动扫平 4 组头！</li><li><strong>BF16 原地写回 + FP8 E4M3 双流输出严格位对齐：</strong>当下游采用 FP8 FlashAttention 时，核函数在写回 BF16 <code>qkv</code> 的同时，顺手给指定的 Q 组同步写出紧凑的 FP8 E4M3 张量，且<strong>刻意从已经舍入为 BF16 的 <code>o_bf16</code> 转为 FP8</strong>（而非直接从 FP32 累加器转换），确保与离线 <code>bf16_result.to(float8_e4m3fn)</code> 100% 逐位一致！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"280\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Fused QK-Norm + Partial RoPE 垂直融合架构：Warp-per-Head 原地更新 Q/K、跳过 V 头</text>\n\n  <!-- QKV memory layout -->\n  <rect x=\"20\" y=\"44\" width=\"800\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">合并 QKV 投影输出张量（单 Token 行宽 = (n_q + n_k + n_v) × head_dim，例如 32Q + 8K + 8V）</text>\n  <rect x=\"36\" y=\"72\" width=\"380\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"226\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Q 头区 [0 .. n_q−1]（分配 n_q 个 Warp · 读 q_weight）</text>\n  <rect x=\"424\" y=\"72\" width=\"186\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"517\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">K 头区（n_k Warp · k_weight）</text>\n  <rect x=\"618\" y=\"72\" width=\"186\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"711\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">V 头区（不派 Warp · 零访存！）</text>\n\n  <!-- Arrow from Q/K to Warp register pipeline -->\n  <line x1=\"226\" y1=\"100\" x2=\"226\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"517\" y1=\"100\" x2=\"517\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Single Warp pipeline -->\n  <rect x=\"20\" y=\"130\" width=\"800\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单个 Warp 负责 1 个 (token, head) 全生命周期（head_dim = 128 ⇒ 每 Lane 持 4 元素驻留寄存器）</text>\n\n  <rect x=\"34\" y=\"162\" width=\"156\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 合并读入寄存器</text>\n  <text x=\"112\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅读 1 遍 HBM！</text>\n  <line x1=\"190\" y1=\"181\" x2=\"212\" y2=\"181\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"214\" y=\"162\" width=\"182\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"305\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② Warp Shuffle RMSNorm</text>\n  <text x=\"305\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全 128 维参与规约乘 w</text>\n  <line x1=\"396\" y1=\"181\" x2=\"418\" y2=\"181\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"420\" y=\"162\" width=\"204\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"522\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ Partial RoPE（前 rotary_dim）</text>\n  <text x=\"522\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">后半非旋转维直通保持不变</text>\n  <line x1=\"624\" y1=\"181\" x2=\"646\" y2=\"181\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"648\" y=\"162\" width=\"158\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"727\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 原地写回 (+FP8/KV)</text>\n  <text x=\"727\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅写 1 遍 HBM！</text>\n\n  <!-- Bottom summary -->\n  <rect x=\"20\" y=\"224\" width=\"800\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"420\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HBM 流量账本对比：独立 Q-Norm + K-Norm + RoPE 需 2 读 2 写（4×QK）→ 垂直融合单核降至 1 读 1 写（2×QK，加速 2.0× 且零 SMEM！）</text>\n</svg>",
+      "svg_caption": "图 2：Fused QK-Norm + Partial RoPE 单核 Warp-per-Head 垂直融合数据流与 HBM 流量砍半账本"
+    }
+  ],
+  "sandbox": {
+    "title": "Fused QK-Norm + Partial RoPE（Warp-per-Head）五步推演沙盘",
+    "subtitle": "追踪单 Token 合并 QKV 张量（head_dim=128, rotary_dim=64, BF16）在一个 Warp 内一气呵成完成归一化与旋转",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "Warp-per-Head 精准派发：Q/K 头全覆盖，V 头天然跳过零开销",
+        "desc": "核函数仅按 num_tokens × (n_q + n_k) 发射总 Warp 数；同一 Warp 内全部 32 条线程处理同一个头，天然零分支发散地绑定 q_weight 或 k_weight。",
+        "metrics": [
+          {
+            "label": "每头分配粒度",
+            "value": "1 Warp (32 线程)",
+            "tone": "primary"
+          },
+          {
+            "label": "V 头访存流量",
+            "value": "0 字节（完全跳过）",
+            "tone": "success"
+          },
+          {
+            "label": "Warp 内分支发散",
+            "value": "0%（全束同 Q 或同 K）",
+            "tone": "success"
+          },
+          {
+            "label": "所需共享内存",
+            "value": "0 字节",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：Warp 已锁定所属 tokenIdx、头类型（Q 或 K）以及在合并 QKV 张量中的基址偏移。",
+        "points": [
+          "在 GQA 架构（如 32 Q 头 + 8 K 头 + 8 V 头）中，跳过 V 头直接省去 1/6 的冗余调度与访存。",
+          "若开启多组头（如主 Q/K + index-Q/K）与 PDL，还会在此步提前预取权重与位置索引 positions[tokenIdx]。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 1：全局 Warp 精准定位 (token, head)——天然跳过 V 头，零无效流量</text>\n\n  <rect x=\"24\" y=\"46\" width=\"552\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">发射总 Warp 数 = num_tokens × (num_heads_q + num_heads_k)</text>\n  <text x=\"300\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">tokenIdx = globalWarp / (n_q + n_k) ； localHead = globalWarp % (n_q + n_k)</text>\n\n  <rect x=\"24\" y=\"122\" width=\"266\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"157\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当 localHead &lt; n_q（Q 头 Warp）</text>\n  <text x=\"157\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 定位至该 Token 的 Q 偏移段</text>\n  <text x=\"157\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 绑定权重指针 q_weight[128]</text>\n  <text x=\"157\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• 束内全 32 线程同走 Q 分支（0 发散！）</text>\n\n  <rect x=\"310\" y=\"122\" width=\"266\" height=\"98\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"443\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">当 localHead ≥ n_q（K 头 Warp）</text>\n  <text x=\"443\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 定位至 n_q 之后的 K 偏移段</text>\n  <text x=\"443\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 绑定权重指针 k_weight[128]</text>\n  <text x=\"443\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• V 头压根未分配任务，原地保留！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "一次性合并加载整头 128 元素 → 零 SMEM Warp Shuffle 完成 RMSNorm",
+        "desc": "32 条 Lane 合并读取 256 字节（每 Lane 4 个 BF16）并升维 FP32 驻留寄存器，通过 5 步蝶形 Shuffle 求全 128 维平方和，立即乘以 rsqrt 与权重。",
+        "metrics": [
+          {
+            "label": "单头加载事务",
+            "value": "256B = 8 连续扇区",
+            "tone": "success"
+          },
+          {
+            "label": "参与 Norm 维度",
+            "value": "全部 128 维",
+            "tone": "primary"
+          },
+          {
+            "label": "块同步栅栏数",
+            "value": "0 次（纯 Warp 规约）",
+            "tone": "success"
+          },
+          {
+            "label": "中间结果落盘",
+            "value": "0 字节（驻留寄存器）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：128 维全头 RMSNorm 已在寄存器内完工，零 HBM 落盘直接交给下一步 RoPE！",
+        "points": [
+          "注意 Partial RoPE 只作用于前 rotary_dim 维，但 QK-Norm 必须覆盖整头的全部 head_dim=128 维！",
+          "GemmaRMSNorm 变体在此步把乘权重写为 (1.0f + w)，以保留权重围绕 0 初始化的低比特精度。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 2：合并加载整头 128 元素入寄存器 → 零 SMEM Warp Shuffle 完成 Head-wise RMSNorm</text>\n\n  <rect x=\"24\" y=\"46\" width=\"552\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1 个 Warp（32 线程）覆盖 1 个头（head_dim = 128，BF16 = 256 字节）</text>\n  <text x=\"300\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 Lane 用 64-bit 向量读入 4 个 BF16 → 解包至 FP32 寄存器 elements[0..3]，全束 256B = 8 个连续扇区！</text>\n\n  <rect x=\"24\" y=\"118\" width=\"264\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"156\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 内 5 步蝶形规约</text>\n  <text x=\"156\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各 Lane 算 local_ss = Σ(e[i]²)</text>\n  <text x=\"156\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">ss = warp::reduce_sum(local_ss)</text>\n  <text x=\"156\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">0 共享内存 · 0 __syncthreads()！</text>\n\n  <line x1=\"288\" y1=\"170\" x2=\"314\" y2=\"170\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"316\" y=\"118\" width=\"260\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"446\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">寄存器内直接乘 rsqrt 与权重</text>\n  <text x=\"446\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">r = rsqrt(ss / 128 + eps)</text>\n  <text x=\"446\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">e[i] *= r × w[i]（Gemma 用 1+w）</text>\n  <text x=\"446\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">归一化结果绝不落盘，原地接 RoPE！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "Partial RoPE 切片与旋转角准备（预计算表 vs 在线 YaRN 递推）",
+        "desc": "判定当前元素是否落入前 rotary_dim=64 旋转区（后 64 维直通保持不变）；旋转区获取 cos/sin，可选高速 L2 命中查表或在线等比递推 + YaRN 斜坡融合。",
+        "metrics": [
+          {
+            "label": "旋转区域",
+            "value": "前 64 维（后 64 维直通）",
+            "tone": "warning"
+          },
+          {
+            "label": "查表路径命中",
+            "value": "同 Token 多头共享 L2",
+            "tone": "success"
+          },
+          {
+            "label": "在线路径优化",
+            "value": "freq *= ratio 免 powf",
+            "tone": "primary"
+          },
+          {
+            "label": "YaRN 温度补偿",
+            "value": "× attention_factor",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "执行状态：前 64 维的 cos/sin 旋转系数已就位寄存器，后 64 维原样待命。",
+        "points": [
+          "预计算 cos_sin_cache 仅占 512B/Token 且被同一 Token 的 40~72 个 Q/K 头反复共享，L1/L2 命中率极高、零 SFU 耗时。",
+          "动态超长上下文 YaRN 在线路径对低维高频外推、高维低频除以 factor 内插，中间线性斜坡过渡并乘 attention_factor。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">状态 3：Partial RoPE 切片判定与旋转角 θ 准备（查表 vs 在线 YaRN 递推）</text>\n\n  <!-- Partial RoPE split bar -->\n  <rect x=\"24\" y=\"46\" width=\"276\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"162\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前 rotary_dim = 64 维（Lane 0..15）</text>\n  <text x=\"162\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">施加二维旋转编码（可含 YaRN 混合）</text>\n\n  <rect x=\"304\" y=\"46\" width=\"272\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"440\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">后 64 维（Lane 16..31）</text>\n  <text x=\"440\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已完成 RMSNorm，直通跳过旋转！</text>\n\n  <!-- Two ways to get cos/sin -->\n  <rect x=\"24\" y=\"106\" width=\"266\" height=\"116\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"157\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">方式 A：查预计算 cos_sin_cache</text>\n  <text x=\"157\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 pos = positions[tokenIdx] 索引</text>\n  <text x=\"157\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">所有 Q/K 头同读该行 → L2 极高命中</text>\n  <text x=\"157\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零 powf · 零 __sincosf 算力耗时</text>\n  <text x=\"157\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：rope.cuh / gemma_qknorm_rope</text>\n\n  <rect x=\"310\" y=\"106\" width=\"266\" height=\"116\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"443\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">方式 B：在线等比递推 + __sincosf</text>\n  <text x=\"443\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">freq_k = freq₀ × ratio^k（单乘免 powf）</text>\n  <text x=\"443\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 YaRN 斜坡融合外推与内插频率</text>\n  <text x=\"443\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">支持 1M 动态外推 · 0 表显存占用</text>\n  <text x=\"443\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：fused_qknorm_rope.cuh</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "寄存器内二维旋转：Interleave 原地直算 vs NeoX 洗牌 / 跨步零洗牌",
+        "desc": "按模型排布执行二维正交旋转：Interleave 与 NeoX 跨步 32/双指针模式直接在线程寄存器内成对算完（0 洗牌）；NeoX 连续模式则靠单条 shfl_xor + 前半取反无分支算完。",
+        "metrics": [
+          {
+            "label": "Interleave 洗牌数",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "NeoX 步长32 洗牌数",
+            "value": "0 次（全 32 Lane 干活）",
+            "tone": "success"
+          },
+          {
+            "label": "NeoX 连续洗牌数",
+            "value": "1 次 shfl_xor / 元素",
+            "tone": "primary"
+          },
+          {
+            "label": "旋转保范数特性",
+            "value": "‖R(m)q‖ = ‖q‖",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：全部 64 维旋转元素与 64 维直通元素均已在寄存器中准备就绪。",
+        "points": [
+          "连续映射下的 NeoX 依靠 shfl_xor(..., half_rotary_lanes) 跨半束交换配对值，硬性要求 half_rotary_lanes 为 2 的幂。",
+          "跨步 32（i0=lane, i1=lane+32）或双基址加载（input 与 input+d_rot/2）把 NeoX 配对元素直接装进同一线程，彻底消灭洗牌！"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 4：寄存器内二维旋转——Interleave 直接算 vs NeoX 异或洗牌 / 跨步零洗牌</text>\n\n  <rect x=\"24\" y=\"46\" width=\"266\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"157\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">路径 A：Interleave 或 NeoX 步长 32</text>\n  <text x=\"157\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">配对元素 (x, y) 同驻本线程寄存器</text>\n  <rect x=\"38\" y=\"106\" width=\"238\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"157\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">x' = (x·cos − y·sin) · attn_scale</text>\n  <text x=\"157\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">y' = (y·cos + x·sin) · attn_scale</text>\n  <text x=\"157\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">零跨线程洗牌 · 零额外临时数组</text>\n  <text x=\"157\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（步长 32 令 Lane i 持 x_i 与 x_{i+32}）</text>\n\n  <rect x=\"310\" y=\"46\" width=\"266\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"443\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">路径 B：NeoX 连续向量 + XOR 洗牌</text>\n  <text x=\"443\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">active_mask = 0xffffffff &gt;&gt; (32 − lanes)</text>\n  <rect x=\"324\" y=\"106\" width=\"238\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"443\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">e2 = shfl_xor(mask, e, half_lanes)</text>\n  <text x=\"443\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">if (lane &lt; half_lanes) e2 = −e2</text>\n  <text x=\"443\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">统一无分支：e = (e·cos + e2·sin)·scale</text>\n  <text x=\"443\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅需 1 条寄存器洗牌即可跨半束配对！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "原地写回 QKV + 可选 FP8 双流输出 / 融合 KV Cache 落库",
+        "desc": "将全部 128 维结果打包回 BF16 原地合并覆写 qkv 缓冲区（彻底省去独立输出显存），按需顺手派生位对齐的 FP8 Q 张量或直接写入 Paged KV Cache。",
+        "metrics": [
+          {
+            "label": "QK HBM 流量降幅",
+            "value": "4× → 2×（加速 2.0×！）",
+            "tone": "success"
+          },
+          {
+            "label": "核启动次数压缩",
+            "value": "3~4 次 → 1 次",
+            "tone": "success"
+          },
+          {
+            "label": "FP8 派生精度契约",
+            "value": "从已舍入 BF16 转换",
+            "tone": "primary"
+          },
+          {
+            "label": "CUDA Graph 兼容",
+            "value": "100% 静态标量传参",
+            "tone": "success"
+          }
+        ],
+        "status_line": "推演完成：单核 1 读 1 写打通 QK-Norm + Partial RoPE (+ FP8/KV) 全链路！",
+        "points": [
+          "从已经舍入为 BF16 的结果再 cast 到 FP8 E4M3，保证了融合输出与参考实现 bf16.to(fp8) 逐位一致。",
+          "进一步将 K 的 KV Cache 写回与 V 的搬运融合进 RoPE 核（fused_rope_store_kernel），可再省一轮 K 读取与一次启动！"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">状态 5：原地合并写回 QKV + 可选融合 FP8 量化输出 / KV Cache 落库</text>\n\n  <rect x=\"24\" y=\"46\" width=\"174\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"111\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 原地 BF16 写回</text>\n  <text x=\"111\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全 128 维打包转 BF16</text>\n  <text x=\"111\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">覆写回 qkv 原头位置</text>\n  <text x=\"111\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">零额外显存分配</text>\n\n  <rect x=\"212\" y=\"46\" width=\"176\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"300\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 可选 FP8 双写</text>\n  <text x=\"300\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">从已舍入 BF16 转 FP8</text>\n  <text x=\"300\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">喂给 FP8 FlashAttention</text>\n  <text x=\"300\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">逐位等价 .to(fp8)！</text>\n\n  <rect x=\"402\" y=\"46\" width=\"174\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"489\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 融合 KV Cache 落库</text>\n  <text x=\"489\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">K 旋转后顺手写 k_cache</text>\n  <text x=\"489\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同核额外任务搬运 V</text>\n  <text x=\"489\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">再砍 1 轮 K 读与启动！</text>\n\n  <rect x=\"24\" y=\"166\" width=\"552\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">端到端闭环：QKV 投影后仅需 1 次核发射，1 读 1 写完成 QK-Norm + RoPE (+ FP8/KV)！</text>\n  <text x=\"300\" y=\"209\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接交付给下卷第 10 章 FlashAttention / PagedAttention 满速计算注意力！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面逐行精读 SGLang 真实生产库中涵盖本章全部核心设计的三份代表性核函数源码：`fused_qknorm_rope.cuh`（在线 YaRN + Interleave 等比递推 + NeoX XOR 洗牌）、`fused_gemma_qknorm_rope.cuh`（跨步 32 零洗牌 NeoX + 多组 GemmaRMSNorm + FP8 双写）以及 `rope.cuh`（双指针零洗牌 NeoX + Host 负预偏移 + RoPE 与 KV Cache 落库合一）。",
+    "dictionary": [
+      {
+        "concept": "在线 YaRN QK-Norm + RoPE 双排布融合核",
+        "symbol": "fusedQKNormRopeKernel<head_dim, interleave, yarn>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/fused_qknorm_rope.cuh",
+        "note": "1 Warp 管 1 Q/K 头跳过 V；Interleave 用等比递推零洗牌，NeoX 用 shfl_xor + 前半取反无分支统一旋转"
+      },
+      {
+        "concept": "YaRN 三段斜坡频率混合函数",
+        "symbol": "compute_freq<yarn>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/fused_qknorm_rope.cuh",
+        "note": "在 low 与 high 间构造线性斜坡融合外推频率与 1/factor 内插频率，含 low≈high 防除零保护"
+      },
+      {
+        "concept": "多组 GemmaRMSNorm + 跨步零洗牌 Partial RoPE",
+        "symbol": "FusedTrait::forward / fused_gemma_qknorm_rope_kernel",
+        "file": "python/sglang/kernels/jit/csrc/minimax/fused_gemma_qknorm_rope.cuh",
+        "note": "单核覆盖 4 组头（主/索引 QK）、步长 32 消除 NeoX 洗牌、PDL 预取权重并支持 BF16→FP8 位对齐双写"
+      },
+      {
+        "concept": "双基址零洗牌向量化旋转设备原语",
+        "symbol": "rope_rotate_head<T, kIsNeox, kRopeDim, kVecSize>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rope.cuh",
+        "note": "NeoX 路径用 input 与 input+(kRopeDim/2)*sizeof(T) 双指针加载，兼顾宽向量合并与 0 次 Shuffle"
+      },
+      {
+        "concept": "RoPE + Paged KV Cache 落库三合一核",
+        "symbol": "fused_rope_store_kernel",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rope.cuh",
+        "note": "K 旋转后顺手写入 k_cache，尾声循环同核完成 V 向 v_cache 的搬运，且 Host 预偏移 k_ptr 省核内减法"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：Fused QK-Norm + 双排布 YaRN RoPE",
+        "title": "fusedQKNormRopeKernel：Warp-per-Head、Interleave 等比递推与 NeoX XOR 洗牌",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/fused_qknorm_rope.cuh",
+        "lines": "L128-L239",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>该核源自 TensorRT-LLM 并由 SGLang 深度优化，面向 <code>[num_tokens, (nq+nk+nv)*head_dim]</code> 合并 QKV 张量，由每个 Warp 原地完成一个 Q 或 K 头的全维 RMSNorm 与前 <code>rotary_dim</code> 维 Partial RoPE，自动跳过 V 头。</p><p><strong>两大排布对照精华：</strong>① <strong>Interleave 分支</strong>：配对 <code>(2k, 2k+1)</code> 同驻本线程，循环外算一次 <code>freq_ratio = base^(-2/rotary_dim)</code>，循环内用单条乘法 <code>freq *= freq_ratio</code> 取代反复 <code>powf</code>，0 次 Shuffle；② <strong>NeoX 分支</strong>：通过 <code>__shfl_xor_sync(active_mask, elements[i], half_rotary_lanes)</code> 跨半束拉取配对值，并用 <code>if (laneId &lt; half_rotary_lanes) elements2[i] = -elements2[i]</code> 将正负号差异消化掉，最终全束用同一条无分支乘加式完成旋转！</p>",
+        "code": "  // 1) 单次合并读取整头至寄存器 elements[] 并顺手累加平方和（零二次 HBM 读）\n  float sumOfSquares = 0.0f;\n  {\n    vec_T vec;\n    vec.load(qkv + offsetThread);\n    for (int i = 0; i < numElemsPerThread; i++) {\n      float val = device::cast<float>(vec[i]);\n      sumOfSquares += val * val;\n      elements[i] = val;\n    }\n  }\n  sumOfSquares = device::warp::reduce_sum(sumOfSquares); // 零 SMEM 蝶形规约\n\n  // 2) 全 head_dim 维原地 RMSNorm，权重按 isQ 选择 q_weight 或 k_weight\n  float rms_rcp = rsqrtf(sumOfSquares / static_cast<float>(head_dim) + eps);\n  {\n    vec_T wvec;\n    wvec.load((isQ ? q_weight : k_weight) + offsetThread - offsetWarp);\n    for (int i = 0; i < numElemsPerThread; i++)\n      elements[i] *= rms_rcp * device::cast<float>(wvec[i]);\n  }\n\n  // 3) 仅对前 rotary_dim 维（前 rotary_lanes 条线程）施加 Partial RoPE\n  float pos_id = static_cast<float>(position_ids[tokenIdx]);\n  int const rotary_lanes = rotary_dim / numElemsPerThread;\n  if (laneId < rotary_lanes) {\n    if constexpr (interleave) {                        // GPT-J 奇偶交错：0 Shuffle！\n      int const half_dim_start = laneId * numElemsPerThread / 2;\n      float freq = powf(base, -2.0f * static_cast<float>(half_dim_start) / rotary_dim);\n      float const freq_ratio = powf(base, -2.0f / rotary_dim); // 等比公比，免循环 powf！\n      for (int i = 0; i < numElemsPerThread; i += 2) {\n        float e0 = elements[i], e1 = elements[i + 1];\n        float f = freq;                                // 若启用 yarn，在此按斜坡混合 f\n        float s, c;\n        __sincosf(pos_id * f, &s, &c);                 // 每对仅算 1 次硬件同步正余弦\n        elements[i]     = (e0 * c - e1 * s) * attention_factor;\n        elements[i + 1] = (e1 * c + e0 * s) * attention_factor;\n        freq *= freq_ratio;                            // 单次乘法推进下一频率对\n      }\n    } else {                                           // GPT-NeoX 半段切分：XOR 跨半束洗牌\n      int const half_rotary_lanes = rotary_lanes / 2;  // Host 已校验必为 2 的幂\n      unsigned int active_mask = 0xffffffffu >> (32 - rotary_lanes); // 防 1u<<32 UB！\n      for (int i = 0; i < numElemsPerThread; i++) {\n        elements2[i] = __shfl_xor_sync(active_mask, elements[i], half_rotary_lanes);\n        if (laneId < half_rotary_lanes) elements2[i] = -elements2[i]; // 前半取反消分支\n        int half_dim = ((laneId * numElemsPerThread + i) * 2 % rotary_dim) / 2;\n        float freq = compute_freq<yarn>(base, rotary_dim, half_dim, factor, low, high);\n        __sincosf(pos_id * freq, &sin_vals[i], &cos_vals[i]);\n      }\n      for (int i = 0; i < numElemsPerThread; i++)      // 前后两半统一为加法公式！\n        elements[i] = (elements[i] * cos_vals[i] + elements2[i] * sin_vals[i]) * attention_factor;\n    }\n  }\n  // 4) 打包回 BF16 原地写回 qkv（旋转维 + 直通归一化维一并落地）\n  vec_T vec;\n  for (int i = 0; i < numElemsPerThread; i++) vec[i] = device::cast<bf16_t>(elements[i]);\n  vec.store(qkv + offsetThread);"
+      },
+      {
+        "tab_label": "卡片 2：跨步 32 零洗牌 NeoX + 多组 Gemma + FP8",
+        "title": "fused_gemma_qknorm_rope.cuh：步长 32 消灭 NeoX 洗牌、4 组头合并与 FP8 位对齐",
+        "file": "python/sglang/kernels/jit/csrc/minimax/fused_gemma_qknorm_rope.cuh",
+        "lines": "L60-L131",
+        "explain_html": "<p><strong>堪称惊艳的工程重构：</strong>面对 <code>HEAD_DIM = 128, ROTARY_DIM = 64</code> 的 Partial NeoX RoPE，与卡片 1 用连续加载再靠 <code>shfl_xor</code> 跨半束交换配对元素不同，该核让每个线程按<strong>步长 32</strong> 抓取 4 个标量：<code>idx_0 = lane_id</code>、<code>idx_1 = lane_id + 32</code>、<code>idx_2 = lane_id + 64</code>、<code>idx_3 = lane_id + 96</code>！</p><p><strong>一石四鸟之妙：</strong>① <code>i0</code> 与 <code>i1</code> 恰好就是 NeoX 配对的两个元素，<strong>彻底消灭 Warp Shuffle</strong>，且全部 32 条线程齐齐参与旋转零闲置；② 相邻 32 线程访问的 4 段各自都是严格连续的 64 字节（2 个 32B 扇区，合并度 100%）；③ 权重与位置索引前置到 <code>PDLWaitPrimary</code> 之前隐藏延迟，单核扫平最多 4 组独立权重头；④ 可选的 FP8 输出严格由<strong>已舍入的 <code>o_bf16</code></strong> 转换而来，保证与非融合 <code>bf16.to(fp8)</code> 逐位等价！</p>",
+        "code": "    // 解析当前 Warp 属于哪一个 Norm 组（如 0:主Q, 1:主K, 2:index-Q, 3:index-K），全束统一无发散\n    uint32_t g = 0, base = 0;\n    for (uint32_t i = 0; i < params.num_groups; ++i) {\n      if (grouped_head < base + params.group_count[i]) { g = i; break; }\n      base += params.group_count[i];\n    }\n    const auto head_id = params.group_offset[g] + (grouped_head - base);\n    const auto weight = params.weight[g];\n    const auto input = params.qkv + token_id * params.token_stride + head_id * kHeadDim;\n\n    // 精妙步长 32 映射：每条线程天然同时握住 NeoX 配对的 [0,32) 与 [32,64)！\n    const auto idx_0 = lane_id + 0;                    // RoPE 前半段\n    const auto idx_1 = lane_id + 32;                   // RoPE 后半段（零 Shuffle 直配！）\n    const auto idx_2 = lane_id + 64;                   // 直通维 1\n    const auto idx_3 = lane_id + 96;                   // 直通维 2\n    const auto w0_bf16 = weight[idx_0], w1_bf16 = weight[idx_1];\n    const auto w2_bf16 = weight[idx_2], w3_bf16 = weight[idx_3];\n    const auto rope_idx = static_cast<const PosT*>(params.positions)[token_id];\n    PDLWaitPrimary<kUsePDL>();                         // 权重与位置均在等待前预取完毕！\n\n    // 合并加载输入（每段连续 64B = 2 扇区），FP32 求全 128 维 RMSNorm\n    const auto [i0, i1] = cast<fp32x2_t>(bf16x2_t{input[idx_0], input[idx_1]});\n    const auto [i2, i3] = cast<fp32x2_t>(bf16x2_t{input[idx_2], input[idx_3]});\n    const auto ss = warp::reduce_sum(i0 * i0 + i1 * i1 + i2 * i2 + i3 * i3);\n    const auto inv_rms = rsqrtf(ss / static_cast<float>(kHeadDim) + params.eps);\n    // GemmaRMSNorm 专属 (1.0f + w) 缩放\n    const auto n0 = i0 * inv_rms * (1.0f + cast<float>(w0_bf16));\n    const auto n1 = i1 * inv_rms * (1.0f + cast<float>(w1_bf16));\n    const auto n2 = i2 * inv_rms * (1.0f + cast<float>(w2_bf16));\n    const auto n3 = i3 * inv_rms * (1.0f + cast<float>(w3_bf16));\n\n    // 从 cos_sin_cache 直接查表，在寄存器内零洗牌完成 NeoX 旋转，先发 PDL 唤醒下游\n    const auto cs = params.cos_sin_cache + rope_idx * kRopeDim;\n    const auto cos = cs[lane_id], sin = cs[lane_id + kRopeDim / 2];\n    device::PDLTriggerSecondary<kUsePDL>();\n    const auto [o0_bf16, o1_bf16] = cast<bf16x2_t>(fp32x2_t{n0 * cos - n1 * sin, n1 * cos + n0 * sin});\n    const auto [o2_bf16, o3_bf16] = cast<bf16x2_t>(fp32x2_t{n2, n3});\n    input[idx_0] = o0_bf16; input[idx_1] = o1_bf16; input[idx_2] = o2_bf16; input[idx_3] = o3_bf16;\n\n    // 若该组需要 FP8 输出（如 Q 组），严格由已舍入的 BF16 派生，逐位对齐参考实现！\n    if (const auto fp8 = params.fp8_out[g]; fp8 != nullptr) {\n      const auto out = fp8 + token_id * params.fp8_token_stride[g] + local_head * kHeadDim;\n      out[idx_0] = cast<fp8_e4m3_t>(o0_bf16); out[idx_1] = cast<fp8_e4m3_t>(o1_bf16);\n      out[idx_2] = cast<fp8_e4m3_t>(o2_bf16); out[idx_3] = cast<fp8_e4m3_t>(o3_bf16);\n    }"
+      },
+      {
+        "tab_label": "卡片 3：双指针零洗牌 RoPE + KV Cache 落库合一",
+        "title": "rope.cuh：向量化双基址 NeoX 旋转、Host 负预偏移与融合 KV Store",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rope.cuh",
+        "lines": "L61-L114 & L335-L367",
+        "explain_html": "<p><strong>核心设计逻辑：</strong><code>rope.cuh</code> 展示了不带 QK-Norm 时，如何把 RoPE 做到极致带宽效率并与 Paged KV Cache 写入融为一体。在 <code>rope_rotate_head</code> 中，针对 NeoX 排布直接构造两个向量基址 <code>input_x = input</code> 与 <code>input_y = input + (kRopeDim/2)*sizeof(T)</code>，让每条线程各自用宽向量同时加载前半段与后半段——既吃满 64/128-bit 向量合并访存，又实现了<strong>零 Warp Shuffle</strong>！</p><p><strong>两项系统融合绝活：</strong>① 当传入非空 <code>cache_out</code>（即 K 头路径）时，旋转刚算完就趁热顺手把向量同步写入 <code>k_cache</code> 槽位，紧接着在同核下半段循环里顺道把 V 头搬进 <code>v_cache</code>，省掉整整一次 KV Store 核启动和一轮 K 重复读取；② 在 Host 启动前把 <code>k_ptr</code> 与 <code>k_cache</code> 指针预先减去 <code>num_qo_heads * head_stride_bytes</code>，使核内直接用 <code>head_id * head_stride</code> 统一寻址省去减法！</p>",
+        "code": "// 设备原语：支持 NeoX（双指针宽向量零洗牌）与 Interleave，并可选顺手双写 k_cache\ntemplate <typename T, bool kIsNeox, int64_t kRopeDim, int64_t kVecSize>\n__device__ __forceinline__ void rope_rotate_head(\n    void* input, const void* cos_ptr, const void* sin_ptr, uint32_t lane_id, void* cache_out = nullptr) {\n  using namespace device;\n  using T2 = packed_t<T>;\n  using Storage = AlignedVector<T2, kVecSize>;\n  if constexpr (kIsNeox) {\n    using CacheStorage = AlignedVector<fp32x2_t, kVecSize>;\n    // 双指针基址：同线程同时向量加载前半段 x 与偏移 +d_rot/2 的后半段 y（0 Shuffle！）\n    const auto input_y = pointer::offset(input, (kRopeDim / 2) * sizeof(T));\n    auto input_vec_x = load_as<Storage>(input, lane_id);\n    auto input_vec_y = load_as<Storage>(input_y, lane_id);\n    const auto cos_pair = load_as<CacheStorage>(cos_ptr, lane_id);\n    const auto sin_pair = load_as<CacheStorage>(sin_ptr, lane_id);\n#pragma unroll\n    for (int64_t j = 0; j < kVecSize; ++j) {\n      const auto [x0, x1] = cast<fp32x2_t>(input_vec_x[j]);\n      const auto [y0, y1] = cast<fp32x2_t>(input_vec_y[j]);\n      const auto [c0, c1] = cos_pair[j];\n      const auto [s0, s1] = sin_pair[j];\n      input_vec_x[j] = cast<T2, fp32x2_t>({x0 * c0 - y0 * s0, x1 * c1 - y1 * s1});\n      input_vec_y[j] = cast<T2, fp32x2_t>({x0 * s0 + y0 * c0, x1 * s1 + y1 * c1});\n    }\n    store_as<Storage>(input, input_vec_x, lane_id);    // 原地写回当前张量\n    store_as<Storage>(input_y, input_vec_y, lane_id);\n    if (cache_out != nullptr) {                        // 融合路径：趁热顺手写进 Paged k_cache！\n      store_as<Storage>(cache_out, input_vec_x, lane_id);\n      store_as<Storage>(pointer::offset(cache_out, (kRopeDim / 2) * sizeof(T)), input_vec_y, lane_id);\n    }\n  }\n}\n\n// fused_rope_store_kernel 持久化跨步主循环（Q 原地旋转 + K 旋转写 k_cache + V 写 v_cache）\nfor (; idx < num_works; idx += num_workers) {\n  const int64_t token_id = idx / num_q_and_k_heads, head_id = idx % num_q_and_k_heads;\n  const auto pos = static_cast<const IdType*>(positions)[token_id];\n  const auto loc = static_cast<const IdType*>(out_loc)[token_id]; // Paged KV Cache 目标槽位\n  const auto load_q = head_id < num_qo_heads;\n  // 注：Host 已将 k 与 k_cache 预先偏移 -num_qo_heads*head_stride，故此处免减法直乘 head_id！\n  const auto input = pointer::offset(load_q ? q + token_id*q_stride_bytes : k + token_id*k_stride_bytes, head_id*head_stride_bytes);\n  const auto cos_ptr = pointer::offset(cos_cache_ptr, pos * kCosSinStrideBytes);\n  const auto sin_ptr = pointer::offset(sin_cache_ptr, pos * kCosSinStrideBytes);\n  if (load_q) rope_rotate_head<QDType, kIsNeox, kRopeDim, kVecSize>(input, cos_ptr, sin_ptr, lane_id);\n  else        rope_rotate_head<DType,  kIsNeox, kRopeDim, kVecSize>(input, cos_ptr, sin_ptr, lane_id, pointer::offset(k_cache, loc*cache_stride_bytes, head_id*head_stride_bytes));\n}\n__syncwarp();\n// 同核尾声循环：零额外启动开销地完成 V 向 v_cache 的合并搬运！\nfor (idx -= num_works; idx < num_extra_works; idx += num_workers) {\n  const int64_t token_id = idx / num_kv_heads, head_id = idx % num_kv_heads;\n  const auto loc = static_cast<const IdType*>(out_loc)[token_id];\n  store_as<VStorage>(v_cache + loc*cache_stride_bytes + head_id*head_stride_bytes,\n                     load_as<VStorage>(v_ptr + token_id*v_stride_bytes + head_id*head_stride_bytes, lane_id), lane_id);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "旋转位置编码（RoPE）仅依赖每个 Token 自身的绝对位置索引独立旋转 Q 与 K 向量，但由于二维旋转矩阵满足正交群性质 R_mᵀ · R_n = R_{n−m}，Q 与 K 做点积后自然仅依赖于二者的相对位置差 (n − m)，且不改变向量的欧氏模长。",
+        "ans": "T",
+        "ok": "精准透彻！正交保模长 + 相对位置不变性正是 RoPE 一统大模型位置编码江湖的核心数学魅力。",
+        "bad": "完全正确！R(mθ)ᵀ·R(nθ) = R((n−m)θ) 让绝对位置变换自动涌现相对位置注意力，且正交矩阵严格保范数。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "相比 GPT-NeoX 半段切分排布，GPT-J 奇偶交错排布（Interleave）把每一对旋转维度 (2k, 2k+1) 紧邻存放在内存中，因此当一个 Warp 按连续段读取一个注意力头时，每对旋转分量天然落在同一条线程的私有寄存器中，无需执行任何 Warp Shuffle。",
+        "ans": "T",
+        "ok": "判断准确！每线程连续读取偶数个元素（如 4 个），(2k, 2k+1) 完整落在线程私有寄存器里，0 次 Shuffle 且共用一次 __sincosf！",
+        "bad": "完全正确！相邻元素紧挨存储让奇偶交错排布在连续向量加载下天然零跨线程通信。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在使用预计算 cos_sin_cache 查表的 RoPE 核中，由于每个注意力头都要读取该 Token 对应的 cos/sin 行，会导致灾难性的全局显存带宽膨胀，因此预计算查表永远比核内在线计算 powf + __sincosf 更慢。",
+        "ans": "F",
+        "ok": "敏锐识破陷阱！同一 Token 拥有 40~72 个 Q/K 头，全部共享同一行仅 512 字节的 cos/sin 缓存，第一个头读入后其余头几乎 100% 命中 L1/L2 缓存广播，平摊 HBM 流量微乎其微，且彻底免除了昂贵的 SFU 幂与三角运算！",
+        "bad": "事实恰恰相反！多头高度复用同一行 cos/sin 使其极高概率命中 L1/L2 缓存，在标准固定 base 推理中预计算查表通常是性能首选！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在对合并 QKV 张量执行 Fused QK-Norm + Partial RoPE（如 head_dim = 128, rotary_dim = 64）时，既然只有前 64 维需要做旋转编码，那么 QK-Norm 也只需对前 64 维计算均方根平方和，后 64 维可以完全跳过不读取。",
+        "ans": "F",
+        "ok": "排雷成功！Partial RoPE 仅对前 64 维施加旋转，但 QK-Norm 必须对整头的全部 head_dim = 128 维计算均方根并乘以权重，后 64 维完成归一化后才作为直通维（Pass-through）不旋转写回！",
+        "bad": "严重概念混淆！Partial RoPE 的“部分”仅指旋转编码，QK-Norm 永远作用于整头的全部 head_dim 维（必须读全头 128 维并全头归一化）！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "针对 GPT-NeoX 半段切分排布，在 CUDA 核函数中只能通过 Warp 的 __shfl_xor_sync 跨线程洗牌来获取配对元素，绝无可能实现零 Shuffle 的 NeoX 旋转核函数。",
+        "ans": "F",
+        "ok": "活学活用！SGLang 的 rope.cuh（双基址向量加载 input 与 input+d_rot/2）和 fused_gemma_qknorm_rope.cuh（跨步 32 加载 lane 与 lane+32）均让每线程直接同时抓到配对的前后半元素，实现了严格 0 Shuffle 的 NeoX 旋转！",
+        "bad": "完全可以实现零 Shuffle！改变线程到元素的映射方式（双指针加载或步长 32 加载），就能把 NeoX 配对元素直接装入同一条线程的寄存器里！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的 fused_gemma_qknorm_rope.cuh 中，当同时原地输出 BF16 QKV 与额外输出 FP8 E4M3 Q 张量时，为了追求更高数值精度，FP8 输出是直接从旋转后的 FP32 寄存器转换而非先舍入回 BF16 再转换。",
+        "ans": "F",
+        "ok": "细节控满分！源码明文注释：为保证融合输出 100% 逐位等价于非融合链路 `bf16_result.to(float8_e4m3fn)`，FP8 输出必须从已经舍入后的 BF16 值转换而来！",
+        "bad": "刚好相反！为了与参考实现逐位对齐，SGLang 明确规定先将 FP32 旋转结果舍入为 `o0_bf16`，再由 `o0_bf16` 转换为 `fp8_e4m3_t`！"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 YaRN 长上下文扩展算法（factor > 1）中，面对高频率维度（k ≤ low）与低频率维度（k ≥ high），正确的频率调整策略是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 高频低维除以 factor 线性内插，低频高维保持原频率外推"
+          },
+          {
+            "v": "B",
+            "t": "B. 高频低维保持原频率外推（保近邻相对词序），低频高维除以 factor 线性内插（拉长全局周期），中间维线性斜坡过渡并乘 attention_factor"
+          },
+          {
+            "v": "C",
+            "t": "C. 所有维度统一乘以 factor 加速旋转"
+          },
+          {
+            "v": "D",
+            "t": "D. 直接把所有低频维置零退化为 Partial RoPE"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "物理直觉极其精准！高频维负责分辨相邻 1~10 个词的精细位置，不能压缩；低频维波长极长，按 1/factor 内插以覆盖更远上下文！",
+        "bad": "高频保外推、低频做内插（/factor）、中频斜坡过渡 + attention_factor 补偿熵增，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 fused_qknorm_rope.cuh 的连续向量 NeoX 路径（head_dim = 128, 32 线程/Warp, 每线程持 4 个连续元素）中，若将 rotary_dim 设为 96（非 2 幂），为何会在 Host 校验阶段被直接拒绝报错？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 96 不能被 2 整除"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为 rotary_lanes = 96/4 = 24，其半宽 half_rotary_lanes = 12 不是 2 的幂，而按位异或洗牌 __shfl_xor_sync(lane, 12) 无法在 [0..11] 与 [12..23] 之间形成一一配对（如 4 ⊕ 12 = 8，落回了前半段内部！）"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 96 超过了单个 Warp 的寄存器总上限"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 Partial RoPE 只能支持 rotary_dim 等于 64"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "数论与位运算功力深厚！4 的二进制是 0100，12 是 1100，4 ⊕ 12 = 1000 = 8 < 12！异或只有当偏移量是 2^k 时才等价于加/减 2^k 在两半之间完美双射！",
+        "bad": "验证一下位异或：当 half=12（非 2 幂）时，Lane 4 异或 12 得到 Lane 8（而不是配对目标 Lane 16！），彻底错乱！故 __shfl_xor_sync 硬性要求 half_rotary_lanes 为 2 的幂，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 fused_qknorm_rope.cuh 的 Interleave 在线计算分支中，代码在循环外先算 `freq = powf(base, -2*start/d)` 与 `freq_ratio = powf(base, -2/d)`，循环内每处理一对旋转维度仅执行 `freq *= freq_ratio`。这一写法最主要的优化收益是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 减少了全局显存 HBM 的读取字节数"
+          },
+          {
+            "v": "B",
+            "t": "B. 利用频率的几何等比性质，将循环内高昂的 powf 幂函数（多条 MUFU 指数与对数指令）替换为 1 条极便宜的单精度浮点乘法指令"
+          },
+          {
+            "v": "C",
+            "t": "C. 可以把旋转矩阵变成单位矩阵"
+          },
+          {
+            "v": "D",
+            "t": "D. 允许省略 __sincosf 三角函数调用"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准！powf(a, b) 底层要展开为 exp2(b * log2(a)) 消耗多条 SFU 指令；递推乘法仅需 1 条普通 FP32 FMUL，把每对元素的频率开销近乎清零！",
+        "bad": "θ_k = base^(-2k/d) 是天然等比数列，用单次 FMUL 递推取代循环内反复调用 powf 极大减轻 SFU 负担，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "某 GQA 大模型参数为 n_q = 32, n_k = 8, n_v = 8, head_dim = 128，精度 BF16（2 字节），合并 QKV 张量形状为 [N, 48×128]。忽略极小共享权重与位置表，单 Token 执行“独立 QK-Norm 核 + 独立 RoPE 核”对比“单核 Fused QK-Norm + RoPE（跳过 V 头）”，HBM 总流量分别减少到多少字节？理论带宽加速比是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 拆分 40,960 B → 融合 20,480 B（精确 2.00×）"
+          },
+          {
+            "v": "B",
+            "t": "B. 拆分 49,152 B → 融合 24,576 B（包含 V 头）"
+          },
+          {
+            "v": "C",
+            "t": "C. 拆分 30,720 B → 融合 20,480 B（1.50×）"
+          },
+          {
+            "v": "D",
+            "t": "D. 拆分 20,480 B → 融合 10,240 B（仅计 Q 头）"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "核算极其精确！Q+K 共 40 头 × 128 维 × 2B = 10,240 字节/遍。拆分两核（Norm 1读1写 + RoPE 1读1写 = 4 遍）= 40,960 B；单核融合（1读1写 = 2 遍，跳过 V 头）= 20,480 B，理论加速比精确 2.00×！",
+        "bad": "1 遍 Q+K = (32+8) × 128 × 2B = 10,240 B。拆分两核为 4 遍 = 40,960 B，单核融合为 2 遍 = 20,480 B，加速比 2.00×，选 A。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 fused_gemma_qknorm_rope.cuh（HEAD_DIM=128, ROTARY_DIM=64, 32 线程/Warp）中，采用每线程步长 32 抓取 `idx = lane_id + {0, 32, 64, 96}` 四个 BF16 元素的设计，带来哪些显著优势？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每条线程同时持有 NeoX 配对的前半元素 lane_id 与后半元素 lane_id+32，完全消除了 Warp Shuffle 通信"
+          },
+          {
+            "v": "B",
+            "t": "B. 全部 32 条线程都满载参与前 64 维的二维旋转计算，消除了连续映射下后半 16 条线程在 RoPE 阶段闲置发散的现象"
+          },
+          {
+            "v": "C",
+            "t": "C. 每条加载指令处相邻 32 条线程访问连续 32 个 BF16（64 字节 = 精确 2 个 32B 扇区），依然保持 100% 合并访存"
+          },
+          {
+            "v": "D",
+            "t": "D. 该设计使得 RMSNorm 阶段不再需要执行 Warp 内平方和规约"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部命中要害！D 错误在于 RMSNorm 依然需要 32 条线程经 warp::reduce_sum 汇总全部 128 维的平方和。",
+        "bad": "正确答案为 A、B、C。步长 32 映射不影响 RMSNorm 必须跨 32 条线程做全头平方和规约的事实。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 SGLang 的 rope.cuh 与 fused_gemma_qknorm_rope.cuh 中的系统级融合与工程巧思，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. fused_rope_store_kernel 将 Q/K 旋转与 K/V 写入 Paged KV Cache 融进同一核，趁旋转后的 K 尚在寄存器顺手写入 k_cache，消除一轮 K 的 HBM 重读"
+          },
+          {
+            "v": "B",
+            "t": "B. rope.cuh 在 Host 端预先将 k_ptr 减去 num_qo_heads * head_stride_bytes，使核内循环无需做 (head_id - num_qo_heads) 减法即可直接寻址"
+          },
+          {
+            "v": "C",
+            "t": "C. fused_gemma_qknorm_rope.cuh 把最多 4 组头的偏移量与头数以 Host 已知标量常量传入参数结构体（而非设备张量），保障核函数 100% 兼容 CUDA Graph 捕获"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 fused_rope_store_kernel 中，V 头也必须经过相同的二维 RoPE 旋转后再写入 v_cache"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "完美无瑕！D 是经典常识坑：RoPE 绝对只作用于 Q 与 K（用来编码注意力打分点积里的相对位置），V 向量永远不施加 RoPE 旋转，只需原样搬运至 v_cache！",
+        "bad": "正确选项为 A、B、C。V 向量从不施加 RoPE，只做纯拷贝写入 v_cache。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "RoPE 能够仅通过绝对位置编码实现相对位置感知，数学上依赖于二维旋转矩阵满足正交群恒等式 R_mᵀ · R_n = （空1）；而在 YaRN 长上下文扩展中，对低频高维按 1/factor 线性内插后，还需对旋转结果统一乘以（空2）系数以抑制注意力熵增。",
+        "blanks": [
+          {
+            "ph": "空1：矩阵乘积结果",
+            "std": "R_{n-m}",
+            "accept": [
+              "R_{n-m}",
+              "R(n-m)",
+              "R_(n-m)",
+              "R((n-m)θ)",
+              "R_{n−m}"
+            ]
+          },
+          {
+            "ph": "空2：YaRN 缩放系数名",
+            "std": "attention_factor",
+            "accept": [
+              "attention_factor",
+              "注意力缩放因子",
+              "温度补偿系数",
+              "mscale"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "GPT-J 奇偶交错排布（Interleave）将下标 (2k, 2k+1) 配对，而 Llama/Qwen 主流采用的（空1）排布则将下标 (k, k + d_rot/2) 配对；在线计算旋转频率时，利用等比数列性质在循环内每步乘以公比（空2），可彻底取代昂贵的循环内 powf 调用。",
+        "blanks": [
+          {
+            "ph": "空1：半段切分排布标准名称",
+            "std": "GPT-NeoX",
+            "accept": [
+              "GPT-NeoX",
+              "NeoX",
+              "neox",
+              "GPT-Neox",
+              "半段切分"
+            ]
+          },
+          {
+            "ph": "空2：相邻旋转对频率公比公式",
+            "std": "base^(-2/rotary_dim)",
+            "accept": [
+              "base^(-2/rotary_dim)",
+              "base^(-2/d_rot)",
+              "freq_ratio",
+              "base^(-2/d)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "预计算 cos_sin_cache 表形状为 [max_seq_len, d_rot]（FP32），同一 Token 的所有 Q/K 头共享同一行表项，从而以极高（空1）缓存命中率彻底消除 powf 和三角函数计算；而在动态超长上下文需要核内在线算正余弦时，应调用单条同时返回正弦与余弦的硬件函数（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：共享命中的片上缓存层级",
+            "std": "L2",
+            "accept": [
+              "L2",
+              "L1/L2",
+              "L1",
+              "L2缓存",
+              "L1/L2缓存"
+            ]
+          },
+          {
+            "ph": "空2：CUDA 同步求正余弦内联函数名",
+            "std": "__sincosf",
+            "accept": [
+              "__sincosf",
+              "sincosf",
+              "__sincosf()"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "Fused QK-Norm + Partial RoPE 核函数采用 1 个（空1）处理 1 个 (token, head) 的调度粒度，只为 Q 头和 K 头分配任务而自动跳过 V 头；相比拆分为独立 QK-Norm 与 RoPE 两核，它将 Q/K 的 HBM 总读写流量压缩为原来的一半，理论带宽加速比精确等于（空2）倍。",
+        "blanks": [
+          {
+            "ph": "空1：每头对应的 GPU 执行调度单元",
+            "std": "Warp",
+            "accept": [
+              "Warp",
+              "线程束",
+              "warp"
+            ]
+          },
+          {
+            "ph": "空2：垂直融合理论加速比数字",
+            "std": "2",
+            "accept": [
+              "2",
+              "2.0",
+              "2x",
+              "2×",
+              "2.0×"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在连续向量映射的 NeoX 旋转路径中，使用 __shfl_xor_sync 跨半束交换配对值时，硬性要求半旋转线程数 half_rotary_lanes 必须是（空1）；而通过令每线程同时加载前半与后半对应位置（如步长 32 映射或双基址加载），则可将 NeoX 所需的 Warp Shuffle 次数降至（空2）次。",
+        "blanks": [
+          {
+            "ph": "空1：half_rotary_lanes 必须满足的数学条件",
+            "std": "2的幂",
+            "accept": [
+              "2的幂",
+              "2 的幂",
+              "2的幂次",
+              "power of 2",
+              "2^k"
+            ]
+          },
+          {
+            "ph": "空2：跨步/双基址方案所需洗牌次数",
+            "std": "0",
+            "accept": [
+              "0",
+              "零"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 fused_rope_store_kernel 中，K 头旋转完成后趁热直接按页表槽位 out_loc 写入（空1），并在同核尾声循环顺手搬运 V 头；而在 fused_gemma_qknorm_rope.cuh 中，派生 FP8 输出时必须从已舍入的（空2）值转换，以保证逐位一致性。",
+        "blanks": [
+          {
+            "ph": "空1：K 的目标缓存张量名",
+            "std": "k_cache",
+            "accept": [
+              "k_cache",
+              "KV Cache",
+              "K Cache",
+              "Paged KV Cache",
+              "k缓存"
+            ]
+          },
+          {
+            "ph": "空2：中间舍入的数据类型",
+            "std": "BF16",
+            "accept": [
+              "BF16",
+              "bf16",
+              "bfloat16",
+              "bf16_t"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "RoPE 相对位置不变性证明与 NeoX 连续洗牌 vs 步长 32 零洗牌深度剖析",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K5"
+        ],
+        "prompt": "(1) 以二维子向量 q=(q₀, q₁)ᵀ、k=(k₀, k₁)ᵀ 为例，严格证明分别施加旋转角 mθ 与 nθ 后的内积 ⟨R(mθ)q, R(nθ)k⟩ 仅依赖相对位置差 (n − m)；(2) 针对 head_dim = 128、rotary_dim = 64 的 GPT-NeoX Partial RoPE（32 线程/Warp，BF16），详细对比以下两种线程映射策略在① 内存合并度、② Warp Shuffle 通信次数、③ RoPE 阶段活跃线程利用率、④ 对 rotary_dim 数值的约束四方面的优劣：策略甲（连续映射，Lane t 持 [4t..4t+3]，用 shfl_xor 交换）；策略乙（步长 32 映射，Lane t 持 t, t+32, t+64, t+96）。",
+        "svg": null,
+        "demo": "(1) 证明：二维旋转矩阵 R(α) = [[cos α, −sin α], [sin α, cos α]] 为正交矩阵，其转置 R(α)ᵀ = [[cos α, sin α], [−sin α, cos α]] = R(−α)。\n计算内积：\n⟨R(mθ)q, R(nθ)k⟩ = (R(mθ)q)ᵀ (R(nθ)k) = qᵀ R(mθ)ᵀ R(nθ) k = qᵀ R(−mθ) R(nθ) k。\n由三角和差公式展开矩阵乘积 R(−mθ) R(nθ) = [[cos(n−m)θ, −sin(n−m)θ], [sin(n−m)θ, cos(n−m)θ]] = R((n−m)θ)，故 ⟨R(mθ)q, R(nθ)k⟩ = qᵀ R((n−m)θ) k，仅取决于相对距离 (n − m)，证毕！\n(2) 四维深度对比（d_head=128, d_rot=64, 32 线程/Warp）：\n① 内存合并度：策略甲每线程 1 条 64-bit 向量加载（32×8B = 256B = 8 连续扇区，100% 合并）；策略乙每线程 4 条 16-bit 标量加载，每条处 32 线程连续读 64B（精确 2 个 32B 扇区，合并度依然 100%，但指令条数略多于单条 64-bit 加载）。\n② Warp Shuffle 次数：策略甲需对前 16 条 Lane 的 4 个元素逐一执行 shfl_xor(..., 8)（每线程 4 次洗牌 + 前半取反 + 临时 elements2 数组）；策略乙每条线程同时持有 i0=x[t] 与 i1=x[t+32]，严格 0 次 Shuffle、0 临时数组！\n③ RoPE 活跃线程利用率：策略甲仅前 16 条线程（Lane 0..15）执行旋转，后 16 条线程在分支内闲置空等（50% 利用率）；策略乙全部 32 条线程同时旋转各自的 (t, t+32) 配对（100% 满载零分支发散）！\n④ rotary_dim 数值约束：策略甲因依赖异或配对，硬性要求 half_rotary_lanes = rotary_dim / (2×4) 为 2 的幂（如 rotary_dim=96 直接无法支持）；策略乙天然无此限制（只要配合双指针向量化加载如 rope.cuh，可同时兼得 0 Shuffle 与宽向量加载！）。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】严密写出 R(mθ)ᵀ = R(−mθ) 与三角和差公式推出 R((n−m)θ) 相对位置不变性"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】准确分析策略甲连续映射的合并加载、4次 shfl_xor、50% RoPE 线程闲置及 half_lanes=2^k 硬约束"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确阐明策略乙步长 32 映射的 0 Shuffle、100% 满载无发散、连续 64B 合并度及无 2^k 限制"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "Fused QK-Norm + RoPE + KV Cache 全链路垂直融合 HBM 账本核算",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "某 GQA 推理模型参数为：Prefill Token 数 N = 4096，n_q = 64，n_k = 8，n_v = 8，head_dim = 128，精度 BF16（2 字节），运行在有效 HBM 带宽 3.2 TB/s 的 GPU 上。QKV 线性投影后已产出合并张量 [N, (n_q+n_k+n_v)×head_dim]，后续需完成三项操作：Q/K 头级 RMSNorm、Q/K 施加 RoPE、将旋转后的 K 与原始 V 写入 Paged KV Cache（忽略共享权重、位置索引与 cos_sin_cache 的极小分摊）。(1) 定量核算以下三种架构的整批 HBM 总流量（MB）与带宽下限耗时（μs）：① 三核完全拆分（QK-Norm 核 + RoPE 核 + KV Store 核）；② 二核方案（Fused QK-Norm+RoPE 核 + 独立 KV Store 核）；③ 终极单核全融合（Fused QK-Norm+RoPE+KV Store）；(2) 说明在方案③中，为何不能把旋转前的原始 K 写入 k_cache，并解释 rope.cuh 如何在 Host 端通过指针负预偏移消除核内寻址减法。",
+        "svg": null,
+        "demo": "(1) 先算每 Token 各张量 1 遍流量（d = 128, 2B/元素 ⇒ 每头 256 字节）：\n• Q = 64 × 256B = 16,384 B；K = 8 × 256B = 2,048 B；V = 8 × 256B = 2,048 B。\n① 三核拆分：\n• QK-Norm 核：读写 Q+K = 2×(Q+K) = 36,864 B；\n• RoPE 核：读写 Q+K = 2×(Q+K) = 36,864 B；\n• KV Store 核：读 K+V、写 k_cache+v_cache = 2×(K+V) = 8,192 B。\n• 单 Token 合计 = 4Q + 6K + 2V? 注意！仔细核对：QK-Norm 读 Q,K 写 Q,K (2Q+2K)；RoPE 读 Q,K 写 Q,K (2Q+2K)；KV Store 读 K,V 写 k_cache,v_cache (2K+2V) → 合计 4Q + 6K + 2V = 65,536 + 12,288 + 4,096 = 81,920 字节/Token（若 RoPE 只写 k_cache 不回写原地 K 则少 1K = 79,872 B；按标准三核原地写回计为 81,920 B）！\n• 整批 N=4096 总流量 = 4096 × 81,920 = 335,544,320 B ≈ 335.54 MB；下限耗时 = 335.54 MB / 3.2 TB/s ≈ 104.86 μs。\n② 二核方案（Fused QK-Norm+RoPE + 独立 KV Store）：\n• 融合核：1 读 1 写 Q+K = 2Q + 2K = 36,864 B；\n• KV Store 核：读 K,V 写 k_cache,v_cache = 2K + 2V = 8,192 B；\n• 单 Token 合计 = 2Q + 4K + 2V = 45,056 B；整批 ≈ 184.55 MB；耗时 ≈ 57.67 μs（相比三核提速 1.82×！）。\n③ 终极单核全融合（Q 原地读写 2Q；K 读一次旋转后直接写 k_cache，若也写回本地 K 则 3K、若下游 Attention 直接读 Paged KV Cache 仅写 k_cache 则 2K；V 读 1 次写 v_cache = 2V）：\n• 仅写 k_cache 极限下：2Q + 2K + 2V = 40,960 B/Token；整批 ≈ 167.77 MB；耗时 ≈ 52.43 μs（相比三核提速 2.00×，且启动次数从 3 次压至 1 次！）。\n(2) RoPE 位置编码必须在存入 KV Cache 之前施加（否则在 Decode 阶段读取历史 K 时还需要知道每个历史 Token 的位置再实时重算 RoPE，彻底破坏 KV Cache 复用！）。Host 负预偏移技巧：由于核内按连续头索引 head_id ∈ [0, n_q + n_k) 调度，当 head_id ≥ n_q 时对应的是 K 的第 (head_id − n_q) 个头；Host 预先算好 k_ptr_adj = k_ptr − n_q × head_stride_bytes，核内直接算 k_ptr_adj + head_id × head_stride_bytes 恰好抵消 −n_q，省去了循环内条件减法指令！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准列出三核拆分（4Q+6K+2V = 335.5 MB / ~104.9 μs）与二核融合（2Q+4K+2V = 184.5 MB / ~57.7 μs）账本"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确算出终极单核流量（2Q+2K+2V = 167.8 MB / ~52.4 μs，提速 ~2.0×，减少 2 次启动）"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】讲清 K 须先 RoPE 再入 KV Cache 的推理复用原理，以及 Host 预减 n_q×head_stride 消除核内减法的地址推导"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "无分支 NeoX XOR 洗牌代码逻辑排错与边界安全分析",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3",
+          "K5"
+        ],
+        "prompt": "某实习生参考 fused_qknorm_rope.cuh 手写了一个 head_dim = 128、可配 rotary_dim ∈ {64, 128} 的 NeoX 连续向量旋转核片段，结果出现三处隐蔽 Bug：\nBug 1：计算活跃洗牌掩码写成了 `unsigned int mask = (1u << rotary_lanes) - 1;`；\nBug 2：所有旋转线程拿到对端值 `e2 = __shfl_xor_sync(mask, e, half_lanes)` 后直接算 `e = e * c - e2 * s`（未对前后半束区分符号）；\nBug 3：在 YaRN 配置中用户传入 `low == high` 时，核函数对所有旋转维输出 NaN。\n请逐一精准剖析这三个 Bug 的底层触发机理与具体修复方法，并补充说明何时应该改用预计算 cos_sin_cache 查表而非在线计算。",
+        "svg": null,
+        "demo": "• Bug 1 剖析与修复：当 rotary_dim = 128（全维旋转）且每线程 4 元素时，rotary_lanes = 128 / 4 = 32。在 C/C++ 中对 32 位无符号整型执行左移 32 位（1u << 32）属于未定义行为（UB，硬件移位器常按 shift % 32 = 0 处理导致 1u - 1 = 0，掩码全零直接锁死或读出垃圾值！）。\n  修复：改写为 `0xffffffffu >> (32 - rotary_lanes)`（当 rotary_lanes = 32 时右移 0 位得精确全 1 掩码 0xffffffffu，且 1 ≤ rotary_lanes ≤ 32 永不触发 UB！）。\n• Bug 2 剖析与修复：二维旋转公式对前半段 x 要求 `x·c − y·s`（减号），而对后半段 y 要求 `y·c + x·s`（加号）！实习生统一用减号，导致后半段旋转方向反向（算成了 y·c − x·s），完全破坏了正交性与相对位置不变性！\n  修复：先对前半束取反 `if (laneId < half_rotary_lanes) e2 = -e2;`，随后全束统一执行 `e = (e * c + e2 * s) * attention_factor`（前半为 x·c + (−y)·s，后半为 y·c + x·s，完全正确！）。\n• Bug 3 剖析与修复：YaRN 斜坡公式 `linear = (half_dim − low) / (high − low)` 在 `low == high` 时分母为 0，产生 0/0 = NaN 或 ±Inf！\n  修复：参照源码加保护 `if (fabsf(low - high_adj) <= 1e-6f) high_adj += 0.001f;` 消除除零风险。\n• 查表 vs 在线选型：当模型上下文上限可控（如 ≤ 128K）且 base/YaRN 静态固定时，优先预计算 cos_sin_cache（同 Token 多头共享 512B 缓存行极高 L1/L2 命中、彻底消灭 powf/__sincosf SFU 开销）；当面对百万级上下文大表显存压力或请求级动态 YaRN/多模态位置时，选用在线递推计算。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位 1u<<32 在 rotary_lanes=32 触发 UB，并给出 0xffffffffu >> (32 - rotary_lanes) 修复"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】指出后半段需加号而前半段需减号，并给出前半取反后统一 e*c + e2*s 修复"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K3",
+            "pts": 6,
+            "label": "【6分】准确修复 low==high 除零 NaN（加微偏移 0.001f），并清晰阐述查表 vs 在线计算的工程选型准则"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "多组头（Main Q/K + Sparse Index Q/K）单核融合与 FP8 双流输出架构设计",
+        "pts": 10,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "前沿稀疏注意力架构（如 MiniMax-M3）在 QKV 合并线性层输出中同时拼入了 6 段头：主 Q（32 头）、主 K（8 头）、主 V（8 头）、稀疏索引 index-Q（16 头）、稀疏索引 index-K（4 头）、index-V（4 头），每头维数均为 128。其中主 Q/K 与 index-Q/K 四组各自拥有独立的 GemmaRMSNorm 权重并都需要前 64 维 Partial NeoX RoPE，而两组 V 均不需处理；此外，主 Q 与 index-Q 还需额外输出 FP8 E4M3 供下游 FP8 注意力消费，且全流程必须支持 CUDA Graph 捕获。(1) 简述如何参照 fused_gemma_qknorm_rope.cuh 用单次核发射同时覆盖全部 4 组 Q/K 头并避开两组 V，且满足 CUDA Graph 约束；(2) 计算本核共需发射多少个 Warp（以 N = 256 Token 计），并说明 FP8 双流输出与 PDL 预取该如何协同排布以实现精度与延迟双赢。",
+        "svg": null,
+        "demo": "(1) 单核多组头设计：把 4 组需处理的头抽象为最多 kMaxGroups = 4 个三元组 `(weight[g], group_offset[g], group_count[g])`——即 Group 0: (off=0, cnt=32)、Group 1: (off=32, cnt=8)、Group 2: (off=48, cnt=16，跳过 off=40..47 的主 V！)、Group 3: (off=64, cnt=4，自动跳过末尾的 index-V！)。所有偏移与计数均作为 Host 端静态常量标量直接打包进内核按值传递的 `__grid_constant__` 结构体（绝不依赖动态设备张量），从而 100% 支持 CUDA Graph 静态捕获！每个 Warp 在核内对 4 组做极短的线性扫描定位所属组 g 与真实头号 `head_id = group_offset[g] + local_head`（组内全 32 线程值完全一致，零发散！）。\n(2) 总 Warp 数核算：每 Token 需处理头数 = 32 + 8 + 16 + 4 = 60 头（相比全部 72 头精准跳过 12 个 V 头，节省 16.7% 调度！）；N = 256 时共需发射 256 × 60 = 15,360 个 Warp（每块 256 线程 = 8 Warp ⇒ 仅需 1,920 个线程块）。\n精度与延迟双赢排布：① 延迟优化：在 `PDLWaitPrimary` 之前抢先预取本组 `weight[g]` 的 4 个标量与 `positions[token_id]`；算完旋转结果前立即发射 `PDLTriggerSecondary` 提前唤醒下游注意力核；② 精度契约：先将旋转后的 FP32 显式舍入为 BF16 写回原 `qkv` 缓冲，再对 `fp8_out[g] != nullptr` 的主 Q 与 index-Q 组**由已舍入的 BF16 转换写出 FP8 E4M3**，保证与 `bf16.to(fp8)` 100% 逐位一致！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确用 4 组 (weight, offset, count) 静态标量结构映射 4 组 Q/K 跳过两组 V，并阐明 CUDA Graph 兼容原因"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】精准算出每 Token 60 头、N=256 共 15,360 个 Warp（跳过 12 个 V 头）"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】准确说明 PDL 前置预取权重/位置 + 旋转后从已舍入 BF16 派生 FP8 的精度与延迟双赢设计"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：RoPE 正交群数学本质、YaRN 频率混合与查表权衡（对应 Q1, Q3, Q7, Q9, Q13, Q15, Q19, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱一：RoPE 正交相对位置不变性与 YaRN 频率分带（高频外推 / 低频内插）</text>\n\n  <!-- Left: Orthogonality -->\n  <rect x=\"22\" y=\"46\" width=\"384\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">RoPE 相对位置编码的代数本质（旋转矩阵群）</text>\n  <text x=\"214\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">二维旋转：R(α) = [[cos α, −sin α], [sin α, cos α]]</text>\n  <text x=\"214\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心群性质：R(mθ)ᵀ · R(nθ) = R(−mθ) · R(nθ) = R((n−m)θ)</text>\n  <text x=\"214\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">因此注意力打分：⟨R_m q, R_n k⟩ = qᵀ R_{n−m} k</text>\n  <text x=\"214\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">• 仅以绝对位置 m, n 独立变换 Q 与 K，却在内积中自动涌现</text>\n  <text x=\"214\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">  纯粹的相对距离 (n−m)！且旋转保范数（‖R q‖ = ‖q‖）！</text>\n  <text x=\"214\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">频率等比衰减：θ_k = base^(−2k / d_rot)，低维高频、高维低频</text>\n\n  <!-- Right: YaRN Ramp -->\n  <rect x=\"426\" y=\"46\" width=\"392\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"622\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">YaRN 长上下文外推三段斜坡混合（ramp ∈ [0, 1]）</text>\n  <rect x=\"444\" y=\"84\" width=\"108\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"498\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">高频低维</text>\n  <text x=\"498\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">dim ≤ low: 外推</text>\n\n  <rect x=\"562\" y=\"84\" width=\"120\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"622\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">中频过渡带</text>\n  <text x=\"622\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">线性斜坡混合</text>\n\n  <rect x=\"692\" y=\"84\" width=\"108\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"746\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">低频高维</text>\n  <text x=\"746\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">dim ≥ high: /factor</text>\n\n  <text x=\"622\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 物理直觉：高频维决定局部近邻相对顺序，不能硬缩（保外推）；</text>\n  <text x=\"622\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">  低频维表征远距离全局跨度，按 1/factor 线性内插拉长周期！</text>\n  <text x=\"622\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 配套 attention_factor（≈ 0.1 ln(factor)+1）缩放 Q/K 抑熵增！</text>\n  <text x=\"622\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（注意：当 low ≈ high 时源码自动加 0.001 防除零！）</text>\n</svg>",
+      "svg_caption": "图解 1：RoPE 二维正交旋转相对位置不变性证明与 YaRN 三段斜坡频率混合机理",
+      "body_html": "<p><strong>数学与算法核心：</strong>二维旋转矩阵满足 <code>R(mθ)ᵀ · R(nθ) = R((n−m)θ)</code>，这就是 RoPE 仅靠各自独立变换 Q、K 却在注意力点积中涌现纯粹相对距离 <code>(n − m)</code> 且严守范数不变的根本原因。长上下文扩展 <strong>YaRN</strong> 牢记口诀“高频低维保外推、低频高维除 factor 做内插、中间斜坡线性过渡 + <code>attention_factor</code> 控熵增”，并且工程上遇到 <code>low == high</code> 必须加微小偏移（如 <code>+0.001f</code>）防除零 NaN！</p><p><strong>查表 vs 在线：</strong>固定上下文首选 <code>cos_sin_cache</code>（同一 Token 几十个 Q/K 头共享同一 512B 缓存行，L1/L2 命中率极高，彻底免除 SFU 开销）；动态百万上下文或实时 YaRN 则用在线等比递推 <code>freq *= base^(-2/rotary_dim)</code> 取代循环内 <code>powf</code>，配单条 <code>__sincosf</code>。</p><p><strong>客观题速对：</strong>Q1(✓)、Q3(✗)、Q7(B)、Q9(B)、Q13(R_{n-m}；attention_factor)、Q15(L2；__sincosf)。</p>"
+    },
+    {
+      "title": "专题二：Interleave vs NeoX 排布与零洗牌重构技巧（对应 Q2, Q5, Q8, Q11, Q14, Q17, Q19, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱二：NeoX 半段切分两种硬件映射对比（XOR 洗牌法 vs 跨半区双加载零洗牌法）</text>\n\n  <!-- Method A -->\n  <rect x=\"20\" y=\"46\" width=\"390\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"215\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">方案 A：连续向量 + shfl_xor（fused_qknorm_rope.cuh）</text>\n  <text x=\"215\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">例：head_dim=128, rotary_dim=64 ⇒ 4 元素/Lane</text>\n  <text x=\"215\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">rotary_lanes = 64/4 = 16；half_rotary_lanes = 8 (2³ ✓)</text>\n  <text x=\"215\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Lane 0 ([0..3]) ⇄ XOR 8 ⇄ Lane 8 ([32..35])</text>\n  <text x=\"215\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前半 (Lane 0..7) 将对端取反 → e·cos + (−y)·sin</text>\n  <text x=\"215\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">后半 (Lane 8..15) 保持正号 → y·cos + (+x)·sin</text>\n  <text x=\"215\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">硬约束：half_rotary_lanes 必须为 2 的幂（如 rotary=96 会失败！）</text>\n\n  <!-- Method B -->\n  <rect x=\"430\" y=\"46\" width=\"390\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"625\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">方案 B：跨半区双加载零洗牌（rope.cuh / gemma_qknorm）</text>\n  <text x=\"625\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">例：HEAD_DIM=128, ROTARY_DIM=64，32 条 Lane</text>\n  <text x=\"625\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">每 Lane 跨步 32 抓取 4 个标量（或两段连续向量）：</text>\n  <text x=\"625\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">i0 = x[lane]（前半），i1 = x[lane+32]（精确配对后半！）</text>\n  <text x=\"625\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">i2 = x[lane+64]（直通），i3 = x[lane+96]（直通）</text>\n  <text x=\"625\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">收益：0 条 Shuffle、32 线程齐干活无闲置、合并度仍 100%！</text>\n  <text x=\"625\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">（rope.cuh 用双基址 input 与 input+d/2 实现向量化零洗牌）</text>\n</svg>",
+      "svg_caption": "图解 2：NeoX 连续向量 XOR 洗牌（受 half_lanes=2^k 制约）vs 跨步 32/双基址零洗牌映射对比",
+      "body_html": "<p><strong>排布与映射辨析：</strong>GPT-J 奇偶交错 <code>(2k, 2k+1)</code> 天生 0 洗牌；而主流 GPT-NeoX <code>(k, k+d_rot/2)</code> 存在两条截然不同的实现路径——连续映射下必须用 <code>__shfl_xor_sync</code> 跨半束交换配对值，且硬性要求 <code>half_rotary_lanes</code> 必须是 <strong>2 的幂</strong>（Q8 中 <code>half=12</code> 会导致 <code>4 ⊕ 12 = 8</code> 落回前半段错配！），同时掩码要写 <code>0xffffffffu &gt;&gt; (32 − rotary_lanes)</code> 防 <code>1u &lt;&lt; 32</code> UB，前半束对端取反后统一为 <code>e·cos + e2·sin</code>。更进一步，改用<strong>步长 32 加载</strong>（<code>fused_gemma_qknorm_rope.cuh</code>）或<strong>双基址向量加载</strong>（<code>rope.cuh</code>）就能把配对元素直接装入同一条线程，做到 <strong>NeoX 也 0 次 Shuffle 且全 32 线程满载！</strong></p><p><strong>客观题速对：</strong>Q2(✓)、Q5(✗)、Q8(B)、Q11(A, B, C)、Q14(GPT-NeoX；base^(-2/rotary_dim))、Q17(2的幂；0)。</p>"
+    },
+    {
+      "title": "专题三：Fused QK-Norm + Partial RoPE (+ KV Store / FP8) 垂直融合账本（对应 Q4, Q6, Q10, Q12, Q16, Q18, Q20, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱三：QKV 后处理全链路融合 HBM 账本（以 GQA n_q=32, n_k=8, n_v=8, d=128, BF16 为例）</text>\n\n  <text x=\"26\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3 核拆分（QK-Norm + RoPE + KV Store）</text>\n  <rect x=\"276\" y=\"48\" width=\"440\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"496\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4×Q + 5×K + 2×V = (128+40+16)d = 184d 元素 (368d B)</text>\n  <text x=\"730\" y=\"65\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1.00×</text>\n\n  <text x=\"26\" y=\"106\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">融合 QK-Norm+RoPE + 独立 KV Store</text>\n  <rect x=\"276\" y=\"90\" width=\"296\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"424\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2×Q + 3×K + 2×V = 104d 元素 (208d B)</text>\n  <text x=\"586\" y=\"107\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1.77×（QK 部分 2.0×！）</text>\n\n  <text x=\"26\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">终极一核（QK-Norm+RoPE+KV Store）</text>\n  <rect x=\"276\" y=\"132\" width=\"250\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"401\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2×Q + 2×K + 2×V = 96d 元素 (192d B)</text>\n  <text x=\"540\" y=\"149\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1.92×（信息论下界，1 次 Launch！）</text>\n\n  <rect x=\"26\" y=\"176\" width=\"788\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"420\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">若仅对比 QK-Norm 核 + RoPE 核（不动 V）：拆分需 4×(n_q+n_k)·d·2B，融合仅需 2×(n_q+n_k)·d·2B，精确 2.0×！</text>\n  <text x=\"420\" y=\"217\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">附：rope.cuh 中还把 k_ptr 在 Host 端预先减掉 n_q×head_stride，使核内 Q/K 分支零减法直接用统一 head_id 寻址！</text>\n</svg>",
+      "svg_caption": "图解 3：QKV 后处理从三核拆分到单核融合（QK-Norm + RoPE + KV Store）的 HBM 流量账本与加速比",
+      "body_html": "<p><strong>两大高频概念红线：</strong>① Partial RoPE（如 <code>head_dim=128, rotary_dim=64</code>）仅前 64 维旋转，但 <strong>QK-Norm 永远必须覆盖整头全部 128 维</strong>（Q4）；② V 头永远不施加 RoPE 旋转，Warp-per-Head 融合核直接跳过 V 头不派任务（Q12）。</p><p><strong>流量账本与生产级细节：</strong>仅 QK-Norm + RoPE 垂直融合就将 Q/K 流量从 4 遍压为 2 遍（Q10 精准 40,960 B → 20,480 B，<strong>精确 2.00×</strong>）；若连同 Paged KV Cache 落库一起融进单核（Q20），更把整批流量从 335.5 MB 砍至 167.8 MB！最后切记三个真实工业巧思：Host 负预偏移 <code>k_ptr − n_q·head_stride</code> 省核内减法、4 组头以主机静态标量传参确保 <strong>CUDA Graph</strong> 兼容、以及 FP8 双流输出必须从<strong>已舍入的 BF16</strong> 转换保障逐位一致（Q6, Q22）！</p><p><strong>客观题速对：</strong>Q4(✗)、Q6(✗)、Q10(A)、Q12(A, B, C)、Q16(Warp；2)、Q18(k_cache；BF16)。</p>"
+    }
+  ]
+}

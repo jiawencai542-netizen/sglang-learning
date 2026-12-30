@@ -1,0 +1,910 @@
+{
+  "id": "ch05_01",
+  "chapter": 5,
+  "section": "5.1",
+  "title": "逐元素与门控激活融合（SiLU-and-Mul / SwiGLU / GeLU）",
+  "subtitle": "从大模型 FFN 门控激活的 Roofline 访存瓶颈出发，系统掌握垂直算子融合的 HBM 读写账本、双半区向量化合并访存、FP32 升维与舍入语义、128 KB 共享内存 LUT 查表破局及 MoE/PDL 生产级协同。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.3 Roofline 屋顶线模型：算术强度、计算受限与访存受限",
+    "2.2 全局内存合并访存（Memory Coalescing）与扇区事务精算",
+    "2.3 128-bit 向量化读写（float4）、对齐校验与非对齐尾部回退"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "门控激活数学形式与访存受限本质",
+      "summary": "掌握 SiLU、GELU（精确与 Tanh 近似）、ReLU² 及 SwiGLU/GeGLU 双分支门控机制，通过 Roofline 算术强度诊断其深陷显存带宽墙的根本原因。"
+    },
+    {
+      "id": "K2",
+      "name": "垂直算子融合与原地复写的 HBM 账本",
+      "summary": "精算拆分为独立算子与单核垂直融合（SiLU-and-Mul）的 HBM 读写字节数与理论加速比，理解原地输入复写（In-place Reuse）降低显存峰值的机理。"
+    },
+    {
+      "id": "K3",
+      "name": "双半区 [N, 2D] 向量化合并访存与对齐约束",
+      "summary": "理解 Gate+Up 合并投影输出布局下，同偏移读左半区、跨半宽读右半区的 128-bit/256-bit 合并访存模式，以及基址与隐藏维整除对齐硬约束。"
+    },
+    {
+      "id": "K4",
+      "name": "FP32 升维计算、舍入一致性与数值钳位",
+      "summary": "解释低比特张量升维 FP32 计算非线性函数的必要性，辨析单次舍入与中间显式舍入（对齐 PyTorch Eager）及 SwiGLU 极值钳位保护的差异。"
+    },
+    {
+      "id": "K5",
+      "name": "SFU 瓶颈、快速 PTX 近似与 128 KB 查表破局",
+      "summary": "剖析标准 libdevice 超越函数与 IEEE 除法在特殊函数单元与功耗墙下的瓶颈，对比 PTX MUFU 近似与 16-bit 65536 项共享内存 LUT 查表设计。"
+    },
+    {
+      "id": "K6",
+      "name": "MoE 稀疏空行过滤与 PDL 依赖启动协同",
+      "summary": "掌握 MoE 块对齐填充场景下的早退剪枝机制，以及借助 Hopper/Blackwell 程序化依赖启动（PDL）隐藏前驱/后继核间启动与元数据读取延迟的方法。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、问题本源与 Roofline 诊断",
+      "title": "大模型前馈网络（FFN）门控激活的数学形式与“算术强度洼地”",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在现代大语言模型（如 Llama、Qwen、DeepSeek、Mistral、Gemma 系列）的每一个 Transformer 层中，除了注意力机制与大矩阵乘法之外，占据逐元素算子执行时间绝对主导地位的便是<strong>前馈网络（FFN）中的门控线性单元激活层</strong>。早期 Transformer 仅使用单一非线性函数（如 ReLU 或 GELU），而现代大模型普遍采用<strong>门控双分支结构</strong>——先用两组权重分别将输入投影为“门控分支（Gate）”与“上投影分支（Up）”，再对门控分支施加平滑非线性激活并与上投影分支逐元素相乘，即经典的 <strong>SwiGLU（SiLU-and-Mul）</strong> 与 <strong>GeGLU（GELU-and-Mul）</strong>：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>激活算子名称</th><th>数学定义（输入 g 为门控值，u 为上投影值）</th><th>代表大模型</th><th>每输出元素浮点运算量（约）</th></tr></thead><tbody><tr><td><strong>SiLU-and-Mul（SwiGLU）</strong></td><td><code>Out = SiLU(g) × u = [g / (1 + e<sup>−g</sup>)] × u</code></td><td>Llama 2/3、Qwen、DeepSeek、Mistral</td><td>~5–8 FLOPs（含 1 次指数与 1 次除法）</td></tr><tr><td><strong>GELU-and-Mul（精确版）</strong></td><td><code>Out = 0.5 · g · [1 + erf(g / √2)] × u</code></td><td>BERT 变体、部分视觉/多模态 FFN</td><td>~10–15 FLOPs（含误差函数 erf 逼近）</td></tr><tr><td><strong>GELU-Tanh-and-Mul（GeGLU）</strong></td><td><code>Out = 0.5 · g · [1 + tanh(√(2/π)(g + 0.044715 g³))] × u</code></td><td>Gemma、PaLM、部分 MoE FFN</td><td>~10–12 FLOPs（含三次多项式与 tanh）</td></tr><tr><td><strong>ReLU²（平方 ReLU，一元）</strong></td><td><code>Out = [max(x, 0)]²</code></td><td>Primer、部分稀疏高效 FFN</td><td>仅 2 FLOPs（无任何超越函数）</td></tr></tbody></table></div><p>从第 0 章建立的 <strong>Roofline 屋顶线第一性原理</strong> 审视，这类逐元素门控算子具有一个致命的共性：<strong>每个元素只被读取一次、计算极少量浮点运算、随即写回显存，几乎没有任何数据复用（Data Reuse）</strong>。以 BF16（每元素 2 字节）下的 SwiGLU 为例，即使已经做到极致融合，每产出 1 个输出元素也需要读取 1 个 <code>g</code>（2 字节）、1 个 <code>u</code>（2 字节）并写出 1 个 <code>Out</code>（2 字节），共 6 字节 HBM 流量，却只做约 6 次等效浮点运算，其<strong>算术强度（Arithmetic Intensity）仅为 ~1.0 FLOP/Byte</strong>！</p><p>对比主流数据中心 GPU（如 H100 SXM5 的 FP32 算力约 67 TFLOPS、HBM3 带宽约 3.35 TB/s，FP32 屋脊拐点约 20 FLOP/Byte；若对照 Tensor Core 拐点更接近 295 FLOP/Byte），1.0 FLOP/Byte 远远落在屋顶线左侧的斜坡深处。这直接给出了本章所有访存密集型算子的<strong>第一条铁律：逐元素与门控激活算子的性能天花板默认完全由 HBM 显存有效读写字节数决定，而非浮点计算次数；优化的首要杠杆是尽可能砍掉多余的 HBM 往返读写！</strong></p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、垂直算子融合的流量账本",
+      "title": "垂直算子融合（Vertical Fusion）：从多核往返到“2 读 1 写”与原地复写",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>在深度学习框架的朴素即时执行（Eager Execution）模式下，开发者往往先把 Gate 权重与 Up 权重横向拼接成一次大矩阵乘法，产出形状为 <code>[N, 2D]</code> 的拼接张量（其中 <code>N</code> 为 Token 数，<code>D</code> 为 FFN 中间隐藏维，BF16 下每元素占 2 字节），然后依次调用多个独立算子完成门控激活。我们来算一笔精确的<strong>单 Token HBM 字节账本</strong>：</p><ul><li><strong>情形一：完全拆分为 3 个核函数（Split 拷贝切分 + SiLU 激活 + Mul 逐元素乘）。</strong>Split 核需读 <code>2D</code> 写 <code>2D</code>（计 <code>4D</code> 个元素）；SiLU 核读 <code>Gate</code> 写临时张量 <code>Act</code>（计 <code>2D</code> 个元素）；Mul 核读 <code>Act</code>、读 <code>Up</code>、写 <code>Out</code>（计 <code>3D</code> 个元素）。总计搬运 <strong><code>9D</code> 个元素 = <code>18D</code> 字节</strong>，还要付出 3 次核函数启动开销与 3 份临时显存分配！</li><li><strong>情形二：零拷贝视图切分 + 2 个独立核函数（SiLU + Mul）。</strong>即便框架用步长视图消除了显式 Split 拷贝，SiLU 核仍必须把激活结果 <code>Act</code> 写回 HBM（读 <code>D</code> 写 <code>D</code>），紧接着 Mul 核再把 <code>Act</code> 从 HBM 读回片上并与 <code>Up</code> 相乘写 <code>Out</code>（读 <code>2D</code> 写 <code>D</code>）。总计搬运 <strong><code>5D</code> 个元素 = <code>10D</code> 字节</strong>。</li><li><strong>情形三：垂直算子融合（Fused SiLU-and-Mul 单核）。</strong>沿着数据依赖的纵深方向，把“读 Gate → 算 SiLU → 读 Up → 逐元素相乘 → 写 Out”全部压进同一个 GPU 核函数中，让中间激活值 <code>SiLU(g)</code> <strong>自始至终驻留在线程私有的高速寄存器（Register File）内</strong>，根本不生成、不落盘任何中间张量！此时每个 Token 只需从 HBM 读一次 <code>Gate</code>（<code>D</code>）、读一次 <code>Up</code>（<code>D</code>）、写一次 <code>Out</code>（<code>D</code>），总流量骤降至 <strong><code>3D</code> 个元素 = <code>6D</code> 字节</strong>！</li></ul><div class='tb-callout tint-primary'><strong>定量加速比核算：</strong>在显存带宽受限区（耗时 T = 总字节数 / 有效带宽），仅靠垂直融合消除中间张量 <code>Act</code> 的一写一读，HBM 流量就从 <code>10D</code> 字节锐减至 <code>6D</code> 字节（节省 40% 流量），<strong>理论带宽加速比高达 10 / 6 ≈ 1.67×</strong>；若对比含显式 Split 的三核版本（18D → 6D），<strong>理论加速比更达 3.0×</strong>！同时核函数启动（Kernel Launch）次数从 2–3 次压缩为 1 次，极大缓解小 Batch Decode 阶段的 CPU 发射延迟瓶颈。</div><p>更进一步，在工业级推理引擎（如 SGLang）的高并发 Prefill 场景中，<code>[N, 2D]</code> 拼接输入张量在激活完成后便再无用处。此时可启用<strong>原地输入复写（In-place Input Reuse）</strong>策略：核函数不再额外申请一块 <code>[N, D]</code> 输出显存，而是直接把每个 Token 算出的 <code>D</code> 个输出元素<strong>覆写回原输入张量的左半区（原 Gate 所在位置）</strong>，只需将输出视图的行步长（Row Stride）标记为 <code>2D</code> 供下游矩阵乘法直接读取即可。虽然 HBM 总读写量仍为 <code>6D</code> 字节（2 读 1 写已达信息论下界），但该步额外激活工作区显存占用<strong>直接归零（整体峰值显存立省 33%）</strong>，且写回区域刚被读取过、极高概率仍留在 L2 缓存行中，大幅减轻了缓存写分配（Write-Allocate）抖动！</p>",
+      "svg": "<svg viewBox=\"0 0 840 285\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"285\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">SwiGLU 门控激活：拆分开核 vs 垂直算子融合 vs 原地复写（单 Token 隐藏维 D，BF16=2B）</text>\n\n  <!-- Row 1: Unfused -->\n  <rect x=\"18\" y=\"42\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"32\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">① 拆分为独立算子（3 次访存往返）</text>\n  <rect x=\"32\" y=\"74\" width=\"116\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"90\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HBM: Gate, Up</text>\n  <line x1=\"148\" y1=\"88\" x2=\"178\" y2=\"88\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"180\" y=\"74\" width=\"110\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"235\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">核1: SiLU(Gate)</text>\n  <line x1=\"290\" y1=\"88\" x2=\"320\" y2=\"88\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"322\" y=\"74\" width=\"116\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"380\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">HBM 中间张量 A</text>\n  <line x1=\"438\" y1=\"88\" x2=\"468\" y2=\"88\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"470\" y=\"74\" width=\"116\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"528\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">核2: Mul(A, Up)</text>\n  <line x1=\"586\" y1=\"88\" x2=\"616\" y2=\"88\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"618\" y=\"74\" width=\"82\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"659\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HBM: Out</text>\n  <text x=\"760\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">流量：5D × 2B</text>\n  <text x=\"760\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">= 10D 字节</text>\n  <text x=\"380\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（若再算上单独 Split 切分核则高达 14D 字节！）</text>\n\n  <!-- Row 2: Vertical Fused -->\n  <rect x=\"18\" y=\"124\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"146\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② 垂直算子融合（SiLU-and-Mul 单核，零中间张量落盘）</text>\n  <rect x=\"32\" y=\"156\" width=\"154\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"109\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HBM [N, 2D]: Gate|Up</text>\n  <line x1=\"186\" y1=\"170\" x2=\"220\" y2=\"170\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"222\" y=\"152\" width=\"356\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"400\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">片上寄存器驻留：128-bit 读 Gate &amp; Up → FP32 SiLU → 立即相乘</text>\n  <text x=\"400\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">中间结果不落地，消除 2 次 HBM 读写与 1 次核函数启动</text>\n  <line x1=\"578\" y1=\"170\" x2=\"616\" y2=\"170\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"618\" y=\"156\" width=\"82\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"659\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HBM: Out</text>\n  <text x=\"760\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">流量：3D × 2B</text>\n  <text x=\"760\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">= 6D 字节 (1.67×)</text>\n\n  <!-- Row 3: In-place Reuse -->\n  <rect x=\"18\" y=\"206\" width=\"804\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"228\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ 垂直融合 + 原地输入复写（In-place Reuse，SGLang 生产路径）</text>\n  <rect x=\"32\" y=\"238\" width=\"210\" height=\"26\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"137\" y=\"255\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">输入缓冲 [N, 2D] 左半区直接覆写输出</text>\n  <line x1=\"242\" y1=\"251\" x2=\"278\" y2=\"251\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"280\" y=\"238\" width=\"388\" height=\"26\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"474\" y=\"255\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">HBM 仍为 6D 字节，但额外工作区显存占用降至 0（步长保持 2D）</text>\n  <text x=\"752\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">显存峰值 -33%</text>\n  <text x=\"752\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">L2 写分配更友好</text>\n</svg>",
+      "svg_caption": "图 1：SwiGLU 门控激活三种执行方案的 HBM 字节账本与显存峰值对比"
+    },
+    {
+      "badge": "三、内存布局、向量化与数值语义",
+      "title": "[N, 2D] 双半区向量化合并访存、对齐红线与 FP32 升维舍入辨析",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>既然 HBM 流量已被压缩到 <code>6D</code> 字节的物理极限，下一步就必须把第 2 章学过的<strong>合并访存（Memory Coalescing）</strong>与<strong>128-bit / 256-bit 宽向量化读写</strong>用满，确保实测有效带宽贴近硬件峰值的 85%–90% 以上。</p><p>观察拼接输入张量 <code>[N, 2D]</code> 的一维行主序排布：第 <code>t</code> 个 Token 的行起点为 <code>t × 2D</code>，其中前 <code>D</code> 个连续元素是 <code>Gate</code>，后 <code>D</code> 个连续元素是 <code>Up</code>。工业界采取<strong>按向量扁平化映射</strong>策略：设每条线程每次读取宽度为 128 比特（16 字节，对应 BF16/FP16 下 8 个元素，或 FP32 下 4 个元素；在 Blackwell SM100 等支持 256-bit 宽加载的架构上则可扩展至 32 字节 = 16 个 BF16 元素），单行半宽包含的向量数记为 <code>V = D / 向量元素数</code>。将所有待处理的 <code>N × V</code> 个输出向量按顺序平铺分配给全局线程：</p><ul><li><strong>绝对合并的双半区寻址：</strong>全局线程编号 <code>tid</code> 映射为 <code>token_id = ⌊tid / V⌋</code> 与行内向量偏移 <code>offset = tid mod V</code>。该线程先以 128-bit 宽指令读取左半区向量 <code>token_id × 2V + offset</code>（即 Gate），紧接着以完全相同的行内偏移、仅加上半宽跨度 <code>+V</code> 读取右半区向量 <code>token_id × 2V + offset + V</code>（即 Up）。当一个线程束的 32 条相邻线程协同执行时，读左半区形成一整段连续 <code>32 × 16B = 512</code> 字节请求（精确命中 16 个 32B 扇区，合并效率 100%）；读右半区同样形成一整段连续 512 字节请求（合并效率依然 100%），绝无跨步跳跃浪费！</li><li><strong>铁血对齐约束：</strong>为了使每笔 128-bit 向量加载指令合法不崩，不仅输入/输出张量的起始地址必须 <strong>16 字节对齐</strong>，而且单行半宽 <code>D</code> 必须能被单向量元素数整除（BF16 下 <code>D % 8 == 0</code>，FP32 下 <code>D % 4 == 0</code>）。否则第 0 个 Token 的右半区起点 <code>base + D × 2B</code> 就不再落在 16 字节边界上，直接触发 GPU 硬件非对齐访存异常！</li></ul><p>数据进入线程私有寄存器后，必须严格遵循<strong>低比特存储、FP32 升维计算</strong>的数值准则：绝不能直接在 FP16/BF16 下硬算指数 <code>e<sup>−g</sup></code> 与倒数，因为 FP16 最大仅 ~65504 且极易下溢，BF16 仅 7 位尾数会导致激活曲线呈严重锯齿状失真。因此，必须先将向量内的每个半精度元素逐一解包转为 FP32 执行非线性函数，再于寄存器内与升维后的 <code>Up</code> 相乘，最后打包转回目标精度。在工程实践中，这里藏着两个极易被忽略的<strong>数值精度细节</strong>：</p><ul><li><strong>单次舍入 vs 中间显式舍入（Round-Activation）：</strong>直接算 <code>BF16(SiLU_f32(g) × u_f32)</code> 只经历一次向 BF16 的截断舍入，精度高于拆成两步执行的 PyTorch Eager 模式；但某些需要与基准逐位对齐的测试、量化校准或强化学习（RL）推理-训练一致性场景，会刻意开启中间舍入开关——先把 <code>SiLU_f32(g)</code> 强行舍入为 BF16 再转回 FP32 乘以 <code>u</code>，以精确复现两核串联的舍入轨迹。</li><li><strong>极值钳位保护（SwiGLU Clamp）：</strong>部分大模型（如特定量化或 MoE 模型）在训练/推理中门控值或上投影值可能偶发异常尖峰，导致后续低比特量化缩放因子崩塌。融合核常提供可选的寄存器内钳位逻辑：对 <code>g</code> 设上界 <code>min(g, limit)</code>，对 <code>u</code> 设双边截断 <code>clamp(u, -limit, +limit)</code>，仅增加 2 条极便宜的寄存器比较选择指令，零额外访存即可守住数值稳定防线。</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、隐形算力墙与 128 KB LUT 破局",
+      "title": "当激活核意外撞上 SFU 天花板：PTX MUFU 快速近似与 16-bit 共享内存查表（LUT）",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>按理说，SwiGLU 算术强度只有 1.0 FLOP/Byte，应该永远受限于 HBM 带宽才对——但在真实的高端 GPU（如 H100/B200）生产集群中，工程师却经常在 Nsight Compute（NCU）剖析报告里惊讶地发现：<strong>采用标准数学库实现的 SiLU-and-Mul 竟然在功耗封顶（Power-Capped）或高频大吞吐场景下反转为计算受限（ALU / SFU-Bound），HBM 带宽利用率被卡死在 60% 以下！</strong></p><p>根因在于第 1 章剖析过的 SM 片上微架构失衡：每个子分区（SM Sub-partition）里，常规 FP32 乘加单元（FMA）数量充沛，但负责计算指数、倒数、双曲正切等超越函数的<strong>特殊函数单元（SFU / MUFU）吞吐量仅为 FP32 FMA 单元的 1/4 到 1/8</strong>！如果直接调用标准数学库（libdevice）的精确 <code>expf</code> 与遵循 IEEE-754 标准的浮点除法，每个元素的 <code>g / (1 + e<sup>−g</sup>)</code> 会被编译器展开成包含慢路径分支、多阶多项式与牛顿迭代的 15~25 条指令，且每 16 字节向量包含 8 个 BF16 元素，导致 SFU 与指令发射口瞬间爆满。</p><p>针对这一微架构痛点，工业级算子库（如 SGLang）演化出了两级绝妙的破局方案：</p><ul><li><strong>第一级破局：无分支 PTX MUFU 快速近似路径。</strong>利用换底恒等式 <code>e<sup>−g</sup> = 2<sup>−g · log₂e</sup></code>，直接发射硬件原生的单条二进制指数指令 <code>ex2.approx.ftz.f32</code>，再加 1.0 后发射单条近似倒数指令 <code>rcp.approx.ftz.f32</code>，最后乘以 <code>g</code>。由于分母 <code>1 + e<sup>−g</sup> ≥ 1</code>，倒数结果不会溢出，FTZ（非规格化数刷零）仅在低于 <code>2<sup>−126</sup></code> 的极小值处生效，全程零分支、仅耗时 2 条 MUFU 指令，相对误差约 <code>10<sup>−6</sup></code>——远高于 BF16（有效精度约 <code>4×10<sup>−3</sup></code>）与 FP16（约 <code>5×10<sup>−4</sup></code>）的表示精度！对于 GeGLU 的 Tanh 近似版，同样可用单条硬件 <code>tanh.approx.f32</code> 替代笨重的软件实现。</li><li><strong>第二级破局（神来之笔）：16-bit 全值域共享内存查表法（SMEM LUT）。</strong>如果业务既要求 <strong>100% 复现标准 PyTorch Eager 精确舍入后的每一个比特</strong>（不能容忍任何近似误差），又想彻底摆脱昂贵的 <code>expf</code> 与 IEEE 除法，怎么办？注意到 BF16 和 FP16 都只有 <strong>16 个比特</strong>，其全部可能的位模式总数不过区区 <strong><code>2¹⁶ = 65,536</code> 种</strong>！因此，任何一个 16-bit 到 16-bit 的单变量函数 <code>BF16(SiLU(x))</code>，其全部输入输出映射表只占用 <strong><code>65,536 × 2 字节 = 128 KB</code></strong>！在现代 Hopper/Blackwell 架构高达 228 KB 的单 SM 动态共享内存面前，整张全值域精确函数表可以原封不动地常驻片上共享内存！</li></ul><p>使用 128 KB 共享内存 LUT 核函数时，有两处至关重要的配套设计：第一，核函数一启动，线程块内的 1024 条线程先用 128-bit 宽向量协作把全局预建表一次性拷入动态共享内存并同步；第二，为了避免海量小线程块反复搬运 128 KB 查表带来冷启动摊销灾难，发射网格规模必须<strong>精确限制为“SM 数量 × 每 SM 常驻块数”</strong>，并采用第 4 章的<strong>网格跨步循环（Grid-Stride Loop）</strong>让常驻线程块处理完所有 Token！运行时只需把 <code>Gate</code> 元素的原始 16 位比特直接当作无符号整数下标去查共享内存表，<strong>零条指数指令、零条除法指令、零 SFU 排队、100% 逐位精确等价！</strong>（注意：FP32 拥有 <code>2³² ≈ 42.9 亿</code> 种位模式，全表需 16 GB，因此 LUT 法专属 16-bit 浮点类型。）</p>",
+      "svg": "<svg viewBox=\"0 0 840 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">BF16 / FP16 SiLU 激活的三条片上执行路径：精度、指令数与硬件单元瓶颈对比</text>\n\n  <!-- Path 1 -->\n  <rect x=\"18\" y=\"42\" width=\"256\" height=\"212\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"146\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">路径 A：标准 libdevice 精确版</text>\n  <text x=\"146\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">x / (1 + exp(-x)) · IEEE 精确除法</text>\n  <rect x=\"34\" y=\"96\" width=\"224\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"146\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 解包 FP32 + 多段多项式 expf</text>\n  <line x1=\"146\" y1=\"128\" x2=\"146\" y2=\"146\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"34\" y=\"148\" width=\"224\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"146\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2. IEEE 除法迭代（~15-25 指令/元素）</text>\n  <rect x=\"34\" y=\"194\" width=\"224\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"146\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">风险：功耗受限时反转为算力/SFU 瓶颈</text>\n  <text x=\"146\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">100% 复现 PyTorch Eager 逐位精度</text>\n\n  <!-- Path 2 -->\n  <rect x=\"292\" y=\"42\" width=\"256\" height=\"212\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">路径 B：PTX MUFU 快速近似</text>\n  <text x=\"420\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">x · rcp.approx(1 + ex2.approx(-x·log₂e))</text>\n  <rect x=\"308\" y=\"96\" width=\"224\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. FMUL(-log₂e) → 单条 MUFU.EX2</text>\n  <line x1=\"420\" y1=\"128\" x2=\"420\" y2=\"146\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"308\" y=\"148\" width=\"224\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">2. FADD(+1) → 单条 MUFU.RCP → FMUL</text>\n  <rect x=\"308\" y=\"194\" width=\"224\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">收益：无慢速分支，仅 2 条 MUFU</text>\n  <text x=\"420\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">相对误差 ~1e-6，完全覆盖 BF16 精度</text>\n\n  <!-- Path 3 -->\n  <rect x=\"566\" y=\"42\" width=\"256\" height=\"212\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"694\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">路径 C：16-bit 全值域 SMEM LUT</text>\n  <text x=\"694\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2¹⁶ = 65536 项 × 2B = 128 KB 片上查表</text>\n  <rect x=\"582\" y=\"96\" width=\"224\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 启动时合作搬入 128 KB 动态 SMEM</text>\n  <line x1=\"694\" y1=\"128\" x2=\"694\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"582\" y=\"148\" width=\"224\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. 原 16 位比特作下标直接 LDS 查表</text>\n  <rect x=\"582\" y=\"194\" width=\"224\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双赢：0 条 SFU 指令 + 100% 逐位无损</text>\n  <text x=\"694\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代价：占 128 KB SMEM，需网格跨步循环</text>\n</svg>",
+      "svg_caption": "图 2：BF16/FP16 SiLU 激活三条硬件计算路径（精确 libdevice / 快速 MUFU / 128 KB 共享内存 LUT）全景对比"
+    },
+    {
+      "badge": "五、生产级推理系统协同",
+      "title": "MoE 稀疏填充行早退过滤与 Hopper/Blackwell 程序化依赖启动（PDL）",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在真实的万亿参数混合专家（MoE）推理引擎中，门控激活核从来不是孤立存在的，它紧夹在“Gate+Up 分组矩阵乘（Grouped GEMM）”与“Down 矩阵乘”之间。为了让整个 FFN 链路零气泡运转，现代融合激活核集成了两项关键的系统级协同优化：</p><ul><li><strong>MoE 块对齐布局的稀疏空行早退过滤（Sorted / Expert Filtering）：</strong>为了配合 Tensor Core 分块矩阵乘，MoE 在路由重排时会把每个专家分配到的 Token 数向上对齐填充（Padding）到固定块高（如 <code>BLOCK_SIZE_M = 64</code> 或 <code>128</code>），而且在专家并行（EP）模式下，部分路由槽位指向非本卡负责的专家（标记为 <code>expert_id == -1</code>）或尾部哨兵填充行（超出有效 Token 总数）。如果激活核盲目遍历整个填充大矩阵，就会白白读写大量下游 GEMM 根本不会消费的垃圾数据！因此，融合激活核在读取 <code>Gate</code> 与 <code>Up</code> 之前，先用极廉价的整型索引检查本行对应的专家号、排序哨兵位与对齐有效行数上限——只要判定为无效或非本卡行，线程立即早退返回，直接省掉整行的 HBM 读与写！</li><li><strong>Hopper/Blackwell 程序化依赖启动（Programmatic Dependent Launch, PDL）：</strong>在传统 CUDA 流（Stream）执行模型中，哪怕前驱核函数（Gate+Up GEMM）只剩下最后 2 个尾波线程块（Tail Wave）还在收尾写数据，整个 GPU 其余上百个 SM 也必须干等着前驱核完全结束后，驱动才能发射后继的激活核，造成严重的“尾波气泡（Tail Effect）”。Hopper（SM90）与 Blackwell 引入了硬件级 PDL 机制：后继核函数被允许<strong>提前发射到已空闲的 SM 上</strong>，先并行完成不依赖前驱数据的准备工作（例如坐标计算、边界检查、甚至读取早在路由阶段就已就绪的 MoE 专家号与排序索引表，或者在 LUT 路径下预先把 128 KB 查表拷进共享内存！），随后在真正读取前驱输出 <code>input</code> 前执行一条硬件依赖等待指令（<code>griddepcontrol.wait</code>）；而当本核完成核心写回阶段后，随即发射二级触发信号（<code>griddepcontrol.launch_dependents</code>），提前唤醒下游 Down-Projection GEMM 预热加载权重矩阵！</li></ul><p>这两项机制配合起来，把原本“读垃圾数据 + 串行等尾波”的冷启动与空转损耗压缩到近乎为零，是工业级推理引擎将激活层延迟压到微秒级的核心秘诀。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "SwiGLU（SiLU-and-Mul）垂直融合与片上加速五步推演沙盘",
+    "subtitle": "追踪单行隐藏维 D=4096（BF16）在一个 Warp 内的完整内存事务、寄存器驻留与 PDL 流水线演进",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "未融合多核基线：中间张量反复落盘击穿 HBM 带宽",
+        "desc": "如果不做算子融合，依次执行切分、SiLU 与逐元素乘三个独立核函数，中间激活张量被迫多次在片外 HBM 与片上 SM 之间来回搬运。",
+        "metrics": [
+          {
+            "label": "单 Token HBM 流量",
+            "value": "10D~18D 字节",
+            "tone": "warning"
+          },
+          {
+            "label": "核函数启动次数",
+            "value": "2~3 次 Launch",
+            "tone": "warning"
+          },
+          {
+            "label": "有效算术强度",
+            "value": "0.33~0.60 FLOP/B",
+            "tone": "warning"
+          },
+          {
+            "label": "额外中间显存",
+            "value": "1~3 份 [N, D]",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "诊断状态：严重受限于 HBM 显存带宽，大量无效中间读写白白消耗总线周期。",
+        "points": [
+          "仅 SiLU 与 Mul 拆分为两核时，中间激活结果需完整写回 HBM（2D 字节）再立刻重新读入（2D 字节），平白多出 4D 字节冗余搬运。",
+          "若前面还包含显式 Split 拷贝切分，总 HBM 流量飙升至 18D 字节，达到理论最优值（6D）的整整 3 倍。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">状态 1：未融合基线（Split → SiLU → Mul 三核串行落盘）</text>\n  <rect x=\"24\" y=\"46\" width=\"106\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"77\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HBM [N,2D]</text>\n  <text x=\"77\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读 4D B</text>\n  <line x1=\"130\" y1=\"69\" x2=\"162\" y2=\"69\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"164\" y=\"46\" width=\"112\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"220\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">核1: Split</text>\n  <text x=\"220\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">写 Gate+Up 4D B</text>\n  <line x1=\"276\" y1=\"69\" x2=\"308\" y2=\"69\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"310\" y=\"46\" width=\"112\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"366\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">核2: SiLU</text>\n  <text x=\"366\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读2D写2D B</text>\n  <line x1=\"422\" y1=\"69\" x2=\"454\" y2=\"69\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"456\" y=\"46\" width=\"120\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"516\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">核3: Mul</text>\n  <text x=\"516\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读4D写2D B</text>\n\n  <rect x=\"24\" y=\"114\" width=\"552\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"300\" y=\"138\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">HBM 显存总线严重拥堵（3 次 Kernel Launch + 3 份中间张量）</text>\n  <text x=\"300\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">即使省去 Split（仅视图切片），SiLU + Mul 两核仍需：读 Gate(2D) + 写 Act(2D) + 读 Act(2D) + 读 Up(2D) + 写 Out(2D)</text>\n  <text x=\"300\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">总访存量 = 10D 字节（含 Split 时高达 18D 字节），计算单元 95% 时间在空等！</text>\n  <text x=\"300\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单元素有效算术强度 ≈ 6 FLOP / 10 B = 0.60 FLOP/B（远低于 H100 拐点 ~295）</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "垂直融合单核 + 双半区 128-bit 向量合并加载",
+        "desc": "将 Gate 与 Up 留在拼接布局 [N, 2D] 中，由单一核函数的同一条线程同偏移加载左半区 16 字节 Gate 与跨半宽加载右半区 16 字节 Up 至寄存器。",
+        "metrics": [
+          {
+            "label": "单 Token HBM 流量",
+            "value": "6D 字节（下界）",
+            "tone": "success"
+          },
+          {
+            "label": "单线程加载宽度",
+            "value": "2 × 128-bit (8×BF16)",
+            "tone": "primary"
+          },
+          {
+            "label": "Warp 合并效率",
+            "value": "100%（零冗余扇区）",
+            "tone": "success"
+          },
+          {
+            "label": "带宽理论加速",
+            "value": "1.67×（相对2核）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：Warp 内 32 线程连续读取左半区 512B 与右半区 512B，16 字节对齐校验通过。",
+        "points": [
+          "全局线程号按行内向量数 V = D/8 拆解为 Token 号与行内向量偏移，左半区读 offset、右半区读 offset + V，各自天然连续合并。",
+          "两条 128-bit 加载指令连续发射，允许内存控制器重叠两段全局读延迟；要求基址 16B 对齐且 D 能被 8 整除。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 2：垂直融合单核 + 双半区 128-bit 向量合并加载</text>\n\n  <!-- Input row [N, 2D] -->\n  <rect x=\"24\" y=\"42\" width=\"268\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"158\" y=\"61\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">左半区 Gate [0 .. D-1]（offset = vec_id）</text>\n  <rect x=\"34\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"64\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0: 16B</text>\n  <rect x=\"98\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"128\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T1: 16B</text>\n  <rect x=\"162\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"192\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T2: 16B</text>\n  <rect x=\"226\" y=\"70\" width=\"58\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"255\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">..T31</text>\n\n  <rect x=\"308\" y=\"42\" width=\"268\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"442\" y=\"61\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">右半区 Up [D .. 2D-1]（offset + num_vecs）</text>\n  <rect x=\"318\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"348\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0: 16B</text>\n  <rect x=\"382\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"412\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T1: 16B</text>\n  <rect x=\"446\" y=\"70\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"476\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T2: 16B</text>\n  <rect x=\"510\" y=\"70\" width=\"58\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"539\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">..T31</text>\n\n  <!-- Arrows to register file -->\n  <line x1=\"158\" y1=\"100\" x2=\"210\" y2=\"140\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"442\" y1=\"100\" x2=\"390\" y2=\"140\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"54\" y=\"144\" width=\"492\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"167\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">每线程私密寄存器：gate[8×BF16] 与 up[8×BF16]</text>\n  <text x=\"300\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">全 Warp 单次请求 32 × 16B = 512 字节连续段 → 精确 16 个 32B 扇区，100% 合并！</text>\n  <text x=\"300\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先读 Gate 再读 Up（两条背靠背 128-bit 加载），发射后重叠访存延迟</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "片上寄存器 FP32 升维激活：快速 MUFU 近似 vs 128 KB LUT 查表",
+        "desc": "数据全部落入线程私有寄存器，绝不触碰 HBM；在片上可选择无分支 PTX MUFU 指令，或利用 128 KB 动态共享内存 16-bit 全表直接查出精确 SiLU 值。",
+        "metrics": [
+          {
+            "label": "计算精度",
+            "value": "FP32 升维计算",
+            "tone": "primary"
+          },
+          {
+            "label": "MUFU 路径指令",
+            "value": "2 条 MUFU / 元素",
+            "tone": "primary"
+          },
+          {
+            "label": "LUT 路径 SFU 占用",
+            "value": "0 条（128 KB SMEM）",
+            "tone": "success"
+          },
+          {
+            "label": "中间结果落盘",
+            "value": "0 字节",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：彻底规避标准 libdevice 慢路径分支与 IEEE 除法拥堵，算力单元不再拖带宽后腿。",
+        "points": [
+          "快速 PTX 路径通过换底恒等式把 e^(-x) 转化为单条 ex2.approx 与 rcp.approx，相对误差 ~1e-6，完全满足 BF16/FP16 精度需求。",
+          "若需 100% 复现 PyTorch 精确舍入结果又避免 SFU 瓶颈，可将 BF16 原 16 位比特作下标直查 65536 项（128 KB）片上共享内存表。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 3：寄存器内 FP32 升维与非线性激活（快速 MUFU vs SMEM 查表）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"266\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"157\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">模式 A：在线快速 PTX 计算路径</text>\n  <text x=\"157\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. BF16 gate[i] → FP32 x</text>\n  <text x=\"157\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 可选 Clamp 截断极端大值</text>\n  <text x=\"157\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">3. t = ex2.approx(-x · log₂e)</text>\n  <text x=\"157\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">4. s = x · rcp.approx(1 + t)</text>\n  <rect x=\"38\" y=\"172\" width=\"238\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"157\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零共享内存开销 · 全展开 8 元素循环</text>\n\n  <rect x=\"310\" y=\"46\" width=\"266\" height=\"174\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"443\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">模式 B：128 KB 动态共享内存 LUT 路径</text>\n  <text x=\"443\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 将 BF16 原 16-bit 比特重解释为无符号下标</text>\n  <text x=\"443\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. 直接从 SMEM[65536] 取出预计算 SiLU</text>\n  <text x=\"443\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 零 expf / 零 rcp / 零 SFU 队列排队</text>\n  <text x=\"443\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4. 结果 100% 等价于精确舍入到 BF16</text>\n  <rect x=\"324\" y=\"172\" width=\"238\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"443\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解决功耗墙下 SFU 反变瓶颈难题</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "寄存器内门控相乘、可选 Clamp 与舍入语义分叉",
+        "desc": "在寄存器内完成激活值与 Up 分支的逐元素相乘，按需插入极值钳位保护或中间显式舍入回 BF16，再把 8 个结果打包回 128-bit 向量寄存器。",
+        "metrics": [
+          {
+            "label": "寄存器内融合操作",
+            "value": "Clamp + SiLU + Mul",
+            "tone": "primary"
+          },
+          {
+            "label": "循环展开度",
+            "value": "8 元素完全展开",
+            "tone": "success"
+          },
+          {
+            "label": "默认舍入次数",
+            "value": "仅 1 次（更高精度）",
+            "tone": "success"
+          },
+          {
+            "label": "兼容 Eager 模式",
+            "value": "可选中间显式舍入",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "执行状态：8 个 BF16 输出打包完毕，寄存器内实现极高指令级并行（ILP）。",
+        "points": [
+          "单次舍入（直接 FP32 相乘后转 BF16）精度更优；若需与未融合 PyTorch 结果逐位对齐，则先将 SiLU 结果舍入为 BF16 再乘 Up。",
+          "可选 Clamp 逻辑仅需两条寄存器比较指令，在零额外访存下截断异常尖峰，保护下游量化缩放稳定。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">状态 4：寄存器内门控相乘与两种精度舍入语义分叉</text>\n\n  <rect x=\"24\" y=\"48\" width=\"264\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"156\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">默认融合语义（单次舍入）</text>\n  <text x=\"156\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FP32(SiLU(gate)) × FP32(up)</text>\n  <line x1=\"156\" y1=\"102\" x2=\"156\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"156\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">仅在最终输出时截断为 BF16</text>\n  <text x=\"156\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">数值误差更小，指令更少</text>\n\n  <rect x=\"312\" y=\"48\" width=\"264\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"444\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">对齐 Eager 语义（中间显式舍入）</text>\n  <text x=\"444\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">BF16(SiLU(gate)) → 转回 FP32 × up</text>\n  <line x1=\"444\" y1=\"102\" x2=\"444\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"444\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">逐位复现 PyTorch 两核串行结果</text>\n  <text x=\"444\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">兼容强化学习 / 严格一致性校验</text>\n\n  <rect x=\"24\" y=\"176\" width=\"552\" height=\"48\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"300\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">循环展开打包：8 个结果重新装填为 1 个 128-bit（16 字节）输出向量寄存器</text>\n  <text x=\"300\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全程零全局内存访问、零共享内存写竞争，指令级并行度（ILP）拉满</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "128-bit 合并写回（支持原地复写）与 PDL 唤醒下游核",
+        "desc": "每个线程以 1 条 128-bit 宽存储指令写回结果（可直接覆写原 Gate 左半区实现零额外显存占用），并释放 PDL 二级信号提前预热下游 Down GEMM。",
+        "metrics": [
+          {
+            "label": "写回合并效率",
+            "value": "100%（1 条 STG.128）",
+            "tone": "success"
+          },
+          {
+            "label": "原地复写显存节省",
+            "value": "峰值显存 -33%",
+            "tone": "success"
+          },
+          {
+            "label": "核间尾波气泡",
+            "value": "PDL 重叠消除",
+            "tone": "success"
+          },
+          {
+            "label": "MoE 无效行开销",
+            "value": "早退剪枝归零",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "推演完成：单核以理论下界 6D 字节流量走完 SwiGLU 全流程，无缝衔接下游矩阵乘！",
+        "points": [
+          "启用原地输入复写时，输出直接覆盖 [N, 2D] 左半区，省去整个 [N, D] 输出缓冲分配，下游矩阵乘仅需配置行步长为 2D。",
+          "PDL 允许在等待前驱 GEMM 数据就绪前先做坐标、MoE 空行早退及 128 KB LUT 加载，并在写回尾声提前触发下游 GEMM 启动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">状态 5：128-bit 合并写回（独立输出 / 原地复写）与 PDL 触发下游核</text>\n\n  <rect x=\"24\" y=\"46\" width=\"262\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"155\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">写回模式 1：独立紧凑输出 [N, D]</text>\n  <text x=\"155\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">输出偏移 = token_id × num_vecs + offset</text>\n  <text x=\"155\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">1 条 128-bit STG 指令写出 8×BF16</text>\n  <text x=\"155\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">行步长紧凑 = D，适配任意下游 GEMM</text>\n\n  <rect x=\"314\" y=\"46\" width=\"262\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"445\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">写回模式 2：原地复写输入左半区</text>\n  <text x=\"445\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接写回原 Gate 位置（步长仍为 2D）</text>\n  <text x=\"445\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">省去整个 [N, D] 输出显存分配</text>\n  <text x=\"445\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">大 Batch 推理显存峰值立省 33%</text>\n\n  <rect x=\"24\" y=\"154\" width=\"552\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"300\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">PDL 程序化依赖启动闭环（Hopper / Blackwell）</text>\n  <text x=\"300\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前驱 Gate+Up GEMM 尾波尚未完全退出时，激活核已提前启动算好坐标与边界；</text>\n  <text x=\"300\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">本核写回前触发二级信号，提前唤醒下游 Down-Projection GEMM 预热权重加载！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "学透了 Roofline 流量账本、双半区向量化合并读取、快速 PTX 与 128 KB 共享内存 LUT 查表原理后，现在我们直接打开 SGLang 真实生产级 JIT 与 AOT CUDA 算子库，逐行对照工程实现细节。",
+    "dictionary": [
+      {
+        "concept": "通用门控激活垂直融合核函数",
+        "symbol": "act_and_mul_kernel<T, kAct, kUsePDL, ...>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "note": "支持 SiLU/GELU/GELU-Tanh、128/256-bit 向量加载、MoE 空行过滤、Clamp、中间舍入、原地输入复写与 PDL"
+      },
+      {
+        "concept": "16-bit 全值域共享内存 LUT 查表核",
+        "symbol": "silu_and_mul_rounded_table_kernel",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "note": "启动时合作搬运 65536×2B = 128 KB 精确表至动态 SMEM，用网格跨步循环完全消除 expf/除法与 SFU 瓶颈"
+      },
+      {
+        "concept": "PTX MUFU 快速近似 vs libdevice 精确激活",
+        "symbol": "device::activation::silu / gelu / gelu_tanh",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/activation.cuh",
+        "note": "通过编译期 kFastMath 开关在 ex2.approx/rcp.approx/tanh.approx 与 libdevice 精确路径间零开销切换"
+      },
+      {
+        "concept": "128/256-bit 硬件对齐向量容器",
+        "symbol": "device::AlignedVector<T, kMaxVecBytes / sizeof(T)>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "note": "自动根据架构（16B 或 Blackwell 32B）发射单条宽位全局加载/存储指令，保障满额合并吞吐"
+      },
+      {
+        "concept": "Hopper/Blackwell 程序化依赖启动原语",
+        "symbol": "PDLWaitPrimary / PDLTriggerSecondary",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "note": "重叠前驱 GEMM 尾波与激活核初始化/MoE 元数据读取，并提前触发后继 Down GEMM"
+      },
+      {
+        "concept": "AOT 16 字节对齐硬性校验与核分发",
+        "symbol": "check_act_and_mul_alignment / silu_and_mul",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/activation.cu",
+        "note": "强制检查输入输出基址 16B 对齐，并按每 Token 一个线程块分发 FlashInfer 向量化激活核"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：JIT 垂直融合门控激活主核",
+        "title": "act_and_mul_kernel：双半区向量化融合、MoE 过滤、Clamp、舍入与原地复写",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "lines": "L60-L123",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>该核函数是 SGLang JIT 引擎的主力门控激活内核，彻底消灭了拆分开核的冗余 HBM 读写。输入张量布局为 <code>[num_tokens, 2 × hidden_dim]</code>，每个线程处理宽度为 <code>kMaxVecBytes</code>（16B 或 32B）的一整个向量。</p><p><strong>执行流水线：</strong>① 用扁平线程号计算 <code>token_id</code> 与行内向量偏移 <code>offset</code>；② <strong>关键细节</strong>：若开启 MoE 稀疏/排序过滤，在 <code>PDLWaitPrimary</code> 之前就提前读取早就绪的路由元数据，无效行直接早退，绝不空等前驱 GEMM；③ 等待前驱就绪后，连续发射两条宽向量加载指令分别读入左半区 <code>gate</code>（偏移 <code>input_offset</code>）与右半区 <code>up</code>（偏移 <code>input_offset + num_vecs</code>）；④ 全展开循环内升维 FP32，按编译期常量开关零开销执行 Clamp、可选中间舍入与激活相乘；⑤ 打包写回独立输出缓冲或<strong>原地覆写左半区</strong>，最后触发 PDL 唤醒下游核。</p>",
+        "code": "template <\n    typename T, ActivationKind kAct, bool kUsePDL, bool kFastMath,\n    bool kFilterExpert, bool kRoundActivation = false,\n    bool kReuseInput = false, bool kClamp = false, bool kFilterSorted = false>\n__global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams params) {\n  using namespace device;\n  // 按当前架构最大向量宽度（16B 或 32B）计算每线程单次处理的元素数\n  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);\n  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;\n  const auto num_vecs = params.hidden_dim / kVecSize;  // 每个 Token 半宽包含的向量数\n  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;\n  const auto token_id = tid / num_vecs;\n  if (token_id >= params.num_tokens) return;           // 越界线程直接返回\n\n  // MoE 路由元数据早于 Up GEMM 就绪，故放在 PDLWaitPrimary 之前提前过滤空行\n  if constexpr (kFilterSorted) {\n    const auto num_post = static_cast<uint32_t>(*params.num_tokens_post_padded);\n    const auto sorted_id = static_cast<uint32_t>(params.sorted_token_ids[token_id]);\n    const auto expert_id = params.expert_ids[token_id / params.expert_step];\n    if (token_id >= num_post || sorted_id >= params.num_valid_tokens || expert_id == -1) return;\n  } else if constexpr (kFilterExpert) {\n    if (params.expert_ids[token_id / params.expert_step] == -1) return;\n  }\n\n  // 计算左半区 Gate 向量下标；若开启原地复写，输出直接写回原 Gate 位置\n  const auto offset = tid % num_vecs;\n  const auto input_offset = token_id * (num_vecs * 2) + offset;\n  const auto output_offset = kReuseInput ? input_offset : tid;\n  PDLWaitPrimary<kUsePDL>();                           // 等待前驱 Gate+Up GEMM 写完数据\n\n  // 背靠背两条宽向量合并加载：左半区 gate 与平移 +num_vecs 的右半区 up\n  const auto input = assume_global(const_cast<void*>(params.input));\n  vec_t gate, up;\n  gate.load(input, input_offset);\n  up.load(input, input_offset + num_vecs);\n  const float limit = device::cast<fp32_t>(device::cast<T>(params.clamp_limit));\n  vec_t out;\n#pragma unroll                                         // 完全展开循环，消除循环控制开销\n  for (int i = 0; i < kVecSize; ++i) {\n    float gate_f32 = device::cast<fp32_t>(gate[i]);    // 升维至 FP32 保障指数/除法精度\n    float up_f32 = device::cast<fp32_t>(up[i]);\n    if constexpr (kClamp) {                            // 可选 SwiGLU 极值钳位保护\n      gate_f32 = gate_f32 > limit ? limit : gate_f32;\n      up_f32 = up_f32 > limit ? limit : (up_f32 < -limit ? -limit : up_f32);\n    }\n    if constexpr (kRoundActivation) {                  // 中间显式舍入以逐位对齐 Eager 模式\n      const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));\n      out[i] = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);\n    } else {                                           // 默认单次舍入，精度更优\n      out[i] = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32);\n    }\n  }\n  if constexpr (kReuseInput) {                         // 原地覆写左半区或写入独立输出\n    out.store(input, output_offset);\n  } else {\n    out.store(params.out, output_offset);\n  }\n  PDLTriggerSecondary<kUsePDL>();                      // 触发下游 Down GEMM 提前启动\n}"
+      },
+      {
+        "tab_label": "卡片 2：128 KB 共享内存 LUT 极速查表核",
+        "title": "silu_and_mul_rounded_table_kernel：零 SFU 指令 100% 精确复现 SiLU",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+        "lines": "L153-L202",
+        "explain_html": "<p><strong>解决的硬件痛点：</strong>当需要精确复现 PyTorch Eager 舍入版 SiLU（即不能用近似 PTX）且 GPU 处于功耗受限降频状态时，逐元素执行 <code>expf</code> 与 IEEE 除法会让原本访存受限的核函数倒退为计算/SFU 受限。</p><p><strong>精妙工程解法：</strong>由于 16 位浮点（BF16/FP16）全部可能的位模式仅有 <code>2¹⁶ = 65,536</code> 种，先离线建好一张仅占 <code>128 KB</code> 的全局映射表；主核启动后由 1024 条线程用 128-bit 向量协作把整张表拷入动态共享内存（恰好在 <code>PDLWaitPrimary</code> 之前完成，可与前驱 GEMM 尾波完美重叠！），再通过<strong>网格跨步循环</strong>遍历所有数据，直接把 <code>gate[i]</code> 的原始 16 比特当作下标直查共享内存，彻底消灭每一条指数和除法指令，同时保证输出逐字节无损！</p>",
+        "code": "constexpr uint32_t kSiluTableSize = 1u << 16;          // 16位浮点全部可能位模式：65536 项\nconstexpr uint32_t kSiluTableThreads = 1024;           // 每块 1024 线程满速协作载表\n\ntemplate <typename T, bool kUsePDL, bool kReuseInput>\n__global__ void __launch_bounds__(kSiluTableThreads)\n    silu_and_mul_rounded_table_kernel(\n        const __grid_constant__ ActivationParams params, const T* __restrict__ table) {\n  using namespace device;\n  static_assert(sizeof(T) == sizeof(uint16_t));        // 严格限定 16-bit（BF16/FP16）\n  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);\n  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;\n  extern __shared__ uint16_t silu_table[];             // 128 KB 动态共享内存查找表\n  using table_vec_t = AlignedVector<uint16_t, 8>;      // 每次 16 字节（8 项）宽向量搬表\n  // 在等待前驱 PDL 信号前就合作把 128 KB LUT 载入 SMEM，彻底隐藏载表延迟！\n  for (uint32_t i = threadIdx.x; i < kSiluTableSize / 8; i += blockDim.x) {\n    store_as<table_vec_t>(silu_table, load_as<table_vec_t>(table, i), i);\n  }\n  __syncthreads();                                     // 确保全块可见完整查表\n\n  const uint32_t num_vecs = params.hidden_dim / kVecSize;\n  const uint32_t num_items = params.num_tokens * num_vecs;\n  PDLWaitPrimary<kUsePDL>();                           // 等待前驱数据写完\n  // 网格跨步循环：常驻块反复复用片上 128 KB 查表，摊薄冷启动搬表开销\n  for (uint32_t item = blockIdx.x * blockDim.x + threadIdx.x;\n       item < num_items; item += gridDim.x * blockDim.x) {\n    const uint32_t token_id = item / num_vecs;\n    const uint32_t input_offset = token_id * (num_vecs * 2) + item % num_vecs;\n    const auto gate = load_as<vec_t>(params.input, input_offset);\n    const auto up = load_as<vec_t>(params.input, input_offset + num_vecs);\n    vec_t out;\n#pragma unroll\n    for (int i = 0; i < kVecSize; ++i) {\n      const T gate_value = gate[i];\n      // 将 16-bit 浮点原始位串重解释为下标直接查表：零 expf、零除法、逐位精确！\n      const uint16_t activated_bits = silu_table[reinterpret_cast<const uint16_t&>(gate_value)];\n      const T activated = reinterpret_cast<const T&>(activated_bits);\n      out[i] = cast<T>(cast<fp32_t>(activated) * cast<fp32_t>(up[i]));\n    }\n    if constexpr (kReuseInput) {\n      store_as<vec_t>(const_cast<void*>(params.input), out, input_offset);\n    } else {\n      store_as<vec_t>(params.out, out, item);\n    }\n  }\n  PDLTriggerSecondary<kUsePDL>();\n}"
+      },
+      {
+        "tab_label": "卡片 3：AOT 激活定义与 16B 对齐校验",
+        "title": "AOT 侧激活标量函数、16 字节对齐硬性检查与每 Token 一块分发",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/activation.cu",
+        "lines": "L59-L120",
+        "explain_html": "<p><strong>与 JIT 核的对照视角：</strong>除了前面精读的 JIT 扁平网格核，SGLang 的 AOT 算子库同样广泛部署了源自 FlashInfer 的经典门控激活实现。请重点观察三处关键工程契约：① 所有标量激活（<code>silu</code>、<code>gelu</code>、<code>gelu_tanh</code>）均先通过 <code>to_f32</code> 升维 FP32 计算，再转回原始半精度；② 发射前通过 <code>check_act_and_mul_alignment</code> 硬性断言输入输出指针均为 <strong>16 字节对齐</strong>（保证 128-bit 向量加载不崩）；③ 网格布局采用“每个 Token 独占 1 个线程块（<code>grid(num_tokens)</code>），块内线程数取 <code>min(d / vec_size, 1024)</code>”的经典行主分发模式。</p>",
+        "code": "// SiLU 标量设备函数：先转 FP32 避免半精度指数溢出与精度崩塌，再转回 T\ntemplate <typename T>\n__device__ __forceinline__ T silu(const T& x) {\n  float f32_val = detail::to_f32(x);\n  return detail::from_f32<T>(f32_val / (1.0f + expf(-f32_val)));\n}\n\n// 精确 GELU：利用标准正态误差函数 erf(x / sqrt(2))\ntemplate <typename T>\n__device__ __forceinline__ T gelu(const T& x) {\n  constexpr float kAlpha = M_SQRT1_2;\n  float f32_val = detail::to_f32(x);\n  return detail::from_f32<T>(f32_val * (0.5f * (1.0f + erf(f32_val * kAlpha))));\n}\n\n// 向量化前置硬性契约：检查基址指针是否满足 16 字节（128-bit）对齐\ninline void check_act_and_mul_alignment(const at::Tensor& out, const at::Tensor& input) {\n  TORCH_CHECK(\n      reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,\n      \"input must be 16-byte aligned for vectorized activation\");\n  TORCH_CHECK(\n      reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 16 == 0,\n      \"out must be 16-byte aligned for vectorized activation\");\n}\n\nvoid silu_and_mul(at::Tensor& out, at::Tensor& input) {\n  if (input.numel() == 0) return;\n  check_act_and_mul_alignment(out, input);             // 16B 对齐守门员\n  int d = input.size(-1) / 2;                          // 半宽 D = 总列数 / 2\n  int64_t num_tokens = input.numel() / input.size(-1);\n  dim3 grid(num_tokens);                               // AOT 经典映射：1 Block 处理 1 Token\n  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());\n  DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {\n    uint32_t vec_size = 16 / sizeof(c_type);           // 128-bit 向量容量（BF16=8, FP32=4）\n    dim3 block(std::min(d / vec_size, 1024U));         // 单块最多 1024 线程\n    flashinfer::activation::act_and_mul_kernel<c_type, silu>\n        <<<grid, block, 0, stream>>>(\n            static_cast<c_type*>(out.data_ptr()), static_cast<c_type*>(input.data_ptr()), d);\n    return true;\n  });\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在大模型 FFN 推理中，SwiGLU（SiLU-and-Mul）之所以默认处于 Roofline 模型的访存受限（Memory-Bound）区，是因为其每个元素仅执行约 6 次浮点运算却需搬运至少 6 字节数据，算术强度约 1 FLOP/Byte，远低于现代 GPU 的计算-带宽拐点。",
+        "ans": "T",
+        "ok": "判断准确！BF16 下 2 读 1 写共 6 字节、计算约 6 FLOPs，算术强度仅 ~1 FLOP/Byte，深陷显存带宽墙左侧斜坡。",
+        "bad": "该表述完全正确！逐元素门控激活毫无数据复用，算术强度极低（~1 FLOP/Byte），优化核心必然是削减 HBM 读写流量。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "启用“原地输入复写（In-place Input Reuse）”——直接将激活乘结果写回 [N, 2D] 输入张量的左半区——能够将单 Token 的 HBM 总读写流量从 6D 字节进一步砍半至 3D 字节。",
+        "ans": "F",
+        "ok": "敏锐排雷！原地复写依然需要读 Gate（2D）、读 Up（2D）并写结果（2D），总流量仍为 6D 字节（物理下界）；它的核心收益是消除额外 [N, D] 输出显存分配（峰值显存降 33%）并改善 L2 写缓存局部性。",
+        "bad": "经典陷阱！信息论下界决定了 2 读 1 写至少需要 6D 字节 HBM 流量，原地复写省的是“额外输出缓冲显存容量”，而不是把 HBM 读写量减半！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "对于形状为 [N, 2D] 的 BF16 拼接输入张量，只要输入和输出的首地址满足 16 字节对齐，即使单行半宽 D = 1004（不能被 8 整除），依然可以安全使用 128-bit 向量化指令同时加载左半区 Gate 和右半区 Up。",
+        "ans": "F",
+        "ok": "判断精准！D = 1004 时右半区偏移为 1004 × 2B = 2008 字节，2008 mod 16 = 8 ≠ 0，导致右半区 Up 起始地址直接破坏 16 字节对齐，硬件执行 128-bit 加载会触发非对齐异常！",
+        "bad": "注意右半区偏移！BF16 下每向量 8 元素（16 字节），若 D 不能被 8 整除，则右半区偏移 D×2B 不是 16 的倍数，128-bit 向量加载必崩！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在融合 SiLU-and-Mul 核函数中，将 FP32 算出的 SiLU(g) 直接与 FP32 的 u 相乘后再统一舍入回 BF16，与先把 SiLU(g) 舍入回 BF16 再转 FP32 乘 u 相比，两者的输出比特流在所有输入下始终完全一致。",
+        "ans": "F",
+        "ok": "概念清晰！后者经历了两次向 BF16 的截断舍入（多了一次中间 7 位尾数截断误差），虽略逊于单次舍入精度，但在某些要求逐位复现 PyTorch 未融合两核行为的场景下必须显式启用。",
+        "bad": "两者并不逐位一致！中间显式舍入会丢弃 SiLU(g) 的低 16 位 FP32 尾数，与单次舍入存在 1 ULP 量级差异，这正是 SGLang 提供 kRoundActivation 开关的原因。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "16-bit 全值域共享内存 LUT 查表法之所以无法直接推广到 FP32 输入的 SiLU 核函数，根本原因在于 FP32 共有 2³² 种位模式，完整查表需占 16 GB，远远超出单 SM 仅数百 KB 的片上共享内存容量。",
+        "ans": "T",
+        "ok": "一针见血！2¹⁶ × 2B = 128 KB 刚好塞进 Hopper/Blackwell 的 228 KB SMEM；而 FP32 全表高达 16 GB，根本无法在片上构造。",
+        "bad": "完全正确！16-bit 浮点全表仅 65536 项（128 KB），这是 16-bit 类型独享的“穷举值域换零 SFU 开销”红利。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的 MoE 排序过滤激活核中，判定当前行是否为非本卡专家（expert_id == -1）或填充哨兵行的元数据检查必须严格放在 PDLWaitPrimary 之后，以防读取到未完成的路由表。",
+        "ans": "F",
+        "ok": "读懂了源码精髓！MoE 路由对齐表早在前驱 Up GEMM 发射之前就已计算完毕并被同步过，放在 PDLWaitPrimary 之前可以让无效空行立刻早退，无需白等前驱 GEMM 的数据就绪信号！",
+        "bad": "顺序反了！路由表（expert_ids / sorted_token_ids）早在 Up GEMM 之前就已完备，前置过滤既安全又允许无效行在 PDL 等待前提前退出！"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某大模型使用 BF16 精度与 SwiGLU 门控激活（隐藏维 D = 14336，Token 数 N = 2048），采用标准融合单核（不原地复写）。忽略指针与指令开销，本次调用的理论最小 HBM 读写总流量约为多少 MB？（按 1 MB = 10⁶ 字节估算）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 58.7 MB（仅计输入）"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 117.4 MB（仅计 Gate 与 Out）"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 176.1 MB（读 Gate + 读 Up + 写 Out = 3 × N × D × 2B）"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 293.6 MB（未融合两核流量）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "计算精准！单核融合流量 = 3 × N × D × 2B = 6 × 2048 × 14336 = 176,160,768 字节 ≈ 176.16 MB。",
+        "bad": "请套用 2 读 1 写公式：每 Token 搬运 6D 字节，2048 × 6 × 14336 ≈ 176.16 MB，选 C。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "假设框架已使用零拷贝切片消除 Split 核，对比“核 1 算 SiLU 落盘 + 核 2 读回乘 Up 落盘”与“单核垂直融合 SiLU-and-Mul”，在完全显存带宽受限且两方案有效带宽相同的理想条件下，垂直融合带来的理论加速比是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1.25×"
+          },
+          {
+            "v": "B",
+            "t": "B. 1.50×"
+          },
+          {
+            "v": "C",
+            "t": "C. 1.67×（即 5 / 3 倍）"
+          },
+          {
+            "v": "D",
+            "t": "D. 2.00×"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "完全正确！两核方案需搬运 (读 Gate + 写 Act) + (读 Act + 读 Up + 写 Out) = 5D 元素；融合单核搬运 3D 元素，加速比 = 5D / 3D = 5/3 ≈ 1.67×！",
+        "bad": "逐项核对流量：两核为 2D + 3D = 5D 个元素，单核为 3D 个元素，带宽受限时加速比 = 5 / 3 ≈ 1.67×，选 C。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 [N, 2D] 布局的 BF16 门控激活融合核中，若采用 128-bit（16 字节）向量化加载，设 D = 4096，一个线程束（32 条相邻线程）执行左半区 Gate 读取与右半区 Up 读取时，分别产生多少个 32 字节全局内存扇区（Sector）事务？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 左半区 4 个扇区，右半区 4 个扇区"
+          },
+          {
+            "v": "B",
+            "t": "B. 左半区 16 个扇区，右半区 16 个扇区（各自连续 512 字节，100% 合并）"
+          },
+          {
+            "v": "C",
+            "t": "C. 左半区 32 个扇区，右半区 32 个扇区"
+          },
+          {
+            "v": "D",
+            "t": "D. 左半区 16 个扇区，右半区因跨半宽偏移导致非合并需 32 个扇区"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "推导严密！每线程读 16B，32 线程连续共读 512B = 16 个 32B 扇区；右半区整体平移 +4096×2B = +8192B（32B 的整数倍），32 线程依然严格连续对齐覆盖 16 个 32B 扇区！",
+        "bad": "整体平移常量 2D 字节（8192B，完美对齐 32B 边界）完全不破坏 Warp 内相邻线程的连续性，左右两笔各为 32×16B / 32B = 16 扇区，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于大模型低比特（FP16/BF16）门控激活核中的数值精度设计，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 必须先将 FP16/BF16 升维至 FP32 再计算指数、双曲正切或倒数，避免低比特尾数过窄或指数溢出"
+          },
+          {
+            "v": "B",
+            "t": "B. 默认单次舍入（FP32 算完 SiLU 并乘完 Up 后再一次性转 BF16）比先舍入 SiLU 到 BF16 再乘精度更高"
+          },
+          {
+            "v": "C",
+            "t": "C. 对 Gate 设上界钳位、对 Up 设双边钳位，可在寄存器内零额外访存地抑制异常极值尖峰"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 BF16 指数位与 FP32 同为 8 位，所以直接在 BF16 上执行 1/(1+exp(-x)) 不会带来明显精度退化"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！D 错误在于 BF16 仅有 7 位尾数，连续多项式与除法运算会产生严重舍入失真，绝不能跳过 FP32 升维。",
+        "bad": "正确选项为 A、B、C。D 忽略了 BF16 仅 7 位尾数（精度约 1/128）在复合非线性计算中极易失真的缺陷。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 SGLang 中 16-bit 共享内存 LUT 查表法（silu_and_mul_rounded_table_kernel）的硬件设计与约束，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 它占用 65,536 × 2B = 128 KB 动态共享内存，涵盖 BF16/FP16 的全部位模式（含负数、零、次正规数与特殊值）"
+          },
+          {
+            "v": "B",
+            "t": "B. 它完全不需要执行 expf 或浮点除法指令，从而彻底消除了功耗墙下的 SFU 算力瓶颈"
+          },
+          {
+            "v": "C",
+            "t": "C. 发射的线程块数应限制为“SM 数量 × 每 SM 常驻块数”并配合网格跨步循环，以摊薄每块启动时载入 128 KB 表的成本"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为共享内存可能发生随机查表 Bank 冲突，所以该方案只能用于对数值误差极度宽松的近似推理"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "完美作答！D 颠倒黑白：LUT 查表恰恰用于要求 100% 逐位精确复现标准舍入版 SiLU（kRoundActivation=true）的场景，且因每块载表被海量元素摊薄，实测可逼近满带宽！",
+        "bad": "正确答案为 A、B、C。LUT 查表返回的是离线精确算好的 16-bit 位模式，输出逐位无损等价于精确版，并非近似方案！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在启用 Hopper/Blackwell 程序化依赖启动（PDL）的 128 KB LUT 激活核中，将“协作把 128 KB 查表从全局内存搬入动态共享内存”安排在 PDLWaitPrimary 之前执行，最核心的性能收益是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 可以省去 __syncthreads() 线程块同步栅栏"
+          },
+          {
+            "v": "B",
+            "t": "B. 利用前驱 Gate+Up GEMM 尾波收尾的间隙并行完成 128 KB 载表，把载表冷启动延迟几乎完全隐藏"
+          },
+          {
+            "v": "C",
+            "t": "C. 能够让共享内存容量临时突破硬件 228 KB 上限"
+          },
+          {
+            "v": "D",
+            "t": "D. 允许核函数在不等待前驱 GEMM 写完的情况下直接读取输入张量"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "透彻理解了 PDL 隐藏冷启动延迟的精髓！查表本身是只读静态常量，不依赖前驱 GEMM 输出，在等待信号前抢先搬完，等数据一就绪立刻满速开算！",
+        "bad": "查表不依赖前驱 GEMM 的计算结果，提前在 PDLWaitPrimary 前搬完恰好重叠了前驱尾波时间，把冷启动开销藏于无形，选 B。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "BF16 精度下，单核融合 SwiGLU 每产出 1 个输出元素需从 HBM 读取（空1）字节输入并写回（空2）字节输出，合计 6 字节，算术强度约 1 FLOP/Byte，属于典型的访存受限算子。",
+        "blanks": [
+          {
+            "ph": "空1：每输出元素读取字节数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4B",
+              "4字节",
+              "4 字节"
+            ]
+          },
+          {
+            "ph": "空2：每输出元素写回字节数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2B",
+              "2字节",
+              "2 字节"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "相比“视图切片 + 独立 SiLU 核 + 独立 Mul 核”共需搬运 10D 字节，单核垂直融合将中间激活值完全保留在片上（空1）中，使总 HBM 流量降至 6D 字节；若再启用原地输入复写覆写左半区，则输出视图的行步长（Row Stride）需保持为（空2）个元素。",
+        "blanks": [
+          {
+            "ph": "空1：片上存储层级名称",
+            "std": "寄存器",
+            "accept": [
+              "寄存器",
+              "寄存器文件",
+              "Register",
+              "Registers",
+              "Register File"
+            ]
+          },
+          {
+            "ph": "空2：原地复写后的行步长",
+            "std": "2D",
+            "accept": [
+              "2D",
+              "2*D",
+              "2d",
+              "2×D",
+              "D_in",
+              "input_width"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 [N, 2D] 拼接张量上执行 128-bit（16 字节）向量化加载时，BF16 类型下每个向量包含（空1）个元素；若隐藏维半宽 D = 4096，则同一线程加载右半区 Up 向量时，其向量下标等于左半区 Gate 向量下标加上（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：16B 向量内 BF16 元素数",
+            "std": "8",
+            "accept": [
+              "8",
+              "8个",
+              "8 个"
+            ]
+          },
+          {
+            "ph": "空2：半宽向量偏移 num_vecs",
+            "std": "512",
+            "accept": [
+              "512",
+              "512个",
+              "D/8"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "为了保证指数和倒数的数值稳定性，BF16 激活核须先将输入升维至（空1）精度再执行非线性运算；当需要逐位复现 PyTorch 未融合两核结果时，须在激活完成后执行一次向目标低精度的（空2）操作，再转回高精度与 Up 相乘。",
+        "blanks": [
+          {
+            "ph": "空1：升维计算精度",
+            "std": "FP32",
+            "accept": [
+              "FP32",
+              "fp32",
+              "float",
+              "float32",
+              "单精度",
+              "单精度浮点"
+            ]
+          },
+          {
+            "ph": "空2：中间数值转换动作",
+            "std": "舍入",
+            "accept": [
+              "舍入",
+              "截断舍入",
+              "中间舍入",
+              "rounding",
+              "round",
+              "转换"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "利用换底公式将 e^(−x) 转化为硬件单条 MUFU 指令时，需将 −x 乘以常数（空1）（约 1.4427）再执行 ex2.approx；而采用 16-bit 全值域共享内存 LUT 查表方案时，完整存储 2¹⁶ 项 BF16 映射表精确占用（空2）KB 动态共享内存。",
+        "blanks": [
+          {
+            "ph": "空1：换底常数符号",
+            "std": "log2(e)",
+            "accept": [
+              "log2(e)",
+              "log2e",
+              "log₂e",
+              "log₂(e)",
+              "1.4427",
+              "1.442695"
+            ]
+          },
+          {
+            "ph": "空2：LUT 占用共享内存大小（KB）",
+            "std": "128",
+            "accept": [
+              "128",
+              "128KB",
+              "128 KB"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 MoE 块对齐填充布局中，遇到非本卡专家（expert_id 等于（空1））或越过有效行上限的填充行时，激活核可在等待前驱数据前直接早退跳过；而利用 Hopper/Blackwell 的（空2）机制，可将前驱 GEMM 尾波与激活核的初始化或载表工作充分重叠。",
+        "blanks": [
+          {
+            "ph": "空1：非本卡专家哨兵值",
+            "std": "-1",
+            "accept": [
+              "-1",
+              "−1",
+              "负1",
+              "负一"
+            ]
+          },
+          {
+            "ph": "空2：硬件依赖启动技术缩写或中文名",
+            "std": "PDL",
+            "accept": [
+              "PDL",
+              "程序化依赖启动",
+              "Programmatic Dependent Launch"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "SwiGLU 垂直融合与原地复写的 Roofline 定量账本核算",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某大模型推理场景下，Token 数 N = 4096，FFN 中间隐藏维 D = 11008，数据类型为 BF16（2 字节），运行在 HBM 有效带宽为 3.0 TB/s（按 3.0 × 10¹² B/s 计）的 GPU 上。请定量计算并比较：(1) 拆分为“视图切片 + SiLU 核 + Mul 核”两核方案的 HBM 总读写字节数与带宽理论下限耗时；(2) 单核垂直融合（SiLU-and-Mul）的 HBM 总读写字节数、带宽理论下限耗时及相对两核方案的理论加速比；(3) 说明在此基础上开启“原地输入复写（In-place Input Reuse）”后，HBM 流量、工作区峰值显存与输出张量步长分别发生什么变化。",
+        "svg": null,
+        "demo": "(1) 两核方案：SiLU 核读 Gate (N·D·2B) + 写 Act (N·D·2B) = 4ND 字节；Mul 核读 Act (2ND) + 读 Up (2ND) + 写 Out (2ND) = 6ND 字节。总计 10ND = 10 × 4096 × 11008 = 450,887,680 字节（≈ 450.9 MB）。理论下限耗时 T₂ = 450.89 MB / (3.0×10¹² B/s) ≈ 150.3 μs。\n(2) 垂直融合单核：中间值 Act 驻留寄存器零落盘，仅读 Gate (2ND) + 读 Up (2ND) + 写 Out (2ND) = 6ND = 270,532,608 字节（≈ 270.5 MB）。理论下限耗时 T₁ = 270.53 MB / (3.0×10¹² B/s) ≈ 90.2 μs。理论加速比 = T₂ / T₁ = 10 / 6 = 5/3 ≈ 1.67×。\n(3) 开启原地复写后：① HBM 读写流量仍为 6ND 字节（2 读 1 写已是物理下界，流量不变）；② 无需分配额外 [N, D] 输出显存（节省 2ND ≈ 90.2 MB，激活工作区峰值显存从 3 份降至 2 份即降低 33.3%）；③ 输出视图直接复用输入首地址，但其行步长（Row Stride）必须保持为 2D = 22016（而非紧凑的 D = 11008）。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】正确列出两核方案总流量 10ND ≈ 450.9 MB 及下限耗时 ~150.3 μs"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】正确算出融合单核流量 6ND ≈ 270.5 MB、耗时 ~90.2 μs 及加速比 5/3 ≈ 1.67×"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确说明原地复写三项变化：HBM 流量不变(6ND)、额外显存归零(峰值降 33%)、输出行步长保持 2D"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "[N, 2D] 双半区向量化寻址、对齐陷阱与数值精度设计",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "请系统分析工业级门控激活核在内存访问与数值计算上的关键约束：(1) 给定扁平线程号 tid 与每行半宽向量数 num_vecs = D / kVecSize，写出该线程读取 Gate 向量、读取 Up 向量以及写回输出向量的精确向量下标公式，并说明为何该映射在左右两半区均实现 100% 合并访存；(2) 若某剪枝后的小模型隐藏维半宽 D = 3076（BF16），直接套用 128-bit（16 字节）向量化核会发生什么故障？应如何修改或回退？(3) 解释为何必须升维 FP32 计算非线性函数，并辨析“默认单次舍入”与“中间显式舍入（kRoundActivation）”各自的适用场景。",
+        "svg": null,
+        "demo": "(1) 令 token_id = ⌊tid / num_vecs⌋，offset = tid mod num_vecs。则 Gate 向量下标 = token_id × (2 × num_vecs) + offset；Up 向量下标 = Gate 下标 + num_vecs；独立输出下标 = tid（原地复写时等于 Gate 下标）。同一 Warp 内 32 条相邻线程的 offset 连续递增，读左半区覆盖连续 32×16B = 512B，读右半区整体平移恒定偏移 +D×2B（16B 整数倍），依然覆盖连续 512B，故两笔读取均为 100% 合并访存。\n(2) BF16 下 128-bit 向量含 8 个元素。D = 3076 不能被 8 整除（3076 = 384×8 + 4），导致第 0 行的右半区 Up 起始偏移为 3076 × 2B = 6152 字节（6152 mod 16 = 8 ≠ 0），违背 16 字节对齐硬要求，执行 128-bit 加载会直接触发硬件 Misaligned Address 崩溃！解法：回退至 64-bit（8 字节 = 4×BF16，因 3076 % 4 == 0）向量宽度，或对无法整除维度回退标量/掩码尾部路径。\n(3) BF16 仅 7 位尾数、FP16 范围窄，直接算指数与除法会产生剧烈舍入锯齿甚至溢出，故须升维 FP32。默认单次舍入（FP32 完成 SiLU×Up 后一次转 BF16）精度更高、指令更少，适合常规推理；中间显式舍入（先转 BF16 再回 FP32 乘 Up）用于逐位复现 PyTorch Eager 两核串联行为（如严格一致性校验、RL 训推对齐或配合 16-bit LUT 查表）。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确给出 Gate/Up/Out 向量下标映射并阐明左右半区各自连续 512B 100% 合并的机理"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确算出 3076×2B=6152 非 16B 对齐导致硬件崩溃，并给出降级 64-bit（4×BF16）或尾部回退方案"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】讲清 FP32 升维必要性，并准确辨析单次舍入 vs 中间显式舍入的精度差异与场景"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "SFU 隐形瓶颈诊断与 128 KB 共享内存 LUT 查表架构设计",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某团队在功耗受限的 H100 集群上实测 BF16 精确版 SiLU-and-Mul 核函数，发现 HBM 带宽利用率仅有 58%，而 NCU 报告显示“指令发射停顿（Math Pipe Throttle / SFU 拥堵）”占比极高。(1) 从 SM 微架构与指令展开角度，解释为何算术强度仅 ~1 FLOP/Byte 的算子会反转为算力/SFU 受限；(2) 对比说明“PTX MUFU 快速近似路径”与“128 KB 共享内存 LUT 查表路径”各自的数学/硬件机制、精度表现与适用边界；(3) 在设计 LUT 查表核时，为何必须把发射网格块数限制在“SM 数 × 每 SM 常驻块数”并采用网格跨步循环，而不能像普通激活核那样直接发射数万个线程块？",
+        "svg": null,
+        "demo": "(1) 根因在于 SM 片上 MUFU（SFU）单元吞吐远低于常规 FP32 FMA（仅 1/4~1/8），且标准 libdevice 的 expf 与 IEEE 精确除法会编译为 15~25 条指令（含慢路径分支与牛顿迭代）；128-bit 向量每线程一次读入 8 个 BF16 元素，导致每笔 16B 加载背后堆积上百条数学/SFU 指令；在功耗封顶导致核心降频时，ALU/SFU 处理速度慢于 HBM 供数速度，于是反转为计算受限。\n(2) ① PTX MUFU 路径：用 ex2.approx(-x·log₂e) 与 rcp.approx 替代软件 expf/除法，无分支仅 2 条 MUFU 指令，零 SMEM 开销，相对误差 ~1e-6，适合不要求逐位复现 Eager 的通用高吞吐场景；② 128 KB SMEM LUT 路径：利用 16-bit 浮点仅 2¹⁶=65536 种位模式，预建 128 KB 精确表常驻 SMEM，用原 16 位比特直查，0 条 SFU 指令且 100% 逐位精确等价于 Eager 舍入版，仅限 16-bit 类型。\n(3) 若直接发射数万个块，每个线程块启动时都必须先从全局内存把整整 128 KB 查找表拷入自己的共享内存并同步一次，不仅造成灾难性的全局读带宽放大（数万次重复读同一张表！），还会让冷启动载表开销远超实际有效计算时间。限制为“SM 数 × 每 SM 常驻块数”并配合网格跨步循环，每块只载表 1 次即可循环复用服务所有 Token，把 128 KB 载表成本彻底摊薄至可忽略不计。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准定位 SM 内 SFU 吞吐短板、libdevice/IEEE 除法指令膨胀与功耗降频反转机理"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰对比 PTX MUFU（2 条指令/~1e-6 误差/零 SMEM）与 128 KB LUT（0 SFU/100% 精确/仅限 16-bit）"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】透彻阐明限块+网格跨步循环摊薄每块 128 KB 重复载表开销的工程原因"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "MoE 推理链路中门控激活核的系统级端到端协同设计",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "在 Hopper/Blackwell 架构上部署大规模专家并行（EP）MoE 模型时，FFN 主链路由“前驱 Gate+Up 分组 GEMM → 排序填充布局下的 SwiGLU 激活核 → 后继 Down 分组 GEMM”组成。(1) 请说明排序填充布局下存在哪两类必须跳过的无效行，以及激活核提前早退为何能同时节省带宽与算力；(2) 若同时启用 PDL（程序化依赖启动），请按时间先后顺序画出/列出激活核内部各阶段与 PDLWaitPrimary、PDLTriggerSecondary 的精确相对位置，并解释为什么把 MoE 过滤检查或 128 KB LUT 载表放在 PDLWaitPrimary 之前既是绝对安全的又是最高效的。",
+        "svg": null,
+        "demo": "(1) 两类无效行：① 对齐填充哨兵行（行号 ≥ num_tokens_post_padded，或 sorted_token_ids[row] ≥ num_valid_tokens，用于把专家 Token 数凑齐到 GEMM 分块高度 BLOCK_SIZE_M）；② 专家并行非本卡行（expert_ids[row / expert_step] == -1）。激活核在发射 Gate/Up 全局加载前直接早退返回，直接消除了这些行对 HBM 的 2 读 1 写全部流量及全部激活计算。\n(2) 精确阶段时序：① 核函数借由 PDL 在前驱 GEMM 尾波尚未完全退出时提前启动；② 执行坐标拆解 + 边界检查 + 读取 MoE 路由元数据早退（或在 LUT 路径下协作把 128 KB 静态表载入动态 SMEM 并同步）；③ 执行 PDLWaitPrimary，阻塞直至前驱 Up GEMM 写完共享数据；④ 发射 128-bit 向量读 Gate/Up → 寄存器内计算 SiLU×Up → 128-bit 合并写回输出；⑤ 执行 PDLTriggerSecondary，唤醒下游 Down GEMM 提前预热权重与地址计算。\n(3) 安全性与高效性：MoE 路由对齐数组早在前驱 Up GEMM 之前就已由对齐核写完并完成依赖同步，静态 LUT 查表更是在模型初始化阶段就已常驻不变，两者均不依赖前驱 GEMM 正在产出的激活输入；提前在 PDLWaitPrimary 前执行绝无数据竞争，且完美填补了前驱 GEMM 尾波造成的 SM 空转气泡！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】完整指出对齐填充哨兵行与非本卡专家行（-1）两类无效行及早退收益"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确排列“早退/载表 → PDLWaitPrimary → 读写算 → PDLTriggerSecondary”完整时序"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】讲清前置操作（MoE 元数据与 128 KB 静态 LUT）不依赖前驱 GEMM 输出的安全性及隐藏尾波气泡的高效性"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Roofline 带宽账本与原地复写精析（对应 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱一：HBM 字节流量定量核算与 Roofline 加速比推导（单 Token 隐藏维 D，BF16=2B）</text>\n\n  <!-- Bars -->\n  <text x=\"34\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3 核拆分（Split+SiLU+Mul）</text>\n  <rect x=\"230\" y=\"48\" width=\"486\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"473\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">18D 字节（Split 读4D写4D + SiLU 读2D写2D + Mul 读4D写2D）</text>\n  <text x=\"730\" y=\"65\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1.00× 基线</text>\n\n  <text x=\"34\" y=\"106\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2 核拆分（视图切片+SiLU+Mul）</text>\n  <rect x=\"230\" y=\"90\" width=\"270\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"365\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">10D 字节（读2D写2D + 读4D写2D）</text>\n  <text x=\"515\" y=\"107\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1.80×（相比3核）</text>\n\n  <text x=\"34\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">垂直融合（SiLU-and-Mul 单核）</text>\n  <rect x=\"230\" y=\"132\" width=\"162\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"311\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">6D 字节（读4D写2D）</text>\n  <text x=\"408\" y=\"149\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1.67×（相对2核） / 3.00×（相对3核）</text>\n\n  <rect x=\"34\" y=\"176\" width=\"772\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键判据：因为算术强度始终 ≈ 1 FLOP/B ≪ 硬件拐点（H100 FP32 约 20~30，Tensor 约 295），</text>\n  <text x=\"420\" y=\"217\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行时间 T ≈ 总读写字节数 / 有效 HBM 带宽，因此带宽理论加速比精确等于“流量缩减比” 10D / 6D = 5/3 ≈ 1.67×！</text>\n</svg>",
+      "svg_caption": "图解 1：三核拆分、两核视图切片与垂直融合单核 HBM 流量与理论加速比定量对照",
+      "body_html": "<p><strong>核心破题口：</strong>逐元素门控激活的算术强度仅约 <code>1.0 FLOP/Byte</code>，在任何现代 GPU 上都深陷 Roofline 屋顶线左侧斜坡（Memory-Bound）。因此一切性能对比都先画“HBM 读写字节表”：BF16 下每元素 2 字节，两核方案搬运 <code>5D</code> 元素（10D 字节），垂直融合单核把中间激活值锁死在<strong>寄存器</strong>内，流量直降至物理下界 <code>3D</code> 元素（6D 字节），带宽加速比严格等于 <code>10 / 6 ≈ 1.67×</code>。</p><p><strong>易错点排雷（Q2 必背）：</strong>很多同学误以为“原地输入复写（In-place Reuse）”能把 HBM 读写流量砍半。错！读取 Gate（2D）、读取 Up（2D）、写出结果（2D）一字节都不能少，流量下界锁死在 <code>6D</code> 字节；原地复写省掉的是<strong>额外 [N, D] 输出缓冲区的显存容量（峰值显存立省 33%）</strong>，且要求下游算子接受行步长为 <code>2D</code> 的非紧凑左半区视图。</p><p><strong>客观题速对：</strong>Q1(✓)、Q2(✗)、Q7(C，176.1 MB)、Q8(C，1.67×)、Q13(4；2)、Q14(寄存器；2D)。解答题 Q19 请对照三项采分点核对 450.9 MB / 270.5 MB 与 150.3 μs / 90.2 μs 计算细节。</p>"
+    },
+    {
+      "title": "专题二：[N, 2D] 双半区向量化合并访存与 FP32 数值语义（对应 Q3, Q4, Q9, Q10, Q15, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱二：[N, 2D] 双半区向量化地址映射与 16 字节对齐校验剖析</text>\n\n  <!-- Memory strip -->\n  <rect x=\"28\" y=\"46\" width=\"784\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"224\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Token t 的左半区 Gate（共 num_vecs 个 16B 向量）</text>\n  <text x=\"616\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Token t 的右半区 Up（偏移恰好 +num_vecs 个向量）</text>\n  <rect x=\"44\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"88\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">vec 0 (T0)</text>\n  <rect x=\"138\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"182\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">vec 1 (T1)</text>\n  <rect x=\"232\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"276\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">... offset ...</text>\n  <rect x=\"326\" y=\"76\" width=\"86\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"369\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">vec V-1</text>\n\n  <line x1=\"420\" y1=\"48\" x2=\"420\" y2=\"116\" stroke=\"var(--warning)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/>\n\n  <rect x=\"428\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"472\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">vec V+0 (T0)</text>\n  <rect x=\"522\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"566\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">vec V+1 (T1)</text>\n  <rect x=\"616\" y=\"76\" width=\"88\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"660\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">... V+off ...</text>\n  <rect x=\"710\" y=\"76\" width=\"86\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"753\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">vec 2V-1</text>\n\n  <!-- Explanation boxes -->\n  <rect x=\"28\" y=\"136\" width=\"380\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"218\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">为何左右半区各自 100% 合并？</text>\n  <text x=\"218\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">相邻线程 T0, T1, ..., T31 读左半区时连续访问 512 字节；</text>\n  <text x=\"218\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读右半区时整体平移 +D×sizeof(T)，依然连续访问 512 字节！</text>\n  <text x=\"218\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">两笔独立请求均零扇区浪费，远胜交错读取再洗牌！</text>\n\n  <rect x=\"432\" y=\"136\" width=\"380\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"622\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">对齐踩坑排雷（为什么要求 D % kVecSize == 0？）</text>\n  <text x=\"622\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若 D 不被 8 整除（BF16 下 16B = 8 元素），则右半区起点</text>\n  <text x=\"622\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">base + D×2B 不是 16 字节倍数 → 128-bit 向量加载直接触发</text>\n  <text x=\"622\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">硬件非对齐地址异常（Misaligned Address）！</text>\n</svg>",
+      "svg_caption": "图解 2：[N, 2D] 拼接张量双半区向量下标映射与非整除半宽导致的 16 字节对齐崩溃剖析",
+      "body_html": "<p><strong>合并访存与对齐铁律：</strong>在 <code>[N, 2D]</code> 布局下，每线程以 <code>offset = tid mod num_vecs</code> 读左半区、以 <code>offset + num_vecs</code> 读右半区。Warp 内 32 条线程在两笔读取中各自严丝合缝覆盖连续 512 字节（16 个 32B 扇区），合并度双双 100%。但切记右半区起始地址偏移了 <code>D × sizeof(T)</code> 字节：若 BF16 下 <code>D</code> 不能被 8 整除（如 Q3 的 1004、Q20 的 3076），右半区偏移便不是 16 的倍数，直接引发硬件 128-bit 非对齐崩溃！此时必须降级为 64-bit（4×BF16）或标量尾部回退。</p><p><strong>精度与舍入分叉：</strong>BF16 仅 7 位尾数，所有超越函数（exp/tanh/erf）与除法必须先升维至 FP32。单次舍入（<code>BF16(SiLU_f32(g) × u_f32)</code>）精度优于中间显式舍入，但后者可逐位对齐 PyTorch 未融合两核轨迹（配合 RL 训推一致或 16-bit LUT 查表）。</p><p><strong>客观题速对：</strong>Q3(✗)、Q4(✗)、Q9(B，各 16 扇区)、Q10(A, B, C)、Q15(8；512)、Q16(FP32；舍入)。</p>"
+    },
+    {
+      "title": "专题三：SFU 瓶颈破局、128 KB 共享内存 LUT 与 MoE/PDL 协同（对应 Q5, Q6, Q11, Q12, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱三：16-bit 共享内存 LUT 查表架构与 MoE 空行过滤协同</text>\n\n  <!-- Left: LUT -->\n  <rect x=\"24\" y=\"46\" width=\"416\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"232\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">128 KB 共享内存 LUT 查表（消灭 SFU 瓶颈）</text>\n  <rect x=\"40\" y=\"82\" width=\"122\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"101\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">BF16 输入值</text>\n  <text x=\"101\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原始 16-bit 位串</text>\n  <line x1=\"162\" y1=\"104\" x2=\"196\" y2=\"104\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"198\" y=\"82\" width=\"224\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"310\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SMEM Table[0 .. 65535]</text>\n  <text x=\"310\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">65536 × 2B = 128 KB（仅 16-bit 可行）</text>\n  <text x=\"232\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 为何 FP32 不能查表？2³² × 4B = 16 GB，根本塞不进 SM！</text>\n  <text x=\"232\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 为何要限制网格块数 + 网格跨步循环？每块启动需搬运 128 KB 表，</text>\n  <text x=\"232\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">  只启 SM 数×每 SM 块数的常驻块，让单次载表成本摊薄至所有 Token！</text>\n  <text x=\"232\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 仅需 1 次 16-bit LDS 查表 + 1 次 FP32 乘法，完全绕开 MUFU！</text>\n\n  <!-- Right: MoE Filtering -->\n  <rect x=\"458\" y=\"46\" width=\"358\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"637\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">MoE 排序填充布局：早退跳过空行</text>\n  <rect x=\"476\" y=\"84\" width=\"322\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"637\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">有效行（expert_id ≥ 0 且 token &lt; num_post）→ 正常计算</text>\n  <rect x=\"476\" y=\"120\" width=\"322\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"637\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">非本卡专家（expert_id == -1）或对齐填充行 → 直接早退！</text>\n  <text x=\"637\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">关键顺序：先读 MoE 元数据判定早退，再执行 PDL 等待！</text>\n  <text x=\"637\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">因为专家路由表早在前驱 Up GEMM 前已就绪，</text>\n  <text x=\"637\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">无效行无需白等主核信号，直接省掉海量无效 HBM 读写！</text>\n</svg>",
+      "svg_caption": "图解 3：16-bit 共享内存 128 KB LUT 查表免 SFU 路径与 MoE 稀疏早退 + PDL 尾波重叠时序",
+      "body_html": "<p><strong>为什么访存核会意外撞上算力墙？</strong>因为 SM 内 SFU（MUFU）数量只有 FP32 FMA 的 1/4~1/8，且标准 libdevice 的 <code>expf</code> + IEEE 除法展开出数十条指令。解决之道分两条路：追求极致通用选 <strong>PTX MUFU 快速近似</strong>（<code>ex2.approx(-x·log₂e)</code> + <code>rcp.approx</code>，仅 2 条 MUFU 指令，相对误差 ~1e-6）；要求 100% 逐位精确复现 Eager 又要彻底清零 SFU 排队，则用 <strong>16-bit 全值域 128 KB 共享内存 LUT</strong>（配合限块 + 网格跨步循环，把单次 128 KB 载表开销摊薄到整个 Batch，且 FP32 因全表 16 GB 不可用此法）。</p><p><strong>PDL 与 MoE 协同的黄金顺序：</strong>凡是不依赖前驱 GEMM 正在产出的输入数据的准备工作——包括 MoE 路由早退判定（<code>expert_id == -1</code> 或超对齐行数）以及 128 KB 静态 LUT 载入共享内存——统统前置到 <code>PDLWaitPrimary</code> 之前，完美填充前驱 GEMM 尾波气泡，等主核写完瞬间满速开算！</p><p><strong>客观题速对：</strong>Q5(✓)、Q6(✗)、Q11(A, B, C)、Q12(B)、Q17(log2(e)；128)、Q18(-1；PDL)。解答题 Q21、Q22 请逐条核对采分点自评。</p>"
+    }
+  ]
+}

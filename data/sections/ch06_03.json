@@ -1,0 +1,910 @@
+{
+  "id": "ch06_03",
+  "chapter": 6,
+  "section": "6.3",
+  "title": "寄存器分块外积微核（Outer Product）与指令级并行编排",
+  "subtitle": "定量揭示共享内存带宽这“第二堵墙”的微观 Roofline 机理，彻底攻克从内积到 2D 8×8 寄存器外积微核的循环重排、LDS.128 向量读取、64 路独立累加器 ILP 延迟隐藏与零 Spill 寄存器账本。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "6.2 共享内存分块（SMEM Tiling）、K 维滑动窗口与无冲突转置",
+    "2.1 GPU 多级存储层次全景与寄存器溢出（Local Spill）机理",
+    "3.2 Bank 冲突精算与广播例外"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "共享内存微观 Roofline 与片上带宽第二堵墙",
+      "summary": "核算单 SM FP32 算力与 128 B/拍 SMEM 带宽形成的片上脊点（1.0~2.0 FLOP/B），解释仅做 SMEM 分块为何连 25% 峰值都跑不到。"
+    },
+    {
+      "id": "K2",
+      "name": "内积转外积（Outer Product）的循环重排与复用机理",
+      "summary": "掌握将 k 维循环外提、单步固定 k 读取 regA[TM] 与 regB[TN] 驱动 TM×TN 次秩-1 外积乘加的数学与硬件优势。"
+    },
+    {
+      "id": "K3",
+      "name": "1D vs 2D 寄存器分块定量对比与 0.5 F/B 单边上限",
+      "summary": "证明 1D 分块（TM×1）的 SMEM 算术强度永远低于 0.5 FLOP/B，而 2D 8×8 分块双向复用 8 倍直抵 2.0 FLOP/B 脊点。"
+    },
+    {
+      "id": "K4",
+      "name": "LDS.128 向量片上读取与 94% 计算指令发射占比",
+      "summary": "分析 8×8 外积搭配 Asᵀ 与 Bs 的 128-bit 向量读取如何把单步访存压缩至 4 条指令，使 FFMA 占比跃升至 94.1% 且零 Bank 冲突。"
+    },
+    {
+      "id": "K5",
+      "name": "指令级并行（ILP）、4 拍 FFMA 延迟与寄存器双缓冲隐藏",
+      "summary": "剖析单累加器串行 RAW 依赖链的 75% 气泡，掌握 64 独立累加器 + 寄存器级 k+1 预取如何同步隐藏 FFMA 与 LDS 延迟。"
+    },
+    {
+      "id": "K6",
+      "name": "每线程寄存器预算精算与静态展开防 Local Spill 铁律",
+      "summary": "精准盘点 8×8 微核约 120 寄存器消耗以守住 128 并发红线，剖析动态下标为何强制触发 Local Memory Spill 灾难。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、第二堵墙：共享内存微观 Roofline",
+      "title": "为什么完美无冲突的共享内存分块 SGEMM 实测连 25% 算力峰值都跑不到？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>完成 6.2 节的共享内存分块与无冲突转置后，我们把 HBM 全局显存流量狂砍了上百倍。但若此时直接上机评测（每条线程只算 1 个输出元素），性能剖析器（NCU）会泼来一盆冷水：在 A100 上算力卡死在不足 4~5 TFLOPS（约 20%~25% 峰值），在 H100 上更是只有约 8 TFLOPS（约 12% 峰值）！HBM 带宽明明还空着大半，算子究竟被谁掐住了喉咙？</p><p>把 Roofline 显微镜从芯片全局拉近到<strong>单个流多处理器（SM）内部</strong>，答案豁然开朗——我们一头撞上了 SGEMM 的<strong>第二堵墙：片上共享内存（SMEM）读带宽与指令发射瓶颈</strong>！让我们算一笔硬核的每时钟周期账单：</p><div class='tb-callout tint-warning'><strong>单 SM 共享内存微观脊点核算：</strong><br/>• 共享内存（32 个 4 字节 Bank）的物理带宽上限恒定为：<strong>128 字节 / 时钟周期 / SM</strong>（全卡 132 SM 约 30 TB/s）。<br/>• <strong>Ampere A100</strong> 单 SM 配备 64 个 FP32 CUDA Core，每拍最高执行 64 次 FFMA = <strong>128 FLOPs/拍</strong> → 片上 SMEM 脊点 = 128 / 128 = <strong>1.0 FLOP/Byte</strong>。<br/>• <strong>Hopper H100</strong> 单 SM 翻倍至 128 个 FP32 CUDA Core，每拍最高执行 <strong>256 FLOPs/拍</strong>，而 SMEM 依然是 128 B/拍 → 片上 SMEM 脊点飙升至 256 / 128 = <strong>2.0 FLOP/Byte</strong>！</div><p>反观单线程只算 1 个输出元素的核函数：内层循环每执行 1 次 FFMA（2 FLOPs），就必须从共享内存读取 1 个 A 元素（4 B）和 1 个 B 元素（4 B），合计 8 字节，因此片上共享内存算术强度仅有 <strong>2 / 8 = 0.25 FLOP/Byte</strong>！这就决定了硬件死天花板：即便 0 Bank 冲突，A100 最多发挥 <code>0.25 / 1.0 = 25%</code> 算力，H100 最多发挥 <code>0.25 / 2.0 = 12.5%</code> 算力！同时在指令发射端，每发射 1 条有用的浮点计算指令 FFMA，就得陪跑 2 条共享内存加载指令（LDS），指令槽有效算力占比低至 <strong>33.3%</strong>。要打破这第二堵墙，我们必须把“数据截流复用”的思想再下沉一级——从共享内存截流到带宽超过 200 TB/s 的<strong>私有寄存器文件（Register File）</strong>！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、范式跃迁：从内积到 2D 外积微核",
+      "title": "循环重排的威力：2D 寄存器外积（Outer Product）与 1D 分块的 0.5 FLOP/B 数学死限",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>怎样才能把从共享内存读出来的每一个浮点数，在最快的私有寄存器里反复利用多次？答案是彻底颠覆内层循环的顺序——从教科书式的<strong>“内积（Inner Product）”</strong>切换到高性能计算的黄金范式<strong>“秩-1 外积更新（Rank-1 Outer Product）”</strong>！</p><p>假设每条线程负责计算输出矩阵 C 中一块维度为 <strong>T<sub>M</sub> × T<sub>N</sub></strong> 的微瓦片，并在私有寄存器中开辟 <code>T<sub>M</sub> × T<sub>N</sub></code> 个浮点累加器 <code>acc[0..T<sub>M</sub>−1][0..T<sub>N</sub>−1]</code>。如果沿用内积思维（外层遍历微瓦片的每一格 (i, j)，内层沿 k 累加），每次算完一格就丢掉刚读的 A/B 数据，丝毫没有减少 SMEM 读取。而<strong>外积微核</strong>把 <code>k = 0 .. B<sub>K</sub>−1</code> 提到最外层：</p><ol><li>固定当前的规约步 <code>k</code>，一次性从共享内存读入本线程负责的 <strong>T<sub>M</sub> 个 A 元素</strong>到寄存器数组 <code>regA[0..T<sub>M</sub>−1]</code>，再读入 <strong>T<sub>N</sub> 个 B 元素</strong>到寄存器数组 <code>regB[0..T<sub>N</sub>−1]</code>（总计仅读 <code>T<sub>M</sub> + T<sub>N</sub></code> 个 FP32）；</li><li>紧接着完全不碰共享内存，在寄存器文件内部对列向量 <code>regA</code> 与行向量 <code>regB</code> 做笛卡尔全组合相乘（外积），一口气更新全部 <code>T<sub>M</sub> × T<sub>N</sub></code> 个累加器：<code>acc[i][j] += regA[i] × regB[j]</code>！</li></ol><p>由此立刻推导出片上共享内存级算术强度的精确公式：<strong>AI<sub>SMEM</sub> = (2 · T<sub>M</sub> · T<sub>N</sub>) / [4 · (T<sub>M</sub> + T<sub>N</sub>)] = (1/2) · [T<sub>M</sub> · T<sub>N</sub> / (T<sub>M</sub> + T<sub>N</sub>)]</strong>。这个看似简洁的公式揭示了一个极为深刻的分水岭——<strong>为什么 1D 寄存器分块永远跨不过片上带宽墙，而必须做 2D 寄存器分块？</strong></p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>寄存器微瓦片规格 (T<sub>M</sub> × T<sub>N</sub>)</th><th>每 k 步 SMEM 读元素数</th><th>每 k 步 FFMA 次数</th><th>AI<sub>SMEM</sub> (FLOP/B)</th><th>相对 1×1 流量缩减</th><th>能否打满 H100 SMEM 脊点 (2.0 F/B)？</th></tr></thead><tbody><tr><td>1 × 1（无寄存器分块）</td><td>1 + 1 = 2 (8 B)</td><td>1 (2 FLOPs)</td><td>0.250</td><td>1.0×</td><td>远不足（卡死在 12.5%）</td></tr><tr><td>8 × 1（1D 单边分块）</td><td>8 + 1 = 9 (36 B)</td><td>8 (16 FLOPs)</td><td>0.444</td><td>1.78×</td><td>不足！B 复用 8× 但 A 仍只用 1×</td></tr><tr><td>16 × 1（1D 极限拉长）</td><td>16 + 1 = 17 (68 B)</td><td>16 (32 FLOPs)</td><td>0.471</td><td>1.88×</td><td>永不足！T<sub>M</sub>→∞ 时上限严格 &lt; <strong>0.50 F/B</strong></td></tr><tr><td>4 × 4（2D 轻型外积）</td><td>4 + 4 = 8 (32 B)</td><td>16 (32 FLOPs)</td><td>1.000</td><td>4.0×</td><td>跨过 A100 脊点 (1.0)，仅达 H100 一半</td></tr><tr><td><strong>8 × 8（2D 黄金外积）★</strong></td><td><strong>8 + 8 = 16 (64 B)</strong></td><td><strong>64 (128 FLOPs)</strong></td><td><strong>2.000</strong></td><td><strong>8.0×</strong></td><td><strong>精准触达 H100 2.0 F/B 脊点，双代通杀！</strong></td></tr></tbody></table></div><p>对比 16 × 1 和 4 × 4 更令人拍案叫绝：两者同样消耗 16 个累加器寄存器、每步同样执行 16 次 FFMA，但 1D 方案（16 × 1）每步狂读 17 个元素（AI = 0.471），而 2D 正方形方案（4 × 4）每步只需读 8 个元素（AI = 1.000），访存效率直接翻倍有余！而当扩展到经典的 <strong>8 × 8 外积微核</strong>时，每个 A 元素与每个 B 元素在寄存器中双向各复用 8 次，共享内存读取带宽需求锐减整整 <strong>8 倍</strong>，稳稳突破 A100 与 H100 两代旗舰的片上共享内存微观脊点！</p>",
+      "svg": "<svg viewBox=\"0 0 840 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"310\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">2D 寄存器外积微核（8×8 微瓦片）单步 k 数据流：4 条 LDS.128 驱动 64 条 FFMA</text>\n\n  <!-- Left: SMEM Sources -->\n  <rect x=\"18\" y=\"44\" width=\"214\" height=\"248\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"125\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">共享内存（SMEM）第 k 步</text>\n\n  <rect x=\"34\" y=\"82\" width=\"182\" height=\"78\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"125\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Asᵀ[k][m0 .. m0+7]</text>\n  <rect x=\"48\" y=\"112\" width=\"74\" height=\"22\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"85\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">4 FP32</text>\n  <rect x=\"128\" y=\"112\" width=\"74\" height=\"22\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"165\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">4 FP32</text>\n  <text x=\"125\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">仅 2 条 LDS.128 (32 B)</text>\n\n  <rect x=\"34\" y=\"174\" width=\"182\" height=\"78\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"125\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Bs[k][n0 .. n0+7]</text>\n  <rect x=\"48\" y=\"204\" width=\"74\" height=\"22\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"85\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">4 FP32</text>\n  <rect x=\"128\" y=\"204\" width=\"74\" height=\"22\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.2\" stroke=\"var(--warning)\"/>\n  <text x=\"165\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">4 FP32</text>\n  <text x=\"125\" y=\"244\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">仅 2 条 LDS.128 (32 B)</text>\n\n  <text x=\"125\" y=\"278\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">合计每 k 步读 64 字节</text>\n\n  <line x1=\"234\" y1=\"168\" x2=\"262\" y2=\"168\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle: Outer Product Kernel in Register File -->\n  <rect x=\"266\" y=\"44\" width=\"330\" height=\"248\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"431\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">单线程私有寄存器文件（Rank-1 外积）</text>\n\n  <!-- regB horizontal -->\n  <rect x=\"348\" y=\"80\" width=\"224\" height=\"26\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">regB[0..7]（8 寄存器 · 每元复用 8×）</text>\n\n  <!-- regA vertical -->\n  <rect x=\"284\" y=\"116\" width=\"52\" height=\"128\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"310\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">regA</text>\n  <text x=\"310\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">[0..7]</text>\n  <text x=\"310\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">复用</text>\n  <text x=\"310\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">8×</text>\n\n  <!-- 8x8 acc matrix -->\n  <rect x=\"348\" y=\"116\" width=\"224\" height=\"128\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <line x1=\"404\" y1=\"116\" x2=\"404\" y2=\"244\" stroke=\"var(--card-border)\"/>\n  <line x1=\"460\" y1=\"116\" x2=\"460\" y2=\"244\" stroke=\"var(--card-border)\"/>\n  <line x1=\"516\" y1=\"116\" x2=\"516\" y2=\"244\" stroke=\"var(--card-border)\"/>\n  <line x1=\"348\" y1=\"148\" x2=\"572\" y2=\"148\" stroke=\"var(--card-border)\"/>\n  <line x1=\"348\" y1=\"180\" x2=\"572\" y2=\"180\" stroke=\"var(--card-border)\"/>\n  <line x1=\"348\" y1=\"212\" x2=\"572\" y2=\"212\" stroke=\"var(--card-border)\"/>\n  <rect x=\"372\" y=\"144\" width=\"176\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"460\" y=\"168\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">acc[8][8] = 64 累加器</text>\n  <text x=\"460\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全展开 64 条独立 FFMA</text>\n  <text x=\"460\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单步轰出 128 FLOPs！</text>\n\n  <text x=\"431\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">AI_SMEM = 128 FLOPs / 64 B = 2.0 FLOP/Byte</text>\n\n  <!-- Right: Performance Comparison Card -->\n  <rect x=\"614\" y=\"44\" width=\"208\" height=\"248\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"718\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">微瓦片维度效率阶梯</text>\n\n  <rect x=\"628\" y=\"80\" width=\"180\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"718\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">无分块 1×1（内积）</text>\n  <text x=\"718\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AI = 0.25 F/B · 计算占比 33%</text>\n  <text x=\"718\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">死锁于 SMEM 墙 (12.5%)</text>\n\n  <rect x=\"628\" y=\"148\" width=\"180\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"718\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1D 分块 8×1（单边复用）</text>\n  <text x=\"718\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AI = 0.44 F/B（上限 &lt; 0.5）</text>\n  <text x=\"718\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">永难突破 1.0~2.0 脊点！</text>\n\n  <rect x=\"628\" y=\"216\" width=\"180\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"718\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2D 分块 8×8（双边外积）★</text>\n  <text x=\"718\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AI = 2.00 F/B（提升 8×）</text>\n  <text x=\"718\" y=\"272\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FFMA 占比飙至 94.1%！</text>\n</svg>",
+      "svg_caption": "图 1：2D 8×8 寄存器外积微核单步数据流（4 条 LDS.128 驱动 64 条 FFMA，片上算术强度跃升至 2.0 FLOP/B）"
+    },
+    {
+      "badge": "三、LDS.128 向量读取与无冲突 Warp 拓扑",
+      "title": "把指令发射留给计算：4 条 LDS.128 喂饱 64 条 FFMA（计算指令占比高达 94.1%）",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>跨过了字节带宽账，还要再过<strong>指令发射槽（Instruction Issue Slot）</strong>这一关。在现代 SM 架构中，每个子核（Sub-Core）的 Warp 调度器每时钟周期通常只能发射 1 条指令。在 8 × 8 微瓦片里，如果每条线程用标量 32-bit 指令去共享内存读 8 个 A 和 8 个 B，需要发射 <strong>16 条 LDS.32 指令</strong>才能配 64 条 FFMA（计算占比 80%，仍有 20% 的宝贵发射周期被访存指令抢占）。</p><p>此时，我们在 6.2 节苦心经营的<strong>加载期转置存储 A<sub>s</sub><sup>T</sup>[B<sub>K</sub>][B<sub>M</sub>]</strong> 终于迎来了高光时刻！因为 A<sub>s</sub><sup>T</sup> 沿 m 连续、B<sub>s</sub> 沿 n 连续，每条线程所需的 8 个 A 元素（拆成两组连续 4 个 FP32）只需发射 <strong>2 条 128-bit 共享内存向量读取指令（LDS.128）</strong>，所需的 8 个 B 元素同样只需发射 <strong>2 条 LDS.128 指令</strong>！全步访存指令骤降至仅仅 <strong>4 条</strong>，驱动整整 <strong>64 条 FFMA</strong>——计算指令占比瞬间飙升至 <strong>64 / (64 + 4) = 94.1%</strong>，Warp 调度器几乎每一拍都在往 CUDA Core 狂喂融合乘加！</p><p>但在使用 <code>LDS.128</code> 时有一个极易踩坑的细节：一条 <code>LDS.128</code> 指令让 32 条线程每条读取 16 字节（全 Warp 共 512 字节），硬件会自动将其拆成 <strong>4 个子事务</strong>（每拍服务 8 条线程 × 16 字节 = 128 字节，正好占满全部 32 个 Bank）。为了让每个 8 线程子事务严格 0 Bank 冲突，CUTLASS 等工业库在 64 × 32 的 Warp 瓦片内部采用极其考究的<strong>交错子瓦片拓扑</strong>：32 条线程排成 <code>4 行 × 8 列</code>（每线程并非连续抱团占 8×8，而是按步长 32/16 拆成 <code>2 × 2</code> 个 <code>4 × 4</code> 子块，分别对应 2 条 <code>LDS.128</code>）。这样同一行内的线程读取相同的 16 字节 A 块时直接触发<strong>共享内存多播广播（零冲突）</strong>，不同列上的 8 条线程读取 B 块时正好均匀覆盖连续 8 × 4 = 32 个物理 Bank（同样零冲突）！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、指令级并行（ILP）与延迟隐藏编排",
+      "title": "打碎串行依赖链：64 路独立累加器与寄存器级双缓冲如何隐藏 4 拍 FFMA 与 28 拍 LDS 延迟？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在 GPU 指令微架构中，仅仅指令数量够多还不够，指令之间如果存在前后紧贴的数据依赖，Warp 记分牌（Scoreboard）依然会强行拉停流水线。必须同时面对两类片上延迟：</p><ul><li><strong>第一类：算术执行延迟（FFMA Latency ≈ 4 周期）。</strong>单条 FP32 FFMA 指令从发射到写回目标寄存器供下一条指令读取，需要经过约 4 个时钟周期的流水线深度。如果单条线程只维护 1 个累加器 <code>acc</code> 并连续沿 k 累加（内积），第 2 条 FFMA 必须等待第 1 条写回 <code>acc</code>（RAW 真数据依赖），导致单线程每隔 4 拍才能发 1 条 FFMA，流水线产生高达 <strong>75% 的算力气泡</strong>（除非靠大量并发 Warp 硬补）。而在 8 × 8 外积微核中，当前 k 步内的 <strong>64 个累加器 <code>acc[0][0] .. acc[7][7]</code> 彼此完全独立、毫无写后读依赖！</strong>即使单个 Sub-Core 上只有 2~4 个活跃 Warp，每条线程也能连续 64 拍背靠背零间隔发射 FFMA，用充沛的<strong>线程内指令级并行（ILP）</strong>把 4 拍算术延迟彻底消化干净！</li><li><strong>第二类：共享内存读取延迟（LDS Latency ≈ 20~30 周期）。</strong>尽管共享内存比 HBM 快二十多倍，但发出 <code>LDS.128</code> 后仍需等待约 25~30 拍数据才会到达寄存器。如果每步先发 4 条 <code>LDS.128</code>，紧接着下一行指令就立刻消耗刚读的 <code>regA</code> 和 <code>regB</code>，Warp 必然先干等 ~25 拍再算 64 拍，白白损失近 30% 算力！工业级解法是在寄存器层面再套一层<strong>寄存器双缓冲（Register Double Buffering / 预取）</strong>：开辟两组片段寄存器 <code>regA[2][8]</code> 与 <code>regB[2][8]</code>；在执行第 <code>k</code> 步的 64 条 FFMA 之前，抢先向第 1 组缓冲区发射第 <code>k + 1</code> 步的 4 条 <code>LDS.128</code>！随后 GPU 全速轰出第 <code>k</code> 步（使用第 0 组）的 64 条 FFMA——长达 ~28 拍的共享内存读取延迟被完美藏进了 64 拍密集算术执行的阴影里，当第 64 条 FFMA 落音时，第 <code>k + 1</code> 步数据早已端端正正躺在寄存器中待命！</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 250\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"250\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">指令级并行（ILP）与 FFMA 4 拍执行延迟隐藏对比（单线程视角时间轴）</text>\n\n  <!-- Top: Serial RAW chain -->\n  <rect x=\"20\" y=\"42\" width=\"800\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"40\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 单累加器串行依赖链（同一 acc 连续累加，每条 FFMA 必等前条 4 拍写回 → 75% 算力气泡！）</text>\n\n  <rect x=\"40\" y=\"76\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"73\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FFMA 0</text>\n  <rect x=\"110\" y=\"76\" width=\"160\" height=\"36\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"190\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">等 acc 写回（停顿 3 拍）</text>\n\n  <rect x=\"274\" y=\"76\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"307\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FFMA 1</text>\n  <rect x=\"344\" y=\"76\" width=\"160\" height=\"36\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"424\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">等 acc 写回（停顿 3 拍）</text>\n\n  <rect x=\"508\" y=\"76\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"541\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FFMA 2</text>\n  <rect x=\"578\" y=\"76\" width=\"224\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"690\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">RAW 链锁死：管线利用率仅 25%</text>\n\n  <!-- Bottom: 64 independent accumulators + reg prefetch -->\n  <rect x=\"20\" y=\"142\" width=\"800\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"40\" y=\"164\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 8×8 外积微核（64 路独立累加器 + 寄存器预取下步 k+1）—— 零停顿背靠背满载发射！</text>\n\n  <rect x=\"40\" y=\"176\" width=\"96\" height=\"42\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"88\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">预取 k+1</text>\n  <text x=\"88\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">4×LDS.128</text>\n\n  <rect x=\"142\" y=\"176\" width=\"76\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"180\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">acc[0][0]</text>\n  <text x=\"180\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拍 t+0</text>\n\n  <rect x=\"224\" y=\"176\" width=\"76\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"262\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">acc[0][1]</text>\n  <text x=\"262\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拍 t+1</text>\n\n  <rect x=\"306\" y=\"176\" width=\"76\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"344\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">acc[0][2]</text>\n  <text x=\"344\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拍 t+2</text>\n\n  <rect x=\"388\" y=\"176\" width=\"76\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"426\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">acc[0][3]</text>\n  <text x=\"426\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拍 t+3</text>\n\n  <rect x=\"470\" y=\"176\" width=\"96\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.28\" stroke=\"var(--success)\"/>\n  <text x=\"518\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">... acc[7][7]</text>\n  <text x=\"518\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拍 t+63</text>\n\n  <rect x=\"574\" y=\"176\" width=\"228\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"688\" y=\"195\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">28 拍 LDS 延迟彻底藏于 64 拍内</text>\n  <text x=\"688\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零 RAW 气泡 · 逼近 100% 发射率</text>\n</svg>",
+      "svg_caption": "图 2：单累加器串行依赖链的 75% 气泡停顿 vs 8×8 外积微核 64 路独立累加器 + 寄存器预取的零气泡满载发射"
+    },
+    {
+      "badge": "五、寄存器预算红线与 Spill 防线",
+      "title": "精准守卫 128/255 寄存器生死线：为什么忘了 #pragma unroll 会让外积微核瞬间崩盘？",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>寄存器外积微核虽威力无穷，却也是整张 GPU 算子开发中最容易触发<strong>寄存器溢出（Register Spill to Local Memory）</strong>的雷区。我们必须像会计师一样逐个核对 8 × 8 微瓦片的 32-bit 寄存器开销：</p><ul><li>输出累加器 <code>acc[8][8]</code>：固定消耗 <strong>64 个寄存器</strong>；</li><li>寄存器双缓冲片段 <code>regA[2][8]</code> 与 <code>regB[2][8]</code>：消耗 <strong>32 个寄存器</strong>（单缓冲可省至 16 个）；</li><li>全局加载中转暂存与指针/循环控制/基址偏移：约消耗 <strong>16~28 个寄存器</strong>；</li><li><strong>单线程总计约 112~124 个寄存器</strong>——精妙地卡在 256 线程/CTA 下实现 <strong>2 CTA/SM（256 × 128 = 32,768 → 2 块恰占满 65,536）</strong>的黄金阈值以内，且距离单线程 255 物理上限留有宽裕安全边际！</li></ul><p>然而，实战中有一个令无数高手折戟的<strong>编译器隐形陷阱——局部数组的动态下标寻址</strong>！GPU 的物理寄存器文件（Register File）与 CPU 内存有本质区别：<strong>GPU 硬件指令集根本不支持“用运行期变量去动态索引寄存器编号”（即不存在类似 <code>R[i]</code> 的硬件间接寻址）！</strong>如果在写 8 × 8 外积循环时，循环边界不是编译期常量，或者编译器出于代码体积保守策略没有完全展开两重循环，只要出现运行时变量下标访问 <code>acc[i][j]</code> 或 <code>regA[i]</code>，<code>ptxas</code> 编译器就别无选择，只能把整个 64 个元素的数组整体打包放逐到片外慢速的 <strong>Local Memory（本地内存，物理位于显存 HBM，仅经 L1/L2 缓存）</strong>！每一条原本 1 拍完成的寄存器 FFMA 瞬间退化成“先发 <code>LDL</code> 从本地内存读 → 做 FFMA → 再发 <code>STL</code> 写回本地内存”，算力当场暴跌 10~20 倍！因此，<strong>所有微瓦片维度必须是编译期常量，所有内层外积与寄存器访问循环必须强制加上完全展开指令（<code>#pragma unroll</code>）</strong>，编译后务必用 <code>--ptxas-options=-v</code> 核验 <code>0 bytes spill stores, 0 bytes spill loads</code>，确保零字节溢出！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "从共享内存墙到寄存器外积微核（8×8 + ILP）五步演进沙盘",
+    "subtitle": "直观演绎片上 SMEM 算术强度如何突破 1D 0.5 F/B 上限、跃升至 2.0 F/B 脊点、拉高 FFMA 发射占比并守住零 Spill 红线",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "1×1 无寄存器分块：深陷共享内存微观带宽墙",
+        "desc": "虽然 CTA 共享内存分块已解除了 HBM 瓶颈，但单线程每执行 1 次 FFMA 仍需从共享内存读取 2 个 FP32（8 B），片上算术强度仅 0.25 FLOP/B，远低于 H100 的 2.0 FLOP/B 片上脊点。",
+        "metrics": [
+          {
+            "label": "SMEM 算术强度",
+            "value": "0.25 FLOP/B",
+            "tone": "warning"
+          },
+          {
+            "label": "FFMA 指令占比",
+            "value": "33.3% (1/3)",
+            "tone": "warning"
+          },
+          {
+            "label": "H100 理论上限",
+            "value": "≤ 12.5% 峰值",
+            "tone": "warning"
+          },
+          {
+            "label": "主要停顿原因",
+            "value": "SMEM 带宽 + RAW 链",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "诊断：单 SM 共享内存每拍 128B 的口子喂不饱 256 FLOPs/拍的 CUDA Core，大量算力闲置。",
+        "points": [
+          "仅做共享内存分块只解决 HBM 墙，并未减少哪怕 1 次共享内存读取。",
+          "每条 FFMA 陪跑 2 条标量 LDS 指令，Warp 调度发射槽 66.7% 耗在片上取数上。",
+          "且单累加器连续沿 k 累加形成严密 RAW 依赖链，进一步暴露 4 拍算术延迟。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">第 1 步：无寄存器分块（1×1 内积）—— 撞上共享内存带宽墙！</text>\n  <rect x=\"24\" y=\"48\" width=\"234\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"141\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">单 SM 硬件微观 Roofline</text>\n  <text x=\"141\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">H100 SM 算力：256 FLOP/拍</text>\n  <text x=\"141\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">H100 SMEM 带宽：128 B/拍</text>\n  <rect x=\"44\" y=\"138\" width=\"194\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"141\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">SMEM 脊点 = 2.0 FLOP/B</text>\n  <text x=\"141\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">当前 1×1 仅 0.25 FLOP/B！</text>\n\n  <rect x=\"282\" y=\"48\" width=\"234\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"399\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">指令发射槽严重失衡</text>\n  <rect x=\"302\" y=\"88\" width=\"194\" height=\"28\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.2\" stroke=\"var(--error)\"/>\n  <text x=\"399\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">LDS.32 读 A + LDS.32 读 B (2 条)</text>\n  <rect x=\"302\" y=\"126\" width=\"194\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.2\" stroke=\"var(--primary)\"/>\n  <text x=\"399\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">FFMA 计算 (仅 1 条！占比 33%)</text>\n  <text x=\"399\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">算力天花板锁死在 12.5%！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">诊断：即便 HBM 带宽无穷大，1×1 内积也会被 SMEM 读带宽和 LDS 指令数量活活饿死！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "尝试 1D 寄存器分块（8×1）：遭遇 0.5 FLOP/B 数学天花板",
+        "desc": "让每条线程负责一列 8 个输出元素（8 个累加器），固定 k 读 8 个 A 和 1 个 B。B 元素虽复用 8 次，但 A 的 8 个元素仍各自只用 1 次，片上算术强度仅微升至 0.444 FLOP/B。",
+        "metrics": [
+          {
+            "label": "SMEM 算术强度",
+            "value": "0.444 FLOP/B",
+            "tone": "warning"
+          },
+          {
+            "label": "SMEM 流量缩减",
+            "value": "仅 1.78×",
+            "tone": "warning"
+          },
+          {
+            "label": "1D 理论极限",
+            "value": "严格 &lt; 0.50 FLOP/B",
+            "tone": "warning"
+          },
+          {
+            "label": "A / B 复用次数",
+            "value": "A: 1× / B: 8×",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：单边复用失衡！无论把 1D 长度拉到 8、16 还是 32，都永远无法突破 0.5 FLOP/B 死限。",
+        "points": [
+          "代数证明：2·TM / [4·(TM+1)] = 0.5 · TM/(TM+1) 恒小于 0.5。",
+          "在 H100 片上脊点 2.0 FLOP/B 面前，1D 分块理论峰值仍被死压在 25% 以下。",
+          "必须打破单边思维，同时在 M、N 两个维度做 2D 寄存器外积！"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--warning)\">第 2 步：1D 寄存器分块（8×1）—— 单边复用的渐近天花板</text>\n  <rect x=\"24\" y=\"48\" width=\"224\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"136\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">每线程计算 1 列 8 个输出</text>\n  <rect x=\"52\" y=\"88\" width=\"26\" height=\"86\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"65\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">8A</text>\n  <rect x=\"104\" y=\"88\" width=\"28\" height=\"26\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.28\" stroke=\"var(--warning)\"/>\n  <text x=\"118\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">1B</text>\n  <rect x=\"158\" y=\"88\" width=\"64\" height=\"86\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"190\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">8 累加器</text>\n  <text x=\"190\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">8 FFMA</text>\n  <text x=\"136\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">B 复用 8×，但 A 仅复用 1×！</text>\n\n  <rect x=\"266\" y=\"48\" width=\"250\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"391\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">为什么 1D 分块永远撞墙？</text>\n  <text x=\"391\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AI_SMEM = 2·TM / [4·(TM + 1)]</text>\n  <text x=\"391\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">TM = 8 时仅 0.444 FLOP/B</text>\n  <text x=\"391\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">哪怕 TM → ∞，极限也 &lt; 0.5 F/B！</text>\n  <text x=\"391\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仍落后 H100 脊点 (2.0) 整整 4.5 倍</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">结论：单边 1D 分块存在 0.5 FLOP/B 数学天花板，必须扩展为 2D 双向外积！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "2D 8×8 寄存器外积微核 + 4×LDS.128 向量读取",
+        "desc": "将单线程微瓦片升级为 8×8 正方形（64 累加器）。每 k 步仅发 2 条 LDS.128 读 8 个 A、2 条 LDS.128 读 8 个 B，随即执行 64 次全组合外积 FFMA，A 与 B 双向各复用 8 次！",
+        "metrics": [
+          {
+            "label": "SMEM 算术强度",
+            "value": "2.00 FLOP/B (↑8×)",
+            "tone": "success"
+          },
+          {
+            "label": "FFMA 指令占比",
+            "value": "94.1% (64 / 68)",
+            "tone": "success"
+          },
+          {
+            "label": "单步访存指令",
+            "value": "仅 4 条 LDS.128",
+            "tone": "success"
+          },
+          {
+            "label": "Bank 冲突路数",
+            "value": "0-Way（Asᵀ + 广播）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "飞跃：SMEM 算术强度精准触达 H100 2.0 FLOP/B 微观脊点，彻底击穿第二堵带宽墙！",
+        "points": [
+          "同样 16 个累加器，4×4（1.0 F/B）效率远超 16×1（0.47 F/B）；8×8 更是达到 2.0 F/B。",
+          "Asᵀ 按行连续存储与 Bs 齐发 LDS.128，把 16 条标量片上读压缩为区区 4 条宽指令。",
+          "Warp 内采用 2×2 子块交错映射，同行广播读 A、相邻列覆盖全 32 Bank 读 B，零冲突满载。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">第 3 步：升级为 2D 8×8 外积微核 + 128-bit 向量读取（LDS.128）</text>\n\n  <rect x=\"24\" y=\"48\" width=\"234\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"141\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">双向复用：8 + 8 → 64</text>\n  <rect x=\"44\" y=\"88\" width=\"84\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"86\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">2×LDS.128 (A)</text>\n  <rect x=\"142\" y=\"88\" width=\"96\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"190\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">2×LDS.128 (B)</text>\n  <rect x=\"44\" y=\"140\" width=\"194\" height=\"48\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"141\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">驱动 64 次 FFMA (128 FLOPs)</text>\n  <text x=\"141\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AI_SMEM = 2.0 FLOP/B ★</text>\n\n  <rect x=\"276\" y=\"48\" width=\"240\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"396\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 内无冲突映射要点</text>\n  <text x=\"396\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8×4 线程网格分担 64×32 Warp 块</text>\n  <text x=\"396\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程拆为 2×2 个 4×4 子块</text>\n  <text x=\"396\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同行线程读 A 触发硬件广播</text>\n  <text x=\"396\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">LDS.128 全速 0 Bank 冲突！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">突破：SMEM 读流量暴降 8×，计算指令发射占比从 33% 狂飙至 94.1%！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "全展开 64 路 ILP 与寄存器双缓冲预取（消灭 4 拍 + 28 拍停顿）",
+        "desc": "开启 #pragma unroll 彻底静态展开 64 条互不依赖的 FFMA，彻底掩盖 4 拍算术延迟；同时利用 regA/B 双缓冲在计算第 k 步时提前发射第 k+1 步的 4 条 LDS.128，掩盖 ~28 拍 SMEM 延迟。",
+        "metrics": [
+          {
+            "label": "FFMA 4 拍延迟",
+            "value": "64 路独立完全隐藏",
+            "tone": "success"
+          },
+          {
+            "label": "LDS ~28 拍延迟",
+            "value": "被 64 拍 FFMA 完全掩盖",
+            "tone": "success"
+          },
+          {
+            "label": "循环展开策略",
+            "value": "全静态常量下标展开",
+            "tone": "primary"
+          },
+          {
+            "label": "记分牌等待气泡",
+            "value": "趋近于 0%",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：Warp 调度器每拍连续发射无依赖 FFMA，流水线饱和度直逼硬件极限！",
+        "points": [
+          "64 个累加器彼此无写后读依赖，每条线程内部自带极高指令级并行度（ILP）。",
+          "寄存器双缓冲只需多花 16 个寄存器（从 16 升至 32），就能完全藏住 ~28 拍共享内存延迟。",
+          "绝对保证循环下标为编译期常量，严防动态间接寻址导致编译器把累加器踢入 Local Memory。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">第 4 步：指令级并行（ILP）与寄存器双缓冲交错编排</text>\n\n  <rect x=\"24\" y=\"48\" width=\"492\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全展开 64 条独立 FFMA 彻底掩盖 4 拍算术延迟 + 28 拍 LDS 延迟</text>\n\n  <rect x=\"42\" y=\"88\" width=\"132\" height=\"42\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"108\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">LDS.128 预取 k+1</text>\n  <text x=\"108\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">落入 regA_buf1 / B1</text>\n\n  <rect x=\"184\" y=\"88\" width=\"314\" height=\"42\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"341\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">消费 regA_buf0 / B0 → 64 条背靠背独立 FFMA</text>\n  <text x=\"341\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc[0][0] → acc[0][1] → ... → acc[7][7]（0 RAW 气泡）</text>\n\n  <rect x=\"42\" y=\"144\" width=\"218\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"151\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键编译约束：#pragma unroll</text>\n  <text x=\"151\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">必须把数组下标变为编译期常量！</text>\n\n  <rect x=\"276\" y=\"144\" width=\"222\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"387\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">若动态索引 acc[i][j]：</text>\n  <text x=\"387\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">强制放逐至 Local Memory 崩盘！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">寄存器双缓冲把 ~28 拍共享内存读取延迟藏进 64 拍 FFMA 中，Warp 记分牌停顿归零！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "每线程寄存器账本验收：守住 128 临界线与 0 字节 Spill",
+        "desc": "最终核查编译器 ptxas 报告：64 累加器 + 32 片段双缓冲 + ~24 地址控制 ≈ 120 寄存器/线程，严格 ≤128 寄存器/线程，实现 256 线程/CTA 下 2 CTA/SM 稳定并发且 0 字节溢出。",
+        "metrics": [
+          {
+            "label": "每线程总寄存器",
+            "value": "≈ 120 Reg (≤ 128)",
+            "tone": "success"
+          },
+          {
+            "label": "Local Spill 字节",
+            "value": "0 B 读 / 0 B 写",
+            "tone": "success"
+          },
+          {
+            "label": "SM 并发驻留",
+            "value": "2 CTA / SM (16 Warp)",
+            "tone": "primary"
+          },
+          {
+            "label": "CUDA Core 利用率",
+            "value": "80% ~ 90%+ 峰值",
+            "tone": "success"
+          }
+        ],
+        "status_line": "片上极致达成！剩余唯一性能损耗来自单缓冲跨 K 窗口时的 HBM 长延迟——进入 6.4 节双缓冲异步拷贝！",
+        "points": [
+          "通过 --ptxas-options=-v 检查寄存器数与 spill bytes，是上线前必过的硬门槛。",
+          "双 CTA 驻留配合 64 路高 ILP，完美诠释高 ILP 胜过盲目追求 100% Occupancy 的工程真理。",
+          "此时片上计算已经炉火纯青，下一步通过 cp.async 与共享内存双缓冲把片外 HBM 搬运完全藏进计算阴影中。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">第 5 步：每线程寄存器账本验收（严防 128 并发红线与 255 溢出悬崖）</text>\n\n  <rect x=\"24\" y=\"48\" width=\"268\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">8×8 外积微核每线程寄存器消耗账本</text>\n  <rect x=\"40\" y=\"84\" width=\"236\" height=\"24\" rx=\"3\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"158\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">累加器 acc[8][8]：64 Reg</text>\n  <rect x=\"40\" y=\"114\" width=\"236\" height=\"24\" rx=\"3\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"158\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">双缓冲 regA/B[2][8]：32 Reg</text>\n  <rect x=\"40\" y=\"144\" width=\"236\" height=\"24\" rx=\"3\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指针/步长/预取暂存：~24 Reg</text>\n  <text x=\"158\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总计 ≈ 120 Reg ≤ 128 红线 ✓</text>\n\n  <rect x=\"308\" y=\"48\" width=\"208\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"412\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">硬件验证闭环</text>\n  <text x=\"412\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Local Spill = 0 字节 ✓</text>\n  <text x=\"412\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">256 × 120 = 30,720 Reg</text>\n  <text x=\"412\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单 SM 稳驻 2 CTA (16 Warp)</text>\n  <text x=\"412\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">实测算力突破 80%+ 峰值！</text>\n\n  <rect x=\"24\" y=\"218\" width=\"492\" height=\"42\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">完结片上计算优化！下一步（6.4）：用双缓冲 + cp.async 隐藏片外 HBM 长延迟！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "在 SGLang 的 CUDA Core 矩阵乘法源码中，寄存器级向量微核的高效指令生成与外积式多维寄存器驻留复用分别沉淀在 `gemm/dot_product.cuh`（底层的全展开 FMA 向量计算原语）与 `tiny_gemm/simt.cuh`（二维寄存器阵列 `wv[kRows][kUnroll]` × `xv[M_TILE][kUnroll]` 的全展开外积组合复用）。",
+    "dictionary": [
+      {
+        "concept": "全展开向量融合乘加微核",
+        "symbol": "device::dot_product_vec",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/gemm/dot_product.cuh",
+        "note": "对打包向量执行编译期完全展开的 FP32 FMA 累加；在 Blackwell 上直调混合精度 fma_f32_bf16，老架构精确转换后乘加，保证单次舍入一致性。"
+      },
+      {
+        "concept": "二维权重/激活寄存器驻留阵列",
+        "symbol": "weight_vec_t wv[kRows][kUnroll] / vec_t xv[M_TILE][kUnroll]",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/simt.cuh",
+        "note": "将整个权重分块和激活分块完整载入私有寄存器二维数组，后续所有 (m, r) 组合均在寄存器内完成零访存外积式复用。"
+      },
+      {
+        "concept": "静态全展开编译指示（防 Local Spill）",
+        "symbol": "#pragma unroll",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/simt.cuh",
+        "note": "强制编译器将编译期常量边界循环完全展平，把二维数组下标全部化为静态寄存器名，杜绝间接寻址引发的 Local Memory 溢出。"
+      },
+      {
+        "concept": "多输出组合外积复用循环",
+        "symbol": "o = 0 .. M_TILE * kRows - 1",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/simt.cuh",
+        "note": "用 M_TILE 个激活向量与 kRows 个权重向量做全组合外积（M_TILE × kRows 个输出），每条加载数据在寄存器中复用 M_TILE / kRows 次。"
+      },
+      {
+        "concept": "混合精度直通 FMA 硬件指令封装",
+        "symbol": "math::fma_f32_bf16",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/gemm/dot_product.cuh",
+        "note": "在支持原生 BF16×BF16→FP32 标量 FMA 的新架构上省去显式类型转换指令，进一步提升计算指令发射占比。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：全展开向量 FMA 计算微核 (dot_product.cuh)",
+        "title": "dot_product_vec 的指令级展开、混合精度 FMA 与比特级确定性设计",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/gemm/dot_product.cuh",
+        "lines": "L19-L46",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在 SIMT CUDA Core 矩阵乘法内层微核中，激活与权重以宽位对齐向量（如 <code>AlignedVector&lt;bf16x2_t, N&gt;</code>）驻留在寄存器中。如果循环不展开或者采用先逐对相乘再单独相加的写法，不仅会引入多余的转换/指令发射气泡，还会破坏 IEEE 融合乘加（FMA）的单次舍入精度与批量不变性。</p><p><strong>核心设计逻辑：</strong><code>dot_product_vec</code> 接收模板编译期常量长度 <code>N</code>，用 <code>#pragma unroll</code> 彻底展平向量内所有元素，保证所有寄存器访问均为静态编号（0 Spill）；在 Blackwell 及以上架构直接发射 <code>math::fma_f32_bf16</code> 硬件原生混合精度 FMA 指令（省去转换指令槽），而在 Hopper/Ampere 架构上先无损转为 <code>fp32x2_t</code>（BF16→FP32 为精确位扩展，无舍入误差）再执行标准 FP32 FMA，确保跨架构具备完全一致的单次舍入语义与满载算术吞吐。</p>",
+        "code": "// 按严格元素顺序计算 sum_i (a[i] * b[i]) 并累加至 FP32 累加器 acc\n// 每个乘积累加仅执行 1 次融合乘加（FMA）舍入，兼顾最高指令发射率与跨架构比特确定性\ntemplate <std::size_t N>\nSGL_DEVICE void dot_product_vec(AlignedVector<bf16x2_t, N> a, AlignedVector<bf16x2_t, N> b, float& acc) {\n#pragma unroll  // 强制编译期完全展开，消除循环控制开销并确保 a[i]/b[i] 全部驻留物理寄存器\n  for (uint32_t i = 0; i < N; ++i) {\n#if SGL_ARCH_BLACKWELL_OR_GREATER\n    // Blackwell 原生支持 BF16×BF16+FP32 -> FP32 标量 FMA，直接消去类型转换指令！\n    acc = math::fma_f32_bf16(a[i].x, b[i].x, acc);\n    acc = math::fma_f32_bf16(a[i].y, b[i].y, acc);\n#else\n    // 通用架构：BF16 到 FP32 的扩展严格无损，随后由编译器合并为两条独立 FFMA 硬件指令\n    const auto [a0, a1] = cast<fp32x2_t>(a[i]);\n    const auto [b0, b1] = cast<fp32x2_t>(b[i]);\n    acc += a0 * b0;\n    acc += a1 * b1;\n#endif\n  }\n}\n\n// 重载版本：支持 BF16 激活与高精度 FP32 权重的混合精度寄存器微核\ntemplate <std::size_t N>\nSGL_DEVICE void dot_product_vec(AlignedVector<bf16x2_t, N> a, AlignedVector<fp32x2_t, N> b, float& acc) {\n#pragma unroll\n  for (uint32_t i = 0; i < N; ++i) {\n    acc = math::fma_f32_bf16(a[i].x, b[i].x, acc);\n    acc = math::fma_f32_bf16(a[i].y, b[i].y, acc);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2：二维寄存器外积复用与全展开编排 (simt.cuh)",
+        "title": "wv[kRows][kUnroll] 与 xv[M_TILE][kUnroll] 寄存器驻留及双向外积式重用",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/simt.cuh",
+        "lines": "L76-L114",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>若每次计算一个输出 <code>out[m, n]</code> 都重新去内存读一遍激活行 <code>x[m, :]</code> 与权重行 <code>w[n, :]</code>，访存流量将随 <code>M_TILE × kRows</code> 呈平方级爆炸。本段代码正是 6.3 节“寄存器 2D 外积微核”思想在 SGLang 工业小矩阵内核中的直接落地。</p><p><strong>核心执行逻辑与权衡：</strong>先用全展开循环把 <code>kRows</code> 行权重一次性载入私有二维寄存器数组 <code>wv[kRows][kUnroll]</code>（甚至在等待上游 PDL 依赖前就抢跑加载权重，完美隐藏 HBM 延迟！），随后将 <code>M_TILE</code> 行激活载入私有二维寄存器数组 <code>xv[M_TILE][kUnroll]</code>。在计算阶段，循环 <code>o = 0 .. M_TILE * kRows - 1</code> 对 <code>xv[o / kRows]</code> 与 <code>wv[o % kRows]</code> 执行笛卡尔全组合点积：<strong>每条权重向量在寄存器中被复用了 <code>M_TILE</code> 次，每条激活向量在寄存器中被复用了 <code>kRows</code> 次</strong>！由于 <code>M_TILE</code>、<code>kRows</code>、<code>kUnroll</code> 全是编译期常量且所有循环均加 <code>#pragma unroll</code>，全部三维计算展开为无分支、零 Local Spill 的纯寄存器 FMA 流。</p>",
+        "code": "// 1. 权重分块预载入二维寄存器数组：kRows 行权重不依赖上游输出，可在 PDL 等待前抢跑加载隐藏延迟\nweight_vec_t wv[kRows][kUnroll];\n#pragma unroll  // 静态常量边界全展开，保证 wv 100% 映射为物理寄存器（0 Local Spill）\nfor (uint32_t r = 0; r < kRows; ++r) {\n#pragma unroll\n  for (uint32_t u = 0; u < kUnroll; ++u) {\n    wv[r][u].load(w_tile + r * K, lane + u * kLanes);  // 宽位向量合并加载\n  }\n}\n\nPDLWaitPrimary<kUsePDL>();  // 等待上游核函数写完激活 x\n\n// 2. 激活分块载入二维寄存器数组：每线程驻留 M_TILE 行激活的局部切片\nconst auto x_tile = params.x + m_begin * params.stride_x;\nvec_t xv[M_TILE][kUnroll];\n#pragma unroll\nfor (uint32_t m = 0; m < M_TILE; ++m) {\n#pragma unroll\n  for (uint32_t u = 0; u < kUnroll; ++u) {\n    xv[m][u].load(assume_global(x_tile + m * params.stride_x), lane + u * kLanes);\n  }\n}\n\n// 3. 纯寄存器 2D 外积组合复用：用 M_TILE + kRows 份寄存器数据驱动 M_TILE * kRows 个输出计算\nif constexpr (!Trait::kCrossWarp) {\n#pragma unroll\n  for (uint32_t o = 0; o < kOutputs; ++o) {  // kOutputs = M_TILE * kRows\n    float acc = 0.0f;\n#pragma unroll\n    for (uint32_t u = 0; u < kUnroll; ++u) {\n      // xv 复用 kRows 次，wv 复用 M_TILE 次，内层零全局/共享内存访问！\n      dot_product_vec(xv[o / kRows][u], wv[o % kRows][u], acc);\n    }\n    const auto sum = warp::reduce_sum<kLanes>(acc);  // 零 SMEM 寄存器洗牌树规约\n    if (lane == o % kLanes) store(o, sum);           // 各 lane 轮流负责一个输出写回，均衡存储压力\n  }\n  PDLTriggerSecondary<kUsePDL>();\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在单 SM 拥有 128 个 FP32 CUDA Core（256 FLOPs/拍）与 128 B/拍共享内存带宽的 GPU（如 H100）上，如果仅做 Block 级共享内存分块而不做寄存器分块（单线程 1×1），即便共享内存完全零 Bank 冲突，理论算力也会被片上共享内存带宽锁死在峰值的 12.5%。",
+        "ans": "T",
+        "ok": "核算极其精准！H100 片上 SMEM 脊点为 256 / 128 = 2.0 FLOP/B，而 1×1 内积 AI_SMEM 仅 2/8 = 0.25 FLOP/B，0.25 / 2.0 = 12.5%！",
+        "bad": "正确结论为真！片上 SMEM 也有自己的微观 Roofline：128 B/拍支撑 256 FLOPs/拍要求 AI_SMEM ≥ 2.0 F/B，仅 0.25 F/B 的 1×1 实现上限只有 12.5%。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "寄存器级外积微核（Outer Product）的核心循环变换是把规约维 k 放到微瓦片二维循环 (i, j) 的外层，从而在固定 k 步读入 regA[TM] 与 regB[TN] 后，直接在纯寄存器中完成全部 TM × TN 个累加器的秩-1 更新。",
+        "ans": "T",
+        "ok": "完全正确！正是将 k 外提，才使得当前步载入的 regA 与 regB 在寄存器内完成了笛卡尔全组合双向复用。",
+        "bad": "正确结论为真！外积微核与内积的根本区别就在于把 k 循环提到 (i, j) 外层，使单步读取的 TM+TN 个寄存器数据驱动 TM×TN 次 FMA。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "采用 1D 寄存器分块（例如单线程计算一列 32 × 1 个输出元素），只要把一维长度 TM 拉得足够长，就可以让共享内存级算术强度 AI_SMEM 突破 2.0 FLOP/Byte。",
+        "ans": "F",
+        "ok": "数学直觉敏锐！1D 分块中 AI_SMEM = 2·TM / [4·(TM+1)] = 0.5·TM/(TM+1)，无论 TM 多大永远严格小于 0.5 FLOP/Byte，绝不可能突破 2.0！",
+        "bad": "错！1D 分块只复用了 B 而未复用 A，代入公式可知当 TM→∞ 时，AI_SMEM 的数学渐近上限仅为 0.5 FLOP/Byte，必须用 2D 分块才能破墙！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 8 × 8 寄存器外积微核中，将读取 Asᵀ 与 Bs 的指令从标量 32-bit（LDS.32）升级为 128-bit 向量读（LDS.128），不仅可以把片上读取字节数减少 4 倍，还可以把 FFMA 计算指令发射占比提高至 94.1%。",
+        "ans": "F",
+        "ok": "精准抓住了“指令数 vs 字节数”的细微陷阱！LDS.128 将每步共享内存读【指令数】从 16 条砍为 4 条（减 4 倍，使 FFMA 发射占比升至 64/68 = 94.1%），但读取的总【字节数】仍为 16×4 = 64 字节不变！",
+        "bad": "注意审题！LDS.128 减少的是 4 倍的【访存指令发射条数】（16 条→4 条，FFMA 占比升至 94.1%），而每步从 SMEM 读取的总【字节数】依然是 64 字节并未减少 4 倍！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "由于 8 × 8 寄存器外积微核在单步 k 迭代中更新 64 个彼此独立的累加器寄存器，这 64 条 FFMA 指令之间没有写后读（RAW）数据依赖，因此能够背靠背连续发射，有效隐藏约 4 个时钟周期的 FFMA 流水线执行延迟。",
+        "ans": "T",
+        "ok": "完全正确！64 个互不依赖的累加器赋予单线程极高的指令级并行度（ILP），彻底粉碎了单累加器串行依赖链的 75% 气泡。",
+        "bad": "正确结论为真！独立累加器之间无 RAW 依赖，单线程连续发射不同 acc[i][j] 的 FFMA 即可无缝填满 4 拍算术流水线深度。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在编写 8 × 8 外积微核时，只要总寄存器数不超过每线程 255 个上限，即使不展开两重外积循环而采用运行期动态下标访问局部数组 acc[i][j]，编译器也会自动把这 64 个元素稳稳放在物理寄存器中。",
+        "ans": "F",
+        "ok": "抓住了 GPU 编译架构的王炸考点！GPU 物理寄存器不支持运行期动态间接寻址；只要局部数组出现动态下标，编译器会被迫把整个数组放逐到片外 Local Memory（Spill），性能断崖暴跌！",
+        "bad": "错！GPU 硬件不支持动态索引物理寄存器，必须使用编译期常量边界加 #pragma unroll 彻底静态展开，否则全部 64 个累加器将整体溢出至 Local Memory！"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某 GPU 单个 SM 具备 64 个 FP32 运算单元（单拍 128 FLOPs）与 32-Bank 共享内存（单拍 128 字节）。当运行一个 1×1（无寄存器分块）的共享内存 SGEMM 时，即便全局内存命中且共享内存 0 Bank 冲突，其单 SM 每周期最多能完成的 FP32 算术吞吐量及算力占比上限为：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 16 FLOPs/拍（占峰值 12.5%）"
+          },
+          {
+            "v": "B",
+            "t": "B. 32 FLOPs/拍（占峰值 25.0%）"
+          },
+          {
+            "v": "C",
+            "t": "C. 64 FLOPs/拍（占峰值 50.0%）"
+          },
+          {
+            "v": "D",
+            "t": "D. 128 FLOPs/拍（占峰值 100.0%）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准！1×1 内积 AI_SMEM = 0.25 FLOP/B，乘以单 SM 每拍 128 B 共享内存带宽 = 32 FLOPs/拍，占 128 FLOPs/拍峰值的 25.0%！",
+        "bad": "套用微观 Roofline：吞吐上限 = AI_SMEM × SMEM 带宽 = 0.25 FLOP/B × 128 B/拍 = 32 FLOPs/拍，32 / 128 = 25.0%，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的三种单线程寄存器微瓦片设计（设计 X：16×1，设计 Y：4×4，设计 Z：8×8）。关于三者的片上共享内存算术强度（AI_SMEM）排序与定量比值，正确的是：",
+        "svg": "<svg viewBox=\"0 0 680 180\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"680\" height=\"180\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"340\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">单线程寄存器微瓦片三种候选设计（FP32，每 k 步共享内存读取与 FFMA 数量对比）</text>\n  <rect x=\"22\" y=\"42\" width=\"200\" height=\"122\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"122\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">设计 X：16 × 1（1D）</text>\n  <text x=\"122\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 16 A + 1 B = 17 FP32</text>\n  <text x=\"122\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行 16 FFMA (32 FLOPs)</text>\n  <text x=\"122\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">累加器：16 Reg</text>\n\n  <rect x=\"240\" y=\"42\" width=\"200\" height=\"122\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"340\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">设计 Y：4 × 4（2D）</text>\n  <text x=\"340\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 4 A + 4 B = 8 FP32</text>\n  <text x=\"340\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行 16 FFMA (32 FLOPs)</text>\n  <text x=\"340\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">累加器：16 Reg</text>\n\n  <rect x=\"458\" y=\"42\" width=\"200\" height=\"122\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"558\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">设计 Z：8 × 8（2D）</text>\n  <text x=\"558\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 8 A + 8 B = 16 FP32</text>\n  <text x=\"558\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行 64 FFMA (128 FLOPs)</text>\n  <text x=\"558\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">累加器：64 Reg</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 设计 X 与设计 Y 累加器同为 16 个，故两者 AI_SMEM 相等，均为 1.0 FLOP/B"
+          },
+          {
+            "v": "B",
+            "t": "B. 设计 X 为 0.471 FLOP/B，设计 Y 为 1.000 FLOP/B，设计 Z 为 2.000 FLOP/B（设计 Y 比同累加器数的 X 高 2.125 倍！）"
+          },
+          {
+            "v": "C",
+            "t": "C. 设计 X 为 0.500 FLOP/B，设计 Y 为 2.000 FLOP/B，设计 Z 为 4.000 FLOP/B"
+          },
+          {
+            "v": "D",
+            "t": "D. 设计 Z 的 AI_SMEM 虽高，但因每步读取 16 个元素多于设计 Y 的 8 个，其总 SMEM 读取流量反而是设计 Y 的 2 倍"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全正确！X = 32/(17×4) = 0.471 F/B；Y = 32/(8×4) = 1.000 F/B；Z = 128/(16×4) = 2.000 F/B！注意 Z 单线程多读 2 倍但干了 4 倍的活，全块总 SMEM 流量反而是 Y 的一半（D 错）！",
+        "bad": "代入 AI_SMEM = 0.5·TM·TN/(TM+TN)：X=0.5×16/17≈0.471，Y=0.5×16/8=1.000，Z=0.5×64/16=2.000，Y 是 X 的 17/8 = 2.125 倍，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在一个 8 × 8 寄存器外积微核中，若采用转置的 Asᵀ 与原位 Bs 并启用 128-bit 向量读取（LDS.128），则单条线程在每个 k 步内需要发射的 LDS.128 指令数、FFMA 指令数以及 FFMA 指令发射占比分别是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 16 条 LDS + 64 条 FFMA，计算占比 80.0%"
+          },
+          {
+            "v": "B",
+            "t": "B. 8 条 LDS.128 + 64 条 FFMA，计算占比 88.9%"
+          },
+          {
+            "v": "C",
+            "t": "C. 4 条 LDS.128 + 64 条 FFMA，计算占比 94.1%"
+          },
+          {
+            "v": "D",
+            "t": "D. 2 条 LDS.128 + 64 条 FFMA，计算占比 97.0%"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "计算准确！每步读 8 个 FP32 的 A 需 8/4 = 2 条 LDS.128，读 8 个 FP32 的 B 需 2 条 LDS.128，共 4 条 LDS.128 喂饱 64 条 FFMA，占比 64 / (64 + 4) = 94.1%！",
+        "bad": "每条 LDS.128 读 4 个 FP32，故 8 个 A 需 2 条、8 个 B 需 2 条，合计 4 条访存指令；配 64 条 FFMA，占比 64/68 ≈ 94.1%，选 C。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 8 × 8 寄存器外积微核中，为了隐藏共享内存读取（LDS.128）长达约 25~30 个时钟周期的片上访存延迟，工业界最常用的微核级指令编排手段是：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在每条 LDS.128 后面立刻插入一次全线程块同步栅栏 __syncthreads()"
+          },
+          {
+            "v": "B",
+            "t": "B. 增大单线程微瓦片至 16×16 以强行拉长循环时间"
+          },
+          {
+            "v": "C",
+            "t": "C. 引入寄存器级双缓冲（regA[2][8], regB[2][8]），在发射第 k 步的 64 条 FFMA 前抢先发起第 k+1 步的 4 条 LDS.128 预取"
+          },
+          {
+            "v": "D",
+            "t": "D. 禁用循环展开，让硬件分支预测器自动超前读取共享内存"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准无误！寄存器双缓冲让第 k+1 步的 ~28 拍 LDS 延迟与第 k 步的 64 拍 FFMA 完美重叠，额外仅花 16 个寄存器即可把片上访存停顿清零！",
+        "bad": "隐藏 LDS 延迟的标准范式是寄存器双缓冲预取：先发 k+1 步的 LDS.128 到备用寄存器槽，再利用当前 k 步的 64 拍密集 FFMA 掩盖其 28 拍延迟，选 C。"
+      },
+      {
+        "id": "mc5",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】相较于传统的单点内积微核，2D 寄存器外积微核（Outer Product Micro-Kernel）带来的核心硬件收益包括：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将规约维 k 外提，使载入寄存器的每份 A、B 片段被横向和纵向分别复用 TN、TM 次，大幅削减 SMEM 带宽需求"
+          },
+          {
+            "v": "B",
+            "t": "B. 同一 k 步内产生 TM × TN 个彼此独立的 FFMA 累加操作，打破单累加器 RAW 依赖链，极大提升线程内 ILP"
+          },
+          {
+            "v": "C",
+            "t": "C. 使单条线程能覆盖大片输出面积（如 64 个元素），从而只需 256 条线程即可支撑 128×128 的超大 CTA 瓦片"
+          },
+          {
+            "v": "D",
+            "t": "D. 彻底消除了片上共享内存的使用需求，不再需要 Block 级共享内存分块"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "透彻理解！A（SMEM 双向复用）、B（独立累加器高 ILP）、C（256 线程撑起 128×128 大 CTA，反哺 HBM 复用率）全对；D 错，寄存器外积仍需共享内存作为 CTA 级数据底座。",
+        "bad": "核对选项：A、B、C 准确概括了 2D 寄存器外积的三大红利；寄存器无法跨线程共享，仍高度依赖共享内存拦截 HBM 流量（D 错），选 A、B、C。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】某工程师编写了一个 256 线程/CTA 的 8 × 8 寄存器外积 SGEMM，编译后检查发现实测算力极低。下列哪些原因可能导致严重的寄存器溢出（Local Memory Spill）或占用率断崖？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 外积两重循环忘记加 #pragma unroll 或使用了运行时变量边界，导致 acc[8][8] 动态索引被编译器放逐至 Local Memory"
+          },
+          {
+            "v": "B",
+            "t": "B. 额外声明了过多临时数组，使每线程寄存器消耗从 124 暴涨至 140，单 SM 驻留 CTA 从 2 个腰斩为 1 个"
+          },
+          {
+            "v": "C",
+            "t": "C. 错误地试图在单线程内塞入 16×16（256 个累加器），直接超过单线程 255 寄存器的物理硬上限"
+          },
+          {
+            "v": "D",
+            "t": "D. 在核函数中使用了 2 个共享内存数组 Asᵀ 和 Bs，总计占用 16 KB 共享内存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "火眼金睛！A（动态索引触发 Spill）、B（跨过 128 临界线引发并发腰斩）、C（突破 255 单线程物理硬顶必 Spill）全中；16 KB 共享内存极轻（容 10+ CTA），绝不会引起寄存器溢出或并发断崖（D 错）。",
+        "bad": "逐项分析：A、B、C 均是寄存器溢出与并发悬崖的经典元凶；16 KB 共享内存非常充裕（D 错），选 A、B、C。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "某 GPU 单 SM 每时钟周期可执行 256 次 FP32 浮点运算，而 32-Bank 共享内存单拍物理读取上限为 128 字节，因此其片上共享内存微观 Roofline 脊点为 （空1） FLOP/Byte；无寄存器分块（1×1）的片上算术强度仅 （空2） FLOP/Byte，导致算力被死锁在 12.5%。",
+        "blanks": [
+          {
+            "ph": "空1：片上 SMEM 脊点",
+            "std": "2.0",
+            "accept": [
+              "2",
+              "2.0",
+              "2.0 FLOP/B",
+              "2 FLOP/B",
+              "2 FLOP/Byte"
+            ]
+          },
+          {
+            "ph": "空2：1×1 片上算术强度",
+            "std": "0.25",
+            "accept": [
+              "0.25",
+              "1/4",
+              "0.25 FLOP/B",
+              "0.25 FLOP/Byte"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "2D 寄存器外积微核将规约循环 （空1） 提到微瓦片二维循环 (i, j) 的外层；单步固定该索引读入 TM 个 A 元素和 TN 个 B 元素后，在纯寄存器中执行 （空2） 次 FFMA 融合乘加更新。",
+        "blanks": [
+          {
+            "ph": "空1：被外提的规约维度符号",
+            "std": "k",
+            "accept": [
+              "k",
+              "K",
+              "k维",
+              "K维",
+              "规约维k"
+            ]
+          },
+          {
+            "ph": "空2：单步 FFMA 次数表达式",
+            "std": "TM × TN",
+            "accept": [
+              "TM*TN",
+              "TM×TN",
+              "TM × TN",
+              "T_M*T_N",
+              "T_M×T_N",
+              "tm*tn"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "1D 寄存器分块（TM × 1）无论 TM 取多大，其片上共享内存算术强度的数学渐近上限永远严格小于 （空1） FLOP/Byte；而采用 2D 8 × 8 寄存器外积微核时，A 与 B 在寄存器中双向各复用 8 次，片上算术强度精准跃升至 （空2） FLOP/Byte。",
+        "blanks": [
+          {
+            "ph": "空1：1D 分块渐近上限",
+            "std": "0.5",
+            "accept": [
+              "0.5",
+              "0.50",
+              "1/2",
+              "0.5 FLOP/B",
+              "0.5 FLOP/Byte"
+            ]
+          },
+          {
+            "ph": "空2：8×8 片上算术强度",
+            "std": "2.0",
+            "accept": [
+              "2",
+              "2.0",
+              "2.00",
+              "2 FLOP/B",
+              "2.0 FLOP/B"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 8 × 8 外积微核中，结合转置的 Asᵀ 与原位 Bs 启用 128-bit 向量读取（LDS.128）后，每步 k 仅需发射 （空1） 条片上读取指令即可支撑 64 条 FFMA 计算指令，使计算指令发射占比高达 （空2）%（保留一位小数）。",
+        "blanks": [
+          {
+            "ph": "空1：每步 LDS.128 指令总数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4条",
+              "2+2"
+            ]
+          },
+          {
+            "ph": "空2：FFMA 发射占比（%）",
+            "std": "94.1",
+            "accept": [
+              "94.1",
+              "94.1%",
+              "94.12",
+              "94.12%"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "单累加器内积循环因每条 FFMA 均依赖前一条写回同一累加器，存在严重的 （空1） 数据依赖链，暴露约 4 拍算术延迟；而在 8 × 8 外积微核中，配合开辟两组片段寄存器的 （空2） 技术，可进一步把约 28 拍的 LDS.128 读取延迟完全隐藏在 64 条独立 FFMA 的执行期间。",
+        "blanks": [
+          {
+            "ph": "空1：写后读三字母缩写",
+            "std": "RAW",
+            "accept": [
+              "RAW",
+              "raw",
+              "写后读",
+              "真依赖",
+              "Read-After-Write"
+            ]
+          },
+          {
+            "ph": "空2：片段寄存器预取技术名",
+            "std": "寄存器双缓冲",
+            "accept": [
+              "寄存器双缓冲",
+              "双缓冲",
+              "Register Double Buffering",
+              "双缓冲预取",
+              "寄存器预取",
+              "预取"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "8 × 8 寄存器外积微核（启用寄存器双缓冲）中，输出累加器需占用 64 个寄存器，两组 A/B 片段缓冲区共占用 （空1） 个寄存器；为避免编译器因动态索引将数组整体放逐至慢速的 （空2），所有微瓦片循环必须使用编译期常量边界并强制完全展开。",
+        "blanks": [
+          {
+            "ph": "空1：regA[2][8]+regB[2][8] 数量",
+            "std": "32",
+            "accept": [
+              "32",
+              "32个",
+              "16+16"
+            ]
+          },
+          {
+            "ph": "空2：溢出的片外存储空间名",
+            "std": "Local Memory",
+            "accept": [
+              "Local Memory",
+              "local memory",
+              "本地内存",
+              "局部内存",
+              "Local",
+              "片外本地内存"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "片上共享内存微观 Roofline 诊断与 1D/2D 寄存器分块数学证明",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K3"
+        ],
+        "prompt": "请定量解答以下两个核心问题：\n① 以 H100 SM（128 个 FP32 CUDA Core，每拍 256 FLOPs；共享内存 32-Bank，每拍 128 B）为例，推算仅做 Block 级共享内存分块（1×1）时的片上算术强度、理论算力占比上限以及指令发射槽分配困境；\n② 写出单线程 TM × TN 寄存器微瓦片的片上算术强度通用公式，严格证明为什么 1D 分块（TM × 1）永远无法突破 0.5 FLOP/B，而 2D 8 × 8 外积微核正好打穿 H100 的共享内存墙。",
+        "svg": null,
+        "demo": "① 1×1 共享内存分块的片上微观瓶颈：\n- H100 单 SM 的共享内存微观脊点 = (256 FLOPs/拍) / (128 B/拍) = 2.0 FLOP/Byte。\n- 若不做寄存器分块（1×1），每执行 1 次 FFMA（2 FLOPs）需读 1 个 A 和 1 个 B（共 8 字节），故 AI_SMEM = 2 / 8 = 0.25 FLOP/Byte。\n- 理论最高吞吐 = 0.25 × 128 = 32 FLOPs/拍，仅占 256 FLOPs/拍峰值的 12.5%！同时每发射 1 条 FFMA 必须配 2 条 LDS.32 指令，计算发射占比仅 33.3%，发射槽严重被访存指令堵塞。\n② 通用公式与 1D vs 2D 严格证明：\n- 通用公式：单线程每 k 步读 TM 个 A 和 TN 个 B（共 4(TM+TN) B），执行 TM·TN 次 FFMA（2·TM·TN FLOPs），因此 AI_SMEM = (2·TM·TN) / [4(TM+TN)] = 0.5 · TM·TN / (TM+TN)。\n- 1D 分块（TN = 1）：AI_SMEM = 0.5 · TM / (TM + 1) < 0.5 · (TM+1)/(TM+1) = 0.5 FLOP/Byte！因为 A 元素完全没有复用（每个仅用 1 次），即使 TM 无限大，算术强度仍永远严格小于 0.5 FLOP/B，最多只能发挥 H100 峰值的 25%，绝无可能撞破 2.0 脊点。\n- 2D 8×8 外积微核：A 与 B 双向各复用 8 次，AI_SMEM = 0.5 × 64 / 16 = 2.00 FLOP/Byte，精准等于 H100 片上 SMEM 脊点（且是 A100 1.0 F/B 脊点的两倍），彻底打破片上共享内存带宽墙！",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 5,
+            "label": "【5分】准确算出 H100 片上脊点 2.0 F/B、1×1 的 0.25 F/B、12.5% 上限以及 33.3% 指令发射占比瓶颈。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K3",
+            "pts": 5,
+            "label": "【5分】准确给出通用公式，严格证明 1D 恒 < 0.5 F/B 的数学上限，并算得 2D 8×8 恰达 2.0 F/B 脊点。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "8×8 外积微核指令流编排与双层延迟隐藏（FFMA + LDS.128）",
+        "pts": 10,
+        "ks": [
+          "K2",
+          "K4",
+          "K5"
+        ],
+        "prompt": "在一个基于 Asᵀ[BK][BM] 与 Bs[BK][BN] 的 8 × 8 寄存器外积微核中，请详细阐述：\n① 如何通过循环重排（外积）与 128-bit 共享内存向量读（LDS.128）将每步 k 的访存指令数压缩到极致，给出精确的指令配比；\n② 解释该微核如何同时隐藏长达 4 拍的 FFMA 算术流水线延迟与长达 ~28 拍的 LDS.128 共享内存访存延迟，画出或清晰描述 k 步与 k+1 步的寄存器双缓冲交错执行时序。",
+        "svg": null,
+        "demo": "① 外积重排与 LDS.128 极致指令配比：\n- 将 k = 0..BK−1 循环提到外层。得益于 6.2 节对 A 子块的加载期转置存储 Asᵀ[BK][BM]（以及天然行连续的 Bs[BK][BN]），单条线程在每个 k 步所需的 8 个 A 元素（分成 2 组连续 4 个）与 8 个 B 元素（分成 2 组连续 4 个）均满足 16 字节连续对齐。\n- 因此仅需发射 2 条 LDS.128（读 A）+ 2 条 LDS.128（读 B）= 4 条片上读指令，即可驱动完整展开的 8×8 = 64 条 FFMA 计算指令，FFMA 指令发射占比高达 64 / 68 = 94.1%！\n② 双层片上延迟隐藏机制：\n- 隐藏 4 拍 FFMA 执行延迟：在当前 k 步中，acc[0][0] 到 acc[7][7] 共 64 个输出累加器寄存器彼此完全无 RAW 写后读依赖。只要按行或按列顺序依次发射全部 64 条 FFMA，相邻指令目标寄存器互不冲突，直到 64 拍后的下一轮 k+1 才会再次读回 acc[0][0]（64 拍 >> 4 拍），完全消除算术依赖气泡。\n- 隐藏 ~28 拍 LDS.128 读取延迟：开辟两组片段寄存器缓冲区 regA[2][8]、regB[2][8]。进入 k 循环前先发射第 k=0 步的 4 条 LDS.128 存入槽位 0；在循环体第 k 步中，先向槽位 (k+1)&1 抢先发射第 k+1 步的 4 条 LDS.128，紧接着不加等待地直接消耗槽位 k&1 中的就绪数据执行 64 条 FFMA！长达 ~28 拍的片上读延迟被完全吞没在 64 拍密集算术执行阴影内，实现零停顿满速流水。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】阐明 k 循环外提的外积执行流及借助 Asᵀ/Bs 连续行布局解锁 128-bit 读取的因果逻辑。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】精准算出 2+2=4 条 LDS.128 驱动 64 条 FFMA，计算指令发射占比 94.1%。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰拆解 64 独立累加器隐藏 4 拍 FFMA 延迟，及双缓冲片段预取 k+1 隐藏 ~28 拍 LDS 延迟的完整时序。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "寄存器溢出（Local Spill）故障排查与寄存器配额精细瘦身",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "prompt": "某团队实现了一个 128×128 CTA、256 线程、单线程 8×8 微瓦片的 FP32 SGEMM，使用 --ptxas-options=-v 编译后看到两条异常输出：\n• 版本 A 报告：Used 62 registers, 256 bytes spill stores, 256 bytes spill loads；实测性能暴跌 15 倍！\n• 版本 B 修复了 Spill，但报告：Used 136 registers, 0 bytes spill；实测性能仍比同类优秀实现慢了约 25%。\n请分别诊断版本 A 与版本 B 的深层编译与硬件根因，并各给出 2 条切实可行的精准优化手段。",
+        "svg": null,
+        "demo": "1. 版本 A 诊断（62 寄存器却爆出 256 字节 Local Spill）：\n- 根因：256 字节恰好等于 64 个 FP32（acc[8][8] 的精确体积）！总寄存器才 62 个远没到 255 上限，之所以整整 256 字节被溢出，100% 是因为 GPU 硬件不支持物理寄存器的动态间接寻址——代码中对 acc[i][j] 的循环未完全展开（漏了 #pragma unroll 或边界非编译期常量），编译器被迫将整个 acc[8][8] 数组整体放入片外 Local Memory，每步循环退化为 LDL → FFMA → STL，性能暴跌 15 倍！\n- 修复手段：① 将 TM=8, TN=8, BK 等维度全部改为模板参数或 constexpr 编译期常量；② 在所有遍历 acc、regA、regB 的内外循环前强制标注 #pragma unroll，并确保访问索引均为编译期可静态折叠的表达式。\n2. 版本 B 诊断（0 Spill 但占用 136 寄存器导致慢 25%）：\n- 根因：每 CTA 有 256 线程，单 SM 共有 65,536 个寄存器。实现 2 CTA/SM 并发的寄存器红线为 65536 / (2×256) = 128 寄存器/线程。版本 B 的 136 寄存器恰好踩过红线，256×136 = 34,816 > 32,768，导致单 SM 只能驻留 1 个 CTA（8 Warp，占用率从 25% 腰斩至 12.5%）！一遇到块内同步栅栏或长 HBM 延迟，整个 SM 无备用 CTA 可切换，出现严重停顿。\n- 瘦身手段（压回 ≤128）：① 若采用软件暂存全局预取寄存器（ldg_a/b），改用 6.4 节 Ampere cp.async 绕过寄存器直达 SMEM，立省 8~16 个寄存器；② 复用地址/偏移临时变量、缩减循环内活跃指针生命周期（如用共享内存 32-bit 偏移替代 64-bit 通用指针，每指针省 1 寄存器）；③ 使用 __launch_bounds__(256, 2) 引导 ptxas 在零 Spill 前提下积极调度压缩寄存器峰值至 ≤128。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准识别版本 A 的 256 B Spill 即 64 个 FP32 累加器，根因是动态下标未展开触犯 GPU 无间接寄存器寻址硬规。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准计算版本 B 跨越 128 Reg/线程红线导致 2 CTA/SM 腰斩为 1 CTA/SM，并解释同步时无备用块掩盖的损失。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】给出有效修复与瘦身方案（常量化 + #pragma unroll；cp.async 省中转寄存器 / 32-bit SMEM 偏移 / __launch_bounds__）。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "64×32 Warp 瓦片与 8×8 微瓦片综合设计（交错无冲突映射 + 全流程账本）",
+        "pts": 14,
+        "ks": [
+          "K1",
+          "K2",
+          "K3",
+          "K4",
+          "K5",
+          "K6"
+        ],
+        "prompt": "现要求你为一个 128×128 CTA、256 线程（8 个 Warp，每 Warp 负责 64×32 输出区域）的 FP32 SGEMM 设计完整的 Warp 与 Thread 级寄存器外积微核：\n① 说明单个 32 线程 Warp 如何按二维逻辑网格瓜分 64×32 输出区域（给出每线程负责的 TM×TN 以及是否拆分为 2×2 子块的原因）；\n② 精确验算单线程在每个 k 步的 LDS.128 数量、FFMA 数量、AI_SMEM 与 FFMA 发射占比；\n③ 说明该交错子块映射下，同 Warp 32 线程同时执行 LDS.128 读取 Asᵀ 与 Bs 时为何能实现 0 Bank 冲突；\n④ 列出该微核启用寄存器双缓冲后的完整每线程寄存器消耗清单，并验证其在 65,536 寄存器/SM 硬件上的并发驻留 CTA 数与零 Spill 要点。",
+        "svg": null,
+        "demo": "① Warp 级与 Thread 级几何切分：\n- 每个 Warp 负责 64×32 = 2,048 个输出元素，由 32 线程均分，因此每条线程严格负责 2048 / 32 = 64 个输出元素，取正方形最优微瓦片 TM = 8, TN = 8。\n- Warp 内 32 条线程按 8 行 × 4 列 排布（覆盖 8×8=64 行与 4×8=32 列），或采用工业级 2×2 子瓦片交错映射（每线程的 8×8 拆分为跨步分布的 4 个 4×4 子块，例如 M 维取 m0 和 m0+32 各 4 行，N 维取 n0 和 n0+16 各 4 列）。\n② 算术强度与指令发射配比验算：\n- 每步 k：读 8 个 A（2 条 LDS.128，32 B）+ 读 8 个 B（2 条 LDS.128，32 B）= 4 条片上读指令（64 B）。\n- 执行 8×8 = 64 条 FFMA（128 FLOPs）。\n- AI_SMEM = 128 / 64 = 2.0 FLOP/Byte（突破 A100 1.0 与 H100 2.0 脊点）；FFMA 占比 = 64 / (64+4) = 94.1%。\n③ 0 Bank 冲突机理（LDS.128 广播与全 Bank 覆盖）：\n- LDS.128 按 8 线程为一组子事务执行（每组 8×16 B = 128 B 恰覆 32 Bank）。\n- 若按 4 行 × 8 列（每列步长 4 FP32 = 16 B 占 4 Bank，2×2 子瓦片覆盖 64×32）排布：同一行内 8 条线程读 Asᵀ[k][m0..m0+3] 指向完全相同的 4 个字，触发共享内存硬件广播（0 冲突！）；同时这 8 条线程读 Bs[k][n0..n0+3] 分别落入连续 8 组 16 字节块（Bank 0..3、4..7、...、28..31），严丝合缝覆盖全部 32 个 Bank（0 冲突！）。\n④ 寄存器账本与硬件验收：\n- 累加器 acc[8][8]：64 Reg；\n- 寄存器双缓冲 regA[2][8] + regB[2][8]：32 Reg（用于交错预取 k+1 步隐藏 ~28 拍 LDS 延迟）；\n- 全局/共享内存地址基址（32-bit SMEM 偏移）、循环步进与少量暂存：~24 Reg；\n- 合计 ≈ 120 Reg/线程 ≤ 128 红线 → 256×120 = 30,720 Reg/CTA → 65,536 / 30,720 = 2 CTA/SM（16 Warp/SM），配合全部常量边界 + #pragma unroll 彻底保证 0 B Local Spill。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】面积闭合推导出每线程 8×8 微瓦片，并合理阐述 4×8 / 8×4 线程网格及 2×2 子块（4×4）拆分思路。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】精准算得 4 条 LDS.128、64 条 FFMA、AI_SMEM = 2.0 F/B 与 94.1% 计算指令发射占比。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】清晰剖析 LDS.128 子事务如何通过同行广播读 Asᵀ 与 8 组相邻 4-Bank 读 Bs 实现双侧 0 Bank 冲突。"
+          },
+          {
+            "id": "es4_r4",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】给出完整寄存器消耗明细（64+32+~24≈120 ≤ 128）、2 CTA/SM 并发验证、双缓冲隐藏 LDS（K5）及 #pragma unroll 防 Spill。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：片上 SMEM 微观 Roofline 与 1D/2D 分块数学分水岭（对应 tf1~tf3、mc1~mc2、fl1~fl3、es1）",
+      "svg": "<svg viewBox=\"0 0 820 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：片上 SMEM 微观 Roofline（H100 脊点 2.0 F/B）与 1D/2D 寄存器分块落点对照</text>\n  <line x1=\"70\" y1=\"184\" x2=\"770\" y2=\"184\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\"/>\n  <line x1=\"70\" y1=\"184\" x2=\"70\" y2=\"48\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\"/>\n  <polyline points=\"70,184 530,68 760,68\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"2.4\"/>\n  <line x1=\"530\" y1=\"68\" x2=\"530\" y2=\"184\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"530\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">H100 SMEM 脊点 2.0 F/B</text>\n  <text x=\"670\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">256 FLOPs/拍/SM 屋顶</text>\n\n  <circle cx=\"128\" cy=\"170\" r=\"6\" fill=\"var(--error)\"/>\n  <text x=\"142\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1×1 (0.25 F/B → 12.5%)</text>\n\n  <circle cx=\"178\" cy=\"157\" r=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"192\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">16×1 (0.47 F/B · 永&lt;0.5!)</text>\n\n  <circle cx=\"300\" cy=\"126\" r=\"6\" fill=\"var(--primary)\"/>\n  <text x=\"314\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4×4 (1.0 F/B → 50%)</text>\n\n  <circle cx=\"530\" cy=\"68\" r=\"7\" fill=\"var(--success)\"/>\n  <text x=\"530\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8×8 (2.0 F/B → 满载触顶!)</text>\n</svg>",
+      "svg_caption": "图解 1：片上共享内存微观 Roofline 定位 —— 为什么 1D 分块永陷 0.5 F/B 下方，而 2D 8×8 精准触顶 2.0 F/B",
+      "body_html": "<p><strong>1. 核心量化规律总结：</strong></p><ul><li><strong>片上 SMEM 脊点（tf1, mc1, fl1）：</strong>32-Bank 共享内存单 SM 物理带宽恒为 <code>128 B/拍</code>。A100（128 FLOPs/拍）脊点 <strong>1.0 FLOP/B</strong>（mc1：0.25×128 = 32 FLOPs/拍，占 25%，选 B）；H100（256 FLOPs/拍）脊点 <strong>2.0 FLOP/B</strong>（tf1, fl1：0.25/2.0 = 12.5%）。</li><li><strong>1D 分块的数学死限（tf3, mc2, fl3）：</strong>当 T<sub>N</sub>=1 时，<code>AI_SMEM = 0.5·TM/(TM+1) &lt; 0.5</code> 恒成立！即便拉到 16×1 也仅 0.471 F/B，远低于同累加器数的 2D 4×4（1.000 F/B，高出 2.125 倍，mc2 选 B）。唯有 2D 双向复用（8×8 → 2.000 F/B）才能击穿第二堵带宽墙！</li></ul>"
+    },
+    {
+      "title": "专题二：LDS.128 向量读取、计算发射占比与双层延迟隐藏（对应 tf4~tf5、mc3~mc5、fl4~fl5、es2）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：指令发射占比跃迁 —— 从 33% FFMA（标量 1×1）到 94.1% FFMA（8×8 + LDS.128）</text>\n\n  <!-- Bar 1: 1x1 -->\n  <text x=\"36\" y=\"76\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1×1 标量</text>\n  <rect x=\"130\" y=\"56\" width=\"440\" height=\"32\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.24\" stroke=\"var(--error)\"/>\n  <text x=\"350\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">LDS.32 访存指令占 66.7%（2 条）</text>\n  <rect x=\"574\" y=\"56\" width=\"216\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.24\" stroke=\"var(--primary)\"/>\n  <text x=\"682\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FFMA 仅 33.3%</text>\n\n  <!-- Bar 2: 8x8 scalar -->\n  <text x=\"36\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">8×8 标量读</text>\n  <rect x=\"130\" y=\"110\" width=\"132\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.24\" stroke=\"var(--warning)\"/>\n  <text x=\"196\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">16 条 LDS (20%)</text>\n  <rect x=\"266\" y=\"110\" width=\"524\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"528\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">64 条 FFMA 计算指令占 80.0%</text>\n\n  <!-- Bar 3: 8x8 LDS.128 -->\n  <text x=\"36\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8×8 + LDS.128</text>\n  <rect x=\"130\" y=\"164\" width=\"46\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.28\" stroke=\"var(--warning)\"/>\n  <text x=\"153\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">4</text>\n  <rect x=\"180\" y=\"164\" width=\"610\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.26\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"485\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">64 条背靠背独立 FFMA 占 94.1%（仅 4 条 LDS.128，5.9%）★</text>\n</svg>",
+      "svg_caption": "图解 2：从标量 1×1（FFMA 仅 33.3%）到 8×8 + LDS.128（FFMA 飙升至 94.1%）的指令发射槽演变",
+      "body_html": "<p><strong>1. 易错概念辨析与时序秘诀：</strong></p><ul><li><strong>LDS.128 省的是指令槽，不是字节数（tf4, mc3, fl4）：</strong>在 8×8 微瓦片中，无论用标量还是向量，单步读取的字节数恒为 <code>(8+8)×4 = 64 B</code>（tf4 判 F！）；但 LDS.128 把访存指令数从 16 条压缩为 <strong>4 条</strong>（2 读 A + 2 读 B），从而把 FFMA 发射占比从 80% 一举推高到 <strong>64 / 68 = 94.1%</strong>（mc3 选 C，fl4）。</li><li><strong>两层片上延迟同时清零（tf5, mc4, fl5, es2）：</strong>① 64 个彼此独立的累加器打破单累加器 RAW 链，轻松藏住 <strong>4 拍 FFMA 延迟</strong>；② 增设 <code>regA[2][8]/regB[2][8]</code> <strong>寄存器双缓冲</strong>（mc4 选 C），在发射第 k 步 64 条 FFMA 前抢先发第 k+1 步的 4 条 LDS.128，把 ~28 拍共享内存读取延迟彻底掩盖在 64 拍算术流之下！</li></ul>"
+    },
+    {
+      "title": "专题三：寄存器预算账本与未展开 Spill 灾难解剖（对应 tf6、mc6、fl6、es3、es4）",
+      "svg": "<svg viewBox=\"0 0 820 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"25\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：寄存器动态寻址溢出陷阱（未展开循环 → 64 个累加器全被放逐至片外 Local Memory！）</text>\n\n  <rect x=\"26\" y=\"48\" width=\"368\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"210\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 未展开循环（运行期动态下标 acc[i][j]）</text>\n  <text x=\"210\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GPU 寄存器文件不支持硬件间接索引！</text>\n  <text x=\"210\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">编译器被迫将 acc[64] 整体分配至 Local Memory</text>\n  <text x=\"210\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每次 FFMA 退化为：LDL (慢) → FFMA → STL (慢)</text>\n  <text x=\"210\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Local Spill 暴增 256 B/线程，算力暴跌 10~20×！</text>\n\n  <rect x=\"426\" y=\"48\" width=\"368\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"610\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 强制完全展开（#pragma unroll + 常量边界）</text>\n  <text x=\"610\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">所有 acc[0][0]..acc[7][7] 变为编译期静态符号</text>\n  <text x=\"610\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">ptxas 将其直接绑定到 64 个物理 R0..R63 寄存器</text>\n  <text x=\"610\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">内层循环纯 FFMA 零 LDL/STL 指令</text>\n  <text x=\"610\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Local Spill = 0 字节，释放 200+ TB/s 寄存器带宽！</text>\n</svg>",
+      "svg_caption": "图解 3：为什么漏掉 #pragma unroll 会让 64 个累加器（256 B）整体溢出至 Local Memory 导致性能暴跌 15×",
+      "body_html": "<p><strong>1. 寄存器工程防线（必须倒背如流）：</strong></p><ul><li><strong>GPU 无寄存器动态间接寻址（tf6, mc6, fl6, es3 版本 A）：</strong>局部数组 <code>acc[8][8]</code>（256 B）若因循环未展开而出现运行期动态下标，哪怕当前只用了 62 个寄存器，<code>ptxas</code> 也必须把整块 256 字节踢入片外 <strong>Local Memory</strong>！必用编译期常量维度 + <code>#pragma unroll</code> 死守 <code>0 bytes spill</code>。</li><li><strong>128 寄存器/线程并发悬崖（es3 版本 B, es4）：</strong>256 线程/CTA 下，<code>65536 / (2×256) = 128 Reg/线程</code>。我们的 8×8 微核总账为 <code>64 (acc) + 32 (双缓冲 regA/B) + ~24 (控制) ≈ 120 Reg ≤ 128</code>，稳稳维持 2 CTA/SM；一旦涨至 136 则腰斩为 1 CTA/SM，遇栅栏无块可切立慢 25%！</li></ul>"
+    }
+  ]
+}

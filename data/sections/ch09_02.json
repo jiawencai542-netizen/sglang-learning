@@ -1,0 +1,921 @@
+{
+  "id": "ch09_02",
+  "chapter": 9,
+  "section": "9.2",
+  "title": "Triton 编译栈揭秘：AST → TTIR → TTGIR 自动布局/流水线 → SASS",
+  "subtitle": "揭开现代块级编译器的“黑箱”引擎盖：全链路追踪 Python 抽象语法树如何经由硬件无关 TTIR、GPU 感知 TTGIR（四大布局自动推导、ConvertLayout 代价与自动软件流水线）、LLVM IR 与 PTX 蜕变为裸金属 SASS 机器码，并透视 SGLang 稀疏索引压实与 SM120 多视图 MLA 解码核的底层映射。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.2 Bank 冲突精算、Padding 填充与 XOR Swizzle 重排",
+    "4.4 并行前缀扫描（Hillis-Steele / Blelloch）",
+    "7.2 Hopper WGMMA、TMA 与异步流水线",
+    "9.1 从 SIMT 线程级到 SPMD 块级编程抽象与边界掩码"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Triton 四层编译管线与 JIT 特化缓存键",
+      "summary": "掌握 AST → TTIR → TTGIR → LLVM IR/PTX/SASS 全链路编译阶段划分，理解由参数类型、编译期常量、16 字节整除假设与启动参数构成的 JIT 缓存键机制。"
+    },
+    {
+      "id": "K2",
+      "name": "TTIR 硬件无关块图与连续性/整除分析",
+      "summary": "理解基于 MLIR 的静态单赋值块级中间表示如何脱离具体线程与 SMEM 开展死代码消除、公共子式消除及决定 128-bit 向量合并访存的连续性/整除性分析。"
+    },
+    {
+      "id": "K3",
+      "name": "TTGIR 四大分布式布局自动推导机理",
+      "summary": "吃透 Blocked（四元组与合并访存）、Swizzled Shared（异或交错零 Bank 冲突）、MMA/DotOperand（跨代张量核心片段）与 Slice（零成本归约/广播投影）四大布局。"
+    },
+    {
+      "id": "K4",
+      "name": "布局转换（ConvertLayout）三级硬件代价",
+      "summary": "明辨同线程零成本转换、Warp 内寄存器洗牌与跨 Warp 共享内存往返（写 SMEM→同步→读 SMEM）三级代价，识别隐式布局转换引发的带宽与同步瓶颈。"
+    },
+    {
+      "id": "K5",
+      "name": "自动软件流水线与异步硬件指令下沉",
+      "summary": "掌握 TTGIR 如何按 num_stages 将循环重构为序幕-稳态-尾声环形缓冲，并下沉至 cp.async/TMA/WGMMA；洞悉间接 Gather 强依赖链导致流水线退化的根因。"
+    },
+    {
+      "id": "K6",
+      "name": "LLVM/PTX/SASS 下沉与工业多视图实战",
+      "summary": "理解脱块标量下沉、ptxas 寄存器着色与记分牌生成；结合 SGLang 稀疏前缀和压实与 SM120 三视图（FP8/uint8/BF16）加基 2 指数映射建立全栈直觉。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、四层编译管线全景",
+      "title": "几十行 Python 如何变身媲美专家 CUDA 的裸金属 SASS？四层编译管线与缓存键揭秘",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>学完 9.1 节，许多读者心中一定会升起一个最核心的追问：我们只写了二十来行操作二维块张量的 Python 代码，既没有声明一个共享内存数组，也没有写一条线程束洗牌或张量核心汇编指令，Triton 究竟是施展了什么“魔法”，才把这份极简代码变成在 H100 或 Blackwell 上跑满数 TB/s 显存带宽与数百 TFLOPS 算力的裸金属机器码（SASS）的？答案就在 Triton 基于现代 <strong>MLIR（多级中间表示，Multi-Level Intermediate Representation）</strong> 框架构建的<strong>四层渐进式下沉编译管线</strong>中。</p><p>当宿主程序首次调用一个块级核函数时，编译管线自顶向下依次穿越四个泾渭分明的阶段：</p><ol><li><strong>第一层：Python 抽象语法树（AST）前端解析与 JIT 特化键校验。</strong>Triton 并不把 Python 交给普通解释器运行，而是直接抓取内核函数的源码文本解析为 Python AST，通过静态类型与形状访问器遍历每一条语句。在真正进入耗时数十至数百毫秒的后端编译之前，前端先基于五个要素拼装出一个唯一的 <strong>JIT 编译缓存键（Cache Key）</strong>：所有输入参数的数据类型签名、全部编译期常量（Constexpr）的精确取值、运行期指针与整数参数的<strong>整除对齐属性</strong>（默认检查指针地址与动态步长能否被 16 整除、以及标量是否恰好等于 1）、目标 GPU 计算能力代际（如 SM80 / SM90 / SM100 / SM120），以及线程束数与流水线级数等元参数。只要在内存或磁盘缓存中命中该键，编译管线立即短路跳过，直接以微秒级延迟发射预编译好的二进制机器码（cubin）；只有冷启动未命中时，才进入后续三层编译。</li><li><strong>第二层：TTIR（Triton IR）——硬件无关的块级静态单赋值图。</strong>前端把 Python 控制流与块操作翻译成基于 MLIR 的静态单赋值（SSA）块级算子图。在这一层，所有变量依然是纯粹的数学块张量（例如“16 行 × 512 列的 FP8 块”），<strong>完全看不到线程束、共享内存、Bank 或寄存器布局</strong>。TTIR 专注于所有与具体显卡架构无关的高阶图优化：死代码消除（彻底剪掉未命中的编译期常量分支）、公共子表达式消除、循环不变量外提、冗余类型转换与广播合并。更重要的是，TTIR 在本层运行一项决定后续访存生死的静态分析——<strong>连续性与整除性分析（Contiguity &amp; Divisibility Analysis）</strong>。编译器沿着偏移表达式一路向上追踪：例如发现列偏移是连续等差序列且行基址保证 16 字节对齐，就会在对应指针块上盖下“最内维连续 16 字节对齐”的权威印章——唯有拿到这枚印章，下游后端才敢把零散的字节加载合并为单条满载带宽的 128-bit 宽位向量加载指令！</li><li><strong>第三层：TTGIR（TritonGPU IR）——GPU 架构感知与性能决胜中枢。</strong>这是整个编译栈含金量最高的灵魂层（我们将在下方两个板块彻底解剖）。TTGIR 注入了目标 GPU 的微架构知识，为每一个抽象块张量自动推导出精确的分布式线程/片上存储布局，插入必要的布局转换指令，将循环改写为多级异步软件流水线，并把矩阵点积下沉到对应代际的张量核心指令族。</li><li><strong>第四层：LLVM IR → PTX / AMDGCN → SASS 标量下沉与汇编。</strong>离开 TTGIR 后，块级抽象被彻底剥离，每个块操作展开成单条 GPU 线程实际执行的标量与短向量 LLVM IR；接着经 NVPTX 后端生成带无限虚拟寄存器的 PTX 汇编；最后移交 NVIDIA 闭源汇编器 <strong>ptxas</strong> 完成物理寄存器图着色分配、溢出判定、指令级乱序调度与硬件记分牌（Scoreboard）依赖标记，最终打包为裸金属机器码 SASS。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 305\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"305\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Triton 四层编译管线全景：从高级块级 Python 到裸金属 GPU 机器码 SASS</text>\n\n  <!-- Stage 1: Python AST -->\n  <rect x=\"18\" y=\"46\" width=\"150\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"93\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① Python AST</text>\n  <text x=\"93\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前端语法树解析</text>\n  <rect x=\"28\" y=\"96\" width=\"130\" height=\"116\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"93\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获块级源码</text>\n  <text x=\"93\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 绑定常量特化</text>\n  <text x=\"93\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 静态展开循环</text>\n  <text x=\"93\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 校验编译缓存键</text>\n  <text x=\"93\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">硬件完全无关</text>\n\n  <line x1=\"170\" y1=\"135\" x2=\"196\" y2=\"135\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Stage 2: TTIR -->\n  <rect x=\"200\" y=\"46\" width=\"166\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"283\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② TTIR (MLIR)</text>\n  <text x=\"283\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件无关块级图</text>\n  <rect x=\"210\" y=\"96\" width=\"146\" height=\"116\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"283\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• SSA 块级算子图</text>\n  <text x=\"283\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 死代码/公共子式</text>\n  <text x=\"283\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 连续性与整除分析</text>\n  <text x=\"283\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 广播与代数化简</text>\n  <text x=\"283\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">尚无 Warp/SMEM</text>\n\n  <line x1=\"368\" y1=\"135\" x2=\"394\" y2=\"135\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Stage 3: TTGIR (Highlighted heart) -->\n  <rect x=\"398\" y=\"42\" width=\"218\" height=\"186\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"2\"/>\n  <text x=\"507\" y=\"65\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ TTGIR（编译栈核心）</text>\n  <text x=\"507\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">GPU 架构感知与调度中枢</text>\n  <rect x=\"410\" y=\"94\" width=\"194\" height=\"122\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"507\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 推导四大分布式布局</text>\n  <text x=\"507\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 插入 ConvertLayout 转换</text>\n  <text x=\"507\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 自动多级软件流水线</text>\n  <text x=\"507\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 下沉 TMA/WGMMA/UMMA</text>\n  <text x=\"507\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">性能 80% 由本层决断！</text>\n\n  <line x1=\"618\" y1=\"135\" x2=\"644\" y2=\"135\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Stage 4: LLVM -> PTX -> SASS -->\n  <rect x=\"648\" y=\"46\" width=\"174\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"735\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">④ LLVM → PTX → SASS</text>\n  <text x=\"735\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">标量下沉与后端汇编</text>\n  <rect x=\"658\" y=\"96\" width=\"154\" height=\"116\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"735\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 脱块降为单线程 IR</text>\n  <text x=\"735\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 生成虚拟寄存器 PTX</text>\n  <text x=\"735\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• ptxas 物理寄存器着色</text>\n  <text x=\"735\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 记分牌与最终 SASS</text>\n  <text x=\"735\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">打包 cubin 缓存复用</text>\n\n  <!-- Bottom Cache Key Bar -->\n  <rect x=\"18\" y=\"240\" width=\"804\" height=\"48\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"260\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">JIT 缓存特化键（Cache Key）= 参数类型签名 + Constexpr 常量值 + 16 字节整除对齐假设 + 架构代际 + (num_warps, num_stages)</text>\n  <text x=\"420\" y=\"279\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">命中缓存直接微秒级发射 cubin；若键频繁变动（如未分桶的动态维度）则会反复击穿管线引发重编译卡顿</text>\n</svg>",
+      "svg_caption": "图 1：Triton 四层编译管线（AST → TTIR → TTGIR → LLVM/PTX/SASS）与 JIT 缓存特化键工作流"
+    },
+    {
+      "badge": "二、TTGIR 布局引擎",
+      "title": "TTGIR 的绝对灵魂：四大分布式布局自动推导与 ConvertLayout 三级代价",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>我们在第 8 章学习 CuTe 布局代数时曾领略过“用严密数学映射描述每个元素归属哪条线程与哪个存储体”的威力。而在 Triton 编译栈中，承担同等核心使命的正是 <strong>TTGIR 层的分布式布局属性系统（Distributed Layout Encoding）</strong>。同一个逻辑形状为 <code>[64, 64]</code> 的二维块，在内核生命周期的不同时刻需要扮演截然不同的物理角色——从显存读入时需要连续合并、驻留共享内存时需要零 Bank 冲突、送进张量核心时需要契合 MMA 片段几何、做行归约时需要顺畅洗牌。TTGIR 围绕四大基础布局编织了一整套自动推导规则：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>TTGIR 布局类型</th><th>核心描述参数与物理含义</th><th>典型适用算子与硬件收益</th></tr></thead><tbody><tr><td><strong>分块线程布局<br/>（Blocked Layout）</strong></td><td>由四元组 <code>(sizePerThread, threadsPerWarp, warpsPerCTA, order)</code> 唯一刻画：定义单线程连续持有元素数、线程束二维排布、块内束排布及最内连续轴顺序。</td><td>全局内存加载/存储与逐元素融合运算。令 <code>order</code> 对齐最内连续轴且单线程连续持 4~8 元素，即可自动合并发射 128-bit 宽位访存指令。</td></tr><tr><td><strong>交错共享内存布局<br/>（Swizzled / NVMMA Shared）</strong></td><td>对应第 3 章 128B/64B/32B 异或交错（XOR Swizzle），以向量宽、每相位行数与最大相位参数化片上地址异或映射。</td><td>共享内存暂存区、矩阵块转置、Hopper TMA 异步张量拷贝与 WGMMA/UMMA 直接读入，实现零空间填充与零 32-Bank 冲突。</td></tr><tr><td><strong>张量核心操作数布局<br/>（MMA / DotOperand）</strong></td><td>按硬件代际细分（Ampere v2 对应 <code>mma.sync</code>、Hopper v3 对应 <code>WGMMA</code>、Blackwell v5 对应 <code>tcgen05 UMMA</code> 与片上 TMEM）。</td><td>块级矩阵点积的左/右操作数与 FP32 累加器，保证 32 或 128 条线程精准持有硬件矩阵指令要求的片段坐标。</td></tr><tr><td><strong>切片投影布局<br/>（Slice Layout）</strong></td><td>记录父二维布局被降维切掉的维度编号，使一维归约结果或一维广播向量与父二维块保持同线程对齐。</td><td>Softmax 行最大/行和、RMSNorm 均值方差、M-RoPE 三角表向多头广播，做到原地计算与零搬运投影。</td></tr></tbody></table></div><p>然而，自动布局系统并非免费的午餐。当计算图中上游算子产出的张量布局与下游算子要求的输入布局<strong>不一致</strong>时（例如刚以 Blocked 布局从显存读入的矩阵块，必须以 DotOperand 布局送入张量核心，或者要对一个跨多条线程束展开的二维块做矩阵转置与长向量前缀扫描），TTGIR 就会在两个算子之间自动插入一条<strong>布局转换指令（ConvertLayout）</strong>。作为高性能算子工程师，你必须一眼看穿 ConvertLayout 背后隐藏的三级硬件代价阶梯：</p><ul><li><strong>第一级：零成本视图变换（0 周期，0 共享内存）。</strong>当两种布局中每个元素依然归属同一条线程（例如切片投影广播，或同一线程寄存器内的简单打包重解释），编译器在生成代码时直接重排寄存器索引，不产生任何硬件搬运指令。</li><li><strong>第二级：轻量级线程束内洗牌（数个周期，0 共享内存）。</strong>当元素交换严格局限在同一个 32 线程束内部（例如沿较短内维做规约、或小粒度局部转置），TTGIR 会将转换下沉为第 4 章学过的寄存器直连洗牌指令，完全不触碰共享内存，也无需块内全局栅栏。</li><li><strong>第三级：重量级跨线程束共享内存往返（数十周期 + SMEM 占用 + 同步栅栏）。</strong>一旦布局转换需要把 A 线程束寄存器里的元素搬给 B 线程束（典型诱因包括：大块二维转置、将常规 Blocked 块喂给矩阵乘前的重排、以及跨线程束的宽维度归约或排序），编译器别无选择，只能在共享内存中分配一块临时中转缓冲区，生成完整的“<strong>全体写共享内存 → 插入块内同步栅栏 → 按新布局重读回寄存器</strong>”序列！如果开发者在高温内层循环中无意写出了反复触发跨 Warp 布局转换的表达式（例如把本可留在矩阵累加器布局内的缩放操作错写成强制切回 Blocked 布局的异形操作），共享内存带宽与同步气泡就会瞬间吃掉一半性能。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"310\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">TTGIR 四大分布式布局体系与 ConvertLayout 三级转换代价阶梯</text>\n\n  <!-- 4 Layout boxes -->\n  <rect x=\"20\" y=\"42\" width=\"190\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"115\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① Blocked 线程布局</text>\n  <text x=\"115\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">四元组控制连续向量归属：</text>\n  <text x=\"115\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• sizePerThread (向量宽)</text>\n  <text x=\"115\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• threadsPerWarp (束形)</text>\n  <text x=\"115\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• warpsPerCTA (块形)</text>\n  <text x=\"115\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• order (最内连续轴)</text>\n  <text x=\"115\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">目标：128b 合并读写</text>\n\n  <rect x=\"224\" y=\"42\" width=\"190\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"319\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② Swizzled 共享布局</text>\n  <text x=\"319\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">片上 SMEM 异或交错：</text>\n  <text x=\"319\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 映射 XOR Swizzle 参数</text>\n  <text x=\"319\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 128B/64B/32B 交错模式</text>\n  <text x=\"319\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 直接匹配 TMA 与</text>\n  <text x=\"319\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">  WGMMA / UMMA 描述符</text>\n  <text x=\"319\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">目标：零 32-Bank 冲突</text>\n\n  <rect x=\"428\" y=\"42\" width=\"190\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"523\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ MMA / DotOperand</text>\n  <text x=\"523\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">张量核心原生片段几何：</text>\n  <text x=\"523\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• SM80: mma.sync v2</text>\n  <text x=\"523\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• SM90: WGMMA v3</text>\n  <text x=\"523\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• SM100: tcgen05 TMEM</text>\n  <text x=\"523\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 匹配 A/B/D 寄存器片段</text>\n  <text x=\"523\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">目标：跑满矩阵算力</text>\n\n  <rect x=\"632\" y=\"42\" width=\"188\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"726\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">④ Slice 切片投影布局</text>\n  <text x=\"726\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">降维归约与广播视图：</text>\n  <text x=\"726\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 记录父布局被切掉的轴</text>\n  <text x=\"726\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• sum/max 后原地驻留</text>\n  <text x=\"726\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 广播回 2D 零数据搬运</text>\n  <text x=\"726\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 避免多余洗牌/SMEM</text>\n  <text x=\"726\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">目标：零成本视图兼容</text>\n\n  <!-- Bottom: ConvertLayout 3-tier cost -->\n  <rect x=\"20\" y=\"200\" width=\"800\" height=\"94\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"220\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">布局不匹配时自动插入 ConvertLayout：三级硬件代价阶梯</text>\n\n  <rect x=\"34\" y=\"230\" width=\"236\" height=\"52\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"152\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第一级：零成本（0 周期）</text>\n  <text x=\"152\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同线程寄存器重排 / Slice 广播</text>\n\n  <rect x=\"288\" y=\"230\" width=\"248\" height=\"52\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"412\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第二级：轻量洗牌（数周期）</text>\n  <text x=\"412\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同 Warp 内寄存器 shfl 交换，0 SMEM</text>\n\n  <rect x=\"554\" y=\"230\" width=\"252\" height=\"52\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"680\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">第三级：重量级 SMEM 往返</text>\n  <text x=\"680\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跨 Warp 写 SMEM → 栅栏同步 → 重读</text>\n</svg>",
+      "svg_caption": "图 2：TTGIR 四大分布式布局体系（Blocked / Swizzled / MMA / Slice）与 ConvertLayout 三级代价阶梯"
+    },
+    {
+      "badge": "三、自动软件流水线与异步硬件下沉",
+      "title": "TTGIR 软件流水线魔法：如何将朴素循环自动展开为多级异步环形缓冲？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>回忆第 6 章和第 7 章，我们在 CUDA C++ 中为了隐藏高带宽显存（HBM）高达四五百个时钟周期的读取延迟，曾耗费数百行易错代码手工搭建双缓冲（Double Buffering）或多级异步流水线——不仅要自己维护环形缓冲槽位下标取模、区分序幕预取与尾声排空边界，还要在 Hopper 上精准配对 TMA 事务字节计数与异步屏障（mbarrier）的相位翻转。</p><p>在 Triton 中，开发者在源码里只需写一个极其朴素的串行循环（例如沿 K 维每次步进 <code>BLOCK_K</code> 累加点积，或沿稀疏上下文每次步进 <code>BLOCK_T</code> 更新在线 Softmax），然后只需配置一个整数参数 <strong><code>num_stages</code></strong>（流水线级数，常见取值 2~5）。TTGIR 层的<strong>自动软件流水线遍（Software Pipelining Pass）</strong>就会接管循环体，自动完成三步大手术：</p><ol><li><strong>数据流依赖图分层与多槽共享内存扩容：</strong>编译器自动识别循环体内的全局内存加载节点（生产者）与张量计算节点（消费者），将共享内存缓冲区从 1 份自动扩容为 <code>num_stages</code> 份环形槽位（或 <code>num_stages − 1</code> 份在途异步槽位），并用槽位指针轮转替代单一缓冲。</li><li><strong>三段式循环重构（Prologue → Kernel → Epilogue）：</strong>编译器把原循环撕裂为三段——在<strong>序幕（Prologue）</strong>中，一口气连续发射前 <code>num_stages − 1</code> 个迭代的异步加载指令填满流水线；进入<strong>稳态主循环（Kernel）</strong>后，每次迭代先等待最早发起的第 <code>k</code> 块数据就绪并启动计算，同时紧锣密鼓地异步发射第 <code>k + num_stages − 1</code> 块的预取请求，令数百周期的 HBM 延迟与密集张量计算完美重叠；循环结束后由<strong>尾声（Epilogue）</strong>按序消费排空残留在途的最后几个数据块。</li><li><strong>跨代异步硬件指令精准下沉：</strong>在 Ampere（SM80）上，TTGIR 将流水线加载下沉为绕过寄存器的硬件异步拷贝指令 <code>cp.async</code> 搭配提交组等待；在 Hopper（SM90）与 Blackwell（SM100）上，只要块指针满足规整多维描述符条件，TTGIR 会进一步升级下沉为单线程发起的 <strong>TMA（张量内存加速器）异步多维拷贝 + mbarrier 相位屏障 + 异步 WGMMA / tcgen05 UMMA 矩阵队列</strong>，甚至自动启用高阶 Warp 专业化（Warp Specialization）将搬运束与计算束解耦！</li></ol><div class='tb-callout tint-warning'><strong>高阶避坑指南：为什么自动软件流水线有时会“失效退化”？</strong><br/>自动流水线依赖一个前提：<strong>下一轮加载的内存地址必须在上一轮计算完成前即可独立算出</strong>。对于密集矩阵乘（地址只是线性递增 <code>k × stride_k</code>），编译器能轻松超前预取 3~4 级。但在稀疏注意力解码（Sparse Attention Decode）这类<strong>二级间接寻址（Indirect Gather）</strong>场景中，必须先加载第 <code>k</code> 块的页表索引 <code>indices</code>、再把索引解码成页号和页内偏移、最后才能发起真正的 KV 缓存 Gather！面对这种“先取索引再算地址”的强串行依赖链，如果索引加载本身没被提前错拍，编译器往往只能做极浅的重叠，甚至盲目把 <code>num_stages</code> 设大到 4 或 5 只会白白把宝贵的共享内存翻倍撑爆、直接腰斩 SM 并发 CTA 数量！因此 SGLang 在稀疏 Gather 解码核（如 SM120 FlashMLA）中非常克制地采用 <code>num_stages = 2</code>，而在 QSA 稀疏预填充核中更是<strong>手工把索引链超前一步预取</strong>，彻底帮编译器打通流水线阻塞。</div>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、后端下沉与双核工业解剖",
+      "title": "透视 LLVM/PTX/SASS 落地：从一行前缀和自动展开到 SM120 三视图稀疏解码",
+      "k_ids": [
+        "K6",
+        "K4"
+      ],
+      "body_html": "<p>当 TTGIR 完成所有布局绑定、转换插入与流水线编排后，编译管线步入最后冲刺：<strong>从块级 TTGIR 下沉为单线程 LLVM IR，再经 NVPTX 与 ptxas 锻造出最终的 SASS 机器码</strong>。在这一过程中，所有二维张量块不复存在，被彻底拆解为每条线程私有的标量寄存器变量与短向量操作；<code>ptxas</code> 则像一位极其严苛的硬件裁缝，对每个虚拟寄存器执行生命周期分析与图着色分配——如果单线程活跃变量压在硬件预算（如每线程 64/128/255 个 32 位寄存器）之内，全部数据稳稳驻留极速寄存器堆；一旦超限，<code>ptxas</code> 便被迫向局部内存（Local Memory）插入溢出读写指令（<code>STL</code>/<code>LDL</code>），制造我们在第 2 章痛斥过的寄存器溢出灾难。同时，<code>ptxas</code> 为每条长延迟访存或张量指令配对硬件记分牌（Scoreboard），保证线程束在发起加载后继续发射后续无关指令，直到真正消费该寄存器的那一拍才短暂挂起。</p><p>为了把抽象的四层编译机制彻底变成看得见摸得着的工程直觉，让我们解剖 SGLang 仓库中两个短小精悍却极具深度的真实 Triton 核函数：</p><p><strong>工业案例一：一行块级前缀和实现稀疏 KV 页表无锁压实（<code>dsa/triton_kernel.py</code>）。</strong>在 DeepSeek 稀疏注意力（DSA）中，索引器为每个批次选出 <code>topk</code> 个候选页表槽位，其中无效槽位标记为 <code>−1</code>，需要快速把所有非 <code>−1</code> 的有效索引紧致压缩到连续输出缓冲区 <code>kv_indices</code> 中。如果用传统 CUDA C++ 手写，要写将近百行包含线程内局部累加、Warp 内洗牌扫描、共享内存束间扫描、同步栅栏与最终偏移回加的代码（详见第 4.4 节）。而在 SGLang 的 Triton 实现中，整个核函数主体竟只有不到 15 行：单个程序块一次性读入整行 <code>topk</code> 个索引，构造有效布尔掩码 <code>indices != −1</code>，接着直接调用<strong>一行块级前缀和 <code>cumsum(mask) − 1</code></strong> 算出每个有效元素在目标缓冲区的唯一紧致位置，最后带掩码一次性并行写回！在编译栈内部，TTGIR 自动把这短短一行 <code>cumsum</code> 展开成了“线程内串行扫描 → 5 轮 Warp 内洗牌树扫描 → 跨 Warp 极轻量共享内存扫描（仅每束写 1 个整数）→ 全局束偏移回加”的四级分层扫描，零全局原子竞争、零手写同步，生成了近乎最优的 PTX/SASS 机器码。</p><p><strong>工业案例二：SM120 稀疏 MLA 解码核的多视图类型解析与基 2 指数硬件加速（<code>flash_mla_sm120_triton.py</code>）。</strong>针对 Blackwell 工作站 GPU（RTX PRO 6000，SM120，99 KB 共享内存、约 1.5 TB/s GDDR7），DeepSeek V4 将每个 Token 的 KV 缓存高度紧凑地打包在同一页显存的不同区域里：前 448 字节是 FP8 编码的 NoPE 特征，紧接 128 字节是 64 个 BF16 编码的 RoPE 特征，页尾的缩放区则按每 64 维一组存放 7 个 uint8 格式的 UE8M0 指数缩放字节。面对这种“同一段物理显存混排三种不同位宽与浮点格式”的异构内存布局，该内核在宿主端巧妙地用零拷贝视图构造了 <strong>FP8、uint8、BF16 三个类型化指针</strong>同时传入 Triton 内核：</p><ul><li><strong>精确触发类型化加载与原生解码指令：</strong>因为前端 AST 与 TTIR 能精准识别三个指针各自的元素类型，后端直接为 FP8 区域生成 1 字节加载并无缝转 FP32、为缩放区生成无符号字节加载并通过 <code>exp2(scale − 127)</code> 极速还原 2 的幂次缩放倍率、为 RoPE 区域生成 2 字节 BF16 加载，全程无需额外的位掩码拆包核。</li><li><strong>非 2 幂维度的 2 幂填充与基 2 域 Softmax：</strong>NoPE 真实维度 448 不是 2 的幂，内核通过 <code>NOPE_PAD=512</code> 向上对齐并配合二维掩码安全 Gather；计算块级 Online Softmax 时，把查询向量和得分预先乘以常量 <code>LOG2E ≈ 1.4427</code>，令后续所有指数计算全部改用 <code>exp2</code>——在最终 SASS 机器码中，<code>exp2</code> 直接映射为 GPU 特殊函数单元的<strong>单条高速硬件指令 <code>MUFU.EX2</code></strong>，省去了自然指数 <code>exp(x)</code> 每次额外乘 <code>log₂e</code> 的指令开销！</li><li><strong>JIT 缓存键抗抖动治理：</strong>为了防止变长稀疏度 <code>topk</code> 每次变化都击穿编译缓存并重跑自动调优，宿主端刻意传入向上取整为 2 幂次的 <code>topk_rounded</code> 作为缓存特化键，以极小数量的缓存变体平滑覆盖任意动态长度！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "一块 Triton 核函数穿越四层编译栈的五幕解剖沙盘（AST → TTIR → TTGIR → PTX → SASS）",
+    "subtitle": "以 SGLang SM120 稀疏 MLA 解码内核为样本，逐层追踪一行块级表达式如何经历前端校验、连续性分析、自动布局/流水线、脱块下沉到最终机器码落地",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "Python AST 前端解析、静态类型绑定与缓存键校验",
+        "desc": "宿主端以网格 (B, H) 启动 _tiled_sparse_decode_kernel。Triton 前端捕获函数源码构建 AST，绑定编译期常量（NOPE_PAD=512, ROPE_DIM=64, BLOCK_T=16），识别三视图指针类型（FP8/uint8/BF16）与 16 字节对齐假设，拼装 JIT 缓存键；冷启动未命中时进入 MLIR 编译管线。",
+        "metrics": [
+          {
+            "label": "编译所处层",
+            "value": "第 1 层 AST",
+            "tone": "primary"
+          },
+          {
+            "label": "核心张量块形",
+            "value": "16 × 512 FP8",
+            "tone": "primary"
+          },
+          {
+            "label": "稳定缓存键",
+            "value": "topk_rounded",
+            "tone": "success"
+          },
+          {
+            "label": "静态删枝",
+            "value": "has_topk_len",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：AST 前端完成类型推导与编译期分支裁剪，移交硬件无关的 TTIR。",
+        "points": [
+          "同一块物理 KV 显存以三种不同元素类型的指针传入，AST 立即为每条加载语句锁定精确的数据位宽与浮点语义。",
+          "将变长 topk 向上取 2 幂为 topk_rounded 作为调优/缓存键，把可能上千种缓存变体压缩为不到 10 个稳定桶。",
+          "当 has_topk_len=False 时，读取 valid_topk 的分支代码在 AST 转 TTIR 阶段即被彻底蒸发，零运行期痕迹。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：Python AST 前端解析与 JIT 缓存键特化校验</text>\n\n  <rect x=\"24\" y=\"46\" width=\"356\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"202\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">输入内核特征（以 SM120 稀疏解码核为例）</text>\n  <text x=\"202\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 常量参数：NOPE_PAD=512, BLOCK_T=16</text>\n  <text x=\"202\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 指针类型：FP8 / uint8 / BF16 三独立视图</text>\n  <text x=\"202\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 对齐探针：Q 首址与步长被 16 整除</text>\n  <text x=\"202\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 缓存稳键：topk 向上取 2 幂得 topk_rounded</text>\n\n  <line x1=\"382\" y1=\"118\" x2=\"424\" y2=\"118\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"428\" y=\"46\" width=\"388\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"622\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">AST 访问器动作：静态类型推导与编译期裁剪</text>\n  <rect x=\"446\" y=\"82\" width=\"352\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"622\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">编译期确定每个块张量的精确静态形状与元素类型</text>\n  <text x=\"622\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：kv_nope_fp8 → tensor&lt;16×512×fp8_e4m3&gt;</text>\n  <rect x=\"446\" y=\"134\" width=\"352\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"622\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">常量分支（如 has_topk_len=False）直接静态删枝</text>\n  <text x=\"622\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未命中缓存则下发至 MLIR TTIR 优化管线</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "TTIR 硬件无关图优化与连续性/整除性分析",
+        "desc": "进入基于 MLIR 的 TTIR 层。所有数据依然表现为抽象二维张量块，不涉及任何线程或共享内存。编译器运行公共子式消除、广播折叠与关键的“连续性/整除性分析”，确认内维偏移 nope_offs 步长为 1 且对齐 16 字节，为下游宽位向量加载签发通行证。",
+        "metrics": [
+          {
+            "label": "编译所处层",
+            "value": "第 2 层 TTIR",
+            "tone": "primary"
+          },
+          {
+            "label": "线程/SMEM 意识",
+            "value": "无 (硬件无关)",
+            "tone": "warning"
+          },
+          {
+            "label": "内维连续性",
+            "value": "Contiguity=16",
+            "tone": "success"
+          },
+          {
+            "label": "图优化收益",
+            "value": "CSE + 不变量外提",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：TTIR 算子图已化简提纯，连续性印章盖章完毕，准备注入 GPU 架构知识。",
+        "points": [
+          "如果内维步长无法被静态证明为 1 或基址不满足对齐假设，连续性分析退化，后续宽向量加载将被迫拆成零散标量读取。",
+          "group_ids = nope_offs // 64 与 t_offs 等循环不变量被自动保留在循环外部，避免每次迭代重复计算。",
+          "跨厂商（NVIDIA CUDA 与 AMD ROCm）在 AST 和 TTIR 这两层完全共享同一套前端和优化逻辑。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：TTIR 硬件无关图优化与连续性/整除性分析（Contiguity Analysis）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"246\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">SSA 块级算子图</text>\n  <text x=\"147\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">%1 = load(fp8_ptr, mask)</text>\n  <text x=\"147\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">%2 = exp2(scale - 127)</text>\n  <text x=\"147\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">%3 = sum(q * (%1 * %2))</text>\n  <text x=\"147\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">纯块代数，零硬件细节</text>\n\n  <line x1=\"272\" y1=\"118\" x2=\"306\" y2=\"118\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"310\" y=\"46\" width=\"506\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"563\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">核心图优化遍（Passes）执行结果</text>\n  <rect x=\"326\" y=\"80\" width=\"230\" height=\"94\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"441\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 连续性与对齐推导</text>\n  <text x=\"441\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">识别内维 nope_offs 步长=1</text>\n  <text x=\"441\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">且每行页偏移对齐 16B</text>\n  <text x=\"441\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">获批 128-bit 宽位向量读</text>\n\n  <rect x=\"570\" y=\"80\" width=\"230\" height=\"94\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"685\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 代数折叠与公共子式</text>\n  <text x=\"685\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">合并重复广播与常量缩放</text>\n  <text x=\"685\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">消除循环外不变索引计算</text>\n  <text x=\"685\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">为 TTGIR 减负提纯</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "TTGIR 自动布局推导、ConvertLayout 与软件流水线重构",
+        "desc": "抵达编译栈最核心的 TTGIR 层。编译器根据目标 GPU 架构（SM120）和 num_warps=4/8、num_stages=2，为所有块张量自动推导 Blocked / Slice 布局（order=[1,0] 确保沿 512 维内轴合并宽读），为沿 axis=1 与 axis=0 的归约插入洗牌或 SMEM 转换，并按 num_stages=2 将主循环重构为序幕-稳态-尾声双缓冲流水。",
+        "metrics": [
+          {
+            "label": "编译所处层",
+            "value": "第 3 层 TTGIR",
+            "tone": "success"
+          },
+          {
+            "label": "主加载布局",
+            "value": "Blocked [1,0]",
+            "tone": "primary"
+          },
+          {
+            "label": "归约通信路径",
+            "value": "洗牌 + 轻 SMEM",
+            "tone": "warning"
+          },
+          {
+            "label": "循环流水深度",
+            "value": "num_stages = 2",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：所有块已绑牢物理线程/存储布局，软件流水线搭建完毕，80% 性能格局已落定。",
+        "points": [
+          "order=[1,0] 让每条线程沿连续的 NoPE 维度一口气打包读取多个连续字节，天然达成 100% 缓存扇区合并。",
+          "因为稀疏解码含“先取索引再算页址”的强间址依赖链，保持克制的 num_stages=2 可避免白占共享内存压低 SM 占用率。",
+          "倘若内核包含矩阵点积 tl.dot，本层还会自动把输入切为 Swizzled SMEM + DotOperand 布局以直驱张量核心。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：TTGIR 分布式布局自动推导与软件流水线重构（核心转折点）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"386\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"217\" y=\"67\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 自动为张量块标注物理布局</text>\n  <rect x=\"40\" y=\"80\" width=\"354\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"217\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全局加载块 → Blocked Layout (order=[1,0])</text>\n  <text x=\"217\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">4 Warp × 32 线程，沿内维分配连续 8~16 元素/线程</text>\n  <rect x=\"40\" y=\"132\" width=\"354\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"217\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">归约与广播 → Slice Layout + 洗牌/SMEM</text>\n  <text x=\"217\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">沿 axis=1 求和优先走 Warp 洗牌，跨 Warp 自动借用 SMEM</text>\n\n  <line x1=\"412\" y1=\"118\" x2=\"444\" y2=\"118\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"448\" y=\"46\" width=\"368\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"632\" y=\"67\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 自动软件流水线（num_stages=2/3）</text>\n  <rect x=\"464\" y=\"80\" width=\"102\" height=\"60\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"515\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">序幕</text>\n  <text x=\"515\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">预发 k=0,1</text>\n  <rect x=\"576\" y=\"80\" width=\"128\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"640\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">稳态主循环</text>\n  <text x=\"640\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">算 k + 异步取 k+s</text>\n  <rect x=\"714\" y=\"80\" width=\"88\" height=\"60\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"758\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">尾声</text>\n  <text x=\"758\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">排空末块</text>\n  <text x=\"632\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">规则矩阵块自动套用 Swizzled SMEM + 异步拷贝/TMA</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "脱块下沉至 LLVM IR 与虚拟寄存器级 PTX 发射",
+        "desc": "TTGIR 将二维块抽象彻底展开为单条 GPU 线程执行的标量/短向量 LLVM IR：带掩码的块加载变为硬件谓词宽位加载指令；块级求和与最大值展开为 5 轮 shfl.sync.bfly 蝶形洗牌；基 2 指数 exp2 精准映射到低延迟 PTX 指令 ex2.approx.ftz.f32。",
+        "metrics": [
+          {
+            "label": "编译所处层",
+            "value": "第 4 层 LLVM/PTX",
+            "tone": "primary"
+          },
+          {
+            "label": "块级抽象状态",
+            "value": "已完全剥离展开",
+            "tone": "warning"
+          },
+          {
+            "label": "指数硬件映射",
+            "value": "ex2.approx (MUFU)",
+            "tone": "success"
+          },
+          {
+            "label": "寄存器形态",
+            "value": "无限虚拟寄存器",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：已产出平台可移植的 PTX 虚拟汇编，单线程指令流语义完全明确。",
+        "points": [
+          "将 Softmax 预先乘以 LOG2E 改用 exp2，使 PTX 直接发射单条 ex2.approx 指令，避开了自然指数每次额外的乘法与精度转换。",
+          "同一底层内存页的 uint8 缩放字节与 FP8 载荷被分别下沉为无符号字节加载与 FP8 加载转换指令，零额外重排核。",
+          "PTX 阶段假设存在无限多个虚拟寄存器，此时尚不能断定内核是否会发生寄存器溢出。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：TTGIR 下沉至 LLVM IR 与 PTX（彻底脱去块级外衣还原为单线程程序）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"376\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">脱块下沉（Lowering to LLVM IR）</text>\n  <text x=\"212\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 2D 抽象块彻底消失，展开为单线程标量/短向量变量</text>\n  <text x=\"212\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• Blocked 布局变为具体线程号偏移与 128b 向量加载</text>\n  <text x=\"212\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 块内规约/扫描下沉为显式 shfl.sync.bfly 序列</text>\n  <text x=\"212\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 跨 Warp 转换下沉为共享内存指针 + bar.sync</text>\n\n  <line x1=\"402\" y1=\"118\" x2=\"438\" y2=\"118\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"442\" y=\"46\" width=\"374\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"629\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">NVPTX 后端发射虚拟寄存器级 PTX</text>\n  <rect x=\"458\" y=\"82\" width=\"342\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"629\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">谓词宽加载：@%p ld.global.v4.b32 {r0..r3}, [addr]</text>\n  <rect x=\"458\" y=\"118\" width=\"342\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"629\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">基 2 指数速算：ex2.approx.ftz.f32（直通 MUFU）</text>\n  <rect x=\"458\" y=\"154\" width=\"342\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"629\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">此时仍使用无限虚拟寄存器（尚未着色分配）</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "ptxas 物理寄存器分配、记分牌指令调度与 SASS 缓存落地",
+        "desc": "最后由 NVIDIA ptxas 汇编器接棒：把 PTX 虚拟寄存器严格着色映射到物理寄存器堆（检查 n_regs 与 n_spills=0），交错调度全局加载、FP8 反量化、MUFU.EX2 与 FFMA 指令，自动插入硬件记分牌等待标签，生成 SM120 专属 SASS 机器码打包为 cubin 并写入两级缓存。",
+        "metrics": [
+          {
+            "label": "最终产物",
+            "value": "SM120 SASS cubin",
+            "tone": "success"
+          },
+          {
+            "label": "寄存器溢出数",
+            "value": "0 字节 (健康)",
+            "tone": "success"
+          },
+          {
+            "label": "后续启动编译",
+            "value": "0 ms (命中缓存)",
+            "tone": "success"
+          },
+          {
+            "label": "片上调试接口",
+            "value": "asm['ttgir'/'ptx']",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：编译闭环圆满达成！所有后续推理请求直接微秒级命中缓存发射裸金属 SASS。",
+        "points": [
+          "遇到性能不及预期时，工程师可直接导出编译对象的 ttir、ttgir 与 ptx/sass 文本，逐层排查是否出现意外的 ConvertLayout 或寄存器溢出。",
+          "ptxas 生成的硬件记分牌让加载指令发完后立即继续执行无关索引/反量化计算，最大化掩盖 GDDR7/HBM 延迟。",
+          "彻底理解这五幕编译流转后，下一节的 num_warps、num_stages、L2 分组与溢出排查调优将变得有据可依、立竿见影。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：ptxas 物理寄存器分配、记分牌调度与 SASS 机器码缓存落地</text>\n\n  <rect x=\"24\" y=\"46\" width=\"440\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"244\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">ptxas 终极后端编译与体检报告</text>\n  <rect x=\"40\" y=\"82\" width=\"198\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"139\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">物理寄存器着色分配</text>\n  <text x=\"139\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">n_regs ≤ 128 · 0 溢出</text>\n  <rect x=\"250\" y=\"82\" width=\"198\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"349\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SASS 指令级调度</text>\n  <text x=\"349\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">交错 LDG / FFMA / MUFU</text>\n  <rect x=\"40\" y=\"134\" width=\"408\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"244\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">生成硬件记分牌（Scoreboard）等待栅栏</text>\n  <text x=\"244\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅在真正消费结果前挂起停顿，最大化发射并发与延迟隐藏</text>\n\n  <line x1=\"466\" y1=\"118\" x2=\"502\" y2=\"118\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"506\" y=\"46\" width=\"310\" height=\"144\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"661\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">二进制 cubin 产物与在线复用</text>\n  <text x=\"661\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 写入磁盘与内存两级缓存</text>\n  <text x=\"661\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 可随时检查 .asm[&quot;ttir&quot;/&quot;ttgir&quot;/&quot;ptx&quot;]</text>\n  <text x=\"661\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 后续相同缓存键请求：0 ms 编译</text>\n  <rect x=\"526\" y=\"152\" width=\"270\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"661\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">微秒级直通 GPU 硬件命令队列执行！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的四层编译栈、TTGIR 自动布局与四级前缀和展开、多视图类型化加载、基 2 指数映射及缓存键稳定化等底层机制，精准对照到 SGLang 仓库中两份真实的生产级 Triton 源码文件。",
+    "dictionary": [
+      {
+        "concept": "块级前缀和扫描（自动展开四级扫描）",
+        "symbol": "tl.cumsum(mask.to(tl.int32), axis=0)",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_kernel.py",
+        "note": "TTGIR 自动将其下沉为“线程内扫描 → Warp 洗牌树 → 跨 Warp 轻 SMEM 扫描 → 偏移回加”，免手写同步与原子竞争。"
+      },
+      {
+        "concept": "自动调优稳定缓存键（防动态形状抖动）",
+        "symbol": "@triton.autotune(..., key=['topk_rounded'])",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "note": "以向上取 2 幂的 topk_rounded 替代原始动态 topk 做特化键，大幅减少冷启动重编译与调优次数。"
+      },
+      {
+        "concept": "同一物理缓冲区的三类型化指针视图",
+        "symbol": "raw_uint8.view(torch.float8_e4m3fn / torch.bfloat16)",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "note": "零拷贝将同一分页显存重解释为 FP8/uint8/BF16 三视图传入前端 AST，精准生成对应位宽与浮点解码指令。"
+      },
+      {
+        "concept": "基 2 指数高速特殊函数映射",
+        "symbol": "tl.math.exp2(scores * LOG2E - m_new)",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "note": "将自然指数转为以 2 为底的指数，后端直通 GPU 特殊函数单元单条高速指令 MUFU.EX2，兼顾 UE8M0 反量化与 Softmax。"
+      },
+      {
+        "concept": "二维间接 Gather 地址广播合成",
+        "symbol": "token_data_bases[:, None] + nope_offs[None, :]",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "note": "将 64 位分页基址列向量与连续列偏移行向量广播相加，使 TTIR 识别内维连续性并生成宽位合并 Gather。"
+      },
+      {
+        "concept": "无分支条件选择与越界地址钳制",
+        "symbol": "tl.where(idx_valid, raw_indices, 0)",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "note": "在编译后下沉为单周期硬件选择指令 SELP，既避免分支发散又防止 -1 索引产生非法负页地址。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：一行 tl.cumsum 自动合成四级并行前缀和",
+        "title": "dsa/triton_kernel.py — 稀疏有效 KV 页表索引无锁紧致压实内核",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_kernel.py",
+        "lines": "L6-L61",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>在 DeepSeek 稀疏注意力（DSA）中，每个批次选出的 <code>topk</code> 个页表索引混杂着标记无效槽位的 <code>-1</code>，必须在不引入全局原子加竞争的前提下，把所有有效索引保序压实写入紧凑数组 <code>kv_indices</code>。在传统 CUDA C++ 中这需要百余行带共享内存和多层同步栅栏的 Blelloch/Hillis-Steele 扫描代码。</p><p><strong>编译栈底层映射：</strong>本内核以 1D 网格 <code>(bs,)</code> 启动，单个程序块承包 1 个批次的全部 <code>topk</code> 个索引。核内先连续加载所有索引并构造 <code>mask = indices != -1</code>，随后用一行 <code>tl.cumsum(mask.to(tl.int32), axis=0) - 1</code> 计算每个有效元素排在它前面有几个有效元素——TTGIR 编译器在幕后自动推导 Blocked 布局，并将其无缝展开为“线程内串行扫描 → 5 轮 Warp 洗牌扫描 → 跨 Warp 极轻量 SMEM 扫描 → 全局偏移回加”四级工业级并行前缀和，最后带 <code>mask</code> 无冲突写回目标紧致位置！</p>",
+        "code": "@triton.jit\ndef _get_valid_kv_indices_kernel(\n    page_table_ptr,     # 输入稀疏页表 [bs, topk]，无效槽位填 -1\n    kv_indptr_ptr,      # 前缀起始偏移表 [bs + 1]，记录每批次输出起点\n    kv_indices_ptr,     # 输出紧致索引缓冲 [bs * topk]\n    topk: tl.constexpr, # 编译期常量（2 的幂次）：每批次最大候选槽位数\n):\n    # 1. 每个程序实例（CTA）承包 1 个批次的整行稀疏索引压实\n    batch_id = tl.program_id(0)\n\n    # 2. 读取本批次在输出紧凑数组 kv_indices 中的全局写入起点\n    dst_start = tl.load(kv_indptr_ptr + batch_id)\n\n    # 3. 连续合并加载整行 topk 个索引（TTIR 识别连续性生成宽位加载）\n    src_offset = batch_id * topk\n    offsets = tl.arange(0, topk)\n    indices = tl.load(page_table_ptr + src_offset + offsets)\n\n    # 4. 构造有效元素布尔掩码：非 -1 为真（1），无效槽为假（0）\n    mask = indices != -1\n\n    # 5. 核心一行：块级前缀和算出每个有效槽的 0-based 紧致写入下标\n    #    TTGIR 自动下沉为：线程内扫描 -> Warp shfl -> 跨 Warp SMEM 扫描 -> 偏移回加\n    prefix_sum = tl.cumsum(mask.to(tl.int32), axis=0) - 1\n\n    # 6. 带 mask 写回紧致位置（无效槽的写入被硬件谓词静默丢弃，零竞争零踩踏）\n    dst_positions = dst_start + prefix_sum\n    tl.store(kv_indices_ptr + dst_positions, indices, mask=mask)\n\ndef get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs):\n    topk = page_table_1.shape[1]\n    # 以 1D 网格 (bs,) 启动，将 topk 作为 constexpr 传入以生成最优静态扫描树\n    _get_valid_kv_indices_kernel[(bs,)](page_table_1, kv_indptr, kv_indices, topk)"
+      },
+      {
+        "tab_label": "卡片 2：SM120 三视图 Gather 与 2D 连续性映射",
+        "title": "flash_mla_sm120_triton.py — 异构分页 KV 三指针视图、安全钳制与 UE8M0 反量化",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "lines": "L89-L168",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>DeepSeek V4 在 SM120 上将每个 Token 的 KV 页按 576 字节数据区（前 448B FP8 NoPE + 后 128B BF16 RoPE）加 8 字节页尾 UE8M0 缩放区混排存储。早期单 Token 串行循环导致严重访存与归约低效，V2 版将其重构为每次吞吐 <code>BLOCK_T</code>（16 或 32）个 Token 的二维块级 Gather 内核。</p><p><strong>编译栈视角解析：</strong>内核接收指向同一物理缓冲的 FP8、uint8、BF16 三个类型化指针，让 AST/TTIR 精准下沉各自硬件加载宽度；NoPE 维度 448 通过编译期常量 <code>NOPE_PAD=512</code> 对齐 2 幂次并配二维掩码 <code>nope_2d_mask</code>，保留内维连续性以触发 TTGIR <code>order=[1,0]</code> 宽位合并加载；二级寻址前先用 <code>tl.where</code> 将无效 <code>-1</code> 索引安全钳制为 0 并升 64 位整数防溢出；UE8M0 缩放字节直接经 <code>tl.math.exp2(scale - 127.0)</code> 直通硬件高速指数指令反量化！</p>",
+        "code": "    # 网格 (B, H)：每个程序块承包一对 (batch, head)，将 Q 驻留在寄存器中反复复用\n    bid = tl.program_id(0);  hid = tl.program_id(1)\n    nope_offs = tl.arange(0, NOPE_PAD)        # 512 (由非 2 幂 448 向上取整)\n    nope_mask = nope_offs < NOPE_DIM_RT       # 前 448 有效，后 64 填充保护\n    rope_offs = tl.arange(0, ROPE_DIM)        # 64 (天然 2 的幂)\n    group_ids = (nope_offs // 64).to(tl.int64)# 循环不变量：每 64 维共享 1 个缩放字节\n    t_offs = tl.arange(0, BLOCK_T)            # 每次吞吐 BLOCK_T(16/32) 个稀疏 Token\n\n    for tile_start in range(0, topk, BLOCK_T):\n        t_idx = tile_start + t_offs\n        # 1. 加载本块稀疏页表索引，越界填哨兵 -1，联合有效长度判定合法性\n        raw_indices = tl.load(indices_ptr + bid * stride_ib + t_idx, mask=t_idx < topk, other=-1)\n        idx_valid = (t_idx < valid_topk) & (raw_indices >= 0)\n        # 2. 安全钳制：无效索引置 0 防负数偏移，升 64 位防超大显存页址溢出\n        safe_indices = tl.where(idx_valid, raw_indices, tl.zeros_like(raw_indices))\n        page_ids = (safe_indices // page_size).to(tl.int64)\n        page_offs_t = (safe_indices % page_size).to(tl.int64)\n        token_data_bases = page_ids * page_bytes + page_offs_t * 576\n\n        # 3. 视图① FP8 NoPE 2D 合并 Gather [BLOCK_T, 512]（内维步长=1 触发宽向量读）\n        nope_addrs = token_data_bases[:, None] + nope_offs[None, :].to(tl.int64)\n        nope_2d_mask = idx_valid[:, None] & nope_mask[None, :]\n        kv_nope_fp8 = tl.load(cache_fp8_ptr + nope_addrs, mask=nope_2d_mask, other=0.0)\n\n        # 4. 视图② uint8 UE8M0 缩放 Gather（越界填中性偏置 127 -> exp2(0)=1.0）\n        scale_bases = page_ids * page_bytes + scale_section_off + page_offs_t * 8\n        scale_raw = tl.load(cache_uint8_ptr + scale_bases[:, None] + group_ids[None, :],\n                            mask=nope_2d_mask, other=127)\n        scale_f32 = tl.math.exp2(scale_raw.to(tl.float32) - 127.0)  # 下沉 MUFU.EX2\n        kv_nope = tl.where(nope_2d_mask, kv_nope_fp8.to(tl.float32) * scale_f32, 0.0)\n\n        # 5. 视图③ BF16 RoPE 2D 合并 Gather [BLOCK_T, 64]（字节偏移折半转元素下标）\n        rope_elem_bases = ((token_data_bases + 448) // 2).to(tl.int64)\n        kv_rope = tl.load(cache_bf16_ptr + rope_elem_bases[:, None] + rope_offs[None, :].to(tl.int64),\n                          mask=idx_valid[:, None], other=0.0).to(tl.float32)"
+      },
+      {
+        "tab_label": "卡片 3：基 2 域 Softmax、零拷贝三视图与缓存稳键",
+        "title": "flash_mla_sm120_triton.py — 块级 Online Softmax 直通 MUFU.EX2 与 topk_rounded 缓存键",
+        "file": "python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py",
+        "lines": "L40-L48, L169-L250",
+        "explain_html": "<p><strong>硬件指令映射与工程稳健性：</strong>在拿到二维反量化 <code>kv_nope</code> 与 <code>kv_rope</code> 后，内核不再像逐 Token 循环那样每 1 个 Token 就做一次指数重缩放，而是先用 <code>tl.sum(..., axis=1)</code> 一次算出 <code>BLOCK_T</code> 个得分，经 <code>scores * LOG2E</code> 切入基 2 域后调用 <code>tl.math.exp2</code> 直通单条高吞吐硬件指令 <code>MUFU.EX2</code> 完成整块 Online Softmax 与加权 V 累加（MLA 中 K 与 V 共享潜向量）。</p><p><strong>编译缓存与零拷贝视图细节：</strong>宿主端通过 <code>as_strided</code> + <code>view</code> 零拷贝构造出 FP8、uint8、BF16 三个共享物理底层地址的张量视图，并特意把动态 <code>topk</code> 向上取 2 幂次生成 <code>topk_rounded</code> 作为 <code>@triton.autotune(key=['topk_rounded'])</code> 的稳定特化键，同时克制地把所有候选配置的 <code>num_stages</code> 设为 2 以适配 SM120 99 KB 共享内存与稀疏间接 Gather 特性。</p>",
+        "code": "# 1. 自动调优配置：针对稀疏间址 Gather 克制选用 num_stages=2，并用 2 幂分桶键稳住缓存\n@triton.autotune(\n    configs=[\n        triton.Config({\"BLOCK_T\": 16}, num_warps=4, num_stages=2),\n        triton.Config({\"BLOCK_T\": 16}, num_warps=8, num_stages=2),\n        triton.Config({\"BLOCK_T\": 32}, num_warps=8, num_stages=2),\n    ],\n    key=[\"topk_rounded\"],  # 避免任意 topk 值都触发冷启动重编译与重测\n)\n# ... 承接块内主循环：\n        # 2. 向量化块级 QK 点积得分 [BLOCK_T]，并将无效 Token 得分安全覆写为 -1e30\n        scores = tl.sum(q_nope[None, :] * kv_nope, axis=1) + tl.sum(q_rope[None, :] * kv_rope, axis=1)\n        scores = tl.where(idx_valid, scores, -1e30)\n\n        # 3. 切入基 2 域在线 Softmax：exp2 直接映射到 SASS 的 MUFU.EX2 单指令\n        scores_log2 = scores * LOG2E\n        m_new = tl.maximum(m_i, tl.max(scores_log2))\n        alpha = tl.math.exp2(m_i - m_new)              # 旧累加器重缩放因子\n        p = tl.where(idx_valid, tl.math.exp2(scores_log2 - m_new), 0.0)\n        l_i = l_i * alpha + tl.sum(p)\n\n        # 4. 块级加权 V 累加（沿 axis=0 规约），每 BLOCK_T 个 Token 才重缩放一次\n        acc_nope = acc_nope * alpha + tl.sum(p[:, None] * kv_nope, axis=0)\n        acc_rope = acc_rope * alpha + tl.sum(p[:, None] * kv_rope, axis=0)\n        m_i = m_new\n\n# 5. 宿主端零拷贝构造三类型化视图 + 向上取 2 幂生成稳定缓存键\nraw_flat = k_cache.as_strided((num_pages * page_bytes,), (1,))\nraw_uint8 = raw_flat.view(torch.uint8)                 # 供 UE8M0 缩放字节读\nraw_fp8 = raw_uint8.view(torch.float8_e4m3fn)          # 供 NoPE FP8 特征读\nraw_bf16 = raw_uint8.view(torch.bfloat16)              # 供 RoPE BF16 特征读\ntopk_rounded = triton.next_power_of_2(topk)            # 稳定 Autotune/JIT 缓存键"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "Triton 的 JIT 编译缓存键不仅取决于内核参数的数据类型和 constexpr 常量值，还包含动态指针/步长是否满足 16 字节整除对齐假设以及 num_warps、num_stages 等启动元参数。",
+        "ans": "T",
+        "ok": "判断精准！正是因为对齐假设（divisibility）会直接改变是否发射 128-bit 宽位向量指令，因此它也是 JIT 特化缓存键的核心组成部分。",
+        "bad": "完全正确！Triton 缓存键综合了类型签名、constexpr 值、对齐整除假设、目标 GPU 架构及 num_warps/num_stages。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 Triton 四层编译管线的第二层 TTIR（硬件无关块级中间表示）中，编译器就已经为每个张量块分配好了具体的共享内存物理地址、XOR Swizzle 参数以及线程束寄存器分布。",
+        "ans": "F",
+        "ok": "层级边界极其清晰！TTIR 是硬件无关的抽象块级图，完全不含 Warp、SMEM 和布局信息；线程布局、Swizzle 与流水线全部发生在第三层 TTGIR！",
+        "bad": "混淆了 TTIR 与 TTGIR！TTIR 保持硬件无关，只做块级图优化与连续性分析；分配 SMEM、Swizzle 与线程布局是第三层 TTGIR 的职责。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 TTGIR 的四种基础布局中，Slice（切片）布局常用于二维块沿某一维做 sum/max 归约后的一维结果，它记录了父布局被切掉的维度信息，使得后续将一维结果广播回二维块时可实现零数据搬运的原地对齐。",
+        "ans": "T",
+        "ok": "精准拿捏 Slice Layout！例如 Softmax 求完每行最大值后，借助 Slice 布局原地广播回二维块做减法，不耗费 1 周期跨线程搬运。",
+        "bad": "完全正确！Slice 布局正是为了保留与父二维块的线程归属兼容性，让归约与广播无缝衔接、零搬运开销。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "只要 TTGIR 自动插入了布局转换指令（ConvertLayout），无论涉及的数据重排是否跨越不同线程束（Warp），编译器都一定能仅靠寄存器洗牌指令完成，绝不会占用共享内存或插入同步栅栏。",
+        "ans": "F",
+        "ok": "排雷成功！寄存器洗牌指令（shfl）只能在同一个 32 线程束内部通信；一旦布局转换需要跨不同 Warp 交换数据（如大块转置或跨束布局重排），TTGIR 必然被迫借道共享内存并插入块内同步栅栏！",
+        "bad": "危险误区！Warp 洗牌无法跨越线程束边界，跨 Warp 的 ConvertLayout 必须经历“写共享内存 → 块内同步栅栏 → 重读共享内存”的重量级往返。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "面对稀疏注意力中“先加载页表索引、经解码算页址后再发起二级间接 Gather”的强串行依赖循环，盲目将 num_stages 从 2 调大到 5 往往无法按比例隐藏延迟，反而可能因共享内存槽位暴涨导致 SM 驻留 CTA 数量下跌。",
+        "ans": "T",
+        "ok": "实战洞察满分！强间接寻址依赖链会阻碍编译器自动跨多轮提前发起二级 Gather，盲目加大 num_stages 只会白白耗尽 SMEM、压低并行度。",
+        "bad": "完全正确！这就是为什么 SGLang 的 SM120 稀疏 Gather 解码核克制地选择 num_stages=2，而在 QSA 预填充核中采用手工超前预取索引链。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的 SM120 稀疏 MLA 解码核中，将同一片物理分页 KV 显存通过零拷贝视图分别映射为 FP8、uint8 和 BF16 三个指针传入 Triton，并在内核中把自然指数改写为基 2 指数 exp2，能够让前端准确生成各区位宽加载指令并使后端直通单条高速指令 MUFU.EX2。",
+        "ans": "T",
+        "ok": "软硬贯通！零拷贝三视图既零显存搬运又给 AST/TTIR 提供了精准位宽类型，而基 2 指数直接命中 GPU 特殊函数单元原生指令 MUFU.EX2。",
+        "bad": "完全正确！这两项优化完美展现了洞悉编译栈前端类型推导与后端 SASS 指令映射所能带来的实战红利。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "一个 Triton 核函数从 Python 源码最终变为可在 NVIDIA GPU 上直接执行的二进制机器码，其标准编译管线的严格先后顺序是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Python AST → TTGIR → TTIR → PTX → LLVM IR → SASS"
+          },
+          {
+            "v": "B",
+            "t": "B. Python AST → TTIR → TTGIR → LLVM IR → PTX → SASS"
+          },
+          {
+            "v": "C",
+            "t": "C. Python 字节码 → LLVM IR → TTIR → TTGIR → SASS"
+          },
+          {
+            "v": "D",
+            "t": "D. Python AST → CUDA C++ 源码 → nvcc → PTX → SASS"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "管线脉络清晰！Triton 不生成中间 CUDA C++，而是走 AST → 硬件无关 TTIR → GPU 感知 TTGIR → 标量 LLVM IR → PTX → ptxas 汇编 SASS。",
+        "bad": "牢记四层主干顺序 B：AST → TTIR（硬件无关块图）→ TTGIR（GPU 布局与流水线）→ LLVM IR → PTX → SASS，全程绕过 CUDA C++。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "TTIR 层的「连续性与整除性分析（Contiguity & Divisibility Analysis）」在整条编译栈中起到的最关键下游作用是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 证明指针块沿最内维连续且基址/步长满足对齐整除条件，从而使下游敢于生成 128-bit 宽位合并向量访存指令"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 TTIR 层直接完成物理寄存器的图着色分配并报告 Local Memory 溢出字节数"
+          },
+          {
+            "v": "C",
+            "t": "C. 把所有的浮点数除法运算在 TTIR 层强制替换为低精度查找表"
+          },
+          {
+            "v": "D",
+            "t": "D. 自动把单卡核函数切分为多卡 NVLink 分布式通信核函数"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "直击要害！只有静态证明了连续元素地址相连且满足 16 字节对齐，编译器才合法合并为单条 LDG.E.128 宽位加载，避免退化为逐元素窄加载。",
+        "bad": "正确答案为 A！B 是最后一步 ptxas 的工作，C 和 D 均非连续性分析职责；连续性与整除性分析是宽位向量合并访存的合法性基石。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "【看图辨析】观察下方某 64×64 FP16 行主序块（最内连续维为列轴 1）在 TTGIR 中的两种 Blocked 布局配置。关于配置甲与配置乙的全局内存加载效率，下列判断最准确的是？",
+        "svg": "<svg viewBox=\"0 0 840 185\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"185\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">TTGIR 中某 2D 块张量（64×64 FP16，行主序最内维为列轴 1）的两种 Blocked 布局配置对比</text>\n\n  <rect x=\"24\" y=\"38\" width=\"384\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">配置甲：sizePerThread=[1, 8], order=[1, 0]</text>\n  <text x=\"216\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">threadsPerWarp=[4, 8], warpsPerCTA=[4, 1]</text>\n  <rect x=\"42\" y=\"94\" width=\"348\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"216\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单条线程沿列轴连续持 8 个 FP16（16 字节）</text>\n  <text x=\"216\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">8 条连续线程横向拼满整行 64×2B = 128 字节</text>\n  <text x=\"216\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">1 条向量指令直读 128-bit，合并度 100%</text>\n\n  <rect x=\"432\" y=\"38\" width=\"384\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"624\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">配置乙：sizePerThread=[8, 1], order=[0, 1]</text>\n  <text x=\"624\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">threadsPerWarp=[8, 4], warpsPerCTA=[1, 4]</text>\n  <rect x=\"450\" y=\"94\" width=\"348\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"624\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单条线程沿行轴跨步持 8 个不同行同列元素</text>\n  <text x=\"624\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每次读写跨度为一整行步长（非连续 16B）</text>\n  <text x=\"624\" y=\"149\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">退化为 8 次窄位标量读，扇区利用率大跌</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 配置乙性能更高，因为单条线程沿行轴连续读 8 个不同行可以天然避免共享内存 Bank 冲突"
+          },
+          {
+            "v": "B",
+            "t": "B. 配置甲性能远高于配置乙，因为配置甲令 order=[1,0] 对齐最内连续列轴，单线程可发射单条 128-bit 宽位向量加载且 8 线程拼满 128B 缓存行"
+          },
+          {
+            "v": "C",
+            "t": "C. 配置甲与配置乙从 HBM 读取的总有效字节数相同，因此两者的硬件加载指令数与带宽利用率完全一致"
+          },
+          {
+            "v": "D",
+            "t": "D. 配置甲因为 warpsPerCTA=[4,1] 只能启动 4 条线程，会导致严重的并发不足"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图透视精准！配置甲单线程沿连续列轴吞吐 8 个 FP16 = 16 字节（128-bit 单向量指令），8 条连续线程正好铺满 128B 缓存行；配置乙跨步读 8 行只能拆成 8 条 16-bit 标量加载且合并度大跌。",
+        "bad": "正确答案为 B！配置甲沿最内连续维分配 sizePerThread=8（16B），实现满载 128-bit 向量合并加载；且 warpsPerCTA=[4,1] 代表 4 个线程束 = 128 条线程（排除 D）。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】下列关于 TTGIR 布局转换（ConvertLayout）与 SGLang 稀疏压实核 `tl.cumsum` 底层实现的说法，正确的有哪些？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当布局转换不涉及跨线程数据移动（如 Slice 广播对齐父布局）时，硬件搬运代价为 0 周期"
+          },
+          {
+            "v": "B",
+            "t": "B. 跨不同线程束的重量级 ConvertLayout 必须通过共享内存写入、块内栅栏同步与重新读取三步完成"
+          },
+          {
+            "v": "C",
+            "t": "C. dsa/triton_kernel.py 中的一行 tl.cumsum 在 TTGIR 中自动展开为包含线程内扫描、Warp 内洗牌与跨 Warp 轻量 SMEM 扫描的多级前缀和"
+          },
+          {
+            "v": "D",
+            "t": "D. tl.cumsum 底层是通过所有线程对同一个全局显存计数器反复执行 atomicAdd 实现的"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对通关！A/B 精准概括了 ConvertLayout 代价阶梯，C 点出了 tl.cumsum 自动多级前缀和的威力；D 错误，前缀和完全避开了低效的全局原子加争用。",
+        "bad": "正确答案为 A、B、C！排除 D：使用 tl.cumsum 正是为了以并行前缀和彻底消除全局原子加的串行竞争瓶颈。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 TTGIR 自动软件流水线遍中，当开发者把规则密集矩阵乘循环的 `num_stages` 设为 3 时，编译器会自动完成哪些关键底层转换？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在循环前插入序幕（Prologue），预先异步发射前 2 块（num_stages − 1）数据的加载请求"
+          },
+          {
+            "v": "B",
+            "t": "B. 将共享内存缓冲区扩展为多槽环形缓冲，配合轮转槽位指针防止新预取覆盖正在计算的块"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 Ampere 上下沉为 cp.async 异步拷贝，在 Hopper 上对规整块描述符下沉为 TMA + mbarrier + 异步 WGMMA"
+          },
+          {
+            "v": "D",
+            "t": "D. 自动保证共享内存总占用量永远维持为单缓冲的 1 倍，不会随 num_stages 增大而增加"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "完全掌握自动流水线机理！A/B/C 皆为 TTGIR 软件流水线的核心变换；D 明显错误，多级环形缓冲会使共享内存占用近似随 num_stages 线性增长。",
+        "bad": "正确答案为 A、B、C！多级流水线的直接硬件代价就是共享内存占用随 num_stages 线性膨胀（排除 D），这是 9.3 节调优的核心权衡之一。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Triton 编译管线的后端阶段（LLVM IR → PTX → SASS），下列哪项工作是在最后一步 `ptxas` 汇编阶段才真正最终决断的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将 Python 代码中的 constexpr 常量分支进行死代码消除"
+          },
+          {
+            "v": "B",
+            "t": "B. 推导二维张量块的 Blocked 与 Swizzled Shared 布局"
+          },
+          {
+            "v": "C",
+            "t": "C. 将无限虚拟寄存器分配到有限物理寄存器堆、判定是否发生 Local Memory 溢出，并生成硬件记分牌调度"
+          },
+          {
+            "v": "D",
+            "t": "D. 根据 topk_rounded 参数决定是否命中 Python 层的自动调优缓存"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "后端职责门儿清！A 在 AST/TTIR，B 在 TTGIR，D 在宿主 Python 派发层；物理寄存器着色分配、溢出判定与记分牌生成正是 ptxas 的终极使命。",
+        "bad": "正确答案为 C！PTX 层仍使用无限虚拟寄存器，直到最后由 ptxas 汇编为 SASS 时才执行物理寄存器分配、溢出检查与记分牌指令调度。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "Triton 编译栈基于现代 [空1]（填写英文缩写）多级中间表示框架构建；其中直接负责块内线程布局推导、张量核心映射与自动软件流水线的 GPU 感知中间层简称为 [空2]。",
+        "blanks": [
+          {
+            "ph": "空1：底层编译器框架缩写",
+            "std": "MLIR",
+            "accept": [
+              "MLIR",
+              "mlir"
+            ]
+          },
+          {
+            "ph": "空2：GPU 感知中间表示层",
+            "std": "TTGIR",
+            "accept": [
+              "TTGIR",
+              "ttgir",
+              "TritonGPU IR",
+              "TritonGPU"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "TTIR 处于编译栈的第 2 层，所有块张量以 [空1]（填写英文缩写或中文全称）形式组织；在该层通过 [空2] 与整除性分析确认地址连续对齐后，下游才可合法发射 128-bit 宽位向量访存指令。",
+        "blanks": [
+          {
+            "ph": "空1：中间表示赋值范式",
+            "std": "SSA（静态单赋值）",
+            "accept": [
+              "SSA",
+              "静态单赋值",
+              "SSA（静态单赋值）"
+            ]
+          },
+          {
+            "ph": "空2：判断地址相连的分析名",
+            "std": "连续性分析（Contiguity Analysis）",
+            "accept": [
+              "连续性",
+              "连续性分析",
+              "Contiguity",
+              "Contiguity Analysis",
+              "连续性分析（Contiguity Analysis）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 TTGIR 的四大基础布局中，用四元组 (sizePerThread, threadsPerWarp, warpsPerCTA, order) 描述合并访存线程映射的是 [空1] 布局；对应第 3 章异或交错以彻底消除共享内存 32-Bank 冲突的是 [空2] 布局。",
+        "blanks": [
+          {
+            "ph": "空1：线程合并映射布局",
+            "std": "Blocked（分块线程）",
+            "accept": [
+              "Blocked",
+              "Blocked Layout",
+              "分块线程",
+              "分块线程布局",
+              "Blocked布局"
+            ]
+          },
+          {
+            "ph": "空2：共享内存零冲突布局",
+            "std": "Swizzled Shared（交错共享内存）",
+            "accept": [
+              "Swizzled",
+              "Swizzled Shared",
+              "NVMMA Shared",
+              "交错共享内存",
+              "Shared",
+              "Swizzle",
+              "Swizzled Shared布局"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "当相邻算子布局不兼容时，TTGIR 会自动插入 [空1] 转换操作；若转换需要跨越不同线程束（Warp）搬运数据，编译器被迫依次执行「写共享内存 → 插入 [空2] → 按新布局重读」的重量级往返。",
+        "blanks": [
+          {
+            "ph": "空1：自动布局转换算子名",
+            "std": "ConvertLayout",
+            "accept": [
+              "ConvertLayout",
+              "convert_layout",
+              "布局转换",
+              "ttg.convert_layout"
+            ]
+          },
+          {
+            "ph": "空2：跨束数据可见性保障原语",
+            "std": "块内同步栅栏（bar.sync / __syncthreads）",
+            "accept": [
+              "同步栅栏",
+              "块内同步栅栏",
+              "bar.sync",
+              "__syncthreads",
+              "同步",
+              "栅栏同步",
+              "屏障同步"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "TTGIR 自动软件流水线将原始串行循环重构为「[空1]（预发 num_stages−1 轮加载）→ 稳态主循环 → 尾声」三段结构；在 Hopper（SM90）上对规整块描述符会自动下沉为单线程发起的 [空2] 异步多维张量拷贝与异步 WGMMA 重叠。",
+        "blanks": [
+          {
+            "ph": "空1：流水线起始预取阶段",
+            "std": "序幕（Prologue）",
+            "accept": [
+              "序幕",
+              "Prologue",
+              "prologue",
+              "序幕（Prologue）"
+            ]
+          },
+          {
+            "ph": "空2：Hopper 异步张量搬运引擎",
+            "std": "TMA（张量内存加速器）",
+            "accept": [
+              "TMA",
+              "张量内存加速器",
+              "TMA（张量内存加速器）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 SGLang 的 SM120 稀疏 MLA 解码核中，将得分乘以 LOG2E 后改用基 2 指数计算，在 SASS 层可直通 GPU 特殊函数单元的单条高速指令 [空1]；同时为了防止动态稀疏度 topk 变化击穿编译与调优缓存，宿主端通过向上取 2 幂生成稳定键 [空2]。",
+        "blanks": [
+          {
+            "ph": "空1：基 2 指数 SASS 指令",
+            "std": "MUFU.EX2",
+            "accept": [
+              "MUFU.EX2",
+              "mufu.ex2",
+              "ex2.approx",
+              "EX2"
+            ]
+          },
+          {
+            "ph": "空2：2 幂次分桶缓存键名",
+            "std": "topk_rounded",
+            "accept": [
+              "topk_rounded",
+              "next_power_of_2(topk)",
+              "2幂分桶键"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "TTIR 与 TTGIR 职责分界及 Blocked 布局合并访存精算",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "请系统论述：（1）为什么 Triton 编译栈要把 MLIR 层拆分为 TTIR 和 TTGIR 两层，而不是直接从 Python AST 生成绑定了 GPU 线程布局的 IR？（2）已知一个 32×128 的 BF16 行主序矩阵块（列轴 1 为连续维，每元素 2 字节），由 4 个线程束（128 条线程）采用 Blocked 布局加载。请设计一组最优的 Blocked 四元组 (sizePerThread, threadsPerWarp, warpsPerCTA, order)，核算出每条线程发射几条 128-bit 宽位加载指令，以及每次线程束访存事务覆盖多少字节？",
+        "svg": null,
+        "demo": "（1）拆分为 TTIR 与 TTGIR 两层的架构意义：\n• 关注点分离与跨架构复用：TTIR 保持彻底的硬件无关性，使公共子式消除、死代码消除、代数化简、连续性与整除性分析等通用块级优化只需编写一份，即可同时服务于 NVIDIA（SM80/90/100/120）、AMD CDNA（gfx942/950）甚至 CPU/NPU 后端。\n• 降低布局推导复杂度：先在干净的 TTIR 算子图上完成常量折叠与冗余消除，再进入 TTGIR 注入目标 GPU 的线程束宽度、Bank 数、Tensor Core 形状与 TMA/cp.async 能力，避免高阶图优化被繁杂的布局属性耦合锁死。\n\n（2）32×128 BF16 块的最优 Blocked 布局设计：\n• 总元素数 = 32 × 128 = 4,096 个 BF16（共 8,192 字节），平摊给 128 条线程（4 Warp），每条线程需持有 4096 / 128 = 32 个 BF16 = 64 字节。\n• 沿最内连续列轴（轴 1）实现 128-bit（16 字节 = 8 个 BF16）满宽加载：设 sizePerThread = [1, 8]，order = [1, 0]。\n• 一行 128 个元素需要 128 / 8 = 16 条线程拼满（共 256 字节 = 2 个连续 128B 缓存行），因此设 threadsPerWarp = [2, 16]（1 个 Warp 32 线程恰好一次覆盖 2 行 × 128 列 = 512 字节）。\n• 4 个 Warp 沿行轴展开：warpsPerCTA = [4, 1]，单轮全 CTA 覆盖 8 行 × 128 列 = 1,024 元素；32 行共需沿行轴循环 32 / 8 = 4 轮。\n• 指令与事务核算：每条线程持有 4 轮 × 8 个 BF16，共发射恰好 4 条 128-bit 宽位加载指令（LDG.E.128）；单条指令内 1 个线程束 32 线程覆盖 2 行连续地址，共吞吐 32 × 16 B = 512 字节（16 个 32B 扇区，100% 合并零浪费）。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】阐明拆分为 TTIR/TTGIR 实现跨厂商硬件复用与解耦高阶图优化与底层微架构优化的架构价值"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】指出 TTIR 先完成死代码/CSE/连续性分析，为 TTGIR 提供洁净的块图与向量化对齐依据"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】给出合法且满足 128-bit 合并的 Blocked 四元组（如 sizePerThread=[1,8], threadsPerWarp=[2,16], warpsPerCTA=[4,1], order=[1,0]）"
+          },
+          {
+            "id": "es1_r4",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】精确算出每线程发射 4 条 128-bit 加载指令，单束单指令满合并吞吐 512 字节（16 个 32B 扇区）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "隐式 ConvertLayout 性能陷阱诊断与消除策略",
+        "pts": 10,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "某工程师用 Triton 编写了一个 FlashAttention 风格的内层主循环：先通过张量核心计算 QK 点积得到处于 MMA/DotOperand 布局的二维得分块 S[64, 64]，随后在循环体内执行行级 Softmax（求行最大值、减最大值、exp2、求行和），再乘以 V 累加。在排查编译生成的 TTGIR 文本时，发现内层循环中赫然出现了 3 次重量级跨 Warp 的共享内存 ConvertLayout 与同步栅栏，导致性能比预期低了近 40%。\n请分析：（1）哪类操作最容易在张量核心主循环中诱发重量级跨 Warp ConvertLayout？（2）三级 ConvertLayout 代价分别对应什么硬件行为？（3）给出至少 2 条工程排查与优化手段以消除或移出内层循环中的共享内存往返。",
+        "svg": null,
+        "demo": "（1）主循环内诱发重量级跨 Warp ConvertLayout 的典型原因：\n• 归约轴与 MMA 累加器线程分布跨束冲突：若 warpsPerCTA 沿 N 维（列轴）拆分了多个 Warp，导致同一行得分分布在多个不同线程束的寄存器中，执行行最大值/行和归约就必须跨 Warp 落地共享内存并同步。\n• 点积输出 S 转成下一轮 P·V 左操作数（BF16/FP8 DotOperand）的布局桥接：若数据位宽转换或转置方向与 MMA 布局不直接兼容（尤其在 Hopper WGMMA 或带不规则索引掩码查表时），编译器被迫经共享内存中转重排。\n• 循环内不慎在 MMA 累加器与常规 Blocked 布局的偏置/掩码矩阵之间混用不同排列顺序，导致频繁在 MMA 与 Blocked 之间来回切换。\n\n（2）ConvertLayout 三级硬件代价阶梯：\n• 第一级（0 周期）：同线程寄存器视图变换（如 Slice 投影广播），零指令零 SMEM。\n• 第二级（数周期）：Warp 内寄存器洗牌（shfl.sync），零 SMEM 零块级栅栏。\n• 第三级（数十周期 + SMEM + 同步）：跨 Warp 数据搬运，必须写共享内存 → bar.sync → 重读共享内存，挤占 SMEM 容量并插入同步停顿。\n\n（3）工程排查与优化手段：\n① 导出并检视 compiled.asm['ttgir']，直接搜索 `ttg.convert_layout` 与 `local_alloc`，定位循环内触发共享内存往返的具体行。\n② 调整块内分块与 Warp 分布（如在 Attention 中让每个 Warp 独占完整的行切片 N 维不跨 Warp 切分），令行最大值/行和严格停留在第二级 Warp 内洗牌（零 SMEM）。\n③ 消除不必要的循环内转置或异构广播，尽量把类型转换与逐元素缩放保持在原生 MMA/Slice 布局内完成，把必须重排的操作尽量外提到循环结束后的尾声阶段。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确指出诱因（同一行跨多 Warp 切分、MMA 输出与下一轮左操作数/掩码 Blocked 布局冲突、循环内转置）"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】完整区分零成本视图、Warp 内洗牌与跨 Warp SMEM 往返（写→同步→读）三级硬件代价"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】给出导出 TTGIR 检索定位、调整 Warp 切分使归约留在束内洗牌、或把异构转换外提至循环外等切实手段"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "自动软件流水线与稀疏间接 Gather 的 SMEM 账本与退化剖析",
+        "pts": 14,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "对比以下两个 Triton 核函数在 H100 / SM120 架构上的循环流水线行为：\n• 核 A（密集 BF16 GEMM）：分块 BM=128, BN=128, BK=64，主循环沿 K 维步进 64 规则递增，分别从显存加载 A 块 [128, 64] 与 B 块 [64, 128]。\n• 核 B（SM120 稀疏 MLA 解码，如 flash_mla_sm120_triton.py）：块宽 BLOCK_T=32，主循环每步先读 32 个稀疏页表索引 indices，经整除取模解码为 64 位分页基址后，再发起二维 Gather 读取 [32, 512] FP8 NoPE、UE8M0 缩放及 [32, 64] BF16 RoPE。\n请定量与定性分析：\n（1）对核 A，单级流水线（1 份 A 块 + 1 份 B 块）需占用多少 KB 共享内存？当 num_stages 分别设为 2、3、4 时，主循环的共享内存需求各是多少 KB？若 SM120 每 SM 共享内存硬顶为 99 KB，核 A 最多能开到几级流水？\n（2）解释当核 A 开启 num_stages = 3 时，TTGIR 如何把循环拆成三段并隐藏约 400 周期的显存延迟？\n（3）对核 B，为何 SGLang 源码将所有调优候选配置的 num_stages 都克制地固定在 2，而不是像核 A 那样拉到 3 或 4？同时，核 B 在宿主端构造三视图与 topk_rounded 分别解决了编译栈哪两个环节的痛点？",
+        "svg": null,
+        "demo": "（1）核 A（密集 BF16 GEMM）的共享内存定量账本：\n• 单级 A 块体积 = 128 × 64 × 2 B = 16,384 B = 16 KB。\n• 单级 B 块体积 = 64 × 128 × 2 B = 16,384 B = 16 KB。\n• 单级合计 = 32 KB。\n• num_stages = 2（双缓冲）：2 × 32 KB = 64 KB（≤ 99 KB，可装下，每 SM 驻留 1 CTA）。\n• num_stages = 3（三级流水）：3 × 32 KB = 96 KB（≤ 99 KB，刚好极限装下，每 SM 驻留 1 CTA；若含少量额外标量/归约 SMEM 则可能超限）。\n• num_stages = 4（四级流水）：4 × 32 KB = 128 KB（> 99 KB，超过 SM120 单 SM 共享内存硬顶，编译或启动直接失败！在 H100 227 KB 上才可行）。\n故在 SM120（99 KB）上该大块配置最多开到 3 级（安全余量下常取 2~3 级）。\n\n（2）核 A 在 num_stages = 3 下的三段式流水重叠机理：\n• 序幕（Prologue）：进入主循环前，率先异步发射 K=0 和 K=1 两块（num_stages−1=2）的拷贝请求，把显存总线管线迅速打满。\n• 稳态主循环（Kernel）：第 k 轮等待第 k 块异步加载完成并喂给张量核心计算，同时立即向环形缓冲的空闲槽异步发射第 k+2 块的加载请求；只要两块并发在途加载的延迟被前两块矩阵乘的计算时间覆盖，即可彻底隐藏 400 周期 HBM 延迟。\n• 尾声（Epilogue）：循环尾部不再发起新预取，依次等待并计算排空最后 2 块在途数据。\n\n（3）核 B 固定 num_stages=2 的根因及三视图/topk_rounded 编译栈价值：\n• 流水线退化根因：核 B 属于二级间接 Gather，必须先取 indices、经除法取模与安全钳制算出页地址后才能发 KV 加载，强数据依赖链限制了自动多级深流水收益；同时核 B 本身是访存受限型解码，拉高 num_stages 只会成倍膨胀共享内存占用（挤占 SM 并发 CTA 导致带宽打不满）且增加寄存器压力，因此固定 num_stages=2 最为务实。\n• 零拷贝三视图（FP8/uint8/BF16）：在前端 AST/TTIR 层直接赋予同一物理分页显存不同区域精确的元素类型签名，让后端生成原生 1B FP8、1B uint8 与 2B BF16 指令，免去额外拷贝或手写位拆包。\n• topk_rounded 稳定键：在前端 JIT 缓存与自动调优层将任意动态稀疏度折叠到少数 2 幂次桶，杜绝变长请求引发的冷启动编译卡顿风暴。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准核算核 A 单级 32 KB，2/3/4 级分别占 64/96/128 KB，得出 SM120(99 KB) 无法装下 4 级（上限 3 级）"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】准确描述 num_stages=3 的序幕（预发 2 块）、稳态（算 k 同时取 k+2）与尾声（排空）重叠机理"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】剖析核 B 因二级间接 Gather 数据依赖链导致深流水退化，盲目增大级数只会白占 SMEM 降低 SM 并发度"
+          },
+          {
+            "id": "es3_r4",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】分别说明三视图服务于前端类型推导/原生指令生成，topk_rounded 服务于稳住 JIT 缓存/调优特化键"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "一行 tl.cumsum 稀疏压实内核的全编译栈解剖",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K4",
+          "K6"
+        ],
+        "prompt": "考察 SGLang 的 dsa/triton_kernel.py（有效 KV 索引压实核）：每个批次有 topk = 2048 个 int32 页表槽（无效为 -1），核内仅用加载、mask = indices != -1、prefix_sum = tl.cumsum(mask.to(int32), axis=0) - 1 以及带 mask 存储四步即完成了整行紧致压实。\n请追踪该核函数从 TTIR 到 SASS 的完整底层演化：\n（1）假设使用 4 个线程束（128 条线程），每条线程负责多少个连续索引？TTIR 与 TTGIR 如何保证初始加载阶段达到满载合并访存？\n（2）详细拆解 `tl.cumsum` 在 TTGIR 层自动下沉为哪四个并行执行阶段？跨 Warp 通信阶段需要占用多少字节的共享内存？\n（3）对比传统 CUDA C++ 中用全局 `atomicAdd` 争抢写位置的朴素方案，该前缀和压实内核在硬件执行效率与输出确定性上有何压倒性优势？",
+        "svg": null,
+        "demo": "（1）线程分配与初始合并加载：\n• 2048 个 int32 元素平摊给 128 条线程（4 Warp），每条线程负责 2048 / 128 = 16 个连续 int32（64 字节）。\n• TTIR 通过连续性分析确认 tl.arange(0, 2048) 步长为 1 且对齐 16 字节；TTGIR 推导 Blocked 布局（sizePerThread=4 或 16 拆成 4 轮），每条线程发射 4 条 128-bit 宽位加载指令（LDG.E.128），相邻线程严丝合缝拼满连续 128B 缓存行，达成 100% 合并加载。\n\n（2）`tl.cumsum` 在 TTGIR 自动展开的四级并行前缀和：\n① 线程内串行扫描：每条线程在私有寄存器中对自己持有的 16 个 0/1 掩码依次求局部前缀和，顺带得到本线程有效元素小计 T_sum（0 通信）。\n② Warp 内洗牌树扫描：同一线程束的 32 条线程通过 5 轮（log₂32 = 5，步长 1, 2, 4, 8, 16）寄存器直连洗牌指令（shfl.sync.up）算出每个线程在束内的前置有效总数，31 号线程获得整束总和 W_sum（零 SMEM）。\n③ 跨 Warp 极轻量 SMEM 扫描：4 个线程束各自的 31 号线程将 4 个 int32 束和写入共享内存（仅需 4 × 4 B = 16 字节！），插入 1 次块内同步栅栏（bar.sync），随后对这 4 个束和求束间前缀和。\n④ 全局偏移回加：每个线程将前置束和 + 前置线程和回加到自身 16 个局部前缀和上并减 1，得到每个有效元素独一无二的紧凑输出下标。\n\n（3）相比全局 atomicAdd 朴素方案的双重压倒性优势：\n• 性能维度：2048 个元素若同时对同一个全局内存地址执行 atomicAdd，将在 L2/HBM 原子单元爆发惨烈的 2048 路串行化排队竞争；而前缀和方案仅用了 16 字节共享内存与 1 次块同步，最终写回是 100% 无竞争的并行写入。\n• 确定性维度：全局 atomicAdd 取决于线程束调度先后顺序，每次运行输出的索引顺序随机打乱（非确定性）；而前缀和严格保持原始页表中的相对顺序（稳定保序压实），100% 确定性且便于后续注意力缓存局部性复用。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确算出每线程 16 个 int32（4 条 128-bit 宽位加载），并联系 TTIR 连续性分析与 TTGIR Blocked 合并访存"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】完整拆解四级扫描（线程内串行 → 5 轮 Warp 洗牌 → 仅 16 字节跨 Warp SMEM + 1 次同步 → 偏移回加）"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】从消除高并发全局原子串行争用（性能）和严格稳定保序（100% 确定性）两维度对比胜出机理"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Triton 四层编译栈与 TTIR 连续性分析（覆盖 tf1~tf2、mc1~mc2、fl1~fl2、es1）",
+      "svg": "<svg viewBox=\"0 0 840 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：四层编译栈中每一层的“视角单位”与关键优化职责对照</text>\n\n  <rect x=\"20\" y=\"44\" width=\"190\" height=\"176\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">AST / 前端</text>\n  <text x=\"115\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">视角：Python 块源码</text>\n  <text x=\"115\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 解析 constexpr 常量</text>\n  <text x=\"115\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 静态裁剪常量分支</text>\n  <text x=\"115\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 组装 JIT 缓存特化键</text>\n  <text x=\"115\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">产物：初始 TTIR</text>\n\n  <rect x=\"224\" y=\"44\" width=\"190\" height=\"176\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"319\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">TTIR 层</text>\n  <text x=\"319\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">视角：抽象块张量图</text>\n  <text x=\"319\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 连续性与 16B 整除分析</text>\n  <text x=\"319\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 死代码与公共子式消除</text>\n  <text x=\"319\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 代数与广播图优化</text>\n  <text x=\"319\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">仍不含线程与 SMEM</text>\n\n  <rect x=\"428\" y=\"44\" width=\"190\" height=\"176\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"523\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">TTGIR 层</text>\n  <text x=\"523\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">视角：布局化块 + 流水线</text>\n  <text x=\"523\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 推导 Blocked/Swizzle/MMA</text>\n  <text x=\"523\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 插入 ConvertLayout</text>\n  <text x=\"523\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 软件流水与 TMA/WGMMA</text>\n  <text x=\"523\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU 性能核心分水岭</text>\n\n  <rect x=\"632\" y=\"44\" width=\"188\" height=\"176\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"726\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">LLVM / PTX / SASS</text>\n  <text x=\"726\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">视角：单线程标量/指令</text>\n  <text x=\"726\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 展开为单线程指令流</text>\n  <text x=\"726\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• ptxas 物理寄存器分配</text>\n  <text x=\"726\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 溢出检查与记分牌调度</text>\n  <text x=\"726\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">产物：可执行 cubin</text>\n</svg>",
+      "svg_caption": "图解 1：AST → TTIR → TTGIR → LLVM/PTX/SASS 四层视角单位与优化职责速查",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf1（T）&amp; mc1（B）&amp; fl1（MLIR / TTGIR）：</strong>牢记 Triton 绕过 CUDA C++，基于 MLIR 走 <code>AST → TTIR → TTGIR → LLVM IR → PTX → SASS</code> 四层渐进下沉。JIT 缓存键不仅看参数类型与 <code>constexpr</code>，还包含 16 字节对齐整除假设与启动元参数。</li><li><strong>tf2（F）&amp; mc2（A）&amp; fl2（SSA / 连续性分析）：</strong>切勿混淆 TTIR 与 TTGIR！TTIR 是硬件无关的 SSA 块图，负责通用图优化与连续性/整除性分析（唯有先证明连续对齐，下游才敢发 128-bit 宽位加载）；一切线程布局、SMEM 与流水线都在第三层 TTGIR 发生。</li></ul><p><strong>二、解答题 es1 核算校验：</strong>32×128 BF16 共 4096 元素平分给 128 线程（4 Warp），每线程 32 元素（64B）= 4 条 128-bit 加载。最优四元组为 <code>sizePerThread=[1,8], threadsPerWarp=[2,16], warpsPerCTA=[4,1], order=[1,0]</code>，单束每拍满合并吞吐 512 字节。</p>"
+    },
+    {
+      "title": "专题二：TTGIR 分布式布局、ConvertLayout 与 tl.cumsum 自动展开（覆盖 tf3~tf4、mc3~mc4、fl3~fl4、es2、es4）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：一行 tl.cumsum 在 TTGIR 中自动展开的四级并行前缀和架构（dsa/triton_kernel.py）</text>\n\n  <rect x=\"20\" y=\"48\" width=\"182\" height=\"130\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"111\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 线程内串行扫描</text>\n  <text x=\"111\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程持 k 个连续元素</text>\n  <text x=\"111\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">寄存器本地求局部前缀和</text>\n  <text x=\"111\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">并得出本线程总和 T_sum</text>\n  <text x=\"111\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">纯寄存器 · 0 通信</text>\n\n  <line x1=\"204\" y1=\"112\" x2=\"226\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"230\" y=\"48\" width=\"186\" height=\"130\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"323\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② Warp 内洗牌扫描</text>\n  <text x=\"323\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32 线程执行 5 轮 shfl.up</text>\n  <text x=\"323\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">步长 1 → 2 → 4 → 8 → 16</text>\n  <text x=\"323\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Lane 31 汇总本束总和</text>\n  <text x=\"323\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">寄存器直连 · 0 SMEM</text>\n\n  <line x1=\"418\" y1=\"112\" x2=\"440\" y2=\"112\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"48\" width=\"186\" height=\"130\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"537\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 跨 Warp SMEM 扫描</text>\n  <text x=\"537\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各束末线程将束和写 SMEM</text>\n  <text x=\"537\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">自动插入 bar.sync 栅栏</text>\n  <text x=\"537\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">对 W 个束和做束间前缀扫描</text>\n  <text x=\"537\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">仅 W 个字极轻 SMEM</text>\n\n  <line x1=\"632\" y1=\"112\" x2=\"654\" y2=\"112\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"658\" y=\"48\" width=\"162\" height=\"130\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"739\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ 全局偏移回加</text>\n  <text x=\"739\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各元素叠加前置束和</text>\n  <text x=\"739\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">与前置线程和再减 1</text>\n  <text x=\"739\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">算出唯一紧致写位置</text>\n  <text x=\"739\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">无原子争用并行压实</text>\n\n  <rect x=\"20\" y=\"192\" width=\"800\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"215\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">工程震撼：开发者在 Python 中仅写 1 行块级前缀和，TTGIR 自动合成与第 4 章手写百行 CUDA 同等高效的四级分层扫描！</text>\n</svg>",
+      "svg_caption": "图解 2：dsa/triton_kernel.py 中一行 tl.cumsum 在 TTGIR 内部自动合成的四级分层扫描架构",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf3（T）&amp; mc3（B）&amp; fl3（Blocked / Swizzled Shared）：</strong>Blocked 四元组中 <code>order=[1,0]</code> 匹配最内连续列轴时，单线程连续吞吐 16 字节（8 个 FP16）即可拼满 128B 缓存行；若 <code>order=[0,1]</code> 沿行跨步则惨退化为标量窄读。Slice 布局实现降维归约与广播的零搬运原地对齐。</li><li><strong>tf4（F）&amp; mc4（ABC）&amp; fl4（ConvertLayout / 块内同步栅栏）：</strong>警惕跨线程束转换！同线程视图（0 周期）与束内洗牌（数周期）不碰 SMEM，但跨 Warp 的 <code>ConvertLayout</code> 必须经由「写共享内存 → 块内同步栅栏 → 重读」重量级往返。</li></ul><p><strong>二、解答题 es2 &amp; es4 阅卷要点：</strong>es2 要能指出 <code>compiled.asm['ttgir']</code> 排查路径以及通过合理分配 Warp 维度把行归约压回 Warp 内洗牌；es4 对照图解 2，精准答出 4 束仅占 <strong>16 字节</strong>共享内存的四级扫描拆解，以及相比 <code>atomicAdd</code> 的无争用与稳定保序双重优势即可拿满 12 分。</p>"
+    },
+    {
+      "title": "专题三：自动软件流水线、间接 Gather 退化与 SM120 后端映射（覆盖 tf5~tf6、mc5~mc6、fl5~fl6、es3）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：TTGIR 软件流水线（num_stages=3）时空甘特图与间接 Gather 流水退化对比</text>\n\n  <!-- Normal regular loop -->\n  <text x=\"24\" y=\"54\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 规则连续分块（num_stages=3）：访存与计算完美重叠</text>\n  <rect x=\"24\" y=\"64\" width=\"110\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"79\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">序幕：发取 K0</text>\n  <rect x=\"138\" y=\"64\" width=\"110\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"193\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">序幕：发取 K1</text>\n  <rect x=\"252\" y=\"64\" width=\"144\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"324\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算 K0 ∥ 异步取 K2</text>\n  <rect x=\"400\" y=\"64\" width=\"144\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"472\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算 K1 ∥ 异步取 K3</text>\n  <rect x=\"548\" y=\"64\" width=\"144\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"620\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算 K2 ∥ 异步取 K4</text>\n  <rect x=\"696\" y=\"64\" width=\"120\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"756\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">尾声：算 K3,K4</text>\n\n  <!-- Indirect gather degradation -->\n  <text x=\"24\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 强串行间址依赖（未提前预取索引）：流水线停顿气泡</text>\n  <rect x=\"24\" y=\"138\" width=\"120\" height=\"32\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"84\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">取页表 idx[k]</text>\n  <rect x=\"148\" y=\"138\" width=\"70\" height=\"32\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"183\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">等 idx</text>\n  <rect x=\"222\" y=\"138\" width=\"140\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"292\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">间址 Gather KV[k]</text>\n  <rect x=\"366\" y=\"138\" width=\"90\" height=\"32\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"411\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">等 KV 气泡</text>\n  <rect x=\"460\" y=\"138\" width=\"120\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"520\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">算 QK / V[k]</text>\n  <rect x=\"584\" y=\"138\" width=\"232\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"700\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">下一轮 idx[k+1] 再次被迫串行等待…</text>\n\n  <!-- Takeaway -->\n  <rect x=\"24\" y=\"186\" width=\"792\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">工业破局法：高依赖间址循环切勿盲目拉高 num_stages（白占 SMEM 降低占用率），</text>\n  <text x=\"420\" y=\"223\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">应设为 num_stages=2 并在循环中手工超前 1 步预取下一轮页表索引，打断串行依赖链！</text>\n</svg>",
+      "svg_caption": "图解 3：规则块 num_stages=3 完美重叠 vs 稀疏间址 Gather 串行等待气泡时空对比",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf5（T）&amp; mc5（ABC）&amp; fl5（序幕 Prologue / TMA）：</strong>规则循环开启 <code>num_stages=3</code> 时，TTGIR 自动构建「序幕预发 2 块 → 稳态边算边异步取 → 尾声排空」三段环形缓冲，并按代际下沉至 <code>cp.async</code> 或 Hopper <code>TMA + mbarrier + WGMMA</code>；但 SMEM 占用也随级数线性增长！而对照图解 3，稀疏间址 Gather 因存在“取索引 → 算页址 → 取 KV”强串行链，拉高 <code>num_stages</code> 无法线性藏延迟反会撑爆 SMEM。</li><li><strong>tf6（T）&amp; mc6（C）&amp; fl6（MUFU.EX2 / topk_rounded）：</strong>物理寄存器着色、溢出判定与硬件记分牌全部在终极 <code>ptxas</code> 阶段落锤。SM120 稀疏解码核通过零拷贝三视图（FP8/uint8/BF16）、基 2 域 <code>MUFU.EX2</code> 加速和 <code>topk_rounded</code> 分桶键，打通了从前端缓存到后端 SASS 的全链路协同。</li></ul><p><strong>二、综合解答题 es3（14 分）核对：</strong>核 A 单级 <code>(128×64+64×128)×2B = 32 KB</code>，故 2/3/4 级分别需 64/96/128 KB，SM120 的 99 KB 上限锁死 4 级不可行；第（3）问必须同时答出核 B 间址依赖退化（故克制取 <code>num_stages=2</code>）以及三视图与 <code>topk_rounded</code> 分别作用于前端类型/指令映射与缓存键抗抖动。</p>"
+    }
+  ]
+}

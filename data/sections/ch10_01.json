@@ -1,0 +1,912 @@
+{
+  "id": "ch10_01",
+  "chapter": 10,
+  "section": "10.1",
+  "title": "显存墙破局：FlashAttention-1/2 分块 SRAM 驻留与循环重排",
+  "subtitle": "从 O(N²) 显存读写死锁出发，系统推演 FlashAttention-1 片上 SRAM 分块与 Online Softmax 融合原理，深入剖析 FlashAttention-2 外层 Q / 内层 KV 循环重排、Split-Q 零跨 Warp 通信、因果掩码三段式无分支剪枝与 PackGQA 工程实战。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "5.3 安全 Softmax 到单遍流式 Online Softmax 的数学递推推导",
+    "6.2 共享内存分块（SMEM Tiling）、K 维滑动窗口与无冲突转置",
+    "7.1 矩阵专用单元原理：WMMA、PTX mma.sync 与 ldmatrix 片段布局",
+    "8.3 TiledCopy、TiledMMA 与 Swizzle 原子组合的数据流视图"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "标准注意力 O(N²) 显存墙与算术强度坍塌",
+      "summary": "定量剖析标准三段式注意力实现因中间矩阵 S、P 反复穿透 HBM 引发的 Θ(N²) 显存读写与容量爆炸，从 Roofline 模型看穿长序列算力空转本质。"
+    },
+    {
+      "id": "K2",
+      "name": "FlashAttention-1 片上 SRAM 驻留与融合流",
+      "summary": "掌握将 Q、K、V 切分为 B_r×d 与 B_c×d 片上分块、结合 Online Softmax 在 SRAM/寄存器内就地完成 S→P→O 的核心范式，以及 Θ(N²d²/M) IO 复杂度推导。"
+    },
+    {
+      "id": "K3",
+      "name": "FlashAttention-2 外层 Q / 内层 KV 循环重排",
+      "summary": "透彻对比 FA-1（外 KV 内 Q）导致 O 反复读写 HBM T_c 次且无法序列并行的弊端，证明 FA-2 改为外层 Q / 内层 KV 后 O 全程驻留寄存器且解锁序列维并行。"
+    },
+    {
+      "id": "K4",
+      "name": "Split-Q 线程束分工革命与延迟归一化",
+      "summary": "掌握 FA-2 将块内 4 个 Warp 从沿 K 切分（Split-K）改为沿 Q 切分（Split-Q）如何彻底消除跨 Warp 共享内存归约，并理解循环内免除法、尾声一次归一化与 LSE 导出。"
+    },
+    {
+      "id": "K5",
+      "name": "因果掩码块界裁剪、三段式循环与位掩码加速",
+      "summary": "掌握下三角因果掩码跳过右上空块节省近 50% 计算访存的块界公式，理解倒序三段式循环消除内陆热循环分支及 32 位寄存器谓词位掩码（R2P）加速机理。"
+    },
+    {
+      "id": "K6",
+      "name": "共享内存预算、Q_in_regs 权衡与 PackGQA 打包",
+      "summary": "精确核算 sQ/sK/sV 共享内存占用与 Q_in_regs 复用 sQ/sV 的寄存器代价，掌握 GQA 场景下将同组 Query 头打包进 M 维以成倍提升 KV 复用率的工业优化。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、问题本源与屋顶线诊断",
+      "title": "为何标准多头注意力在长序列下深陷 O(N²) 显存墙？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>缩放点积注意力（Scaled Dot-Product Attention）是现代大语言模型 Transformer 架构的核心计算单元。给定单个注意力头的查询矩阵 <code>Q</code>、键矩阵 <code>K</code> 与值矩阵 <code>V</code>（尺寸均为 <code>N × d</code>，其中 <code>N</code> 为序列长度，<code>d</code> 为头维度，典型值为 64 或 128），标准数学定义为三步连续变换：先算打分矩阵 <code>S = (Q · Kᵀ) / √d</code>（尺寸 <code>N × N</code>），再逐行施加 Softmax 归一化得到概率矩阵 <code>P = Softmax(S)</code>（尺寸 <code>N × N</code>），最后加权聚合值向量得到输出 <code>O = P · V</code>（尺寸 <code>N × d</code>）。</p><p>从理论浮点运算量来看，两次矩阵乘法共需约 <code>4 N² d</code> 次浮点运算，看起来似乎是一个计算量充沛的稠密矩阵算子；但若在 GPU 上按“三次独立内核调用”的朴素方式实现，性能却会惨烈坍塌——症结就在于<strong>尺寸高达 <code>N × N</code> 的中间矩阵 <code>S</code> 与 <code>P</code> 反复穿透高带宽显存（HBM）</strong>。我们逐笔核对单注意力头的 HBM 访存账本（以元素个数计）：</p><ol><li><strong>第一步（QKᵀ 矩阵乘）：</strong>从 HBM 读入 <code>Q</code> 与 <code>K</code>（共 <code>2Nd</code>），算完后将完整的 <code>S</code> 写回 HBM（<code>N²</code>）；</li><li><strong>第二步（逐行 Softmax）：</strong>从 HBM 重新把庞大的 <code>S</code> 全部读出（<code>N²</code>），经过找最大值、求指数与求和归一化后再把完整的 <code>P</code> 写回 HBM（<code>N²</code>）；</li><li><strong>第三步（PV 矩阵乘）：</strong>从 HBM 再次读出 <code>P</code>（<code>N²</code>）和 <code>V</code>（<code>Nd</code>），最终将输出 <code>O</code> 写回 HBM（<code>Nd</code>）。</li></ol><p>将三步相加，总 HBM 访存量高达 <strong><code>4N² + 4Nd</code> 个元素</strong>，且需要额外开辟 <code>O(N²)</code> 级别的显存空间来驻留 <code>S</code> 与 <code>P</code>。代入具体数字感受其灾难性：当上下文长度 <code>N = 32,768</code>、头数 <code>H = 32</code>、采用 BF16（2 字节/元素）时，仅仅一张 <code>S</code> 矩阵就会吞噬 <code>32 × 32768² × 2 B = 64 GB</code> 显存，瞬间击穿单卡容量！即便退一步只看 <code>N = 8,192</code>、<code>d = 128</code>，第二步 Softmax 算子本身几乎没有矩阵乘贡献，却独占了 <code>2N²</code> 的 HBM 流量，其算术强度（Arithmetic Intensity）仅有区区几个 FLOPs/Byte，远远低于现代 GPU（如 H100 拐点约 295 FLOPs/Byte）的 Roofline 屋顶线平衡点。于是，昂贵的张量核心（Tensor Core）绝大部分时间都在苦等 HBM 搬运 <code>S</code> 和 <code>P</code>，整张芯片被死死钉在<strong>访存受限（Memory-Bound）</strong>的泥潭中。</p>",
+      "svg": "<svg viewBox=\"0 0 840 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"310\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">标准注意力 O(N²) 显存墙 vs FlashAttention-1/2 片上 SRAM 融合与循环重排</text>\n\n  <!-- Row 1: Standard Attention -->\n  <rect x=\"18\" y=\"38\" width=\"804\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"32\" y=\"57\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">① 标准实现：3 个独立算子反复穿透 HBM，中间矩阵 S 与 P 产生 Θ(N²) 读写与显存峰值</text>\n  <rect x=\"32\" y=\"66\" width=\"118\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"91\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Q, K 读入</text>\n  <text x=\"91\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2Nd 元素</text>\n  <line x1=\"150\" y1=\"86\" x2=\"188\" y2=\"86\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"194\" y=\"66\" width=\"142\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"265\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">写 S 到 HBM</text>\n  <text x=\"265\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">N×N 落盘</text>\n  <line x1=\"336\" y1=\"86\" x2=\"374\" y2=\"86\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"380\" y=\"66\" width=\"160\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"460\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Softmax 读 S 写 P</text>\n  <text x=\"460\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2N² 往返访存</text>\n  <line x1=\"540\" y1=\"86\" x2=\"578\" y2=\"86\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"584\" y=\"66\" width=\"222\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"695\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">读 P, V 算 O 写回 HBM</text>\n  <text x=\"695\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">总计 4N² + 4Nd 读写，深陷显存墙</text>\n\n  <!-- Row 2: FA-1 Outer KV / Inner Q -->\n  <rect x=\"18\" y=\"126\" width=\"394\" height=\"170\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"146\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② FlashAttention-1：外层 KV / 内层 Q</text>\n  <rect x=\"32\" y=\"158\" width=\"142\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"103\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">外层驻留 K_j, V_j</text>\n  <text x=\"103\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">各读入片上 1 次</text>\n  <line x1=\"174\" y1=\"185\" x2=\"210\" y2=\"185\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <rect x=\"216\" y=\"158\" width=\"182\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"307\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">内层轮流扫全部 Q_i, O_i</text>\n  <text x=\"307\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">O_i 读出并写回 HBM 共 T_c 次</text>\n  <rect x=\"32\" y=\"224\" width=\"366\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"46\" y=\"244\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">隐患与瓶颈：</text>\n  <text x=\"46\" y=\"262\" font-size=\"12\" fill=\"var(--foreground)\">• 中间 O_i 反复读写 HBM，额外消耗 2 T_c · N d 带宽</text>\n  <text x=\"46\" y=\"278\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 同一 O_i 存在跨外层写竞争，无法沿序列维度并行切分</text>\n\n  <!-- Row 2 Right: FA-2 Outer Q / Inner KV -->\n  <rect x=\"428\" y=\"126\" width=\"394\" height=\"170\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"625\" y=\"146\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ FlashAttention-2：外层 Q / 内层 KV（终极重排）</text>\n  <rect x=\"442\" y=\"158\" width=\"146\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"515\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">外层锁定 Q_i 与 O_i</text>\n  <text x=\"515\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">O_i 全程驻留寄存器</text>\n  <line x1=\"588\" y1=\"185\" x2=\"624\" y2=\"185\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"630\" y=\"158\" width=\"178\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"719\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">内层流式滑过 K_j, V_j</text>\n  <text x=\"719\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S, P 片上即算即弃，零落盘</text>\n  <rect x=\"442\" y=\"224\" width=\"366\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"456\" y=\"244\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">三大结构收益：</text>\n  <text x=\"456\" y=\"262\" font-size=\"12\" fill=\"var(--foreground)\">• O_i 仅在全部内层循环结束后一次性归一化写回 HBM（仅 1 次）</text>\n  <text x=\"456\" y=\"278\" font-size=\"12\" fill=\"var(--primary)\">• 不同 Q_i 线程块彻底独立，SM 并行度扩展至 B × H × ⌈N/B_r⌉</text>\n</svg>",
+      "svg_caption": "图 1：标准三段式注意力 O(N²) 显存读写灾难与 FlashAttention-1（外 KV 内 Q）向 FlashAttention-2（外 Q 内 KV）的循环重排演进"
+    },
+    {
+      "badge": "二、FlashAttention-1 破局机理",
+      "title": "片上 SRAM 分块驻留 + Online Softmax：彻底消灭 N×N 中间落盘",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>既然 <code>S</code> 和 <code>P</code> 的 HBM 往返是万恶之源，最直接的破局思路便是<strong>算子融合（Kernel Fusion）</strong>：让 <code>S</code> 与 <code>P</code> 永远只诞生和消亡在速度比 HBM 快 10 倍以上、但容量只有区区一两百 KB 的片上静态随机存储器（SRAM，即共享内存与寄存器堆）中，绝不写回 HBM 一字节！</p><p>然而，融合面临一道经典的数学障碍：Softmax 需要知道<strong>整行全部 <code>N</code> 个分数的全局最大值 <code>m</code> 与全局指数和 <code>l</code></strong> 才能算出精确概率，而在长序列下，片上 SRAM 根本塞不下整行 <code>N</code> 列的 <code>S</code> 矩阵。第 5.3 节所推导的<strong>单遍流式在线 Softmax（Online Softmax）</strong>正是解开这把锁的数学钥匙。它利用“分块统计量可增量修正”的代数不变性，允许我们将 <code>Q</code> 沿序列维切成若干大小为 <code>B_r × d</code> 的行块，将 <code>K</code>、<code>V</code> 沿序列维切成若干大小为 <code>B_c × d</code> 的列块（其中 <code>B_r, B_c</code> 典型取 64 或 128），每次只在片上算出一小块 <code>B_r × B_c</code> 的局部打分 <code>S_{ij}</code>，并在流式推进过程中动态维护三项行级状态：</p><ul><li><strong>历史行最大值更新：</strong>算出当前局部块内行最大值 <code>m_blk</code>，与旧最大值 <code>m_old</code> 取大得到新基准 <code>m_new = max(m_old, m_blk)</code>，同时求得历史基准修正因子 <code>α = exp(m_old - m_new)</code>（实际 GPU 实现中为对接硬件单周期指令，常将缩放因子预先乘上 <code>log₂e</code>，改用 <code>2^(m_old - m_new)</code> 计算）；</li><li><strong>未归一化局部概率与分母更新：</strong>利用新基准计算当前块局部指数权重 <code>P̃_{ij} = exp(S_{ij} - m_new)</code>，并把历史分母缩放后累加上当前块行和，即 <code>l_new = α · l_old + rowsum(P̃_{ij})</code>；</li><li><strong>输出累加器在线修正：</strong>将此前累积的未归一化输出分子同步乘上修正因子 <code>α</code>，再直接叠加上当前块的新贡献 <code>Õ_new = α · Õ_old + P̃_{ij} · V_j</code>。由于每一次重缩放都精确地将所有先前分块的指数基准从旧峰值平移至新峰值，当遍历完全部列块后，分子 <code>Õ</code> 与分母 <code>l</code> 具备完全相同的全局最大值基准，最终做一次除法即得到与标准注意力在数学上<strong>完全等价（无损近似为零）</strong>的精确结果！</li></ul><p>从 IO 复杂度定理看，设片上 SRAM 容量为 <code>M</code>，为了同时容纳分块，取块尺寸与 <code>M / (4d)</code> 成正比，于是 <code>Q</code> 的遍历块数与 <code>Nd / M</code> 同阶。总 HBM 访问量从标准实现的 <code>Θ(N² + Nd)</code> 骤降至 <strong><code>Θ(N² d² / M)</code></strong>，且额外显存占用彻底从 <code>O(N²)</code> 降维打击为 <strong><code>O(N)</code></strong>（仅需保存每行一个标量的对数和指数 <code>LSE = m + ln(l)</code> 供反向传播或后续状态合并使用）。例如当 <code>d = 64, M = 100 KB</code> 时，<code>d² / M</code> 远小于 1，HBM 读写量直接削减一个数量级以上。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、FlashAttention-2 循环与分工双重革命",
+      "title": "外层 Q / 内层 KV 循环重排、Split-Q 零同步分工与延迟归一化",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>尽管 FlashAttention-1 成功消灭了 <code>O(N²)</code> 显存墙，但在 A100 上其浮点算力利用率仅达到理论峰值的 25%~40%，远落后于成熟矩阵乘法库（80%~90%）。FlashAttention-2 抽丝剥茧地揪出了制约算力释放的三大底层微架构瓶颈，并祭出三记直击要害的重构组合拳：</p><p><strong>第一拳：调换内外循环——由“外 KV / 内 Q”反转为“外 Q / 内 KV”。</strong>FlashAttention-1 将 <code>K_j, V_j</code> 放在外循环，<code>Q_i, O_i</code> 放在内循环。每切换一个新的 <code>KV</code> 块，内核就必须把整张 <code>O</code> 矩阵从 HBM 读进片上累加再写回 HBM，导致 <code>O</code> 承受多达 <code>T_c = ⌈N/B_c⌉</code> 次 HBM 读写往返；更致命的是，不同 <code>KV</code> 块都要往同一个 <code>O_i</code> 累加，存在写冲突，因此 FA-1 只能在批次与头数维度 <code>(B × H)</code> 上发射线程块。当单请求长序列（如 <code>B = 1, H = 32</code>）运行在 108 个 SM 的 A100 上时，超过三分之二的 SM 竟无活可干！FlashAttention-2 果断把循环顺序颠倒过来：<strong>让每个线程块（CTA）独占一个固定的 <code>Q_i</code> 分块（外循环），在内循环里流式滑过所有相关的 <code>K_j, V_j</code> 分块</strong>。如此一来，<code>O_i</code> 累加器自始至终稳稳锁定在片上寄存器中，全程对 HBM <strong>只写回最后 1 次</strong>（零中间读写）；同时，各个 <code>Q_i</code> 块之间彻底解耦，并行网格直接扩张到 <code>B × H × ⌈N_q / B_r⌉</code>，即便单条长序列也能瞬间填满全卡上百个 SM！</p><p><strong>第二拳：线程块内分工反转——用 Split-Q 取代 Split-K，彻底消灭跨 Warp 通信。</strong>在单个线程块内部（通常含 4 个或 8 个 Warp），FA-1 采用“Split-K”策略：4 个 Warp 各自负责当前 <code>K_j, V_j</code> 的四分之一切片，共同计算同一份 <code>Q_i</code>。这意味着每个 Warp 只算出了输出 <code>O_i</code> 的一个局部和，每轮内循环末尾，4 个 Warp 都必须把各自的局部结果倒进共享内存、执行全块同步栅栏，再互相读出求和。FlashAttention-2 改为<strong>“Split-Q”策略</strong>：4 个 Warp 沿 <code>Q_i</code> 的行维度平分（例如 <code>B_r = 128</code> 时，Warp 0~3 分别独占 32 行），而共同读取共享内存中同一份 <code>K_j, V_j</code>。此时每个 Warp 掌握了自己所负责行的全部列分数，借助第 4.1 节的线程束内部寄存器洗牌即可独立完成最大值与行和规约，再直接把结果累加进私有寄存器 <code>O_i</code>，<strong>跨 Warp 通信与共享内存归约彻底归零</strong>！</p><p><strong>第三拳：压榨非矩阵乘（Non-Matmul）标量开销与延迟归一化。</strong>在现代 GPU 上，FP16/BF16 张量核心的吞吐量是普通 FP32 标量核心的 16 倍！FA-1 在每一轮内循环中，为了维持已归一化的 <code>O</code>，都要对 <code>O</code> 同时乘上 <code>l_old</code> 再除以 <code>l_new</code>，消耗了海量高延迟除法与标量指令。FA-2 发现：循环过程中完全没必要保持 <code>O</code> 时刻归一化，只需维护未归一化分子 <code>Õ</code>，每轮仅做一次廉价的乘法缩放 <code>Õ ← α · Õ + P̃V</code>，把唯一的一次倒数除法 <code>O = Õ · (1 / l_final)</code> 推迟到<strong>全部内循环结束后的尾声（Epilogue）</strong>执行！配合在寄存器内直接将 FP32 概率 <code>P̃</code> 转为半精度并按张量核心操作数 A 片段就地重塑（RS 模式 PV 乘，彻底省去 <code>P</code> 写入共享内存再读出的搬运），FA-2 将实测算力利用率一举推升至理论峰值的 70% 以上。</p>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">FA-2 线程束 Split-Q 零同步分工（左）与因果掩码三段式分块裁剪网格（右）</text>\n\n  <!-- Left Panel: Split-K vs Split-Q -->\n  <rect x=\"18\" y=\"40\" width=\"398\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"217\" y=\"61\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">线程块内 4 Warp 分工演变（消除跨 Warp 共享内存归约）</text>\n\n  <!-- FA-1 Split-K -->\n  <rect x=\"32\" y=\"74\" width=\"370\" height=\"96\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"44\" y=\"93\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">FA-1 Split-K（沿 K/V 切分）：每轮必须同步合并部分和</text>\n  <rect x=\"44\" y=\"102\" width=\"76\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"82\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 0: K₀</text>\n  <rect x=\"128\" y=\"102\" width=\"76\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"166\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 1: K₁</text>\n  <rect x=\"212\" y=\"102\" width=\"76\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"250\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 2: K₂</text>\n  <rect x=\"296\" y=\"102\" width=\"94\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"343\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 3: K₃</text>\n  <text x=\"217\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4 个 Warp 算同一行 O 的四段局部积 → 写 SMEM → 全块屏障 → 归约</text>\n\n  <!-- FA-2 Split-Q -->\n  <rect x=\"32\" y=\"182\" width=\"370\" height=\"104\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"44\" y=\"201\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FA-2 Split-Q（沿 Q 行切分）：各 Warp 独占完整输出行</text>\n  <rect x=\"44\" y=\"210\" width=\"84\" height=\"44\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"86\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 0</text>\n  <text x=\"86\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Q 行 0..31</text>\n  <rect x=\"134\" y=\"210\" width=\"84\" height=\"44\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"176\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 1</text>\n  <text x=\"176\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Q 行 32..63</text>\n  <rect x=\"224\" y=\"210\" width=\"84\" height=\"44\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"266\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 2</text>\n  <text x=\"266\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Q 行 64..95</text>\n  <rect x=\"314\" y=\"210\" width=\"76\" height=\"44\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"352\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 3</text>\n  <text x=\"352\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">96..127</text>\n  <text x=\"217\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">共用整块 K, V；各自寄存器独立完成 Softmax 与 O 累加，零跨 Warp 通信！</text>\n\n  <!-- Right Panel: Causal Mask 4x4 Tile Grid -->\n  <rect x=\"430\" y=\"40\" width=\"392\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"626\" y=\"61\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">因果掩码倒序三段式循环（以 m_block = 2 为例）</text>\n\n  <!-- Column headers -->\n  <text x=\"530\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₀</text>\n  <text x=\"598\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₁</text>\n  <text x=\"666\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₂</text>\n  <text x=\"734\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₃</text>\n\n  <!-- Row 0 -->\n  <text x=\"468\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Q₀</text>\n  <rect x=\"498\" y=\"90\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"530\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">对角掩码</text>\n  <rect x=\"566\" y=\"90\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"598\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过</text>\n  <rect x=\"634\" y=\"90\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"666\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过</text>\n  <rect x=\"702\" y=\"90\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"734\" y=\"109\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过</text>\n\n  <!-- Row 1 -->\n  <text x=\"468\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Q₁</text>\n  <rect x=\"498\" y=\"124\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"530\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">全有效</text>\n  <rect x=\"566\" y=\"124\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"598\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">对角掩码</text>\n  <rect x=\"634\" y=\"124\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"666\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过</text>\n  <rect x=\"702\" y=\"124\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"734\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过</text>\n\n  <!-- Row 2 (Highlighted active CTA) -->\n  <text x=\"468\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Q₂</text>\n  <rect x=\"498\" y=\"158\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"530\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③免掩码</text>\n  <rect x=\"566\" y=\"158\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"598\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">②免掩码</text>\n  <rect x=\"634\" y=\"158\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"2\"/>\n  <text x=\"666\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">①首块掩码</text>\n  <rect x=\"702\" y=\"158\" width=\"64\" height=\"28\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"734\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">直接裁剪</text>\n\n  <!-- Reverse direction arrow -->\n  <line x1=\"666\" y1=\"196\" x2=\"530\" y2=\"196\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"598\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">倒序扫描 n_block：先处理边界/对角块，再狂飙全有效内陆块</text>\n\n  <!-- Summary box -->\n  <rect x=\"444\" y=\"224\" width=\"364\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"456\" y=\"242\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">三段式无分支循环收益：</text>\n  <text x=\"456\" y=\"260\" font-size=\"12\" fill=\"var(--success)\">• 跳过全部上三角空块，整体浮点运算与 KV 流量近乎减半</text>\n  <text x=\"456\" y=\"276\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 左下内陆块完全不执行越界与因果比较，消除热循环指令膨胀</text>\n</svg>",
+      "svg_caption": "图 2：FA-2 线程块内 Split-Q 零跨 Warp 同步分工（左）与因果掩码下三角倒序三段式分块裁剪机制（右）"
+    },
+    {
+      "badge": "四、因果掩码剪枝与三段式无分支循环",
+      "title": "跳过 50% 上三角空块、倒序三段式循环与 32 位 R2P 寄存器位掩码",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在大模型自回归解码与预填充（Prefill）中，第 <code>q</code> 个 Token 只能关注位置 <code>k ≤ q + (N_k - N_q)</code> 的历史 Token（其中 <code>N_k - N_q</code> 对齐了增量缓存下的右下角对角线偏移），所有位于对角线右上方的未来分数必须屏蔽为 <code>-∞</code>，使其经过 Softmax 后的权重精确为 0。如果傻傻地把整个 <code>N_q × N_k</code> 网格全部算完再屏蔽，将白白浪费整整一半的张量核心算力与 HBM 带宽！</p><p>工业级 FlashAttention-2（如 SGLang CuTe 实现）通过三层由粗到细的剪枝机制把因果掩码的代价压榨到极致：</p><ol><li><strong>粗粒度块界直接裁剪（Block-Level Skipping）：</strong>对于负责第 <code>m_block</code> 个查询分块的线程块，其包含的最大查询行索引上界为 <code>m_idx_max = (m_block + 1) × B_r</code>。结合因果右边界对齐公式，它能够触及的最大键分块编号上界为 <code>n_block_max = min(⌈N_k / B_c⌉, ⌈(m_idx_max + N_k - N_q) / B_c⌉)</code>。凡是编号大于等于 <code>n_block_max</code> 的右上全掩码空块，<strong>在进入内循环之前就被彻底裁掉，既不从 HBM 加载其 K/V，也不执行任何 MMA 计算</strong>，直接省下接近 50% 的总工作量！（若是滑动窗口局部注意力，还会对称地算出左边界 <code>n_block_min</code>，同步裁掉窗口左侧过期的历史块。）</li><li><strong>倒序三段式无分支主循环（Three-Phase Loop Splitting）：</strong>即便在保留下来的有效块区间 <code>[n_block_min, n_block_max)</code> 内，也只有极少数落在“序列最末端”或“因果对角带”上的块需要逐元素比较掩码；占绝大多数的左下角“内陆块”所有元素都 100% 合法。若在热循环里每次迭代都用 <code>if</code> 分支判断要不要做掩码，会破坏编译器指令展开并增加谓词开销。因此 SGLang 将内循环按<strong>从大到小倒序</strong>拆成完全独立的三段：① <strong>第一段（首个尾块 <code>n_block_max - 1</code>）</strong>：同时检查序列真实长度尾界（防 <code>N_k</code> 非 <code>B_c</code> 整数倍越界）与因果对角界；② <strong>第二段（对角带过渡块，当 <code>B_r &gt; B_c</code> 时可能跨多个对角块）</strong>：仅施加因果边界掩码，无需查序列长度越界；③ <strong>第三段（剩余全部左下内陆块）</strong>：在编译期彻底剥离掩码函数，零比较、零分支全速推进！之所以采用<strong>倒序遍历</strong>还有一个精妙的数值与调度考量：先处理最右边的对角块（包含强相关的局部近期上下文 Token），往往能在一开始就捕获较大的行最大值 <code>m</code>，从而大幅减少后续内陆块触发剧烈重缩放的次数，并自然把越界尾块特判收敛在循环之外的序幕中。</li><li><strong>细粒度 R2P 寄存器位掩码（Register-to-Predicate Bitmask）：</strong>在对角块内部，如果对每个元素逐个做整数比较 <code>col &gt;= limit</code>，单行 128 列就要发射上百条整数比较指令。现代实现将列坐标按 32 个元素打包成一个段（Chunk），每行仅需计算一次该行合法列数上限 <code>limit</code>，通过一条无符号逻辑右移指令（如将全 1 掩码 <code>0xFFFFFFFF</code> 右移超限位数）一次性生成 32 比特保留位图，随后编译器借助硬件 <code>R2P</code>（寄存器转谓词）指令把这 32 个比特瞬间解包为 32 条条件选择谓词，将掩码标量指令数压缩数倍！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、片上资源核算与 GQA 工业打包",
+      "title": "共享内存容量精算、Q_in_regs 空间换寄存器权衡与 PackGQA 放大复用",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在真实工程落地中，FlashAttention-2 核函数的吞吐量与可用性高度受制于 SM 的两大稀缺片上资源——<strong>共享内存容量</strong>与<strong>每线程寄存器预算</strong>。以 BF16/FP16（2 字节/元素）、<code>B_r = 128, B_c = 128, d = d_v = 128</code> 为例，如果不做流水线多缓冲（<code>num_stages = 1</code>），<code>sQ</code>、<code>sK</code>、<code>sV</code> 三块缓存各占 <code>128 × 128 × 2 B = 32 KB</code>，合计 <strong>96 KB</strong>；若为了隐藏 HBM 延迟把 <code>K</code> 和 <code>V</code> 扩成双缓冲（<code>num_stages = 2</code>），总需求便跃升至 <code>32 + 64 + 64 = 160 KB</code>。这在 Ampere A100（每 SM 163 KB 可配共享内存）上刚好勉强塞下，但一旦放到消费级架构（如仅 99 KB 共享内存的 SM120 / RTX 5090）或头维 <code>d = 256</code> 时，就会立刻溢出导致核函数无法启动。</p><p>为此，工业内核设计了一项经典的空间复用开关——<strong><code>Q_in_regs</code>（查询块常驻寄存器）</strong>：由于 <code>Q_i</code> 在整个内循环期间只读不变，核函数在序幕阶段将 <code>Q_i</code> 异步载入 <code>sQ</code> 后，立刻用 <code>ldmatrix</code> 一次性全部搬入各线程的私有寄存器片段并同步完毕，随后直接把物理地址上的 <code>sQ</code> 内存区间<strong>原地复用给 <code>sV</code></strong>！如此一来，共享内存总占用从 <code>sQ + sK + sV</code> 缩减为 <code>max(sQ, sV) + sK</code>（上述单级例子从 96 KB 锐减至 64 KB，立省 33% 共享内存），且内循环里省掉了每轮反复从共享内存读 <code>Q</code> 的指令。但天下没有免费的午餐：常驻 <code>Q</code> 会额外消耗大量寄存器（如每线程多占 32~64 个 32 位寄存器），若头维过大（如 <code>d = 256</code>）反而会触发寄存器溢出（Local Memory Spill），因此只在中小头维（<code>d = 64/128</code>）或共享内存吃紧时开启。</p><p>另一个在大模型推理中决定生死存亡的工程技巧是 <strong>PackGQA（分组查询注意力行维打包）</strong>。当代主流大模型普遍采用分组查询注意力（GQA），例如 32 个 Query 头共享 4 个 KV 头（分组比 <code>g = 8</code>）。在常规不打包的网格划分下，8 个同组 Query 头各自发射独立的线程块；当推理遇到短查询序列（如推测解码验证 <code>N_q = 16</code> 或增量 Prefill <code>N_q = 32</code>）时，每个线程块的有效行远远填不满 <code>B_r = 128</code> 的张量核心分块，不仅浪费了大量无效填充算力，更灾难的是<strong>8 个线程块把完全相同的那一份 KV 缓存从 HBM 重复读取了整整 8 遍</strong>！启用 <code>PackGQA</code> 后，内核通过逻辑视图变换把同一 KV 组内的 <code>g</code> 个 Query 头与查询序列维折叠成一个展平的行维度（有效行数 <code>N_q × g</code>，逻辑行 <code>r</code> 对应原始 Token 索引 <code>⌊r / g⌋</code> 与组内头偏移 <code>r mod g</code>）。于是 <code>N_q = 16, g = 8</code> 恰好无缝填满 <code>128</code> 行，<strong>单个线程块只需从 HBM 读取 1 遍 KV 即可同时算完 8 个 Query 头</strong>，KV 显存带宽消耗直降 <code>g</code> 倍，算术强度同步飙升 <code>g</code> 倍！</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>核心优化维度</th><th>FlashAttention-1</th><th>FlashAttention-2（含 SGLang 工程扩展）</th></tr></thead><tbody><tr><td>内外循环顺序</td><td>外层遍历 KV 块，内层遍历 Q 块（O 反复读写 HBM T_c 次）</td><td>外层锁定 Q 块，内层流式遍历 KV 块（O 驻留寄存器，仅写 HBM 1 次）</td></tr><tr><td>网格并行维度</td><td>仅 B × H（单条长序列难以喂饱全卡 SM）</td><td>B × H × ⌈N_q / B_r⌉（天然支持序列维并行，长序列满载全卡）</td></tr><tr><td>块内 Warp 分工</td><td>Split-K（沿 K/V 切分，每轮须经共享内存跨 Warp 归约同步）</td><td>Split-Q（沿 Q 行切分，各 Warp 独占完整输出行，零跨 Warp 通信）</td></tr><tr><td>Softmax 归一化时机</td><td>每轮内循环均执行除法维持归一化状态</td><td>循环内仅乘标量 α 维护未归一化分子，尾声一次性除以最终 l_final</td></tr><tr><td>因果掩码与 GQA</td><td>基础块跳过，分支与 GQA 重复读 KV 开销较大</td><td>倒序三段式免分支循环 + 32 位 R2P 位掩码 + PackGQA 折叠放大复用</td></tr></tbody></table></div>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "FlashAttention-2 单线程块前向执行动态推演沙盘",
+    "subtitle": "追踪一个因果注意力 CTA（m_block = 2，B_r = B_c = 128，d = 128，4 Warp Split-Q）如何零落盘完成 S→P→O 融合计算",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "因果上界预裁空块，锁定 Q₂ 进片上缓存并清零寄存器状态",
+        "desc": "线程块领取查询分块 Q₂（对应 Token 256..383）。在读取任何 KV 数据之前，先按因果下三角公式算出最大有效键块上界 n_block_max = 3，直接裁掉 KV₃ 及其之后全部未来空块；随即全块协同异步加载 Q₂ 驻留片上，并把 4 个 Warp 各自 32 行的寄存器输出累加器 O 置 0、行峰值置 -∞、行和置 0，同时提前异步预取倒序首块 K₂。",
+        "metrics": [
+          {
+            "label": "已裁剪未来空块",
+            "value": "62.5% 跳过",
+            "tone": "success"
+          },
+          {
+            "label": "Q₂ HBM 加载次数",
+            "value": "仅 1 次（常驻）",
+            "tone": "primary"
+          },
+          {
+            "label": "O 累加器存储位置",
+            "value": "线程私有寄存器",
+            "tone": "success"
+          },
+          {
+            "label": "N×N HBM 占用",
+            "value": "0 字节",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：序幕（Prologue）——块界裁剪完毕，Q₂ 与首块 K₂ 异步落盘中",
+        "points": [
+          "采用外层 Q / 内层 KV 顺序后，本 CTA 全生命周期只服务 Q₂ 的 128 行，与其他 Q 块彻底无写竞争。",
+          "4 个 Warp 按 Split-Q 各认领 32 行 Q₂，从这一刻起每个 Warp 就独立掌控所属行的完整输出维度。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 1 步：因果上界裁剪 + Q_i 锁定片上 + 寄存器零初始化</text>\n  <rect x=\"20\" y=\"42\" width=\"160\" height=\"90\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"100\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">HBM：Query 分块 Q₂</text>\n  <text x=\"100\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">128 行 × 128 维</text>\n  <text x=\"100\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">BF16 = 32 KB</text>\n  <text x=\"100\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">全周期仅加载 1 次</text>\n\n  <line x1=\"180\" y1=\"87\" x2=\"226\" y2=\"87\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"203\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">异步</text>\n\n  <rect x=\"232\" y=\"42\" width=\"288\" height=\"90\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"376\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SM 片上共享内存 sQ + 4 Warp 寄存器</text>\n  <text x=\"376\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 0~3 分别独占 Q₂ 的 32 行（Split-Q）</text>\n  <text x=\"376\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">寄存器初始化：O = 0，行最大值 m = -∞，行和 l = 0</text>\n  <text x=\"376\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同时提前发出首块 K₂ 异步加载请求</text>\n\n  <rect x=\"20\" y=\"148\" width=\"500\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"270\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">因果块界预裁：m_block = 2（Token 256..383）的 KV 扫描区间</text>\n  <rect x=\"38\" y=\"184\" width=\"108\" height=\"50\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"92\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">KV₀ (0..127)</text>\n  <text x=\"92\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">内陆免掩码</text>\n  <rect x=\"156\" y=\"184\" width=\"108\" height=\"50\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"210\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">KV₁ (128..255)</text>\n  <text x=\"210\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">内陆免掩码</text>\n  <rect x=\"274\" y=\"184\" width=\"108\" height=\"50\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"328\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">KV₂ (256..383)</text>\n  <text x=\"328\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">首轮倒序起点</text>\n  <rect x=\"392\" y=\"184\" width=\"110\" height=\"50\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4,2\"/>\n  <text x=\"447\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">KV₃..KV₇</text>\n  <text x=\"447\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">彻底跳过！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "倒序首块对角计算：张量核心算 S₂,₂ 并施加双层 R2P 位掩码",
+        "desc": "待首块 K₂ 异步落入共享内存，4 个 Warp 一边在后台异步发起 V₂ 预取，一边驱动张量核心计算 Q₂ × K₂ᵀ，将 128×128 的 FP32 局部打分直接写入各自寄存器累加器。随后进入第一段边界掩码：结合序列长度尾界与因果对角界，用无符号右移生成 32 位位掩码，将未来位置与越界列就地改写为 -∞。",
+        "metrics": [
+          {
+            "label": "当前扫描块",
+            "value": "KV₂（对角尾块）",
+            "tone": "warning"
+          },
+          {
+            "label": "S₂,₂ 驻留介质",
+            "value": "FP32 寄存器",
+            "tone": "primary"
+          },
+          {
+            "label": "掩码执行模式",
+            "value": "32 位 R2P 谓词",
+            "tone": "success"
+          },
+          {
+            "label": "后台异步访存",
+            "value": "预取 V₂ 中",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前阶段：第一段边界迭代——完成对角块打分与零分支位掩码屏蔽",
+        "points": [
+          "将最复杂的尾界与对角掩码收拢在倒序最先执行的块中，既能尽早捕获接近真实全局峰值的局部最大值，又便于后续彻底剥离分支。",
+          "整个 128×128 打分矩阵从未写入共享内存或 HBM，彻底终结 O(N²) 流量瓶颈。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">第 2 步：首轮对角块 S = Q₂K₂ᵀ 计算与双层（尾界 + 因果）掩码</text>\n\n  <rect x=\"20\" y=\"42\" width=\"150\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"95\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">张量核心矩阵乘</text>\n  <text x=\"95\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Q₂ (128×128)</text>\n  <text x=\"95\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">× K₂ᵀ (128×128)</text>\n  <text x=\"95\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">后台同步预取 V₂</text>\n\n  <line x1=\"170\" y1=\"90\" x2=\"210\" y2=\"90\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"216\" y=\"42\" width=\"304\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"368\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">寄存器中 FP32 打分块 acc_S（永不落盘 HBM）</text>\n  <rect x=\"234\" y=\"74\" width=\"128\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"298\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">下三角区域 (k ≤ q)</text>\n  <text x=\"298\" y=\"115\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">保留真实点积分数</text>\n  <rect x=\"374\" y=\"74\" width=\"132\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"440\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">上三角/越界 (k &gt; q)</text>\n  <text x=\"440\" y=\"115\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">位掩码置为 -∞</text>\n\n  <rect x=\"20\" y=\"152\" width=\"500\" height=\"102\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">寄存器到谓词位掩码加速（无分支 32 列批处理）</text>\n  <text x=\"36\" y=\"198\" font-size=\"12\" fill=\"var(--foreground)\">1. 先算当前行允许看到的最右合法列限：右限 = min(序列总长界限, 行号 + 因果偏移)</text>\n  <text x=\"36\" y=\"218\" font-size=\"12\" fill=\"var(--primary)\">2. 一条无符号右移指令生成 32 位保留位图（1 = 保留原分，0 = 强制改写为 -∞）</text>\n  <text x=\"36\" y=\"238\" font-size=\"12\" fill=\"var(--success)\">3. 全程在寄存器内完成掩码替换，S 矩阵彻底绕过共享内存与全局显存</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "Warp 内蝶形洗牌 Online Softmax 与寄存器内 P 片段重塑",
+        "desc": "因为 Split-Q 让每行查询仅由同一 Warp 内的 4 条线程横向分摊，无需任何跨 Warp 通信或共享内存同步！4 条线程仅通过寄存器级蝶形洗牌即可交换局部峰值，算出新行最大值 m_new 与缩放因子 α；随后用硬件快速以 2 为底指数指令算出未归一化概率 P̃，累加进分母 l（绝不做除法），并将 P̃ 在寄存器内直接转成 BF16 准备喂入下一阶段。",
+        "metrics": [
+          {
+            "label": "跨 Warp 同步次数",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "循环内浮点除法",
+            "value": "0 次（延迟）",
+            "tone": "success"
+          },
+          {
+            "label": "指数基数优化",
+            "value": "exp2 单周期指令",
+            "tone": "primary"
+          },
+          {
+            "label": "sP 共享内存占用",
+            "value": "0 字节（RS直通）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：片上 Online Softmax——寄存器内完成规约、指数与半精度转换",
+        "points": [
+          "把自然指数底数 e 转化为以 2 为底（提前将缩放系数乘上 log₂e），直接命中 GPU 特殊函数单元的快速 exp2 硬件指令。",
+          "半精度概率矩阵 P̃ 的寄存器分布恰好与张量核心 PV 乘左操作数片段同构，免去绕道共享内存的二次搬运。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 3 步：Warp 内部蝶形洗牌 Online Softmax 与概率块 P 就地量化</text>\n\n  <rect x=\"20\" y=\"42\" width=\"500\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同行 4 条线程在寄存器中通过 Warp 洗牌直连规约（零共享内存同步）</text>\n  <rect x=\"36\" y=\"72\" width=\"106\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"89\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T0: 列 0,1,8,9</text>\n  <rect x=\"154\" y=\"72\" width=\"106\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"207\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T1: 列 2,3,10,11</text>\n  <rect x=\"272\" y=\"72\" width=\"106\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"325\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T2: 列 4,5,12,13</text>\n  <rect x=\"390\" y=\"72\" width=\"114\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"447\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T3: 列 6,7,14,15</text>\n\n  <rect x=\"20\" y=\"122\" width=\"242\" height=\"132\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"141\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">以 2 为底的快速指数融合</text>\n  <text x=\"32\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">• 预乘常量：s_log2 = scale × log₂e</text>\n  <text x=\"32\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">• 更新行峰：m_new = max(m_old, m_blk)</text>\n  <text x=\"32\" y=\"208\" font-size=\"12\" fill=\"var(--primary)\">• 修正因子：α = exp2(m_old - m_new)</text>\n  <text x=\"32\" y=\"228\" font-size=\"12\" fill=\"var(--success)\">• 未归一化概率：P = exp2(S - m_new)</text>\n  <text x=\"32\" y=\"246\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接发射单周期硬件 ex2.approx 指令</text>\n\n  <rect x=\"278\" y=\"122\" width=\"242\" height=\"132\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"399\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">延迟除法 + 片段重塑免 SMEM 中转</text>\n  <text x=\"290\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">• 更新行和：l_new = α · l_old + sum(P)</text>\n  <text x=\"290\" y=\"188\" font-size=\"12\" fill=\"var(--success)\">• 绝不在循环内除以 l_new（省巨量除法）</text>\n  <text x=\"290\" y=\"208\" font-size=\"12\" fill=\"var(--primary)\">• FP32 概率 P 直接寄存器内转 BF16</text>\n  <text x=\"290\" y=\"228\" font-size=\"12\" fill=\"var(--foreground)\">• 片段布局与下步 PV 乘的 A 槽位天然同构</text>\n  <text x=\"290\" y=\"246\" font-size=\"12\" fill=\"var(--muted-foreground)\">省去 sP 共享内存缓冲与 ldmatrix 开销</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "未归一化 O 原地重缩放、RS 模式 PV 累加与下块 K₁ 流水预取",
+        "desc": "先将寄存器中暂存的历史未归一化输出累加器 O 整体乘以标量修正因子 α（首块时 α=0 相当于零初始化），使其基准与最新行峰值对齐；随即确认预取的 V₂ 已就绪，同时立刻发射下一块 K₁ 的异步预取请求。接着用带硬件转置能力的加载指令读取 V₂，由张量核心执行 RS 模式矩阵乘 O ← O + P̃ · V₂，将计算与下块 K₁ 的 HBM 访存完美重叠。",
+        "metrics": [
+          {
+            "label": "O 修正代价",
+            "value": "纯乘法 α·O",
+            "tone": "primary"
+          },
+          {
+            "label": "PV 矩阵乘模式",
+            "value": "寄存器-共享内存 RS",
+            "tone": "success"
+          },
+          {
+            "label": "V₂ 读取方式",
+            "value": "硬件转置加载",
+            "tone": "primary"
+          },
+          {
+            "label": "后台异步访存",
+            "value": "预取 K₁ 重叠中",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：PV 累加与计算-访存流水线重叠——张量核心满载运行",
+        "points": [
+          "在 PV 张量核心密集算力爆发的同时，后台异步拷贝引擎正在搬运下一轮所需的 K₁，把数百周期的 HBM 延迟隐藏在计算幕后。",
+          "每个 Warp 独自完成所属 32 行的全部维度累加，完全避免了 FA-1 Split-K 每轮写回共享内存归约的惨重开销。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第 4 步：历史累加器 O 原地缩放 + 寄存器直通 PV 乘累加 + 预取下块 K</text>\n\n  <rect x=\"20\" y=\"42\" width=\"225\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"132\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">历史未归一化输出 O 缩放</text>\n  <text x=\"132\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">O_acc ← α · O_acc</text>\n  <text x=\"132\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">（仅乘标量 α，无除法）</text>\n  <text x=\"132\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">把旧分母基准对齐到最新行峰 m_new</text>\n\n  <line x1=\"245\" y1=\"88\" x2=\"285\" y2=\"88\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"291\" y=\"42\" width=\"229\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"405\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">RS 模式 PV 张量核心累加</text>\n  <text x=\"405\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">左操作数 P：直接来自寄存器</text>\n  <text x=\"405\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">右操作数 Vᵀ：ldmatrix.trans 读 SMEM</text>\n  <text x=\"405\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">O_acc ← O_acc + P · V</text>\n\n  <rect x=\"20\" y=\"150\" width=\"500\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">计算与访存流水线双轨重叠（隐藏 HBM 数百周期延迟）</text>\n  <rect x=\"36\" y=\"186\" width=\"218\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"145\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">张量核心（计算轨）</text>\n  <text x=\"145\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">正密集执行当前块 P₂ × V₂ 累加</text>\n  <rect x=\"284\" y=\"186\" width=\"220\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"394\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">异步拷贝引擎（访存轨）</text>\n  <text x=\"394\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同步从 HBM 预取下一块 K₁ 到 SMEM</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "内陆块全速无掩码推进，尾声一次性归一化并合并写回 HBM",
+        "desc": "离开对角块后，内核切入第三段“免掩码热循环”，以无任何越界和因果比较的纯粹节奏连续扫完 KV₁ 与 KV₀。当全部有效键块遍历完毕，尾声阶段仅执行唯一一次求倒数 1 / l_final 并乘上寄存器里的最终 O 累加器，顺便算出对数和指数统计量 LSE = m_final + ln(l_final)；随后复用已释放的 sV 共享内存作为 sO 中转，降精度为 BF16 后以 128 位向量化合并写回 HBM。",
+        "metrics": [
+          {
+            "label": "内陆块掩码开销",
+            "value": "0 指令（已剥离）",
+            "tone": "success"
+          },
+          {
+            "label": "全周期除法次数",
+            "value": "每行仅 1 次",
+            "tone": "success"
+          },
+          {
+            "label": "O 写回 HBM 次数",
+            "value": "仅 1 次（合并写）",
+            "tone": "primary"
+          },
+          {
+            "label": "张量核心利用率",
+            "value": "逼近 70%+ 峰值",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：尾声（Epilogue）——完成唯一一次归一化与最终 O、LSE 落盘",
+        "points": [
+          "复用闲置的 sV 共享内存槽位作为 sO 合并写回缓冲，避免额外增加共享内存峰值需求。",
+          "最终写出的标量 LSE 为训练反向传播重计算（Recomputation）及 10.3 节 Split-KV 多分片无损归并提供了完整统计底座。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第 5 步：左下内陆零掩码狂飙 + 尾声一次性归一化与 LSE 落盘</text>\n\n  <rect x=\"20\" y=\"42\" width=\"500\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨越对角块后：KV₁ → KV₀ 全程进入“零掩码热循环”快车道</text>\n  <text x=\"270\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无需序列尾界判断、无需因果位掩码，纯张量核心 + Online Softmax 满载推进</text>\n  <text x=\"270\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全部 KV 分块处理完毕后，O_acc 中已聚合完整未归一化输出分子</text>\n\n  <rect x=\"20\" y=\"128\" width=\"242\" height=\"126\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"141\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">尾声一次性最终归一化</text>\n  <text x=\"32\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• 计算行倒数：inv_l = 1 / l_final</text>\n  <text x=\"32\" y=\"194\" font-size=\"12\" fill=\"var(--success)\">• 最终输出：O = O_acc × inv_l</text>\n  <text x=\"32\" y=\"214\" font-size=\"12\" fill=\"var(--primary)\">• 汇总统计：LSE = m_final + ln(l_final)</text>\n  <text x=\"32\" y=\"236\" font-size=\"12\" fill=\"var(--muted-foreground)\">将整段循环的多次除法压缩为唯一一次</text>\n\n  <line x1=\"262\" y1=\"191\" x2=\"292\" y2=\"191\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"298\" y=\"128\" width=\"222\" height=\"126\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"409\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">复用 SMEM 合并写回 HBM</text>\n  <text x=\"310\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• 释放 sV 空间复用作 sO 缓冲</text>\n  <text x=\"310\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">• FP32 O 降精度为 BF16 写入 sO</text>\n  <text x=\"310\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">• 128-bit 向量合并写出 O 到 HBM</text>\n  <text x=\"310\" y=\"236\" font-size=\"12\" fill=\"var(--primary)\">• O 全程仅写 HBM 1 次！O(N) 显存</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节建立的全部硬件原理——共享内存复用预算、外层 Q / 内层倒序三段式 KV 循环、单块 RS 模式 PV 乘累加与 32 位 R2P 因果位掩码——逐一锚定到 SGLang 真实生产级 CuTe DSL 注意力内核源码中。请先阅读每张卡片的中文设计说明，再逐行对照带中文注释的真实代码。",
+    "dictionary": [
+      {
+        "concept": "FA-2 SM80 前向内核类",
+        "symbol": "FlashAttentionForwardSm80",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "note": "继承基类，实现 Ampere 级 Warp MMA（m16n8k16）与 Split-Q 外 Q 内 KV 完整前向算子"
+      },
+      {
+        "concept": "查询常驻寄存器与共享内存复用",
+        "symbol": "SharedStorageSharedQV / Q_in_regs",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "note": "Q 提前搬入寄存器后，sV 通过 recast_ptr 直接复用 sQ 的共享内存区间，节省 1 块缓冲"
+      },
+      {
+        "concept": "单 KV 块流水线计算原语",
+        "symbol": "compute_one_n_block / gemm_rs",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "note": "编排 cp.async 预取、QK 矩阵乘、掩码、Online Softmax 重缩放与寄存器直通 PV 累加"
+      },
+      {
+        "concept": "因果与滑窗有效块界裁剪",
+        "symbol": "BlockInfo.get_n_block_min_max",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/block_info.py",
+        "note": "按因果/局部窗口与 PackGQA 折叠比精确计算 [n_block_min, n_block_max)，直接跳过空块"
+      },
+      {
+        "concept": "32 位寄存器谓词位掩码（R2P）",
+        "symbol": "r2p_bitmask_below / mask_r2p_lambda",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/mask.py",
+        "note": "用单条内联 PTX 右移生成 32 列保留位图，配合编译期展开触发硬件 R2P 零分支置 -inf"
+      },
+      {
+        "concept": "分组查询注意力行维折叠",
+        "symbol": "PackGQA / pack_gqa_layout",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "note": "将同组 qhead_per_kvhead 个 Query 头折叠进 M 维，使短序列与 GQA 也能满载 tile_m 并复用 KV"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：共享内存复用与倒序三段式主循环",
+        "title": "FlashAttentionForwardSm80：Split-Q 映射、Q_in_regs 内存复用与因果三段式循环",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "lines": "L643-L675, L921-L953, L1137-L1194",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>消除 FA-1 的跨 Warp 共享内存归约开销、压缩共享内存占用，并剥离内陆块热循环中的掩码分支。</p><p><strong>核心设计逻辑：</strong>① 在 <code>_get_tiled_mma</code> 中，将线程束拓扑显式设为 <code>(num_threads // 32, 1, 1)</code>——全部 Warp 均沿 M 维（即 Query 行维）排列，N 维与 K 维均为 1，这正是 <strong>Split-Q</strong> 在 CuTe 中的精确代数表达；② <code>_get_shared_storage_cls</code> 依据 <code>Q_in_regs</code> 在独立三缓冲 <code>SharedStorageQKV</code> 与复用双缓冲 <code>SharedStorageSharedQV</code> 间编译期切换，并在核函数中把 <code>sV</code> 指针重定向至 <code>sQ</code>；③ 主循环严格执行“倒序三段式”：先算 <code>n_block = n_block_max - 1</code>（开启 <code>mask_seqlen=True</code> 与因果掩码），再循环算对角带过渡块，最后进入左下内陆块（<code>mask_seqlen=False</code> 无边界判断），全循环结束后才调用 <code>softmax.finalize</code> 与 <code>rescale_O</code> 执行全生命周期唯一一次归一化。</p>",
+        "code": "# 1. Split-Q 线程束布局：全部 Warp 沿 M（Query 行）维切分，N/K 维为 1，彻底消除跨 Warp 通信\ndef _get_tiled_mma(self):\n    tiled_mma_qk = cute.make_tiled_mma(\n        warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16)),\n        (self.num_threads // 32, 1, 1),          # 全部 Warp 沿 Q 行维平分（Split-Q）\n        permutation_mnk=(self.num_threads // 32 * 16, 16, 16),\n    )\n    tiled_mma_pv = cute.make_tiled_mma(\n        warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16)),\n        (self.num_threads // 32, 1, 1),          # PV 乘维持相同 Split-Q 归属，各 Warp 独占完整 O 行\n        permutation_mnk=(self.num_threads // 32 * 16, 16, 16),\n    )\n    return tiled_mma_qk, tiled_mma_pv\n\n# 2. 共享内存分配：若 Q_in_regs 为真，sV 原地复用 sQ 的物理空间，立省一块 SMEM 缓冲\nsQ = storage.sQ.get_tensor(sQ_layout)\nsK = storage.sK.get_tensor(sK_layout)\nif const_expr(not self.Q_in_regs):\n    sV = storage.sV.get_tensor(sV_layout)        # 常规模式：sQ、sK、sV 三块独立\nelse:\n    sV = cute.make_tensor(cute.recast_ptr(sQ.iterator, dtype=self.dtype), sV_layout)\nacc_O = cute.make_rmem_tensor(acc_shape_O, Float32)  # O 累加器全程锁定在 FP32 寄存器堆\nacc_O.fill(0.0)\n\n# 3. 倒序三段式主循环：先处理首尾/对角掩码块，再全速扫左下免掩码内陆块\ncompute_one_n_block(\n    n_block, smem_pipe_read, smem_pipe_write,\n    is_first_n_block=True, seqlen=seqlen,\n    mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=True),   # 第1段：尾界+因果\n)\nif const_expr(self.is_causal or self.is_local):\n    n_block_min_causal_local_mask = block_info.get_n_block_min_causal_local_mask(\n        seqlen, m_block, n_block_min\n    )\n    for n_tile in cutlass.range(n_block_max - 1 - n_block_min_causal_local_mask, unroll=1):\n        n_block = n_block_max - 2 - n_tile                                # 第2段：对角带过渡块\n        compute_one_n_block(n_block, smem_pipe_read, smem_pipe_write,\n                            seqlen=seqlen, mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=True))\nfor n_tile in cutlass.range(n_block - n_block_min, unroll=1):             # 第3段：左下全有效内陆块\n    compute_one_n_block(n_block - n_tile - 1, smem_pipe_read, smem_pipe_write,\n                        seqlen=seqlen, is_first_n_block=False,\n                        mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False))\n\n# 4. 延迟归一化：全循环结束仅在尾声算一次 1/row_sum 与最终 LSE，再缩放 O\nrow_scale = softmax.finalize(sink_val=sink_val)\nsoftmax.rescale_O(acc_O, row_scale)"
+      },
+      {
+        "tab_label": "卡片 2：单 KV 块片上融合与 RS 直通 PV 乘",
+        "title": "compute_one_n_block：异步流水预取、Online Softmax 与零 sP 寄存器重塑",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py",
+        "lines": "L1287-L1365",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>将 <code>QKᵀ → Mask → Online Softmax → PV</code> 全流程锁死在寄存器与片上共享内存内部，并用 <code>cp.async</code> 将下一块 K/V 的 HBM 访存隐藏在当前张量核心计算之后。</p><p><strong>执行步骤与精巧细节：</strong>① 在计算当前 <code>acc_S = Q @ Kᵀ</code> 前，立即异步发射 <code>load_V_next()</code> 预取当前（或后续阶段）所需 <code>V</code> 块，使 <code>V</code> 搬运与 <code>QKᵀ</code> 矩阵乘并发重叠；② 算完 <code>acc_S</code> 后先施加掩码，随后调用 <code>softmax.online_softmax</code> 在寄存器内就地算出 <code>P</code> 与行重缩放系数 <code>row_scale</code>（即 α），立即对寄存器里的历史 <code>acc_O</code> 做无除法缩放；③ 最精彩的一步是 <code>layout_utils.reshape_acc_to_frgA(rP)</code>——把 FP32 降精为 FP16/BF16 后的概率寄存器片段直接重塑为 <code>PV</code> 矩阵乘的左操作数 A 片段，随后调用 <code>sm80_utils.gemm_rs</code> 直接从寄存器喂给张量核心，彻底免除 <code>sP</code> 共享内存缓冲！同时提前发射下一块 <code>load_K_next()</code>。</p>",
+        "code": "# 1. 在寄存器中分配当前块的 FP32 打分累加器 acc_S（永不写回 HBM）\nacc_shape_S = mma_params.thr_mma_qk.partition_shape_C((self.tile_m, self.tile_n))\nacc_S = cute.make_rmem_tensor(acc_shape_S, Float32)\nacc_S.fill(0.0)\nsync()                                           # 等待当前轮所需的 sK 异步拷贝落盘并全块对齐\n\n# 2. 在发起 QK 矩阵乘之前立刻提交 V 的 cp.async 预取，实现 V 访存与 QK 计算并发重叠\nload_V_next()\nsm80_utils.gemm(                                 # 执行 S = Q @ K^T（若 Q_in_regs 则 Q 直读寄存器）\n    mma_params.thr_mma_qk, acc_S,\n    mma_params.tSrQ, mma_params.tSrK,\n    smem_copy_params.tSsQ, smem_copy_params.tSsK[None, None, None, pipe_read],\n    smem_copy_params.smem_thr_copy_Q, smem_copy_params.smem_thr_copy_K,\n    A_in_regs=self.Q_in_regs,\n)\n\n# 3. 施加因果/尾界掩码 -> 片上 Online Softmax -> 原地乘 α 缩放历史未归一化输出 O\nif const_expr(mask_fn is not None):\n    mask_fn(acc_S, n_block=n_block)              # 将未来与越界分数置为 -inf\nrow_scale = softmax.online_softmax(acc_S, is_first=is_first_n_block, check_inf=check_inf)\nsoftmax.rescale_O(mma_params.acc_O, row_scale)   # 仅做 O *= alpha 乘法，绝不在循环内做除法\n\n# 4. 寄存器内降精度并直接重塑为 PV 的 A 操作数片段（零 sP 共享内存开销）\nrP = cute.make_fragment_like(acc_S, self.dtype)\nrP.store(acc_S.load().to(self.dtype))            # FP32 概率原地转为 FP16/BF16\ntOrP = layout_utils.reshape_acc_to_frgA(rP)      # 零拷贝视图重塑为 MMA 左操作数布局\nif const_expr(stages > 1):\n    sync()                                       # 确认当前 sV 已到达\n    load_K_next()                                # 同步异步预取下一块 K 隐藏 HBM 延迟\nsm80_utils.gemm_rs(                              # RS 模式（寄存器 P × 共享内存转置 V）直接累加 acc_O\n    mma_params.thr_mma_pv, mma_params.acc_O,\n    tOrP, mma_params.tOrVt,\n    smem_copy_params.tOsVt[None, None, None, pipe_read],\n    smem_copy_params.smem_thr_copy_V,\n)"
+      },
+      {
+        "tab_label": "卡片 3：因果对角掩码与 32 位 R2P 位图加速",
+        "title": "AttentionMask.apply_mask：右下对齐偏移、PackGQA 洗牌分摊与 R2P 位掩码",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/mask.py",
+        "lines": "L50-L108, L271-L311",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>常规逐元素整数比较 <code>col &gt;= limit</code> 在大块 <code>tile_n = 128</code> 下会产生海量标量比较指令；此外，启用 <code>PackGQA</code> 后每行都需要做整数除法 <code>global_row // g</code> 还原真实 Token 位置，直接逐行做除法代价高昂。</p><p><strong>核心工程智慧：</strong>① <strong>右下角对齐公式：</strong><code>causal_row_offset = 1 + seqlen_k - n_block * tile_n - seqlen_q - thr_col_offset</code>，巧妙兼容了增量缓存下 <code>seqlen_k &gt; seqlen_q</code> 的场景；② <strong>PackGQA 除法分摊：</strong>同一行的 <code>threads_per_row</code> 条线程通过各自算一行整数除法再用 <code>shuffle_sync</code> 互相广播，把除法次数缩小了 4 倍；③ <strong>R2P 位掩码批处理：</strong>利用 <code>sm90_col_to_r2p_idx</code> 把不连续的张量累加器列号（0,1,8,9...）映射到连续元素下标，再由 <code>r2p_bitmask_below</code> 用一条内联 PTX 右移 <code>0xFFFFFFFF &gt;&gt; m</code> 生成 32 位保留位图，配合 <code>range_constexpr</code> 静态展开诱导编译器发射单条硬件 <code>R2P</code> 指令批量更新谓词寄存器！</p>",
+        "code": "# 1. 生成 32 位保留位图：位置 < limit 为 1（保留），>= limit 为 0（置 -inf）\n@cute.jit\ndef r2p_bitmask_below(limit: Int32, s: int) -> Uint32:\n    m = max((s + 1) * MASK_R2P_CHUNK_SIZE - limit, 0)     # 计算本 32 列段需清零的高位个数\n    return utils.shr_u32(Uint32(0xFFFFFFFF), Uint32(m))   # 内联 PTX 无符号右移，避开位移超宽未定义行为\n\n# 2. 将 MMA 累加器非连续列号 (0,1,8,9,16,17...) 折叠为连续的 R2P 元素序号 (0,1,2,3...)\n@cute.jit\ndef sm90_col_to_r2p_idx(col_limit: Int32) -> Int32:\n    return col_limit // 8 * 2 + min(col_limit % 8, 2)\n\n# 3. 因果掩码核心逻辑（节选自 AttentionMask.apply_mask）\nif const_expr(self.qhead_per_kvhead_packgqa != 1):\n    # PackGQA 优化：同行线程各自承担一次整数除法，再用 Warp 洗牌分摊共享行号，减少除法指令\n    mma_m_idx = (\n        m_block * self.tile_m + tScS_mn[tidx % threads_per_row, 0][0]\n    ) // self.qhead_per_kvhead_packgqa\n# 因果右下角对齐偏移：支持增量 KV Cache 下 seqlen_k > seqlen_q 的通用公式\ncausal_row_offset = 1 + self.seqlen_k - n_block * self.tile_n - self.seqlen_q - thr_col_offset\nfor r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):\n    if const_expr(self.qhead_per_kvhead_packgqa == 1):\n        row_idx = tScS_mn[r, 0][0] + m_block * self.tile_m\n    else:\n        row_idx = utils.shuffle_sync(mma_m_idx, r % threads_per_row, width=threads_per_row)\n    col_limit_right = row_idx + causal_row_offset         # 本行允许注意的最右合法列（开区间）\n    if const_expr(mask_seqlen):\n        col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)  # 叠加序列尾界\n    col_limit_r2p = sm90_col_to_r2p_idx(col_limit_right)  # 转为连续元素阈值\n    mask_r2p_lambda(                                      # 静态展开触发 R2P 寄存器转谓词指令\n        acc_S_mn[r, None],\n        lambda s: r2p_bitmask_below(col_limit_r2p, s),\n        rank1=True,\n    )"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "标准三段式注意力（分别调用 QKᵀ、Softmax、PV 三个内核）之所以在长序列下严重受限于显存带宽，根本原因是两次矩阵乘法本身的理论计算量太小，导致张量核心无法饱和。",
+        "ans": "F",
+        "ok": "精准排雷！两次矩阵乘法的理论计算量高达 4N²d，算力需求极高；真正拖垮性能的是尺寸达 N×N 的中间矩阵 S 与 P 反复穿透 HBM 产生 4N² 读写流量，且独立的 Softmax 算子算术强度极低，导致全链路深陷显存墙！",
+        "bad": "概念混淆！4N²d 的计算量绝不小，瓶颈根源在于中间矩阵 S 和 P（各 N×N）在 HBM 上反复读写，把算子钉死在 Roofline 的访存受限区。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "FlashAttention 通过片上 SRAM 分块结合 Online Softmax 增量修正，可以在绝不向 HBM 写入 N×N 中间矩阵 S 与 P 的前提下，算出与标准注意力在数学上完全等价的精确结果，且仅需 O(N) 级别额外显存保存每行的对数和指数（LSE）。",
+        "ans": "T",
+        "ok": "完全正确！Online Softmax 的递推修正公式在实数域严格等价于全局安全 Softmax（并非稀疏或低秩近似），将额外显存需求从 O(N²) 降至 O(N)。",
+        "bad": "判断失误！FlashAttention 是 100% 精确注意力（Exact Attention），通过片上分块和 Online Softmax 在不牺牲数学等价性的前提下彻底消除了 O(N²) 中间显存落盘。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "相比 FlashAttention-1 采用“外层遍历 KV、内层遍历 Q”的循环结构，FlashAttention-2 改为“外层锁定 Q、内层遍历 KV”后，每个线程块独占固定 Q_i 块的输出累加器 O_i 于片上寄存器中，因此不仅将 O 的 HBM 写回缩减为全程唯一 1 次，还天然解锁了沿序列长度维度的并行度。",
+        "ans": "T",
+        "ok": "透彻把握了 FA-2 最核心的循环重排收益！外 Q 内 KV 让 O 零中间读写且各 Q 块互无写竞争，即便 Batch=1 的长序列也能铺满全卡上百个 SM。",
+        "bad": "完全正确！这正是 FlashAttention-2 相比 FA-1 最关键的两大结构突破：消除 O 的 T_c 次 HBM 往返读写，以及把网格并行度从 B×H 扩张到 B×H×⌈N_q/B_r⌉。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 FlashAttention-2 的线程块内 Split-Q 分工模式下，每计算完一个 KV 分块后，仍然需要把每个 Warp 维护的输出累加器 O 写回共享内存，并经过全块同步栅栏归约合并，才能保证最终数值正确。",
+        "ans": "F",
+        "ok": "一眼识破移花接木！每轮写回共享内存归约是 FA-1 的 Split-K 方案的弊端；FA-2 的 Split-Q 让每个 Warp 独占不同的 Q 行并完整读取同一份 K/V，各 Warp 在自己私有寄存器里就能独立算完一整行 O，跨 Warp 通信为 0！",
+        "bad": "张冠李戴了！把局部 O 写进共享内存跨 Warp 归约是 FA-1（Split-K）的痛点；FA-2 改为 Split-Q 后，各 Warp 负责互不重叠的 Q 行，全程零跨 Warp 归约！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在因果自回归注意力中，当某线程块负责处理下三角内陆的普通 KV 块（即块内所有列索引均严格小于该块最小查询行索引对应的因果上界）时，FlashAttention-2 通过三段式循环分离，可以在该块迭代中完全免去逐元素因果掩码与序列越界比较。",
+        "ans": "T",
+        "ok": "对三段式无分支循环理解非常到位！右上空块被块界裁剪跳过，对角带与首尾块单独处理掩码，左下占比最大的内陆块彻底剥离掩码分支，极大减轻了标量指令负担。",
+        "bad": "完全正确！将内循环拆为“尾界块 → 对角带块 → 零掩码内陆块”三段，正是工业级 FlashAttention 在编译期剥离热循环分支的核心手法。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "开启 Q_in_regs 开关让查询分块 Q 常驻寄存器并使 sV 复用 sQ 的共享内存区间，在任何头维度下都能无条件同时提升共享内存剩余量与线程块占用率（Occupancy），绝不会带来任何副作用。",
+        "ans": "F",
+        "ok": "工程权衡感极佳！Q_in_regs 虽能省下 1 份共享内存，但会显著推高每线程寄存器占用，在头维较大（如 d=256）时反而可能因寄存器溢出（Local Spill）或降低同时驻留线程块数而拖慢性能。",
+        "bad": "忽略了寄存器代价！Q 常驻寄存器是用“寄存器压力”换“共享内存容量”，大头维下可能引发寄存器溢出并压低 Occupancy，必须按头维与芯片 SMEM 容量权衡启用。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某单头标准三段式注意力（QKᵀ、Softmax、PV 三个独立内核）处理序列长度 N = 16,384、头维 d = 128、BF16（2 字节/元素）的输入。若忽略 LSE 与缩放系数，仅统计 Q、K、V、S、P、O 在 HBM 上的总读写字节数，其中由中间矩阵 S 与 P 贡献的读写流量约占全部 HBM 流量的多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 25%（与 Q、K、V、O 读写量处于同一量级）"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 50%（S 和 P 各只写不读一次）"
+          },
+          {
+            "v": "C",
+            "t": "C. 超过 99%（4N² 远大于 4Nd，约 2.15 GB vs 16.8 MB）"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 75%（因为 Softmax 只需在 L1 缓存中完成）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "算得又快又准！S 和 P 贡献 4N² 元素（4×16384²×2B = 2.147 GB），而 Q、K、V、O 共计仅 4Nd 元素（4×16384×128×2B = 16.78 MB），中间矩阵占比高达 16384/(16384+128) = 99.22%！",
+        "bad": "请用比例 N / (N + d) 估算：总访存为 4N² + 4Nd，S 与 P 占 4N² / (4N² + 4Nd) = 16384 / 16512 ≈ 99.22%，几乎吞噬了全部显存带宽！"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 FlashAttention 的片上分块 Online Softmax 递推中，设某行处理完前 j-1 个 KV 块后暂存有旧行最大值 m_old、旧分母 l_old 与旧未归一化输出分子 Õ_old。读入第 j 个 KV 块算出局部打分 S_j 与局部峰值 m_blk 后，若新峰值 m_new = max(m_old, m_blk) 且令 α = exp(m_old - m_new)、P̃_j = exp(S_j - m_new)，则更新后的未归一化输出分子 Õ_new 与新分母 l_new 分别是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Õ_new = Õ_old + P̃_j V_j，l_new = l_old + rowsum(P̃_j)"
+          },
+          {
+            "v": "B",
+            "t": "B. Õ_new = α · Õ_old + P̃_j V_j，l_new = α · l_old + rowsum(P̃_j)"
+          },
+          {
+            "v": "C",
+            "t": "C. Õ_new = (Õ_old / α) + P̃_j V_j，l_new = (l_old / α) + rowsum(P̃_j)"
+          },
+          {
+            "v": "D",
+            "t": "D. Õ_new = α · (Õ_old + P̃_j V_j)，l_new = α · (l_old + rowsum(P̃_j))"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "递推基准对齐丝毫不差！只有历史量 Õ_old 和 l_old 基于旧峰值 m_old，需要乘以 α = exp(m_old - m_new) 平移到新峰值 m_new；当前块 P̃_j 本身就是以 m_new 为基准算出的，绝不再乘 α！",
+        "bad": "注意区分新旧基准！Õ_old 与 l_old 基于 m_old，须乘以 α = exp(m_old - m_new) ≤ 1 缩小对齐至 m_new；而 P̃_j 已经减去了 m_new，直接相加即可，故选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）对比 FlashAttention-1（外层 KV / 内层 Q）与 FlashAttention-2（外层 Q / 内层 KV），下列关于循环重排所带来收益的表述中，哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. FA-2 将输出累加器 O_i 长期锁定在片上寄存器中，彻底消除了 FA-1 中 O_i 反复读写 HBM 共 T_c 次的巨额流量"
+          },
+          {
+            "v": "B",
+            "t": "B. FA-2 中不同 Q_i 分块之间彻底没有输出写冲突，允许沿序列维切分并行线程块，显著提升小 Batch 长序列下的 SM 利用率"
+          },
+          {
+            "v": "C",
+            "t": "C. FA-2 把内层循环改为遍历 KV 后，每个 KV 分块在整个内核执行期间只需从 HBM 读取 1 次，从而完全消除了 KV 的重复读取"
+          },
+          {
+            "v": "D",
+            "t": "D. 在外层 Q / 内层 KV 结构下，由于所有历史与当前 KV 块由同一个线程块顺次消费，天然契合片上延迟归一化（仅在循环结束后除以最终行和一次）"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "辨析极为精准！A、B、D 均是外 Q 内 KV 带来的真实收益；C 恰好说反——把 KV 放内循环后，不同 Q 线程块会分别读取 KV（共 T_r 次，但因各 CTA 往往共享 L2 缓存且省去了昂贵的 O 读写与写竞争，总体远胜 FA-1）。",
+        "bad": "掉进 C 的反转陷阱了！外 Q 内 KV 时，Q 与 O 仅读写 HBM 1 次，而 KV 会被各 Q 线程块读取（通过 L2 缓存高复用缓解）；A、B、D 才是正确收益。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）FlashAttention-2 能够将 GPU 实测算力利用率从 FA-1 的约 30% 大幅跃升至 70% 以上，得益于多项针对非矩阵乘（Non-Matmul）与同步开销的底层精简。以下哪些属于 FA-2 的关键底层优化？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 块内采用 Split-Q（沿 Q 行切分 Warp）替代 Split-K，消除每轮内循环的跨 Warp 共享内存归约与全块同步"
+          },
+          {
+            "v": "B",
+            "t": "B. 循环过程中维护未归一化输出分子 Õ，把浮点除法从每轮内循环移除，推迟至尾声阶段一次性乘以 1 / l_final"
+          },
+          {
+            "v": "C",
+            "t": "C. 将缩放因子提前融合 log₂e，使用单周期硬件 exp2 指令替代高延迟的自然底数 exp 计算，并在寄存器内直接将概率 P 转为半精度送入 RS 模式 PV 矩阵乘"
+          },
+          {
+            "v": "D",
+            "t": "D. 为降低寄存器压力，强制把每一轮算出的局部概率矩阵 P 写回 HBM，待 PV 阶段再流式读回"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三连击全中！Split-Q 零同步、延迟一次性除法、exp2 与寄存器 RS 模式 PV 乘正是 FA-2 把 Tensor Core 占比推向极限的三大杀器；D 则是开历史倒车。",
+        "bad": "A、B、C 全是 FA-2 的核心优化；D 把 P 写回 HBM 会直接退回标准注意力的 O(N²) 显存墙，绝对错误！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的因果自回归注意力分块网格（N_q = N_k = 512，B_r = B_c = 128）。在 SGLang 的 FlashAttention-2 倒序三段式实现中，负责查询块 Q₂ 的线程块对其同行区域 A、B、C 的处理顺序与策略完全正确的是？",
+        "svg": "<svg viewBox=\"0 0 700 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"700\" height=\"175\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"350\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某因果自回归 Prefill 注意力分块网格（N_q = N_k = 512，B_r = B_c = 128，共 4×4 块）</text>\n  <text x=\"150\" y=\"46\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₀ (0..127)</text>\n  <text x=\"275\" y=\"46\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₁ (128..255)</text>\n  <text x=\"400\" y=\"46\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₂ (256..383)</text>\n  <text x=\"525\" y=\"46\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">KV₃ (384..511)</text>\n\n  <text x=\"58\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Q₀</text>\n  <rect x=\"95\" y=\"56\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"150\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">块(0,0) 掩码</text>\n  <rect x=\"220\" y=\"56\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"275\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空块跳过</text>\n  <rect x=\"345\" y=\"56\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"400\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空块跳过</text>\n  <rect x=\"470\" y=\"56\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"525\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空块跳过</text>\n\n  <text x=\"58\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Q₁</text>\n  <rect x=\"95\" y=\"86\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"150\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">块(1,0) 全有效</text>\n  <rect x=\"220\" y=\"86\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"275\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">块(1,1) 掩码</text>\n  <rect x=\"345\" y=\"86\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"400\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空块跳过</text>\n  <rect x=\"470\" y=\"86\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"525\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空块跳过</text>\n\n  <text x=\"58\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Q₂</text>\n  <rect x=\"95\" y=\"116\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"150\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">块(2,0) 区域 A</text>\n  <rect x=\"220\" y=\"116\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"275\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">块(2,1) 区域 A</text>\n  <rect x=\"345\" y=\"116\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"400\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">块(2,2) 区域 B</text>\n  <rect x=\"470\" y=\"116\" width=\"110\" height=\"24\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"525\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">块(2,3) 区域 C</text>\n\n  <text x=\"350\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">请判读 CTA 负责 Q₂ 时对区域 A、B、C 的遍历顺序与掩码策略</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 先按正序算完区域 A（均开启因果掩码），再算区域 B，最后将区域 C 读入片上全部置 -∞"
+          },
+          {
+            "v": "B",
+            "t": "B. 块界裁剪直接跳过区域 C（零加载、零计算）；内循环倒序先处理区域 B（开启尾界与因果掩码），随后处理区域 A（完全免除因果与尾界掩码）"
+          },
+          {
+            "v": "C",
+            "t": "C. 跳过区域 A 与区域 C，仅计算对角线上的区域 B 即可得出完整因果输出"
+          },
+          {
+            "v": "D",
+            "t": "D. 同时保留区域 A、B、C 的计算，但仅在区域 C 使用 R2P 位掩码将其清零"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图识态满血通关！区域 C 位于对角线右上方全属未来 Token，被 n_block_max 彻底裁掉；内循环从右往左倒序先攻克对角边界块 B（施加掩码），再无分支狂飙全有效内陆块 A！",
+        "bad": "再核对下三角含义：区域 C 是未来块，直接被块界跳过；区域 B 横跨对角线必须掩码且在倒序循环中首先执行；区域 A 全在过去（k < q），零掩码高速计算，故选 B。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "某 GQA 大模型拥有 32 个 Query 头和 4 个 KV 头（分组比 g = 8）。在增量解码验证场景中，单条请求的查询长度 N_q = 16，历史上下文长度 N_k = 8,192，内核块尺寸 B_r = 128。相比不启用打包的常规模式，启用 PackGQA 将同组 Query 头折叠到 M 维后，对单组 KV 缓存的 HBM 读取次数与有效行填充率会发生怎样的变化？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. KV 重复读取次数不变，但每个线程块的共享内存占用减少一半"
+          },
+          {
+            "v": "B",
+            "t": "B. KV 从 HBM 读取次数缩减为原来的 1/8（从 8 遍降至 1 遍），单块有效行填充率从 12.5%（16/128）飙升至 100%（128/128）"
+          },
+          {
+            "v": "C",
+            "t": "C. KV 读取次数增加为原来的 8 倍，换取并行线程块数量增加 8 倍"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅能减少 Q 矩阵的读取次数，对长上下文 KV 缓存的带宽消耗无任何影响"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准定量直击本质！N_q=16 乘以分组比 g=8 正好等于 128 行，把原本分散在 8 个空转 87.5% 的线程块中的工作浓缩为 1 个满载线程块，KV 带宽开销直降 8 倍！",
+        "bad": "算一笔账：常规模式 8 个 Query 头各自启动 1 个 CTA，每块仅填满 16/128 = 12.5%，却把同一份 KV 读 8 遍；PackGQA 折叠后 16×8 = 128 行恰好 100% 填满 1 个 CTA，只需读 1 遍 KV！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "标准三段式注意力实现因将中间矩阵 S 与 P 写入 HBM 再读回，其额外显存空间复杂度高达（空1），总 HBM 访存元素量高达（空2）（请用 N 和 d 表示最简多项式）。",
+        "blanks": [
+          {
+            "ph": "空1：空间复杂度（如 O(N^2)）",
+            "std": "O(N²)",
+            "accept": [
+              "O(N²)",
+              "O(N^2)",
+              "O(n^2)",
+              "Θ(N^2)",
+              "N^2",
+              "N²"
+            ]
+          },
+          {
+            "ph": "空2：总访存元素量（如 4N^2 + 4Nd）",
+            "std": "4N² + 4Nd",
+            "accept": [
+              "4N² + 4Nd",
+              "4N^2 + 4Nd",
+              "4N^2+4Nd",
+              "4n^2+4nd",
+              "4N²+4Nd"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "FlashAttention 通过片上 SRAM 分块与 Online Softmax 算子融合，将额外显存占用降至 O(N)——每行仅需额外写出一个标量统计量，称为（空1）（英文缩写即可）；其数学定义等于最终行最大值 m 加上（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：每行标量统计量缩写",
+            "std": "LSE",
+            "accept": [
+              "LSE",
+              "lse",
+              "LogSumExp",
+              "logsumexp",
+              "对数和指数"
+            ]
+          },
+          {
+            "ph": "空2：加数表达式（如 ln(l)）",
+            "std": "ln(l)",
+            "accept": [
+              "ln(l)",
+              "log(l)",
+              "ln l",
+              "log(row_sum)",
+              "ln(row_sum)",
+              "行和的自然对数"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "FlashAttention-1 的外循环遍历（空1）分块，导致输出 O 在 HBM 上反复读写 T_c 次；FlashAttention-2 改为外循环遍历（空2）分块，使 O 累加器全程驻留寄存器且将并行度扩展至序列长度维度。",
+        "blanks": [
+          {
+            "ph": "空1：FA-1 外循环对象",
+            "std": "KV",
+            "accept": [
+              "KV",
+              "K/V",
+              "K,V",
+              "K和V",
+              "键值",
+              "K, V"
+            ]
+          },
+          {
+            "ph": "空2：FA-2 外循环对象",
+            "std": "Q",
+            "accept": [
+              "Q",
+              "Query",
+              "query",
+              "查询"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在线程块内部分工上，FA-2 用沿查询行维切分的（空1）策略取代了 FA-1 的 Split-K 策略，实现了零跨 Warp 通信；为了对接 GPU 特殊函数单元的单周期指令，实现中将缩放系数预先乘上（空2）从而以 exp2 替代自然底数 exp。",
+        "blanks": [
+          {
+            "ph": "空1：FA-2 块内 Warp 分工名",
+            "std": "Split-Q",
+            "accept": [
+              "Split-Q",
+              "split-q",
+              "SplitQ",
+              "切分Q",
+              "沿Q切分"
+            ]
+          },
+          {
+            "ph": "空2：对数换底常数",
+            "std": "log2(e)",
+            "accept": [
+              "log2(e)",
+              "log₂e",
+              "log2e",
+              "log_2(e)",
+              "1.442695",
+              "log2 e"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "对于 N_q = N_k = 4096、块大小 B_r = B_c = 128 的因果自回归 Prefill，全网格共有 32×32 = 1024 个分块；经过因果上界裁剪后，实际需要计算的块总数仅有（空1）个；在 SGLang mask.py 中，对角块内按每段 32 列利用逻辑移位生成位图并触发硬件（空2）指令加速谓词置 -∞。",
+        "blanks": [
+          {
+            "ph": "空1：实际需计算的分块总数",
+            "std": "528",
+            "accept": [
+              "528",
+              "528个"
+            ]
+          },
+          {
+            "ph": "空2：寄存器转谓词指令简称",
+            "std": "R2P",
+            "accept": [
+              "R2P",
+              "r2p",
+              "Register-to-Predicate"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "当单级流水（num_stages=1）、B_r = B_c = 128、头维 d = d_v = 128、数据类型为 BF16（2B）时，常规布局（sQ、sK、sV 独立）共需共享内存（空1）KB；若开启 Q_in_regs 使 sV 复用 sQ 空间，共享内存总占用将降至（空2）KB。",
+        "blanks": [
+          {
+            "ph": "空1：常规布局 SMEM 占用(KB)",
+            "std": "96",
+            "accept": [
+              "96",
+              "96KB",
+              "96 KB"
+            ]
+          },
+          {
+            "ph": "空2：开启 Q_in_regs 后占用(KB)",
+            "std": "64",
+            "accept": [
+              "64",
+              "64KB",
+              "64 KB"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "HBM 流量精算与 Roofline 屋顶线算术强度对比",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "设单个注意力头序列长度 N = 8,192，头维 d = 128，采用 BF16（2 字节/元素）存储与计算。请：① 分别定量计算标准三段式实现与 FlashAttention-2（取 B_r = B_c = 128，非因果全注意）的 HBM 总访存字节数（设 Q、O 各读写 1 次，K、V 被所有 T_r 个 Q 块流式读入）；② 基于总浮点运算量 4N²d 分别估算两者的算术强度（FLOPs/Byte），并结合现代 GPU（如 H100 约 295 FLOPs/Byte、A100 约 156 FLOPs/Byte 的屋顶线拐点）说明为何 FlashAttention-2 能将注意力算子从访存受限推向计算受限。",
+        "svg": null,
+        "demo": "1. 标准三段式实现 HBM 总流量：\n   读 Q,K (2Nd) + 写 S (N²) + 读 S 写 P (2N²) + 读 P,V 写 O (N² + 2Nd) = 4N² + 4Nd 个 BF16 元素。\n   代入 N = 8192, d = 128：4×8192² + 4×8192×128 = 268,435,456 + 4,194,304 = 272,629,760 元素，乘以 2 B ≈ 545.26 MB。\n2. FlashAttention-2（非因果，B_r = 128 → T_r = 8192 / 128 = 64）HBM 总流量（忽略 L2 缓存命中红利的最坏情况）：\n   每个 Q 块读 1 次 Q_i、写 1 次 O_i（共 2Nd）；内循环流式读入 K,V，所有 T_r 个块共读取 2·T_r·Nd。\n   合计元素量 = (2 + 2×64)·Nd = 130 × 8192 × 128 = 136,314,880 元素，乘以 2 B ≈ 272.63 MB（若叠加 L2 缓存复用 KV 与因果掩码跳过一半，实际降至约 60~136 MB，较标准实现削减 4~8 倍以上！）。\n3. 算术强度对比：\n   总计算量 FLOPs = 4N²d = 4 × 8192² × 128 ≈ 34.36 GFLOPs。\n   • 标准实现算术强度 = 34.36×10⁹ / 545.26×10⁶ ≈ 63.0 FLOPs/Byte（且其中 Softmax 阶段单独看仅有约 2~3 FLOPs/Byte），远低于 A100（156）与 H100（295）的拐点，彻底访存受限。\n   • FlashAttention-2 在未计 L2 命中时算术强度已翻倍至 ≈ 126 FLOPs/Byte；计入因果裁剪与 L2 缓存对多 CTA 共享 KV 的高命中率后，等效 HBM 算术强度可轻松突破 250~400 FLOPs/Byte，跨越屋顶线拐点进入 Tensor Core 计算受限区。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确列出标准实现 4N² + 4Nd 元素公式并算出约 545 MB HBM 总流量"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】准确列出 FA-2 的 (2 + 2T_r)Nd 流量公式（约 272.6 MB），并说明无 N² 落盘与 L2/因果进一步降流"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】正确计算 4N²d 浮点量与两者算术强度，结合屋顶线拐点指出从访存受限跃迁至计算受限的机理"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "FlashAttention-2 相对 FA-1 的三大架构重构深度剖析",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "为什么同样消灭了 O(N²) 显存读写，FlashAttention-1 在 A100 上的算力利用率只有 30% 左右，而 FlashAttention-2 却能飙升至 70% 以上？请从“循环顺序重排（外 Q 内 KV）”、“块内 Warp 切分方式（Split-Q vs Split-K）”以及“非矩阵乘标量开销压榨（延迟归一化与寄存器 RS 模式）”三个维度展开严谨的硬件微架构论证。",
+        "svg": null,
+        "demo": "1. 循环重排（外 Q 内 KV 取代外 KV 内 Q）：\n   • FA-1 外层固定 KV、内层扫描 Q，导致每个输出块 O_i 在每个 KV 外层都要从 HBM 读出、累加再写回，产生 2·T_c·Nd 的额外读写，且各 KV 外层对同一 O_i 存在写冲突，并行度被锁死在 B×H，单条长序列严重欠载 SM。\n   • FA-2 改为外层锁定 Q_i、内层扫描 KV，O_i 全程驻留寄存器只在尾声写回 HBM 1 次，且网格并行度扩展到 B×H×⌈N_q/B_r⌉，长序列也能打满全卡 SM。\n2. 块内 Warp 分工（Split-Q 取代 Split-K）：\n   • FA-1 沿 K/V 切片分配给 4 个 Warp，每个 Warp 只持有输出行的一部分乘积和，每轮内循环末尾必须把中间 O 写入共享内存、插入全块同步栅栏并归约合并，消耗大量 SMEM 带宽与同步停顿。\n   • FA-2 沿 Q 行维度分配给 4 个 Warp（各独占 B_r/4 行），全体共用同一份 K/V；各 Warp 通过内部寄存器洗牌独立完成行规约与完整输出累加，跨 Warp 通信与共享内存归约彻底归零。\n3. 压榨非矩阵乘（Non-Matmul）标量指令：\n   • GPU 上张量核心算力是标量核心的 16 倍，每多做一条标量除法或越界分支就会严重拖垮 Tensor Core 占比。\n   • FA-2 在内循环中维护未归一化分子 Õ，仅乘以 α = exp2(m_old - m_new) 对齐峰值，把高延迟除法推迟到尾声一次性除以 l_final；同时把 FP32 概率 P̃ 直接在寄存器内转半精度并重塑为 RS 模式 PV 乘的左操作数，省去 sP 共享内存读写。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】讲透外 Q 内 KV 消除 O 反复 HBM 读写并释放 B×H×⌈N_q/B_r⌉ 序列并行度"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准对比 Split-K 跨 Warp 共享内存归约同步代价与 Split-Q 独占完整输出行零跨 Warp 通信"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】结合张量核心/标量核心 16:1 算力差距，讲清延迟一次性除法、exp2 换底与寄存器 RS 直通 PV 乘"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "因果掩码块界裁剪公式推导与倒序三段式循环设计",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "在增量预填充（Chunked Prefill）或常规自回归场景中，常出现键序列长度 N_k 大于查询序列长度 N_q 的情形（例如已缓存历史前缀 512 Token，本轮新输入查询 256 Token，故 N_k = 768, N_q = 256），且因果掩码采用“右下角对齐”（即第 q 个新查询对应绝对位置 q + N_k - N_q）。设分块尺寸 B_r = B_c = 128。请：① 推导负责第 m_block 个查询块的 CTA 的最大有效键块上界 n_block_max 与无需因果掩码的内陆块分界点，并分别代入 m_block = 0 和 m_block = 1 算出具体块区间；② 阐述为何 SGLang 选择“从大到小倒序”执行三段式循环，并说明 R2P 32 位位掩码的工作机理。",
+        "svg": null,
+        "demo": "1. 块界裁剪与三段分界计算：\n   • 第 m_block 个 Q 块覆盖查询行 [m_block·B_r, (m_block+1)·B_r)。\n   • 右下角对齐后，最大行索引上界 m_idx_max = (m_block+1)·B_r 对应的最右合法 K 索引上界为 n_idx_right = m_idx_max + N_k - N_q，故 n_block_max = min(⌈N_k/B_c⌉, ⌈n_idx_right / B_c⌉)。\n   • 内陆全有效块要求整块所有列都小于本 Q 块最小行 m_idx_min = m_block·B_r 对应的对角界，故内陆与对角带分界为 n_block_inner = ⌊(m_idx_min + N_k - N_q) / B_c⌋。\n   • 代入 N_k = 768, N_q = 256（偏移 = 512），B_r = B_c = 128：\n     - m_block = 0：n_block_max = ⌈(128+512)/128⌉ = 5（跳过 KV₅），内陆分界 = ⌊(0+512)/128⌋ = 4；即 KV₄ 需因果掩码，KV₃..KV₀ 全有效免掩码！\n     - m_block = 1：n_block_max = ⌈(256+512)/128⌉ = 6（全不跳过），内陆分界 = ⌊(128+512)/128⌋ = 5；即 KV₅ 需尾界+因果掩码，KV₄..KV₀ 全有效免掩码！\n2. 倒序三段式循环与 R2P 位掩码优势：\n   • 倒序执行先处理最右侧（时间最近）的尾块与对角块，一方面将复杂的序列越界特判隔离在循环外的首轮序幕中，另一方面近期上下文注意力打分往往较大，先扫对角块能尽早锁定高行峰值 m，减少后续内陆块触发大跨度指数重缩放的次数与数值误差。\n   • R2P 位掩码按 32 列分段，先将非连续累加器列号转为连续元素阈值，仅用一条无符号右移指令 0xFFFFFFFF >> m 一次性构造 32 位保留位图，配合编译期展开触发硬件 R2P 寄存器到谓词指令，大幅减少逐元素整数比较指令数。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】正确写出右下角对齐的 n_block_max 与内陆分界公式"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确算出 m_block=0（KV₄掩码, KV₀..₃免掩码, 跳过KV₅）与 m_block=1（KV₅掩码, KV₀..₄免掩码）"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】讲清倒序三段式的分支剥离与数值早定峰优势，以及 32 位移位位图触发 R2P 谓词机制"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "SMEM 预算核算、Q_in_regs 权衡与 PackGQA 综合架构设计",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K6"
+        ],
+        "prompt": "现需在一款单 SM 共享内存上限为 99 KB 的 GPU（如 SM120）上部署 BF16 注意力内核，已知头维 d = d_v = 128，分组查询比 g = 8（32 个 Q 头共享 4 个 KV 头），分块配置取 B_r = 128、B_c = 64。请：① 分别计算开启双缓冲（num_stages = 2）时常规独立布局（sQ + sK + sV）与开启 Q_in_regs 复用布局的共享内存字节数，判断是否超过 99 KB 上限，并说明开启 Q_in_regs 的代价与风险；② 若某次解码批请求中每条序列新查询长度仅为 N_q = 8，请设计基于 PackGQA 的行坐标折叠映射方案，定量分析其对张量核心有效填充率与 KV 显存带宽的改进，并指出 PackGQA 在施加因果掩码时需注意什么坐标还原细节。",
+        "svg": null,
+        "demo": "1. 共享内存预算精确核算（BF16 = 2 B/元素，B_r=128, B_c=64, d=128, num_stages=2）：\n   • sQ = 128 × 128 × 2 B = 32 KB；\n   • sK（2 级）= 64 × 128 × 2 × 2 B = 32 KB；\n   • sV（2 级）= 64 × 128 × 2 × 2 B = 32 KB。\n   • 常规独立布局总计 = 32 + 32 + 32 = 96 KB ≤ 99 KB（可启动，但留给其他辅助变量/对齐的余量极紧，且每 SM 仅能驻留 1 个 CTA）。\n   • 开启 Q_in_regs 后，sV 复用 sQ 区间，总计 = max(32, 32) + 32 = 64 KB（立省 32 KB，充裕落入 99 KB 上限！）；代价是 Q 片段常驻寄存器，大幅增加每线程寄存器消耗，若配置不当可能降低同时驻留 Warp 数或诱发局部内存溢出。\n2. PackGQA 行坐标折叠与因果坐标还原：\n   • 折叠映射：将同组 g = 8 个 Q 头与 N_q = 8 行合并成有效行数 N_eff = 8 × 8 = 64 行，逻辑行索引 r ∈ [0, 64) 映射为原始 Token 位置 q_pos = ⌊r / 8⌋、组内头偏移 h_off = r mod 8。\n   • 定量收益：常规模式 8 个 CTA 各自仅填满 8/128 = 6.25% 且把 KV 读 8 遍；PackGQA 将有效行填充率翻 8 倍至 50%（若 B_r 调至 64 则达 100% 满载！），且 1 个 CTA 只需从 HBM 读 1 遍 KV 即可算完同组 8 头，KV 显存流量直降 8 倍！\n   • 因果掩码细节：施加因果掩码比较列上界时，绝不能用折叠后的逻辑行号 r，必须先通过整数除法还原出真实 Token 坐标 q_pos = ⌊r / g⌋；如 SGLang mask.py 所示，可令同行 threads_per_row 条线程各自算一次除法再用 Warp 洗牌交换，分摊整数除法开销。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准算出常规 96 KB 与 Q_in_regs 64 KB，对照 99 KB 上限并指出寄存器压力/溢出代价"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】给出 PackGQA 折叠公式与 8 倍 KV 带宽缩减、8 倍填充率提升的定量论证"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】指出因果掩码必须还原真实 Token 行号 ⌊r/g⌋ 及 Warp 洗牌分摊除法开销的工程细节"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：标准注意力 O(N²) 显存墙与 FA-1/FA-2 流量账本（核对 tf1~tf3, mc1~mc3, fl1~fl3, es1）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：标准注意力 vs FA-1 vs FA-2 的 HBM 读写账本定量拆解（以 N=8192, d=128, BF16 为例）</text>\n\n  <!-- Bar 1 -->\n  <text x=\"24\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">标准注意力（未融合）</text>\n  <rect x=\"190\" y=\"48\" width=\"600\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <rect x=\"190\" y=\"48\" width=\"585\" height=\"24\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.25\"/>\n  <text x=\"485\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4N² + 4Nd ≈ 545 MB / Head（98.5% 是 S 与 P 的二次方落盘往返！）</text>\n\n  <!-- Bar 2 -->\n  <text x=\"24\" y=\"114\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">FA-1（外 KV / 内 Q）</text>\n  <rect x=\"190\" y=\"98\" width=\"600\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <rect x=\"190\" y=\"98\" width=\"225\" height=\"24\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.28\"/>\n  <text x=\"430\" y=\"115\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2Nd + 3 T_c · Nd（B_c=128 时 T_c=64 → O_i 反复读写 128 次，约 392 MB）</text>\n\n  <!-- Bar 3 -->\n  <text x=\"24\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FA-2（外 Q / 内 KV）</text>\n  <rect x=\"190\" y=\"148\" width=\"600\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <rect x=\"190\" y=\"148\" width=\"128\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.3\"/>\n  <text x=\"330\" y=\"165\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2Nd + 2 T_r · Nd（仅 K,V 扫 T_r 次，O 仅写 1 次；因果再减半 ≈ 132 MB）</text>\n\n  <rect x=\"24\" y=\"188\" width=\"792\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键结论：把外循环改为 Q、内循环改为 KV，不仅彻底消除中间 O 的 T_c 次读写，更解锁 B×H×⌈N/B_r⌉ 级完全无竞争并行！</text>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（算术强度从受限于 O(1) 飙升至 O(min(B_r, B_c))，在 H100/A100 上跨过屋顶线拐点进入 Tensor Core 计算受限区）</text>\n</svg>",
+      "svg_caption": "图解 1：标准注意力、FA-1 与 FA-2 的 HBM 访存流量对比账本（N=8192, d=128, BF16）",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf1(F)</code>、<code>tf2(T)</code>、<code>tf3(T)</code>；<code>mc1(C)</code>、<code>mc2(B)</code>、<code>mc3(ABD)</code>；<code>fl1(O(N²) ; 4N² + 4Nd)</code>、<code>fl2(LSE ; ln(l))</code>、<code>fl3(KV ; Q)</code>。</p><p><strong>高频失分警示：</strong>① 很多同学在 <code>mc3</code> 中误选 C，以为 FA-2 把 KV 放内循环就能只读 KV 一次——恰恰相反，<strong>放在外循环的张量（Q、O）才在全周期只读写 HBM 一次</strong>，放在内循环的 KV 会被各个 Q 块读取 <code>T_r</code> 次（但多 CTA 访问同一 KV 具备极高的 L2 缓存命中率，且免除了极度昂贵的 O 反复读写与写竞争）；② 在 <code>mc2</code> 的 Online Softmax 公式中，切记缩放因子 <code>α = exp(m_old - m_new)</code> 只乘在<strong>历史旧量</strong>（<code>Õ_old, l_old</code>）上，当前块 <code>P̃_j</code> 已经减去了新峰值 <code>m_new</code>，绝不可重复乘 <code>α</code>。</p><p><strong>解答题 es1 阅卷点拨：</strong>本题必须先给出精确符号公式 <code>4N² + 4Nd</code> 与 <code>(2 + 2T_r)Nd</code>，再代入数字求出约 545 MB 与 272.6 MB（以及因果+L2 后的等效量），最后把算术强度与 A100/H100 的 Roofline 拐点对接，三步齐备即可稳拿满分。</p>"
+    },
+    {
+      "title": "专题二：FA-2 块内 Split-Q 零同步革命与标量压榨（核对 tf4, mc4, fl4, es2）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：FA-1 Split-K 跨 Warp 同步代价 vs FA-2 Split-Q 零同步数据流正误双轨对比</text>\n\n  <!-- Left: FA-1 Split-K -->\n  <rect x=\"20\" y=\"42\" width=\"390\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"215\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">FA-1 方案：4 个 Warp 瓜分同一块 K/V（Split-K）</text>\n  <rect x=\"36\" y=\"78\" width=\"358\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"215\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每个 Warp 只算完整 Q 块 × 四分之一 K/V 切片 → 局部 O⁽ʷ⁾</text>\n  <line x1=\"215\" y1=\"114\" x2=\"215\" y2=\"132\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"36\" y=\"136\" width=\"358\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"215\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">强制写 SMEM + 全块屏障 + 跨 Warp 归约求和</text>\n  <text x=\"215\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">每轮内循环多出大量 SMEM 读写与同步停顿</text>\n  <text x=\"215\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">非矩阵乘标量开销占比过高，拉低 Tensor Core 利用率</text>\n\n  <!-- Right: FA-2 Split-Q -->\n  <rect x=\"430\" y=\"42\" width=\"390\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"625\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">FA-2 方案：4 个 Warp 瓜分 Q 行（Split-Q）</text>\n  <rect x=\"446\" y=\"78\" width=\"358\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"625\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">每个 Warp 负责 B_r/4 行 Q，完整读取同一份 K/V 块</text>\n  <line x1=\"625\" y1=\"114\" x2=\"625\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"446\" y=\"136\" width=\"358\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"625\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">各 Warp 内部寄存器独立完成 Softmax 与 O 累加</text>\n  <text x=\"625\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨 Warp 通信 = 0！全块同步次数大幅削减</text>\n  <text x=\"625\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">配合延迟归一化（尾声唯一除法），实测算力利用率逼近 70%+</text>\n</svg>",
+      "svg_caption": "图解 2：FA-1 Split-K 跨 Warp 归约同步 vs FA-2 Split-Q 独立行独占寄存器双轨对比",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf4(F)</code>；<code>mc4(ABC)</code>；<code>fl4(Split-Q ; log2(e))</code>。</p><p><strong>深层微架构逻辑：</strong>理解 FA-2 的加速密码，要牢牢抓住现代 GPU 中 <strong>Tensor Core 与 CUDA Core 16:1 的算力悬殊</strong>。只要算法里每轮多出几次全块同步、跨 Warp 共享内存归约或 FP32 浮点除法，张量核心就会大面积停摆。FA-2 用三步连环计拆掉了这些路障：① <code>Split-Q</code> 把 4 个 Warp 沿查询行维排开，各 Warp 独立掌控完整输出行，把跨 Warp 归约降为 0；② 内循环全程维护未归一化分子 <code>Õ</code>，把循环内所有除法推迟到尾声唯一一次 <code>1 / l_final</code>；③ 提前把 <code>1/√d</code> 乘上 <code>log₂e</code> 命中硬件 <code>exp2</code>，并用 RS 模式将寄存器里的 <code>P</code> 直接送进 PV 矩阵乘，连 <code>sP</code> 共享内存都省了！解答题 <code>es2</code> 只要按这三条逻辑主线分层作答即可满分。</p>"
+    },
+    {
+      "title": "专题三：因果掩码三段式剪枝、R2P 位图与片上资源/PackGQA 精算（核对 tf5~tf6, mc5~mc6, fl5~fl6, es3~es4）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：共享内存预算（普通 vs Q_in_regs 复用）与 PackGQA 放大 KV 算术强度机理</text>\n\n  <!-- Left: SMEM Budget -->\n  <rect x=\"20\" y=\"42\" width=\"400\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"220\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">共享内存预算核算（B_r=128, B_c=128, d=128, BF16, 1 级）</text>\n  <text x=\"36\" y=\"88\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">常规布局（sQ + sK + sV 独立）：</text>\n  <rect x=\"36\" y=\"96\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"91\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">sQ: 32 KB</text>\n  <rect x=\"152\" y=\"96\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"207\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">sK: 32 KB</text>\n  <rect x=\"268\" y=\"96\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"323\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">sV: 32 KB</text>\n  <text x=\"386\" y=\"114\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">= 96 KB</text>\n\n  <text x=\"36\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">开启 Q_in_regs（Q 驻留寄存器后 sQ 复用为 sV）：</text>\n  <rect x=\"36\" y=\"156\" width=\"166\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"119\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">sQ / sV 复用: max(32, 32) KB</text>\n  <rect x=\"208\" y=\"156\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"263\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">sK: 32 KB</text>\n  <text x=\"326\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">= 64 KB</text>\n  <text x=\"36\" y=\"212\" font-size=\"12\" fill=\"var(--muted-foreground)\">权衡：省下 32 KB 共享内存（利好 SM120 99KB 上限），但增寄存器压力</text>\n\n  <!-- Right: PackGQA -->\n  <rect x=\"436\" y=\"42\" width=\"384\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"628\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">PackGQA：同组 g 个 Q 头打包入行维（放大 KV 复用 g 倍）</text>\n  <rect x=\"452\" y=\"78\" width=\"352\" height=\"56\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"628\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">未打包（短 Q 序列如 s_q = 16，分组比 g = 8）：</text>\n  <text x=\"628\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8 个 CTA 各自只填满 16/128 行，把同一份 KV 从 HBM 重复读 8 遍！</text>\n  <line x1=\"628\" y1=\"134\" x2=\"628\" y2=\"152\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"452\" y=\"156\" width=\"352\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"628\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">启用 PackGQA（行坐标 = token × g + head_offset）：</text>\n  <text x=\"628\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">16 × 8 = 128 行塞满单块 tile_m，1 个 CTA 读 1 遍 KV 服务全组 8 头！</text>\n</svg>",
+      "svg_caption": "图解 3：共享内存普通布局 vs Q_in_regs 复用空间对比（左）与 PackGQA 折叠放大 KV 复用机理（右）",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf5(T)</code>、<code>tf6(F)</code>；<code>mc5(B)</code>、<code>mc6(B)</code>；<code>fl5(528 ; R2P)</code>、<code>fl6(96 ; 64)</code>。</p><p><strong>计算题验算细节：</strong>① <code>fl5</code> 中 32×32 下三角含对角线的有效块数为等差数列求和 <code>1 + 2 + ... + 32 = 32 × 33 / 2 = 528</code> 块（直接裁掉 496 个右上空块，占比 48.4%）；② <code>fl6</code> 中每块 <code>128 × 128 × 2 B = 32 KB</code>，三块独立共 96 KB，开启 <code>Q_in_regs</code> 后 <code>sQ</code> 与 <code>sV</code> 复用降为 64 KB；③ <code>es3</code> 务必注意增量前缀场景的“右下角对齐偏移 <code>N_k - N_q = 512</code>”，切忌直接套用 <code>N_k = N_q</code> 的简化公式；④ <code>es4</code> 在分析 <code>PackGQA</code> 时，除算清 8 倍 KV 带宽缩减外，千万别漏掉“因果掩码必须用 <code>⌊r/g⌋</code> 还原真实 Token 行号”这一决定数值正确性的核心采分点。</p>"
+    }
+  ]
+}

@@ -1,0 +1,895 @@
+{
+  "id": "ch03_03",
+  "chapter": 3,
+  "section": "3.3",
+  "title": "线程块同步栅栏、内存一致性模型与 Hopper DSMEM 块簇同步",
+  "subtitle": "从块内两次同步铁律与条件分支死锁机理出发，系统打通命名屏障、三级内存栅栏与 Acquire-Release 弱内存序、64 位异步事务屏障（mbarrier）以及 Hopper 线程块簇 DSMEM 片上通信。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.2 线程逻辑层次与线程块簇（Cluster）",
+    "1.3 SIMT 锁步执行与分支发散代价",
+    "3.1 共享内存 32-Bank 交错硬件组织"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "块内同步双重语义与循环两次同步铁律",
+      "summary": "理解线程块同步栅栏同时承担“控制流汇合”与“块内存储可见性刷新”双重职责，掌握单缓冲循环中防 RAW 与防 WAR 两次同步缺一不可的机理。"
+    },
+    {
+      "id": "K2",
+      "name": "条件分支同步死锁机理与安全掩码规范",
+      "summary": "剖析硬件屏障单元按预期线程数计数的机制，解释非统一分支内同步引发永久死锁的成因，并掌握“条件仅保护访存、同步留在主路径”的规范写法。"
+    },
+    {
+      "id": "K3",
+      "name": "命名屏障（0~15）与 Arrive/Sync 分离异步协同",
+      "summary": "掌握硬件 16 个命名屏障槽位支持线程子集局部同步的能力，理解 Arrive（到达不等待）与 Sync（到达并等待）分离在 Warp 专业化流水线中的延迟隐藏价值。"
+    },
+    {
+      "id": "K4",
+      "name": "弱内存一致性模型、三级内存栅栏与 Acquire-Release",
+      "summary": "区分内存栅栏与执行同步栅栏的本质差异，系统掌握线程块级、设备级、系统级三级作用域及现代 PTX 单向 Acquire-Release 内存序配对语义。"
+    },
+    {
+      "id": "K5",
+      "name": "异步事务屏障（mbarrier）双条件完成与相位翻转",
+      "summary": "深入理解 64 位共享内存异步事务屏障的“到达计数 + 期待异步字节数”双归零触发机制、奇偶相位位（0/1）循环复用及初始化发布栅栏。"
+    },
+    {
+      "id": "K6",
+      "name": "Hopper 线程块簇与分布式共享内存（DSMEM）同步协议",
+      "summary": "贯通 Hopper 同一 GPC 内多 CTA 构成块簇、经远程地址映射通过片上 SM-to-SM 网络直写对端 SMEM 并由块簇屏障与 mbarrier 协同闭环的全流程。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、同步根源与双栅栏铁律",
+      "title": "为什么不同线程束会互相踩踏？块内同步的双重语义与 RAW/WAR 两次栅栏法则",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>一个线程块（CTA）内部通常包含 4 到 32 个线程束（Warp），它们驻留在同一个 SM 上共享同一块片上共享内存，但<strong>不同线程束之间完全由硬件调度器独立、异步地交错发射指令</strong>——硬件绝不保证 Warp 0 与 Warp 7 在同一时刻执行到程序的同一行！一旦线程块内需要协作通信（例如 Warp 0 负责把全局数据搬进共享内存，Warp 7 随后去读取这块数据参与计算），如果没有显式同步屏障，就会爆发两类灾难性的数据竞争冒险（Data Hazard）：</p><ul><li><strong>写后读冒险（RAW，Read-After-Write）：</strong>Warp 7 调度速度较快，在 Warp 0 尚未将数据写入共享内存之前就抢先发起读取，结果读到了上一轮残留的垃圾值或未初始化的随机脏数据。</li><li><strong>读后写冒险（WAR，Write-After-Read）：</strong>在多轮滑动循环（例如矩阵乘法沿 K 维反复复用同一块共享内存缓冲区）中，Warp 0 已经用完当前轮的数据、抢先冲进下一轮迭代去覆写共享内存，而慢了一拍的 Warp 7 此时才刚刚读取当前轮的数据，导致旧数据被活活踩踏污染！</li></ul><p>线程块内全员同步栅栏同时承担着<strong>两项缺一不可的硬件语义</strong>：第一是<strong>控制流汇合（Execution Barrier）</strong>，所有先抵达栅栏的线程束进入等待休眠状态，直到同一线程块内全部活跃线程都抵达该点才同时放行；第二是<strong>块内存储可见性屏障（Memory Visibility Barrier）</strong>，确保在栅栏之前由块内任意线程发出的所有共享内存与全局内存写操作，在栅栏之后对块内所有其他线程严格可见，编译器与硬件不得将栅栏后的读操作越界提前重排到栅栏之前。</p><p>由此推出单缓冲循环算子的铁律——<strong>每轮循环必须成对放置两次同步栅栏</strong>：第一次紧跟在“写入共享内存”之后，彻底杜绝 RAW 冒险；第二次紧跟在“本轮读取消费完毕”之后、下轮重新写入共享内存之前，彻底杜绝 WAR 冒险。很多初学者自以为写完数据同步一次就够了，结果算出的矩阵元素随机漂移，根源正是漏掉了防范 WAR 踩踏的第二次同步！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、死锁陷阱与命名屏障",
+      "title": "条件分支内同步为何导致 GPU 永久挂死？以及 16 槽位命名屏障的解耦艺术",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>在 SM 硬件微架构中，线程块同步栅栏由专门的<strong>硬件屏障单元（Hardware Barrier Unit）</strong>实现。每个线程块启动时，硬件会自动把 0 号默认屏障的预期到达计数设定为该线程块的全部线程束数量（即全块所有线程）。每当一个线程束执行到同步指令时，硬件屏障计数加 1 并挂起该线程束；只有当计数器精准等于预期总数时，屏障才会归零并唤醒全员。</p><p>这一硬件机理立刻揭示了 CUDA 编程中最高发的致命缺陷——<strong>条件分支内同步死锁（Conditional Barrier Deadlock）</strong>。如果开发者把全块同步放进了一个“块内部分线程为真、另一部分线程为假”的条件分支（例如越界判断“仅当全局索引小于数组长度时进入分支并同步”，或“仅前半块线程参与规约并在分支内同步”），那么进入分支的线程束抵达栅栏后苦苦等待计数器凑满全员，而未进入分支的线程束早已绕过该语句继续向下执行乃至提前退出核函数！硬件计数器永远停滞在半途（如 128 / 256），导致整个线程块永久挂死（GPU Hang），直至触发操作系统的看门狗超时重置驱动。</p><p>规避死锁有两条铁律：① 若条件表达式对整个线程块内所有线程求值完全一致（称为<strong>块统一条件，Block-Uniform Condition</strong>，例如循环总轮数或编译期常量开关），则分支内放同步完全安全；② 一旦条件因线程编号不同而产生分歧（例如处理尾部越界），<strong>严禁把同步放进分支内，必须仅用条件掩码保护访存或写回语句，而将同步栅栏移至分支外部的公共主路径上</strong>！</p><p>更进一步，在现代大模型算子（尤其是 Hopper <strong>Warp 专业化，Warp Specialization</strong> 架构）中，一个线程块常被拆分为专职搬运数据的“生产者线程束组”和专职张量计算的“消费者线程束组”。如果动不动就呼叫全块同步，生产者与消费者就会彼此死等、流水线彻底停摆。为此，NVIDIA 硬件在每个 SM 上为每个线程块提供了多达 <strong>16 个独立的命名屏障（Named Barriers，编号 0 至 15，其中 0 号保留给全块默认同步）</strong>。命名屏障允许开发者自由指定任意 32 倍数的预期参与线程数（如仅让 128 条消费者线程在 1 号屏障汇合，毫不打扰 2 号屏障的生产者），且支持将<strong>“到达不等待（Arrive）”</strong>与<strong>“到达并等待（Sync）”</strong>拆分开来：生产者搬完数据后执行非阻塞 Arrive 通知消费者，自己无需停步即可立刻转身预取下一批数据，从而实现极致的计算与访存重叠。</p>",
+      "svg": "<svg viewBox=\"0 0 840 255\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"255\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">条件分支内同步死锁（GPU Hang）vs 安全掩码同步正误双轨对比</text>\n\n  <!-- Left: Deadlock -->\n  <rect x=\"20\" y=\"42\" width=\"390\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"215\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 致命错误：将块级同步置于非统一条件分支内</text>\n\n  <rect x=\"38\" y=\"78\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"121\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分支真：线程 0..127</text>\n  <text x=\"121\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写 SMEM → 抵达栅栏</text>\n\n  <rect x=\"226\" y=\"78\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"309\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">分支假：线程 128..255</text>\n  <text x=\"309\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过分支 → 永不到达</text>\n\n  <line x1=\"121\" y1=\"122\" x2=\"121\" y2=\"148\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"309\" y1=\"122\" x2=\"309\" y2=\"148\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.4\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"38\" y=\"152\" width=\"354\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">硬件屏障计数器永久停滞：已到达 128 / 预期 256</text>\n  <text x=\"215\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">前 128 线程死等后 128 线程；后 128 线程已离开分支</text>\n  <text x=\"215\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">结果：整个线程块永久挂死（Deadlock / Timeout）</text>\n\n  <!-- Right: Safe -->\n  <rect x=\"430\" y=\"42\" width=\"390\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"625\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 工业规范：分支仅保护访存，同步置于无条件主路径</text>\n\n  <rect x=\"448\" y=\"78\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"531\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">有效线程（掩码为真）</text>\n  <text x=\"531\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">执行共享内存写入</text>\n\n  <rect x=\"636\" y=\"78\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"719\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">越界线程（掩码为假）</text>\n  <text x=\"719\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空过写操作，但仍留主路径</text>\n\n  <line x1=\"531\" y1=\"122\" x2=\"600\" y2=\"148\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"719\" y1=\"122\" x2=\"650\" y2=\"148\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"448\" y=\"152\" width=\"354\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">硬件屏障计数器满额触发：已到达 256 / 预期 256</text>\n  <text x=\"625\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全部活跃线程汇合 + 块内共享内存写入全局可见</text>\n  <text x=\"625\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结果：全员安全放行，进入下一阶段读取计算</text>\n</svg>",
+      "svg_caption": "图 1：非统一条件分支内放置全块同步引发计数器永久卡死（左）vs 掩码保护访存、同步放主路径的安全范式（右）"
+    },
+    {
+      "badge": "三、弱内存模型与三级内存栅栏",
+      "title": "穿透缓存盲区：GPU 弱内存一致性、三级内存栅栏作用域与 Acquire-Release 语义",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>为榨干海量并行吞吐，GPU 采用极其激进的<strong>弱内存一致性模型（Weak Memory Consistency Model）</strong>：硬件允许对互不相关的内存读写指令进行乱序发射与合并，且每个 SM 拥有彼此不保证硬件缓存一致性的私有 L1 数据缓存。这意味着，当 SM 0 上的生产者线程向全局显存依次写入“有效载荷数据”与“就绪标志位”时，SM 5 上的消费者线程完全可能<strong>先看到标志位变成 1，随后去读载荷数据时却从自己陈旧的 L1 缓存或尚未落盘的写缓冲区中读出旧垃圾</strong>！</p><p>解决跨线程内存乱序与可见性盲区的关键武器是<strong>内存栅栏（Memory Fence）</strong>。必须高度警惕一个核心概念辨析：<strong>内存栅栏 ≠ 执行同步栅栏！</strong>执行同步栅栏会强制让所有参与线程在同一点“停步汇合对齐进度”，同时附带刷新可见性；而<strong>内存栅栏绝不阻塞其他线程的执行进度</strong>，它仅针对“当前发起线程自身”建立一道存储序防线——确保栅栏之前发出的所有写操作在规定作用域内落盘可见之前，当前线程不得发出栅栏之后的后续写操作（防止编译器与硬件越界重排）。根据可见范围由近及远，GPU 划分了三级经典内存栅栏作用域（Hopper 起新增块簇级）：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>内存栅栏作用域层级</th><th>覆盖可见范围</th><th>硬件刷新路径与开销</th><th>典型工业应用场景</th></tr></thead><tbody><tr><td><strong>线程块级（Block / CTA）</strong></td><td>同一 SM 上本线程块内全部线程</td><td>仅刷新至本 SM 共享内存与本地 L1 通道，开销极低（数十周期）</td><td>块内无锁标志传递、自旋等待同块共享内存状态更新</td></tr><tr><td><strong>块簇级（Cluster · Hopper+）</strong></td><td>同一 GPC 内本线程块簇所有 CTA</td><td>覆盖本簇 SM-to-SM DSMEM 与异步代理，开销中低</td><td>发布 mbarrier 初始化状态、跨 CTA 分布式共享内存直写可见</td></tr><tr><td><strong>设备级（Device / GPU）</strong></td><td>当前单颗 GPU 上所有 SM 的全部线程块</td><td>强刷写缓冲区至全局共享的 L2 缓存，开销中等（数百周期）</td><td>跨 CTA 规约（Split-K）、持久化内核全局任务队列、自写跨块事件</td></tr><tr><td><strong>系统级（System）</strong></td><td>全系统所有 GPU（经 NVLink）及主机端 CPU 内存</td><td>穿透至系统一致性域与主机内存，开销最高（上千周期）</td><td>多卡手写 Custom AllReduce、CPU-GPU 细粒度零拷贝轮询交互</td></tr></tbody></table></div><p>在现代 PTX 内存模型（Volta 及以后引入）中，相比粗暴地把所有读写全拦住的“全向内存栅栏”，高性能算子更倾向使用精准定向的 <strong>Release-Acquire（释放-获取）单向内存序</strong>：生产者在写完载荷后，以 <strong>Release（释放）</strong>语义原子更新就绪标志，确保标志之前的所有写入全部对指定作用域可见；消费者以 <strong>Acquire（获取）</strong>语义观测到该标志就绪后，确保后续读取载荷时绕过过时缓存、必定看到生产者写入的最新数据。一放一收成对握手，既彻底堵死乱序漏洞，又大幅降低了不必要的全缓存冲刷开销。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、异步事务屏障（mbarrier）",
+      "title": "片上 64 位硬件状态机：到达计数 + 期待字节数双条件完成与相位奇偶翻转",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>传统的命名屏障只能统计“有多少条线程走到了这里”，却无法感知“后台异步引擎搬运的数据到底落地了没有”。进入 Ampere 与 Hopper 异步计算时代后，数据由专用硬件引擎（如异步拷贝引擎、TMA 张量内存加速器或跨 CTA 异步直写）在后台悄悄写入共享内存，主线程根本不参与搬运过程。为此，硬件在共享内存中引入了革命性的 <strong>64 位异步事务屏障对象（mbarrier，8 字节对齐）</strong>。</p><p>一个位于共享内存中的 64 位 mbarrier 对象内部紧凑封装了三项核心硬件状态：① <strong>到达计数器（Arrival Count）</strong>，记录还需要多少次线程显式到达通知；② <strong>期待异步事务字节数（Expected Transaction Byte Count，简称 tx-count）</strong>，记录后台硬件引擎还需向共享内存落盘多少字节的数据；③ <strong>1 比特奇偶相位位（Phase Parity，取值为 0 或 1）</strong>。它的运行遵循一套极其精妙的<strong>双条件自动翻转状态机</strong>：</p><ol><li><strong>初始化与发布：</strong>核函数开始时，仅需派 1 条代表线程将 mbarrier 初始化（例如设置预期到达数为 1、初始相位默认为 0），并立刻执行一次<strong>屏障初始化发布栅栏</strong>，将屏障初始状态可靠发布给后台异步代理（如 TMA）及集群内其他线程块。</li><li><strong>预期注册与异步扣减：</strong>生产者发起异步搬运前，通过合并指令声明“本轮我已到达，且期待后台硬件送达 B 字节数据”（也可把到达与设字节数分开）。此后，每当后台异步引擎将一批字节安全写入共享内存后，硬件自动从该 mbarrier 的期待字节数中精准扣除对应字节数，无需任何 CPU 或线程干预。</li><li><strong>双归零自动翻相与零重置循环：</strong>当且仅当<strong>到达计数归零且期待字节数也归零</strong>这两个条件同时满足时，硬件瞬间将当前相位位翻转（<code>0 → 1</code>），并自动把到达计数恢复为初始值，准备迎接下一轮！消费者线程只需查询“相位 0 是否已经完成”（调用 <code>try_wait.parity</code>，并可附带休眠提示避免无谓空转消耗 SMEM 带宽）；一旦相位翻转为 1，消费者立即被唤醒且<strong>自带 Acquire 内存序语义</strong>，直接安全读取刚落地的数据！到了下一轮循环，消费者只需等待相位 1 翻回 0——全程依靠 0/1 奇偶交替，<strong>彻底免去了每轮重新初始化屏障的同步开销</strong>。</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、Hopper 块簇与 DSMEM 通信",
+      "title": "打破单 SM 孤岛：线程块簇（Cluster）与分布式共享内存（DSMEM）跨 CTA 片上直连",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在 Hopper（SM90）架构以前，CUDA 世界有一条雷打不动的铁律：<strong>不同线程块（CTA）之间的共享内存绝对物理隔离</strong>。一旦多个线程块分别沿 K 维切分矩阵算完各自的部分和（Split-K）后需要合并规约，它们别无选择，只能把中间结果苦苦写回片外 HBM 全局显存，再启动第二个核函数或动用高竞争全局原子加来汇合，白白付出数百周期延迟与巨额显存带宽代价。</p><p>Hopper 架构通过引入<strong>线程块簇（Thread Block Cluster）</strong>与<strong>分布式共享内存（Distributed Shared Memory，简称 DSMEM）</strong>彻底打破了单 SM 孤岛！硬件调度器保证同一个块簇内的多个线程块（常见便携规模为 2、4 或 8 个 CTA，各自拥有簇内唯一编号 <code>cluster_ctarank</code>）被<strong>严格同时调度到同一个图形处理集群（GPC）内的相邻 SM 上并发驻留</strong>。这些 SM 之间由专用片上高速 <strong>SM-to-SM 互连网络</strong>直接相连，令任意一个 CTA 都能像读写本地共享内存一样，直接读写兄弟 CTA 的共享内存，全程<strong>片上直达、零 HBM 流量</strong>！</p><p>一套工业级无懈可击的 Hopper DSMEM 跨 CTA 规约通信协议（如 SGLang <code>tiny_gemm/mma.cuh</code> 所用）严格遵循四大闭环步骤：</p><ul><li><strong>第 1 步（初始化与块簇前握手）：</strong>每个 CTA 各自初始化本地的 <code>mbarrier</code>（设定期待接收的总字节数 = 簇内 CTA 数 × 自己负责的输出切片字节数），执行集群级初始化发布栅栏，随即发出<strong>非阻塞的块簇到达信号（Cluster Arrive）</strong>。巧妙的是，此时并不立刻等待，而是马上去干繁重的本地矩阵计算，让计算时间把块簇握手延迟彻底掩盖！</li><li><strong>第 2 步（确认全簇屏障就绪）：</strong>本地计算完毕准备发数据前，执行<strong>块簇获取等待（Cluster Wait）</strong>，确保所有兄弟 CTA 的 mbarrier 均已完成初始化，杜绝远程写入砸向未初始化屏障的灾难。</li><li><strong>第 3 步（远程地址映射与异步直写）：</strong>调用 PTX 远程地址映射指令，将本地共享内存收件箱偏移与屏障偏移分别映射到目标兄弟 CTA 的集群共享地址空间（指定目标 Rank），再发射<strong>跨 CTA 异步直写指令</strong>：单条指令同时把 4B/16B 部分和推送到对端 SMEM 的收件箱，并在数据落盘后由硬件顺带扣减对端 mbarrier 的期待字节数！</li><li><strong>第 4 步（相位等待与片上汇总写出）：</strong>每个 CTA 在本地 mbarrier 上等待相位 0 完成；一旦所有兄弟发来的部分和收齐，mbarrier 翻相唤醒，各 CTA 直接在本地共享内存中把所有兄弟的切片累加完毕，合并写回全局输出张量，完美收官！</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Hopper（SM90）4-CTA 线程块簇与分布式共享内存（DSMEM）片上直连架构</text>\n\n  <!-- GPC Outer Container -->\n  <rect x=\"20\" y=\"40\" width=\"800\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\" stroke-dasharray=\"6 3\"/>\n  <text x=\"36\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同一 GPC（图形处理集群）硬件域 · 保证 4 个 CTA 严格并发驻留，支持硬件级 SM-to-SM 互连</text>\n\n  <!-- 4 CTAs -->\n  <rect x=\"36\" y=\"72\" width=\"176\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"124\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SM 0 · CTA Rank 0</text>\n  <text x=\"124\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地 SMEM 收件箱</text>\n  <text x=\"124\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">mbarrier (Phase 0)</text>\n  <text x=\"124\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">负责输出切片 0</text>\n\n  <rect x=\"234\" y=\"72\" width=\"176\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"322\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SM 1 · CTA Rank 1</text>\n  <text x=\"322\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地 SMEM 收件箱</text>\n  <text x=\"322\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">mbarrier (Phase 0)</text>\n  <text x=\"322\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">负责输出切片 1</text>\n\n  <rect x=\"432\" y=\"72\" width=\"176\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"520\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SM 2 · CTA Rank 2</text>\n  <text x=\"520\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地 SMEM 收件箱</text>\n  <text x=\"520\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">mbarrier (Phase 0)</text>\n  <text x=\"520\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">负责输出切片 2</text>\n\n  <rect x=\"630\" y=\"72\" width=\"174\" height=\"82\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"717\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SM 3 · CTA Rank 3</text>\n  <text x=\"717\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地 SMEM 收件箱</text>\n  <text x=\"717\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">mbarrier (Phase 0)</text>\n  <text x=\"717\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">负责输出切片 3</text>\n\n  <!-- SM-to-SM Network bus -->\n  <rect x=\"36\" y=\"170\" width=\"768\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"420\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">片上 SM-to-SM 高速互连网（DSMEM）：经远程地址映射直接异步写入对端 SMEM 并扣减对端 mbarrier 事务字节数</text>\n\n  <!-- Bidirectional arrows -->\n  <line x1=\"124\" y1=\"154\" x2=\"124\" y2=\"169\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"322\" y1=\"154\" x2=\"322\" y2=\"169\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"520\" y1=\"154\" x2=\"520\" y2=\"169\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"717\" y1=\"154\" x2=\"717\" y2=\"169\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Bottom comparison strip -->\n  <rect x=\"20\" y=\"222\" width=\"800\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"420\" y=\"244\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">对比传统跨块归约：彻底绕开片外 HBM 显存与全局原子竞争，延迟直降 5~10 倍且零 L2 拥堵！</text>\n</svg>",
+      "svg_caption": "图 2：Hopper 4-CTA 线程块簇在同一 GPC 内通过片上 SM-to-SM 互连网络实现 DSMEM 跨 CTA 异步规约的硬件通路"
+    }
+  ],
+  "sandbox": {
+    "title": "从块内双同步到 Hopper 4-CTA DSMEM 异步通信全链路推演沙盘",
+    "subtitle": "5 步交互式推演，覆盖 RAW/WAR 双同步、条件分支死锁、命名屏障、mbarrier 双条件状态机与 Hopper 块簇 DSMEM 跨 SM 直写。",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "块内单缓冲循环：RAW 与 WAR 两次同步栅栏缺一不可",
+        "desc": "单缓冲 K 维分块循环中，同步 ① 隔绝写入与读取（防 RAW 读到脏数据），同步 ② 隔绝本轮读取与下轮覆写（防快 Warp 提前覆写慢 Warp 尚未读完的旧块）。",
+        "metrics": [
+          {
+            "label": "每轮必需栅栏数",
+            "value": "2 次 (RAW+WAR)",
+            "tone": "primary"
+          },
+          {
+            "label": "同步双重语义",
+            "value": "汇合 + 可见性",
+            "tone": "success"
+          },
+          {
+            "label": "漏掉第2次后果",
+            "value": "随机脏数据踩踏",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "循环时序：写 SMEM → [栅栏①] → 读 SMEM 累加 → [栅栏②] → 安全进入下轮覆写",
+        "points": [
+          "同一线程块内不同 Warp 完全异步调度，绝不可假设大家进度齐头并进。",
+          "如果改为双缓冲（乒乓槽位 0 与槽位 1 交替写），才可将相邻两轮的读写错开以削减同步次数。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：循环分块中的 RAW / WAR 数据冒险与“两次块内同步”铁律</text>\n\n  <rect x=\"26\" y=\"48\" width=\"150\" height=\"62\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"101\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">阶段 1：协作写入</text>\n  <text x=\"101\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Global → SMEM</text>\n\n  <line x1=\"176\" y1=\"79\" x2=\"210\" y2=\"79\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"214\" y=\"44\" width=\"128\" height=\"70\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"278\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同步栅栏 ①</text>\n  <text x=\"278\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">防 RAW 冒险</text>\n  <text x=\"278\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">写完再读</text>\n\n  <line x1=\"342\" y1=\"79\" x2=\"376\" y2=\"79\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"380\" y=\"48\" width=\"156\" height=\"62\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"458\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">阶段 2：读取累加</text>\n  <text x=\"458\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SMEM → 寄存器计算</text>\n\n  <line x1=\"536\" y1=\"79\" x2=\"570\" y2=\"79\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"574\" y=\"44\" width=\"136\" height=\"70\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"642\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">同步栅栏 ②</text>\n  <text x=\"642\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">防 WAR 冒险</text>\n  <text x=\"642\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读完再覆写</text>\n\n  <path d=\"M 710 79 L 762 79 L 762 150 L 101 150 L 101 112\" fill=\"none\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"432\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">进入下一轮 K 维循环迭代（复写同一块 SMEM 缓冲区）</text>\n\n  <rect x=\"26\" y=\"168\" width=\"788\" height=\"32\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"420\" y=\"189\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">警示：若省略栅栏 ②，跑得快的 Warp 0 会抢先冲进下一轮覆盖 SMEM，把慢 Warp 7 还没读完的旧分块毁掉！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "分支同步死锁避雷 vs 命名屏障（1..15）实现生产者-消费者解耦",
+        "desc": "全块 0 号屏障要求全部线程抵达，误入非统一条件分支必定计数器停滞永久挂死；而命名屏障可指定仅让部分线程子集参与，并支持 Arrive/Sync 异步解耦。",
+        "metrics": [
+          {
+            "label": "硬件命名屏障数",
+            "value": "16 槽 (0..15)",
+            "tone": "primary"
+          },
+          {
+            "label": "非统一分支放同步",
+            "value": "永久死锁 (Hang)",
+            "tone": "warning"
+          },
+          {
+            "label": "Arrive/Sync 分离",
+            "value": "生产者零等待",
+            "tone": "success"
+          }
+        ],
+        "status_line": "安全准绳：条件分支只包读写不包全块同步；Warp 专业化用独立命名屏障分槽协同",
+        "points": [
+          "0 号命名屏障即为默认全块同步，1~15 号可绑定任意 32 倍数的局部线程子集。",
+          "Warp 专业化算子中，生产者 Arrive 通知后不阻塞，消费者 Sync 满额即醒，流水线零气泡。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：条件分支内同步死锁 vs 命名屏障（Named Barrier）部分线程组同步</text>\n\n  <rect x=\"24\" y=\"46\" width=\"382\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">全块屏障 0 号（预期全块 256 线程）误入分支</text>\n  <rect x=\"44\" y=\"84\" width=\"160\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"124\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Warp 0..3 抵达</text>\n  <text x=\"124\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">计数 = 128</text>\n  <rect x=\"220\" y=\"84\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"303\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Warp 4..7 跳过</text>\n  <text x=\"303\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">计数停滞不前</text>\n  <text x=\"215\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">128 ≠ 256 → 屏障永不放行，死锁挂机！</text>\n  <text x=\"215\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">只有全块统一的条件分支内才允许放置全块同步</text>\n\n  <rect x=\"434\" y=\"46\" width=\"382\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">命名屏障（槽位 1..15）：仅同步指定子集线程！</text>\n  <rect x=\"454\" y=\"84\" width=\"160\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"534\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">生产者组 (128 线程)</text>\n  <text x=\"534\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">屏障 1 Arrive (不等待)</text>\n  <rect x=\"630\" y=\"84\" width=\"166\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"713\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">消费者组 (128 线程)</text>\n  <text x=\"713\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">屏障 1 Sync (满额即醒)</text>\n  <text x=\"625\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解耦不同职责 Warp 组，避免无关线程陪等！</text>\n  <text x=\"625\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Arrive 后生产者立即预取下一块，实现异步重叠</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "Hopper 块簇握手：mbarrier 初始化发布 + 宽松 Arrive 掩盖同步延迟",
+        "desc": "在 Hopper 4-CTA 块簇中，各 CTA 初始化本地 mbarrier 并经集群发布栅栏对外公开，随即发出非阻塞块簇 Arrive 并立即投入繁重的本地矩阵计算，用计算彻底掩盖块簇握手开销。",
+        "metrics": [
+          {
+            "label": "mbarrier 大小/对齐",
+            "value": "64-bit / 8B 对齐",
+            "tone": "primary"
+          },
+          {
+            "label": "发布栅栏作用域",
+            "value": "Cluster (块簇级)",
+            "tone": "warning"
+          },
+          {
+            "label": "Arrive-Wait 分离",
+            "value": "计算掩盖握手",
+            "tone": "success"
+          }
+        ],
+        "status_line": "初始化协议：mbar_init → fence_barrier_init → cluster_arrive_relaxed → 本地计算 → cluster_wait",
+        "points": [
+          "缺少集群级初始化发布栅栏时，兄弟 CTA 与异步引擎可能看到尚未初始化完成的脏 mbarrier 状态。",
+          "把 Arrive 提前到计算开始前、Wait 推迟到真正跨块发数据前，是 Hopper 零开销块簇同步的经典技巧。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：Hopper 块簇初始化闭环 —— mbarrier 初始化、集群发布栅栏与块簇同步</text>\n\n  <rect x=\"26\" y=\"48\" width=\"176\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"114\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 初始化 mbarrier</text>\n  <text x=\"114\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各 CTA 仅派 0 号线程</text>\n  <text x=\"114\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">设置到达数=1, 相位=0</text>\n  <text x=\"114\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">预设期待字节数 tx</text>\n\n  <line x1=\"202\" y1=\"96\" x2=\"232\" y2=\"96\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"48\" width=\"184\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"328\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 集群初始化发布栅栏</text>\n  <text x=\"328\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Release-Cluster 语义</text>\n  <text x=\"328\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">将 mbarrier 初始态</text>\n  <text x=\"328\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">发布至异步代理与全簇</text>\n\n  <line x1=\"420\" y1=\"96\" x2=\"450\" y2=\"96\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"454\" y=\"48\" width=\"166\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"537\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ 块簇宽松到达</text>\n  <text x=\"537\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">发出到达后不阻塞</text>\n  <text x=\"537\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">先执行本地 MMA 计算</text>\n  <text x=\"537\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">完美掩盖握手延迟！</text>\n\n  <line x1=\"620\" y1=\"96\" x2=\"650\" y2=\"96\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"654\" y=\"48\" width=\"160\" height=\"96\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"734\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 块簇获取等待</text>\n  <text x=\"734\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">确认所有兄弟 CTA 的</text>\n  <text x=\"734\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">mbarrier 均已就绪</text>\n  <text x=\"734\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">可安全远程写 DSMEM</text>\n\n  <text x=\"420\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">工程巧思：将块簇 Arrive 放在计算前、Wait 放在发数据前，让整个主循环计算白嫖掩盖掉块簇同步延迟！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "DSMEM 跨 CTA 直写：远程地址映射 + 硬件自动扣减对端字节计数",
+        "desc": "集群等待确认全簇就绪后，各 CTA 调用远程地址映射取得对端收件箱与对端 mbarrier 的集群地址，经片上 SM-to-SM 网络异步推送部分和，同时自动扣减对端期待字节数。",
+        "metrics": [
+          {
+            "label": "物理通信通路",
+            "value": "片上 SM-to-SM",
+            "tone": "success"
+          },
+          {
+            "label": "片外 HBM 流量",
+            "value": "0 字节（绕开）",
+            "tone": "success"
+          },
+          {
+            "label": "字节追踪方式",
+            "value": "硬件自动扣减",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "跨块直达：CTA 2 经 mapa 定位 CTA 0 的 SMEM → st.async 推送数据并自动扣减 CTA 0 的 tx-count",
+        "points": [
+          "远程地址映射把 32 位本地共享内存偏移转换为带目标 Rank 标记的集群共享内存地址。",
+          "异步直写指令由硬件严格保证数据全部落入对端 SMEM 后才扣减对端 mbarrier 字节计数，杜绝乱序。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：DSMEM 远程地址映射与跨 CTA 异步直写（数据 + 字节计数一步到位）</text>\n\n  <rect x=\"26\" y=\"46\" width=\"236\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"144\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">发送端：CTA Rank 2</text>\n  <text x=\"144\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地算出切片 0 的部分和</text>\n  <text x=\"144\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">远程映射：mapa(inbox, dst=0)</text>\n  <text x=\"144\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">远程映射：mapa(bar, dst=0)</text>\n  <text x=\"144\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">发射异步直写指令（零阻塞）</text>\n\n  <line x1=\"262\" y1=\"95\" x2=\"548\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"405\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">经 SM-to-SM 互连直写 4B 浮点至目标收件箱</text>\n\n  <line x1=\"262\" y1=\"145\" x2=\"548\" y2=\"145\" stroke=\"var(--success)\" stroke-width=\"2\" stroke-dasharray=\"5 3\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"405\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">硬件顺带自动扣减对端 mbarrier 期待字节数 (−4B)</text>\n\n  <rect x=\"554\" y=\"46\" width=\"260\" height=\"142\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"684\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">接收端：CTA Rank 0 本地 SMEM</text>\n  <rect x=\"572\" y=\"80\" width=\"224\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"684\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">s_inbox[rank=2][offset] ← 写入到位</text>\n  <rect x=\"572\" y=\"128\" width=\"224\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"684\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">s_bar.tx_count 实时递减</text>\n  <text x=\"684\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件确保数据落地后才扣减计数！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "mbarrier 双条件清零触发相位翻转（0 → 1），片上收官零原子规约",
+        "desc": "当对端所有兄弟 CTA 推送的字节全部抵达、到达计数与期待字节数同时归零，mbarrier 硬件自动把相位从 0 翻转为 1，以 Acquire 语义唤醒消费者在片上完成最终累加写出。",
+        "metrics": [
+          {
+            "label": "完成触发条件",
+            "value": "到达=0 且 字节=0",
+            "tone": "primary"
+          },
+          {
+            "label": "相位位演化",
+            "value": "Phase 0 → 1",
+            "tone": "success"
+          },
+          {
+            "label": "下轮是否需重建",
+            "value": "否（奇偶复用）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "完美闭环：CTA 0 唤醒即见全簇数据 → 本地累加输出 → 下一轮直接等待 Phase 1 永动循环",
+        "points": [
+          "mbarrier 等待指令可携带休眠提示（suspendTimeHint），让等待线程短暂挂起释放 SMEM 端口给其他 Warp。",
+          "整套 DSMEM 规约完全消灭了传统 Split-K 必需的全局临时显存缓冲与二次启动核函数开销。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：mbarrier 双条件满足触发奇偶相位翻转（0 → 1），唤醒消费者完成片上规约</text>\n\n  <rect x=\"26\" y=\"48\" width=\"248\" height=\"138\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"150\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">完成双条件（缺一不可）</text>\n  <text x=\"150\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">条件 A：到达计数减至 0 ✓</text>\n  <text x=\"150\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">条件 B：期待异步字节数减至 0 ✓</text>\n  <text x=\"150\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">两项同时清零 → 硬件自动复位计数</text>\n  <text x=\"150\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">并将相位位 Phase 由 0 翻转为 1！</text>\n\n  <line x1=\"274\" y1=\"117\" x2=\"314\" y2=\"117\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"318\" y=\"48\" width=\"234\" height=\"138\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"435\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">CTA Rank 0 立即唤醒</text>\n  <text x=\"435\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">等待相位 0 结束 → 返回成功</text>\n  <text x=\"435\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自带 Acquire 内存序语义</text>\n  <text x=\"435\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">所有兄弟 CTA 写入立即可见</text>\n  <text x=\"435\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需额外内存栅栏或主机干预</text>\n\n  <line x1=\"552\" y1=\"117\" x2=\"592\" y2=\"117\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"596\" y=\"48\" width=\"218\" height=\"138\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"705\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">片上完成最终规约</text>\n  <text x=\"705\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本地累加 s_inbox[0..3]</text>\n  <text x=\"705\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">一次合并写回最终输出</text>\n  <text x=\"705\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">下轮循环只需等待 Phase 1</text>\n  <text x=\"705\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">实现免重新初始化永动流水线</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的块内同步、命名屏障、mbarrier 异步事务屏障以及 Hopper 线程块簇 DSMEM 跨 CTA 通信逐行映射到 SGLang 真实生产级 PTX 与 CUDA 源码中。",
+    "dictionary": [
+      {
+        "concept": "CTA 块内同步与极简规约契约",
+        "symbol": "device::cta::reduce_sum / reduce_max",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "note": "精准在写入共享内存后、跨 Warp 读取前插入 __syncthreads()，且刻意省略尾部同步把二次同步权交还调用方"
+      },
+      {
+        "concept": "通用指针转 32 位共享内存偏移",
+        "symbol": "device::ptx::to_shared(addr)",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "通过 __cvta_generic_to_shared 将 64 位通用地址转为 PTX 共享指令要求的 32 位字节偏移"
+      },
+      {
+        "concept": "DSMEM 跨 CTA 远程共享地址映射",
+        "symbol": "device::ptx::mapa_shared(addr, rank)",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "封装 mapa.shared::cluster.u32 指令，将本地共享内存偏移映射到块簇中指定 rank 兄弟 CTA 的物理 SMEM"
+      },
+      {
+        "concept": "64 位异步事务屏障操作族",
+        "symbol": "mbar_init / mbar_arrive_expect_tx / mbar_wait_parity",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "完整封装 mbarrier 初始化、合并到达与设期待字节数、奇偶相位等待及休眠提示与集群级 Acquire 变体"
+      },
+      {
+        "concept": "命名屏障（0~15）与块簇同步栅栏",
+        "symbol": "bar_sync / bar_arrive / bar_cluster_sync",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "支持 0~15 号部分线程组同步及 Arrive/Sync 分离，以及 Hopper barrier.cluster 的 Relaxed/Release/Acquire 封装"
+      },
+      {
+        "concept": "生产级 Hopper DSMEM 跨 CTA 规约实战",
+        "symbol": "tiny_mma_kernel (s_inbox + s_bar + st_async_b32)",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/mma.cuh",
+        "note": "完整示范如何把 cluster_arrive 提前至计算前、计算后用 mapa+st.async 跨 CTA 推数并由 mbarrier 收尾"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：cta.cuh 块内同步与零冗余契约",
+        "title": "cta::reduce_max：精算块内同步位置，防范 RAW 冒险并消除冗余尾部栅栏",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "lines": "L57-L69",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>在多 Warp 线程块求最大值时，各 Warp 先通过寄存器洗牌算出自己的局部最大值并写入 <code>smem[warp_id]</code>，随后由 0 号 Warp 汇总所有槽位并把最终结果写回 <code>smem[0]</code>。这里有两处同步节点：写槽位后、Warp 0 读槽位前（必选，防 RAW）；以及 Warp 0 写完 <code>smem[0]</code> 后、其他 Warp 读取 <code>smem[0]</code> 前。</p><p><strong>核心设计权衡：</strong>注意 <code>__syncthreads()</code> 放在 <code>if (warp_id == 0)</code> <strong>外部公共路径</strong>，确保所有 Warp 全员抵达绝不死锁！更妙的是，函数末尾刻意<strong>不插入第二个 <code>__syncthreads()</code></strong>：如果调用方随后只需要由 0 号线程把 <code>smem[0]</code> 写回全局内存，就省掉了一次宝贵的块级同步开销；只有当所有线程都需要读取 <code>smem[0]</code> 时才由调用方自行补齐同步。</p>",
+        "code": "// 位于 python/sglang/kernels/jit/include/sgl_kernel/cta.cuh (L57-L69)\ntemplate <typename T>\nSGL_DEVICE void reduce_max(T value, float* smem, float min_value = -INFINITY) {\n  // 1. 计算当前线程所属的 Warp 编号\n  const uint32_t warp_id = threadIdx.x / kWarpThreads;\n  // 2. 先在各自 Warp 内完成寄存器级求最大值，写入共享内存对应槽位\n  smem[warp_id] = warp::reduce_max(value);\n  // 3. 【关键块级同步】必须置于无条件公共路径，确保所有 Warp 均已写完（防 RAW 冒险）且绝不死锁\n  __syncthreads();\n  // 4. 仅派 Warp 0 汇集各 Warp 局部最大值（内部不含任何全块同步，彻底避免分支死锁）\n  if (warp_id == 0) {\n    const auto tx = threadIdx.x;\n    // 越界槽位用极小值 -INFINITY 填充作为最大值运算的单位元\n    const auto local_value = tx * kWarpThreads < blockDim.x ? smem[tx] : min_value;\n    const auto max_value = warp::reduce_max(local_value);\n    smem[0] = max_value;  // 最终全块最大值落入 smem[0]\n  }\n  // 5. 刻意不加尾部 __syncthreads()：若后续仅需线程 0 消费 smem[0]，可省去 1 次无谓同步；\n  //    若全块线程均要读取 smem[0]，则由调用方显式补一次同步（零浪费契约）\n}"
+      },
+      {
+        "tab_label": "卡片 2：ptx/barrier.cuh 现代 PTX 同步原语全家桶",
+        "title": "ptx/barrier.cuh：mapa_shared、mbarrier、命名屏障与块簇屏障完整底层封装",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "lines": "L48-L194",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>高级 C++ 接口难以精确控制 Hopper/Blackwell 上每一条屏障的对齐修饰（<code>aligned</code> vs 非对齐）、内存序（<code>relaxed</code>/<code>release</code>/<code>acquire</code>）、作用域（<code>cta</code>/<code>cluster</code>）以及等待休眠提示（<code>suspendTimeHint</code>）。</p><p><strong>核心执行机制：</strong><code>sgl_kernel/ptx/barrier.cuh</code> 直接将 PTX ISA 第 9.7.13 节的四大核心同步引擎封装为类型安全的内联函数：① <code>mapa_shared</code> 实现 DSMEM 跨 CTA 远程共享地址映射；② <code>mbar_*</code> 系列封装 64 位异步事务屏障的初始化、合并到达设字节数、相位奇偶等待与休眠退避；③ <code>fence_barrier_init</code> 以集群级 Release 语义发布 mbarrier 初始化状态；④ <code>bar_sync</code>/<code>bar_arrive</code> 与 <code>bar_cluster_*</code> 精准分离命名屏障与块簇屏障的到达和等待阶段。</p>",
+        "code": "// 位于 python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh (节选 L49-L194)\n// 1. DSMEM 远程地址映射：将本地 smem 偏移转换为目标兄弟 CTA(rank) 的集群共享地址\ntemplate <SmemAddress Addr>\nSGL_DEVICE uint32_t mapa_shared(Addr addr, uint32_t rank) {\n  uint32_t result;\n  asm volatile(\"mapa.shared::cluster.u32 %0, %1, %2;\" : \"=r\"(result) : \"r\"(to_shared(addr)), \"r\"(rank));\n  return result;\n}\n\n// 2. 初始化 64 位共享内存 mbarrier，设置每轮预期到达计数（初始相位自动为 0）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_init(Bar bar, uint32_t count) {\n  asm volatile(\"mbarrier.init.shared.b64 [%0], %1;\" ::\"r\"(to_shared(bar)), \"r\"(count) : \"memory\");\n}\n\n// 3. 合并“线程到达 + 设定期待异步字节数”（常用于 TMA 或跨 CTA st.async 接收端）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_arrive_expect_tx(Bar bar, uint32_t bytes) {\n  asm volatile(\"mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;\" ::\"r\"(to_shared(bar)), \"r\"(bytes) : \"memory\");\n}\n\n// 4. 集群级 Acquire 奇偶相位等待：自旋直至本轮 parity 完成翻转，确保兄弟 CTA 写入全部可见\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_wait_parity_cluster(Bar bar, uint32_t parity) {\n  asm volatile(\n      \"{\\n\\t.reg .pred p;\\n\\t\"\n      \"WAIT_%=: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\\n\\t\"\n      \"@!p bra WAIT_%=;\\n\\t}\\n\" ::\"r\"(to_shared(bar)), \"r\"(parity) : \"memory\");\n}\n\n// 5. 集群级 mbarrier 初始化发布栅栏：让异步代理（TMA）与集群兄弟看到刚初始化好的屏障\nSGL_DEVICE void fence_barrier_init() {\n  asm volatile(\"fence.mbarrier_init.release.cluster;\" ::: \"memory\");\n}\n\n// 6. 命名屏障（id: 0-15，支持部分线程子集同步；kAligned=true 要求整束一致执行）\ntemplate <bool kAligned = true>\nSGL_DEVICE void bar_sync(uint32_t id, uint32_t num_threads) {\n  if constexpr (kAligned) asm volatile(\"bar.sync %0, %1;\" ::\"r\"(id), \"r\"(num_threads) : \"memory\");\n  else                    asm volatile(\"barrier.sync %0, %1;\" ::\"r\"(id), \"r\"(num_threads) : \"memory\");\n}\n\n// 7. 块簇级同步（分离 Relaxed/Release Arrive 与 Acquire Wait，支持将本地计算夹在中间掩盖延迟）\ntemplate <bool kAligned = true, bool kRelaxed = false>\nSGL_DEVICE void bar_cluster_sync() {\n  if constexpr (kRelaxed) bar_cluster_arrive_relaxed<kAligned>();\n  else                    bar_cluster_arrive_release<kAligned>();\n  bar_cluster_wait_acquire<kAligned>();\n}"
+      },
+      {
+        "tab_label": "卡片 3：tiny_gemm/mma.cuh Hopper DSMEM 跨块规约实战",
+        "title": "tiny_mma_kernel：真实生产算子中完整的 4 步 DSMEM 跨 CTA 异步规约闭环",
+        "file": "python/sglang/kernels/jit/csrc/gemm/tiny_gemm/mma.cuh",
+        "lines": "L184-L192 & L274-L294",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>在 <code>tiny_mma_kernel</code> 中，K 维被同时切分到同一 Hopper 块簇内的 <code>kClusterSize</code>（2/4/8）个 CTA 上并行做 Tensor Core MMA 累加。算完之后，每个 CTA 手里都握有一份完整的输出部分和，需要跨 CTA 做 Reduce-Scatter 归并。如果落回片外 HBM 再开第二核函数，小批量推理延迟将严重恶化。</p><p><strong>核心执行机制：</strong>源码展现了堪称艺术品级的 4 步片上 DSMEM 协议：① 核函数开场由 <code>threadIdx.x == 0</code> 初始化 <code>s_bar</code>、发 <code>fence_mbarrier_init_release_cluster()</code>、设期待接收总字节数 <code>kClusterSize * slice * sizeof(float)</code>，随即全员发宽松 <code>cluster_arrive_relaxed()</code> 并转身投入繁重的 MMA 矩阵乘；② MMA 算完且块内规约完成后，才调用 <code>cluster_wait()</code> 确认兄弟 CTA 屏障均就绪；③ 每个线程用 <code>ptx::mapa</code> 映射目标兄弟 CTA 的收件箱与屏障，调用 <code>st_async_b32</code> 跨 SM 异步推数并自动扣减对端字节计数；④ 在本地 <code>s_bar</code> 等相位 0 完成，本地片上累加全簇结果直接写出最终输出，<strong>全程零片外临时显存</strong>！</p>",
+        "code": "// 位于 python/sglang/kernels/jit/csrc/gemm/tiny_gemm/mma.cuh (L184-L192)\n// 【前半段：主循环 MMA 计算之前】提前完成 mbarrier 初始化并发出非阻塞块簇 Arrive\nif constexpr (kClusterSize > 1) {\n  if (threadIdx.x == 0) {\n    ptx::mbar_init(&s_bar, 1);                              // 仅需 1 次线程到达\n    ptx::fence_mbarrier_init_release_cluster();             // 将初始化状态发布至整个块簇\n    const uint32_t slice = std::min(kSlice, kNumOutputs - rank * kSlice);\n    // 合并到达 + 预设期待接收的总字节数（含本 CTA 与所有兄弟 CTA 推来的全部切片）\n    ptx::mbar_arrive_expect_tx(&s_bar, kClusterSize * slice * sizeof(float));\n  }\n  ptx::cluster_arrive_relaxed();  // 非阻塞声明已初始化！随即马上去做 MMA 计算掩盖握手延迟\n}\n\n// ... 中间执行全部本地 Tensor Core MMA 计算与块内 __syncthreads() 跨 Warp 汇总 ...\n\n// 位于同一核函数末尾 (L274-L294)：【后半段：DSMEM 片上跨 CTA Reduce-Scatter】\nptx::cluster_wait();  // 此时才等待确认所有兄弟 CTA 的 mbarrier 均已初始化就绪\nconst uint32_t inbox = ptx::to_shared(&s_inbox[rank][0]);  // 本 rank 在对端收件箱的槽位偏移\nconst uint32_t bar   = ptx::to_shared(&s_bar);             // mbarrier 的 32 位本地偏移\nfor (uint32_t o = threadIdx.x; o < kNumOutputs; o += Trait::kBlockSize) {\n  const uint32_t dst = o / kSlice;                         // 该输出归属的目标兄弟 CTA rank\n  const uint32_t byte_offset = (o % kSlice) * sizeof(float);\n  // 经 mapa 映射对端 SMEM 与对端 mbarrier，异步直写 4B 并硬件自动扣减对端 tx-count！\n  ptx::st_async_b32(ptx::mapa(inbox + byte_offset, dst), cta_sum(o), ptx::mapa(bar, dst));\n}\nptx::mbar_wait_parity(&s_bar, 0);  // 等待全簇兄弟推送的总字节数清零、相位 0 翻转为 1\n// 唤醒后直接在本地 SMEM 累加 s_inbox[0 .. kClusterSize-1] 并写出最终输出（零 HBM 中转）\nconst uint32_t slice = std::min(kSlice, kNumOutputs - rank * kSlice);\nfor (uint32_t o = threadIdx.x; o < slice; o += Trait::kBlockSize) {\n  float sum = s_inbox[0][o];\n  for (uint32_t r = 1; r < kClusterSize; ++r) sum += s_inbox[r][o];\n  store(rank * kSlice + o, sum);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在单缓冲共享内存分块循环（每轮循环先将全局分块写入共享内存，再由全块读取并累加）中，只要在“写入共享内存”之后放置一次块内同步栅栏，即可完全消除所有数据竞争冒险。",
+        "ans": "F",
+        "ok": "判断准确！仅放一次同步只能防范本轮的写后读（RAW）冒险；循环末尾还必须放置第二次同步来防范读后写（WAR）冒险，防止快 Warp 提前覆写慢 Warp 还没读完的共享内存。",
+        "bad": "大错特错！这是最容易漏掉的 WAR 冒险陷阱：每轮循环复用同一块共享内存时，写入后需栅栏①防 RAW，计算读完后、下轮重写入前必须有栅栏②防 WAR！"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "若条件判断语句的布尔结果对于同一线程块内的全部线程永远相同（块统一条件，例如判断迭代变量是否满足常量条件），则在该分支内部放置全块同步栅栏是合法且不会导致死锁的。",
+        "ans": "T",
+        "ok": "正确！死锁的根源在于“同一线程块内部分线程进入分支、另一部分跳过”。只要条件是全块统一的，全块线程要么一起抵达该同步栅栏、要么一起跳过，完全安全。",
+        "bad": "实际正确！只有当同一线程块内部产生分支分歧（部分到达、部分绕过）时才会死锁；全块统一条件分支内的同步栅栏完全合法安全。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "命名屏障（Named Barriers，编号 1~15）允许仅让线程块内的一部分线程束（例如 128 条消费者线程）参与同步汇合，而无需强迫承担其他职责的生产者线程束停下来陪等。",
+        "ans": "T",
+        "ok": "正确！硬件提供的 16 个命名屏障槽位支持独立设定 32 倍数的预期参与线程数，是现代 Warp 专业化生产-消费流水线的核心同步基石。",
+        "bad": "这正是命名屏障的核心价值！0 号槽用于全块同步，1~15 号槽可指定任意 32 倍数的子集线程独立同步，且支持 Arrive/Sync 分离。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "设备级内存栅栏（Device Memory Fence）不仅能将当前线程的全局内存写入刷新至 L2 缓存对全卡所有 SM 可见，还会自动阻塞同一 GPU 上的其他所有线程块直到大家进度对齐。",
+        "ans": "F",
+        "ok": "判断准确！必须牢记：内存栅栏只管“内存序与缓存可见性”，绝不阻塞其他线程的执行进度！需要阻塞对齐执行进度的是执行同步栅栏（或跨块协作网格同步/原子事件）。",
+        "bad": "概念混淆！内存栅栏仅约束当前线程发出的读写指令顺序及缓存可见范围，绝不会阻塞其他线程块的执行进度。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "一个位于共享内存中的 64 位异步事务屏障（mbarrier）只要线程到达计数降为 0，即使后台 TMA 或异步直写引擎预设的期待字节数（tx-count）尚未扣减归零，也会立刻翻转相位放行消费者。",
+        "ans": "F",
+        "ok": "判断准确！mbarrier 必须满足【到达计数归零】与【期待异步字节数归零】双条件同时成立，才会将相位位翻转（0↔1）并安全放行消费者。",
+        "bad": "错误！如果数据字节还没写完就提前放行，消费者立刻就会读到半截脏数据！mbarrier 严格要求到达计数与期待字节数双归零才翻相放行。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 Hopper（SM90）架构中，同一线程块簇（Cluster）内的多个线程块被保证并发驻留在同一个 GPC 中，能够经由片上 SM-to-SM 网络直接访问彼此的分布式共享内存（DSMEM），彻底绕开片外 HBM。",
+        "ans": "T",
+        "ok": "正确！Hopper 调度器将同一块簇内的全部 CTA 绑定在同一 GPC 内同时驻留，通过片上 SM-to-SM 互连支持高速 DSMEM 跨 CTA 读写与异步直写。",
+        "bad": "完全正确！这就是 Hopper 线程块簇与 DSMEM 打破传统单 SM 共享内存孤岛的核心微架构革命。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示 64 位共享内存异步事务屏障（mbarrier）的实时状态快照，当消费者此时执行 wait(parity=0) 时，硬件将作何反应？待最后 4096 字节数据落地后相位位又将如何演化？",
+        "svg": "<svg viewBox=\"0 0 840 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"165\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 64 位共享内存异步事务屏障（mbarrier）在流水线第 0 轮中的实时状态快照</text>\n\n  <rect x=\"34\" y=\"46\" width=\"230\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"149\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">初始配置（Phase = 0）</text>\n  <text x=\"149\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">到达计数 = 1 ｜ 期待字节 = 16384 B</text>\n\n  <line x1=\"264\" y1=\"80\" x2=\"306\" y2=\"80\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"310\" y=\"46\" width=\"230\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"425\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">当前状态快照</text>\n  <text x=\"425\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">到达计数 = 0 ｜ 剩余字节 = 4096 B</text>\n\n  <line x1=\"540\" y1=\"80\" x2=\"582\" y2=\"80\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"586\" y=\"46\" width=\"220\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"696\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">消费者调用 wait(parity=0)</text>\n  <text x=\"696\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">当前相位 = ? ｜ 是否放行 = ?</text>\n\n  <text x=\"420\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">根据上述快照，消费者此时会被放行还是继续等待？当最后 4096 B 抵达后相位位如何变化？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 立即放行（因到达计数已为 0）；最后 4096 B 落地后相位保持为 0"
+          },
+          {
+            "v": "B",
+            "t": "B. 继续等待阻塞（因剩余期待字节数为 4096 B 未归零）；最后 4096 B 落地后相位由 0 翻转为 1 并放行消费者"
+          },
+          {
+            "v": "C",
+            "t": "C. 触发硬件非法状态异常，因为到达计数绝不允许早于字节数归零"
+          },
+          {
+            "v": "D",
+            "t": "D. 继续等待阻塞；最后 4096 B 落地后需由软件重新调用初始化指令手动将相位设为 1"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准！mbarrier 严格要求双条件同时归零（到达计数=0 且期待字节数=0），此前消费者保持等待；待最后 4096 B 落地使字节数归零后，硬件自动重置计数并将相位位从 0 翻转为 1，无需软件重建。",
+        "bad": "正确答案是 B。双条件缺一不可：只要剩余字节数不为 0 就继续等待；双归零瞬间硬件自动翻相（0→1）并放行，下一轮直接等待相位 1 即可循环复用。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "某 256 线程的核函数用于处理长度为 N = 300 的数组，开发者写下逻辑：“若全局索引 idx < N，则将输入写入共享内存、随后立即执行全块同步栅栏、再读取相邻元素计算”。运行该核函数时最可能发生什么现象？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 正常执行完毕，仅最后 1 个元素结果略有误差"
+          },
+          {
+            "v": "B",
+            "t": "B. 第 0 个线程块（idx 0..255）正常通过，第 1 个线程块（idx 256..511）中仅 44 条线程进入分支，引发整个核函数永久死锁挂起"
+          },
+          {
+            "v": "C",
+            "t": "C. 编译器会自动把同步栅栏移出条件分支，程序零风险运行"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅触发 2-Way Bank 冲突，性能略微下降 50%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "极其敏锐！块 0 全部 256 条线程均满足 idx < 300 故侥幸通过；但块 1 只有 idx 256..299（44 条线程）进入分支抵达栅栏，其余 212 条越界线程直接跳过分支，导致块 1 硬件屏障计数器永远卡在 44/256 永久死锁！",
+        "bad": "选 B！这是教材与实战中最隐蔽的尾部块死锁：当 N 恰好是 256 整数倍时测试全过，一旦遇到 N=300 这种非整除长度，最后一个线程块就会因越界线程跳过同步而永久挂死！"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在单卡 GPU 上，线程块 A（位于 SM 0）计算完毕并将数据写入全局显存后，希望通过全局标志位通知线程块 B（位于 SM 12）前来读取。为了在保证正确性的同时最小化缓存刷新开销，线程块 A 至少需要使用哪一级别的内存栅栏（或对应作用域的 Release 原子写）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 线程块级（Block / CTA）内存栅栏即可"
+          },
+          {
+            "v": "B",
+            "t": "B. 块簇级（Cluster）内存栅栏（未启用 Cluster 时亦可跨任意 SM）"
+          },
+          {
+            "v": "C",
+            "t": "C. 设备级（Device / GPU）内存栅栏（或 .gpu 作用域 Release 操作）"
+          },
+          {
+            "v": "D",
+            "t": "D. 必须使用系统级（System）内存栅栏刷穿 PCIe 到主机内存"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "选得太准了！同卡任意 SM 之间通过共享的 L2 缓存汇合，因此必须且只需使用设备级（Device/GPU）作用域；线程块级无法跨越 SM，而系统级会不必要地穿透系统一致性域拖慢性能。",
+        "bad": "正确答案是 C。跨同一 GPU 上不同 SM 的线程块通信需要设备级（Device/GPU）内存可见性，将数据刷入全卡共享的 L2 缓存；使用系统级属于杀鸡用牛刀，开销过大。"
+      },
+      {
+        "id": "mc4",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 PTX 命名屏障（Named Barriers，编号 0~15）及其 Arrive / Sync 分离语义，下列哪些说法是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 0 号命名屏障即为常规全块同步所占用的默认硬件屏障槽位"
+          },
+          {
+            "v": "B",
+            "t": "B. 使用命名屏障时，指定的预期参与线程数必须是 Warp 大小（32）的整数倍"
+          },
+          {
+            "v": "C",
+            "t": "C. 生产者线程调用非阻塞 Arrive 仅递增屏障计数而不等待，可立刻继续发射下一轮异步预取指令"
+          },
+          {
+            "v": "D",
+            "t": "D. 同一个命名屏障槽位可以在跨 SM 的不同普通线程块之间直接完成全局同步"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 完整对应 PTX ISA 9.7.13.1 规范及 SGLang ptx/barrier.cuh 的精确设计；命名屏障的作用域仅限于单个线程块（CTA）内部，不能跨普通线程块同步。",
+        "bad": "正确答案是 A、B、C。D 项错误：命名屏障属于单 SM 内的线程块级硬件资源，无法跨普通线程块同步。"
+      },
+      {
+        "id": "mc5",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 真实核函数 tiny_gemm/mma.cuh 的 Hopper DSMEM 跨 CTA 规约中，开发者刻意在主循环 MMA 计算【之前】执行 cluster_arrive_relaxed()，直到本地 MMA 计算全部【完成之后】才执行 cluster_wait()，这样编排的根本目的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 避免使用线程块内同步栅栏"
+          },
+          {
+            "v": "B",
+            "t": "B. 利用繁重的本地 MMA 矩阵计算时间，彻底掩盖跨 SM 块簇屏障的握手延迟"
+          },
+          {
+            "v": "C",
+            "t": "C. 强迫所有兄弟 CTA 必须逐个串行执行 MMA 计算，防止功耗超标"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 Hopper 硬件规定 cluster_arrive 之后必须至少执行 100 条浮点指令才能调用 cluster_wait"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击要害！通过把块簇同步拆分为 Arrive（通知兄弟“我已初始化好 mbarrier”）与 Wait（确认所有兄弟都初始化好），把海量 MMA 计算塞进两者之间，让跨 SM 握手延迟几乎被 100% 隐藏！",
+        "bad": "正确答案是 B！Arrive 与 Wait 分离是典型的异步延迟隐藏范式：发完到达信号立刻投入本地 MMA 计算，等算完要发跨块数据时兄弟们早就就绪了，Wait 瞬间零停顿通过！"
+      },
+      {
+        "id": "mc6",
+        "k": "K1",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】以下哪些因素属于线程块同步栅栏在高性能算子中被视为“昂贵操作”、应尽量精简（例如 SGLang cta.cuh 刻意省略尾部同步）的真实原因？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 跑得快的线程束被迫停步空等最慢的“拖尾线程束”，导致 SM 计算单元出现流水线气泡"
+          },
+          {
+            "v": "B",
+            "t": "B. 同步栅栏充当编译器优化屏障，会限制指令跨栅栏调度与寄存器预取重排"
+          },
+          {
+            "v": "C",
+            "t": "C. 每次同步都必须等待当前线程块所有在途共享内存/全局内存访存写队列彻底落盘"
+          },
+          {
+            "v": "D",
+            "t": "D. 每次调用同步栅栏都会把整个线程块的共享内存自动清零并重走一次全局 HBM 加载"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 精准剖析了过度同步带来的三大隐形性能税；同步栅栏绝不会清空共享内存数据，而是保证已有写入的可见性。",
+        "bad": "正确答案为 A、B、C。D 项纯属臆造：同步栅栏只负责进度汇合与可见性刷新，绝不会把共享内存数据清零。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在复用同一块共享内存缓冲区的循环分块计算中，写入共享内存后的第一次同步用于防范 ____（空1）冒险，计算读取完成后的第二次同步用于防范 ____（空2）冒险。",
+        "blanks": [
+          {
+            "ph": "空1：写后读简称（如 RAW）",
+            "std": "RAW（写后读）",
+            "accept": [
+              "RAW",
+              "raw",
+              "写后读",
+              "RAW（写后读）",
+              "RAW(写后读)"
+            ]
+          },
+          {
+            "ph": "空2：读后写简称（如 WAR）",
+            "std": "WAR（读后写）",
+            "accept": [
+              "WAR",
+              "war",
+              "读后写",
+              "WAR（读后写）",
+              "WAR(读后写)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "若某 256 线程的线程块将全块同步栅栏误放入仅前 100 条线程满足的非统一条件分支内，硬件屏障计数器将永久停滞在 100 / 256 引发 ____（空1）；正确写法是仅用条件分支保护访存操作，而把同步栅栏移至分支外部的 ____（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：故障现象名称",
+            "std": "死锁（Deadlock）",
+            "accept": [
+              "死锁",
+              "Deadlock",
+              "deadlock",
+              "死锁（Deadlock）",
+              "永久死锁",
+              "GPU Hang",
+              "挂死"
+            ]
+          },
+          {
+            "ph": "空2：同步应放置的位置",
+            "std": "公共主路径",
+            "accept": [
+              "公共主路径",
+              "无条件主路径",
+              "主路径",
+              "分支外部",
+              "公共路径",
+              "无条件路径"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "现代 NVIDIA GPU 在单个线程块内提供编号为 0 至 ____（空1）共 16 个硬件命名屏障；在 Warp 专业化流水线中，生产者发出到达信号但不阻塞自身执行的操作称为 ____（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：最大编号（数字）",
+            "std": "15",
+            "accept": [
+              "15"
+            ]
+          },
+          {
+            "ph": "空2：非阻塞到达操作名",
+            "std": "Arrive（到达）",
+            "accept": [
+              "Arrive",
+              "arrive",
+              "bar.arrive",
+              "bar_arrive",
+              "Arrive（到达）",
+              "非阻塞到达"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在现代 PTX 单向内存序握手协议中，生产者写完载荷后以 ____（空1）语义置位标志，消费者则以 ____（空2）语义读取该标志，从而确保后续载荷读取绝不命中过时缓存。",
+        "blanks": [
+          {
+            "ph": "空1：生产者内存序",
+            "std": "Release（释放）",
+            "accept": [
+              "Release",
+              "release",
+              "释放",
+              "Release（释放）"
+            ]
+          },
+          {
+            "ph": "空2：消费者内存序",
+            "std": "Acquire（获取）",
+            "accept": [
+              "Acquire",
+              "acquire",
+              "获取",
+              "Acquire（获取）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "共享内存 64 位异步事务屏障（mbarrier）必须同时满足“线程到达计数归零”与“____（空1）归零”两个条件才触发完成，并将内部 1 比特 ____（空2）在 0 与 1 之间自动翻转。",
+        "blanks": [
+          {
+            "ph": "空1：第二项归零计数",
+            "std": "期待异步字节数（tx-count）",
+            "accept": [
+              "期待字节数",
+              "期待异步字节数",
+              "异步字节数",
+              "事务字节数",
+              "tx-count",
+              "expect_tx",
+              "期待异步字节数（tx-count）"
+            ]
+          },
+          {
+            "ph": "空2：0/1 翻转状态位名称",
+            "std": "奇偶相位位（Parity）",
+            "accept": [
+              "相位",
+              "相位位",
+              "奇偶相位",
+              "奇偶相位位",
+              "Parity",
+              "parity",
+              "Phase",
+              "phase",
+              "奇偶相位位（Parity）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "Hopper 架构中，同一线程块簇内的兄弟 CTA 借助片上高速互连共享彼此的 ____（空1）；在发起跨 CTA 异步直写前，需先通过 PTX 的 ____（空2）指令将本地 SMEM 偏移映射为目标 Rank 的集群地址。",
+        "blanks": [
+          {
+            "ph": "空1：片上跨块共享内存简称",
+            "std": "分布式共享内存（DSMEM）",
+            "accept": [
+              "DSMEM",
+              "dsmem",
+              "分布式共享内存",
+              "分布式共享内存（DSMEM）"
+            ]
+          },
+          {
+            "ph": "空2：远程地址映射指令名",
+            "std": "mapa",
+            "accept": [
+              "mapa",
+              "mapa_shared",
+              "mapa.shared::cluster",
+              "mapa.shared::cluster.u32"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "分块矩阵乘循环的同步缺陷排错与分支死锁修复",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某新人编写了一个 32×32 分块矩阵乘法核函数，伪逻辑如下：\n“对 K 维每一块循环执行：① 若全局行/列坐标在矩阵边界内，则加载 A、B 元素到共享内存并立刻执行块内同步栅栏；② 累加 32 次乘加计算；③ 直接进入下一轮 K 维循环。”\n请：（1）精准指出该伪逻辑中隐藏的【两处致命同步缺陷】（一处必导致挂死，一处导致随机数值错误）；（2）给出完整修复后的无死锁、无冒险执行步骤。",
+        "svg": null,
+        "demo": "（1）两处致命同步缺陷诊断：\n• 致命缺陷 1（条件分支内同步引发永久死锁）：步骤 ① 将块内同步栅栏放在了“若坐标在边界内”的非统一条件分支内。当矩阵尺寸不能被 32 整除时，边缘线程块中越界的线程会跳过该分支而不抵达栅栏，导致硬件屏障计数器永远凑不满全员，触发 GPU 永久死锁（Hang）！\n• 致命缺陷 2（缺少第二次同步栅栏引发 WAR 数据踩踏）：步骤 ② 计算完毕后未同步就直接进入步骤 ③ 覆写下一轮共享内存。跑得快的 Warp 会抢先冲进下一轮覆盖共享内存，毁掉慢 Warp 尚未读完的当前轮数据，造成严重的 WAR（读后写）随机脏数据错误。\n（2）修复后的规范步骤：\n① 在条件分支内仅执行带越界掩码的全局加载与共享内存写入（越界线程写入 0.0f 填充，绝不放同步）；\n② 在分支外部的无条件主路径放置【同步栅栏 ①】（全员抵达，防范 RAW 冒险）；\n③ 全员读取共享内存执行 32 次乘加累加；\n④ 在无条件主路径放置【同步栅栏 ②】（确保所有 Warp 均已读完，防范 WAR 冒险），随后安全进入下一轮 K 维循环。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准揪出条件分支内放同步的死锁缺陷，并指出边缘非整除线程块中越界线程跳过导致屏障计数永久卡死。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】精准揪出缺少第二次同步导致的 WAR（读后写）冒险：快 Warp 提前进入下轮覆写慢 Warp 未读完的数据。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】给出完整正确的 4 步修复流程（越界写 0、主路径双栅栏保护 RAW 与 WAR）。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "三级内存栅栏与执行同步栅栏的本质辨析及跨块发布-订阅排错",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "某工程师在单卡 GPU 上设计了一个跨线程块生产者-消费者方案：线程块 0 将计算结果数组写入全局显存后，接着把全局整型标志 flag 置为 1；线程块 1 不断轮询 flag 直到其变为 1，再读取结果数组。测试发现偶尔读到全 0 旧值。该工程师尝试在线程块 0 写完数组后加了一条“线程块内同步栅栏”并加了一条“线程块级内存栅栏”，但故障依旧。\n请：（1）解释为什么线程块内同步与线程块级内存栅栏均无法修复该跨块通信故障；（2）给出使用现代 PTX Acquire-Release 内存序（或合适作用域内存栅栏）的根治方案，并说明为何该场景下不应使用系统级栅栏。",
+        "svg": null,
+        "demo": "（1）原方案失效的硬件根因：\n① 作用域错误：线程块 0 与线程块 1 往往被调度在不同的 SM 上，各自拥有互不自动同步的私有 L1 数据缓存。线程块内同步与线程块级内存栅栏的作用域严格局限于【单个 SM 的本线程块内部】，既不能强制将线程块 0 的数组写入刷出到全卡共享的 L2 缓存，也不能阻止硬件把 flag=1 乱序提前对其他 SM 可见；\n② 消费端同样存在 L1 陈旧缓存隐患：即使生产端刷到了 L2，消费端线程块 1 如果使用普通缓存加载读数据，依然可能命中自己 SM 本地陈旧的 L1 缓存行而读到旧 0 值。\n（2）根治方案与开销权衡：\n• 生产端（线程块 0）：写完结果数组后，执行设备级内存栅栏（或直接对 flag 执行设备级 .release.gpu 语义的原子写/归约写），确保数组写入全部落盘至共享 L2 缓存后 flag=1 才对同卡所有 SM 可见；\n• 消费端（线程块 1）：使用设备级 .acquire.gpu 语义的加载指令轮询 flag，观测到 flag==1 后再读结果数组，Acquire 语义会自动令本地陈旧 L1 失效并防止后续读被乱序提前。\n• 不使用系统级栅栏的原因：两个线程块在同一颗 GPU 内部通信，L2 缓存即一致性汇合点；使用系统级栅栏会不必要地刷新系统/PCIe/NVLink 一致性域，白白引入数倍额外延迟开销。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】清晰指出线程块级同步/栅栏作用域仅限单 SM 本块，无法穿透跨 SM 私有 L1 差异与全局乱序。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】给出完整对称修复方案：生产端使用设备级（Device/GPU）Release（或设备级内存栅栏），消费端使用设备级 Acquire 加载防 L1 陈旧命中。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确说明为何无需使用系统级栅栏（同卡在 L2 汇合即可，系统级会触发高延迟跨芯片/主机一致性刷写）。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "mbarrier 双缓冲流水线状态机与相位翻转定量推演",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K3"
+        ],
+        "prompt": "在 Hopper Warp 专业化（2 个生产 Warp + 4 个消费 Warp）双缓冲流水线中，片上为 2 个槽位（Stage 0 和 Stage 1）各配有一对 64 位异步事务屏障：full_bar[0..1]（通知消费者数据已到位）与 empty_bar[0..1]（通知生产者槽位已腾空）。每个阶段 TMA 搬运总计 32,768 字节。\n（1）请写出 full_bar[s] 与 empty_bar[s] 各自的初始化到达计数应如何设定？为何生产者在首次填充空槽位时等待的初始相位是 1 而非 0？\n（2）按顺序推演第 0 轮（k=0，用 Stage 0）、第 1 轮（k=1，用 Stage 1）、第 2 轮（k=2，回绕复用到 Stage 0）中，消费者等待 full_bar 与生产者等待 empty_bar 的精确奇偶相位值。",
+        "svg": null,
+        "demo": "（1）初始化到达计数与首轮相位秘诀：\n• full_bar[s]：由 1 条生产者代表线程负责发起 TMA 并同时执行到达+设期待字节数（32,768 B），因此初始到达计数设为 1（等待 1 次到达 + 32,768 字节全部落地）。\n• empty_bar[s]：需等待全部 4 个消费 Warp（或 4 个 Warp 各派 1 条代表线程 / 全部 128 线程）用完该槽位后才可覆写，因此若按每 Warp 1 条代表通知则初始到达计数设为 4（若全员通知则设 128），无异步字节搬运（期待字节数为 0）。\n• 为何生产者首轮等 empty_bar 的相位为 1：新初始化的 mbarrier 内部当前处于 Phase 0（意味着“第 1 轮尚未开始、而上一轮虚假的 Phase 1 可视作已天然完成”）。生产者首轮面对的是全新空闲槽位，应当直接放行而不阻塞；调用 wait(parity=1) 时硬件看到当前相位 0 ≠ 1 立刻返回“已完成”，实现了零特判分支的统一循环！\n（2）三轮精确相位推演（令 stage = k mod 2，圈数 phase = ⌊k / 2⌋ mod 2）：\n• 第 0 轮（k=0, Stage 0, 圈数 0）：生产者等 empty_bar[0] 的 phase⊕1 = 1（立刻放行）→ 搬完触发 full_bar[0] 由 0 翻 1；消费者等 full_bar[0] 的 phase = 0（唤醒消费）→ 用完触发 empty_bar[0] 由 0 翻 1。\n• 第 1 轮（k=1, Stage 1, 圈数 0）：生产者等 empty_bar[1] 的 phase⊕1 = 1（立刻放行）→ 触发 full_bar[1] 0→1；消费者等 full_bar[1] 的 phase = 0 → 用完触发 empty_bar[1] 0→1。\n• 第 2 轮（k=2, 回绕 Stage 0, 圈数 1）：此时 empty_bar[0] 当前相位已翻到 1！生产者等待 empty_bar[0] 的 phase⊕1 = 0（确保 k=0 消费者已真用完槽位 0，绝不踩踏！）→ 搬完触发 full_bar[0] 1→0；消费者等 full_bar[0] 的 phase = 1。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】正确设定 full_bar（到达 1 + 期待 32768 B）与 empty_bar（消费组到达数 4 或 128 + 字节 0）。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】透彻阐明为何生产者初始等相位 1（新屏障位于 Phase 0，等 Phase 1 立即无阻塞通过，统一免分支主循环）。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确列出 k=0、k=1、k=2 三轮中生产者（1, 1, 0）与消费者（0, 0, 1）的精确相位演进表。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "Hopper 4-CTA 块簇 DSMEM 跨块规约协议全流程设计",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K5"
+        ],
+        "prompt": "参照 SGLang 真实生产算子 tiny_gemm/mma.cuh，现需在 Hopper GPU 上将一个 4-CTA 线程块簇（Rank 0..3）沿 K 维切分算出的 512 个 FP32 输出部分和（每个 CTA 均持有全部 512 个元素的局部部分和），采用片上 DSMEM Reduce-Scatter 规约并最终写回全局内存，要求全程不落盘片外临时缓冲。\n请完整设计该协议：（1）每个 CTA 应负责最终归约哪一段输出切片？其本地收件箱数组 s_inbox 尺寸及 mbarrier 期待接收的总字节数各为多少？（2）按时间顺序写出从 mbarrier 初始化、集群握手、远程地址映射到跨 CTA 异步直写与相位唤醒的完整 5 步硬件协议，并指出哪一步能掩盖集群同步延迟。",
+        "svg": null,
+        "demo": "（1）切片划分与资源定量核算：\n• 输出切片划分：512 个输出元素均分给 4 个 CTA，每个 CTA 负责 slice = 512 / 4 = 128 个连续元素的最终规约与写回（Rank r 负责输出索引 [128r, 128r + 127]）。\n• 收件箱 s_inbox 尺寸：每个 CTA 需接收来自 4 个兄弟（含自身）的 128 个 FP32，故本地声明 s_inbox[4][128]，仅占 4 × 128 × 4B = 2,048 字节（2 KB）。\n• mbarrier 期待接收总字节数：4 个 CTA 各发来 128 个 FP32，故总期待字节数 expect_tx = 4 × 128 × 4B = 2,048 字节。\n（2）完整 5 步片上 DSMEM 协议：\n① 初始化与集群发布：每个 CTA 派 0 号线程执行 mbar_init(&s_bar, 1)、集群级初始化发布栅栏（fence_barrier_init）并注册期待字节数 mbar_arrive_expect_tx(&s_bar, 2048)；\n② 提前发出宽松块簇到达（掩盖延迟核心步！）：立即执行 cluster_arrive_relaxed()，不阻塞，直接进入耗时的本地 MMA 计算与块内跨 Warp 汇总，利用计算时间彻底隐藏跨 SM 握手延迟；\n③ 块簇获取等待：本地部分和就绪后执行 cluster_wait()，确保所有兄弟 CTA 的 s_bar 均已初始化完毕；\n④ 远程地址映射与跨 CTA 异步直写：遍历全部 512 个部分和 o，计算归属目标兄弟 dst = o / 128、槽内偏移 (o % 128)×4B，调用 mapa_shared 映射到目标 CTA 的 s_inbox[rank] 与目标 s_bar，发射 st.async 跨 SM 直写 4B 并由硬件自动扣减目标 s_bar 的 tx-count；\n⑤ 相位等待与最终写出：在本地调用 mbar_wait_parity(&s_bar, 0)，当 2,048 字节全部落地、相位由 0 翻 1 后唤醒，累加 s_inbox[0..3] 的 4 份部分和并合并写回全局输出。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准算出每 CTA 负责 128 元素切片、收件箱 s_inbox[4][128]（2048 B）及 mbarrier 期待字节数 2048 B。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确写出初始化 + 集群发布栅栏 + 期待字节数注册 + 相位 0 等待的 mbarrier 完整闭环。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】完整串联 cluster_arrive（提前至计算前掩盖延迟）→ cluster_wait → mapa 远程映射 + st.async 跨块直写 → 片上累加写出。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：块内双同步防 RAW/WAR 与条件分支死锁排雷（覆盖 Q1, Q2, Q6, Q8, Q12, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：循环分块缺少第二次同步栅栏时的 WAR 数据踩踏时序图</text>\n\n  <!-- Warp 0 (Fast) -->\n  <text x=\"32\" y=\"74\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">快 Warp 0</text>\n  <rect x=\"116\" y=\"54\" width=\"120\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"176\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写入 K=0 分块</text>\n  <rect x=\"242\" y=\"54\" width=\"44\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"264\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同步①</text>\n  <rect x=\"292\" y=\"54\" width=\"126\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"355\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">迅速读完并算完</text>\n  <rect x=\"424\" y=\"54\" width=\"160\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"504\" y=\"73\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">抢先覆写 K=1 分块！</text>\n\n  <!-- Warp 7 (Slow) -->\n  <text x=\"32\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">慢 Warp 7</text>\n  <rect x=\"116\" y=\"118\" width=\"120\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"176\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写入 K=0 分块</text>\n  <rect x=\"242\" y=\"118\" width=\"44\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"264\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同步①</text>\n  <rect x=\"292\" y=\"118\" width=\"146\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"365\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">被调度延迟停顿...</text>\n  <rect x=\"444\" y=\"118\" width=\"170\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"529\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">此时读到已被污染的 K=1！</text>\n\n  <!-- Conflict indicator -->\n  <line x1=\"504\" y1=\"84\" x2=\"504\" y2=\"117\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"632\" y=\"54\" width=\"184\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"724\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正确补救铁律</text>\n  <text x=\"724\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在“计算结束”与</text>\n  <text x=\"724\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">“下轮写 SMEM”之间</text>\n  <text x=\"724\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">补齐同步栅栏 ②！</text>\n  <text x=\"420\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同步 ① 护航写后读（RAW），同步 ② 护航读后写（WAR）；唯有采用双缓冲交替写不同槽位方可把两栅栏合并为一</text>\n</svg>",
+      "svg_caption": "图解 1：单缓冲循环缺少第 2 次同步时，快 Warp 0 抢先覆写下一轮分块导致慢 Warp 7 读到脏数据的 WAR 踩踏时序",
+      "body_html": "<p><strong>两大必考坑点复盘：</strong></p><ul><li><strong>单缓冲循环必须成对同步（Q1, Q13, Q19）：</strong>写完 SMEM 后放同步 ① 防 <strong>RAW（写后读）</strong>；读完 SMEM 后、下轮覆写前放同步 ② 防 <strong>WAR（读后写）</strong>。如上图时序所示，省略同步 ② 会让跑得快的 Warp 0 直接把下一轮数据砸进共享内存，毁掉慢 Warp 7 还没读完的当前轮数据。</li><li><strong>越界尾部块隐藏死锁（Q2, Q8, Q14, Q19）：</strong>如 Q8 中 N=300、块大小 256，块 0 全部满足条件侥幸通过，但块 1 有 212 条线程跳过分支，硬件屏障永远卡在 44/256 死锁！牢记规范：条件判断只保护数据加载/写出（越界补 0），同步栅栏永远留在分支外部公共路径。</li></ul>"
+    },
+    {
+      "title": "专题二：三级内存栅栏作用域与 Acquire-Release 单向握手（覆盖 Q4, Q9, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：GPU 三级内存栅栏作用域与 Acquire-Release 跨线程可见性配对图</text>\n\n  <!-- 3 Nested Scope boxes -->\n  <rect x=\"24\" y=\"42\" width=\"440\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"40\" y=\"61\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">作用域 3：系统级（System）— 跨 GPU + CPU Host（PCIe/NVLink，开销最大）</text>\n\n  <rect x=\"40\" y=\"70\" width=\"408\" height=\"106\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"56\" y=\"89\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">作用域 2：设备级（Device / GPU）— 刷新至 L2，对同卡所有 SM 块可见</text>\n\n  <rect x=\"56\" y=\"98\" width=\"376\" height=\"66\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"72\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">作用域 1：线程块级（CTA / Block）— 仅同 SM 本块可见（最快）</text>\n  <text x=\"72\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">（注：Hopper 起在 CTA 与 GPU 之间新增 Cluster 块簇级作用域）</text>\n  <text x=\"72\" y=\"155\" font-size=\"12\" fill=\"var(--muted-foreground)\">铁律：内存栅栏绝不阻塞其他线程执行，仅约束读写顺序与缓存可见性！</text>\n\n  <!-- Right: Release-Acquire Pairing -->\n  <rect x=\"482\" y=\"42\" width=\"334\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"649\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">现代 PTX Acquire-Release 单向握手</text>\n  <text x=\"498\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">生产者：先写数据 → 执行 <tspan font-weight=\"700\" fill=\"var(--warning)\">Release</tspan> 标记旗帜</text>\n  <text x=\"498\" y=\"110\" font-size=\"12\" fill=\"var(--muted-foreground)\">（保证旗帜前的所有写操作先落盘，不重排到后面）</text>\n  <text x=\"498\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">消费者：执行 <tspan font-weight=\"700\" fill=\"var(--success)\">Acquire</tspan> 看到旗帜 → 再读数据</text>\n  <text x=\"498\" y=\"156\" font-size=\"12\" fill=\"var(--muted-foreground)\">（保证后续读操作必读到最新值，不提前穿透 L1）</text>\n  <text x=\"649\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">比粗暴全向内存栅栏延迟更低、精准定向保序</text>\n</svg>",
+      "svg_caption": "图解 2：CTA / Cluster / Device / System 嵌套可见作用域与 Acquire-Release 单向无乱序配对机理",
+      "body_html": "<p><strong>审题辨析要点：</strong></p><ul><li><strong>切勿混淆“内存栅栏”与“执行同步栅栏”（Q4, Q20）：</strong>执行同步栅栏让所有参与线程在同一点停步对齐；内存栅栏只管“当前线程的读写序与缓存可见性”，绝不阻塞其他线程！</li><li><strong>作用域宁准勿大（Q9, Q20）：</strong>同 SM 本块内用 CTA 级；同 GPC 块簇内用 Cluster 级；同卡不同 SM 跨块通信（如 Q9、Q20）在共享 L2 缓存汇合，必须用 <strong>Device / GPU 级</strong>；多卡 NVLink 或 CPU-GPU 交互才动用最昂贵的 System 级。</li><li><strong>单向成对原则（Q16, Q20）：</strong>生产端写完数据后用 <strong>Release</strong> 置位标志，消费端用 <strong>Acquire</strong> 观测标志（自动绕过过时 L1 缓存），一放一收成对才构成严密的跨线程 Happens-Before 关系。</li></ul>"
+    },
+    {
+      "title": "专题三：64 位 mbarrier 相位状态机与 Hopper DSMEM 跨块规约闭环（覆盖 Q3, Q5, Q6, Q7, Q10, Q11, Q15, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：Hopper DSMEM 跨 CTA 规约（tiny_gemm/mma.cuh）全流程与双屏障分工</text>\n\n  <rect x=\"24\" y=\"46\" width=\"180\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"114\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Step A: 块簇初始化</text>\n  <text x=\"114\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. mbar_init(&amp;bar, 1)</text>\n  <text x=\"114\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. fence_barrier_init</text>\n  <text x=\"114\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. expect_tx(总字节)</text>\n  <text x=\"114\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">4. cluster_arrive</text>\n\n  <line x1=\"204\" y1=\"98\" x2=\"228\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"232\" y=\"46\" width=\"176\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Step B: 块内计算与汇聚</text>\n  <text x=\"320\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">各 Warp 算 MMA 切片</text>\n  <text x=\"320\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写本地 s_partial</text>\n  <text x=\"320\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">块内同步 + 跨 Warp 加</text>\n  <text x=\"320\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（顺带掩盖 Step A 握手）</text>\n\n  <line x1=\"408\" y1=\"98\" x2=\"432\" y2=\"98\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"436\" y=\"46\" width=\"184\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"528\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Step C: DSMEM 跨块直写</text>\n  <text x=\"528\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">1. cluster_wait 确认就绪</text>\n  <text x=\"528\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. mapa 映射对端地址</text>\n  <text x=\"528\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 异步直写 s_inbox</text>\n  <text x=\"528\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">   并自动扣减对端 bar</text>\n\n  <line x1=\"620\" y1=\"98\" x2=\"644\" y2=\"98\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"648\" y=\"46\" width=\"168\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"732\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Step D: 相位唤醒写出</text>\n  <text x=\"732\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. wait_parity(bar, 0)</text>\n  <text x=\"732\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. 汇总全簇收件箱</text>\n  <text x=\"732\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 写出最终输出张量</text>\n  <text x=\"732\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（全程零 HBM 临时缓冲）</text>\n\n  <text x=\"420\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核心记忆：块簇屏障（cluster arrive/wait）保护“写前就绪”，mbarrier 事务计数保护“收齐后消费”！</text>\n</svg>",
+      "svg_caption": "图解 3：SGLang tiny_gemm/mma.cuh 中 Hopper 4-CTA 块簇 DSMEM 跨块片上规约的 4 步硬件协议流",
+      "body_html": "<p><strong>现代 Hopper 异步同步三大精髓：</strong></p><ol><li><strong>mbarrier 双归零翻相（Q5, Q7, Q17, Q21）：</strong>必须同时满足到达计数=0 且期待字节数=0，硬件才将相位位在 0 ↔ 1 间翻转并自动重置计数。生产者首轮面对空槽等相位 1（新初始化屏障在相位 0，故立刻零阻塞放行），是实现免分支循环流水线的点睛之笔。</li><li><strong>命名屏障与 Arrive/Sync 解耦（Q3, Q10, Q15）：</strong>0~15 号槽位让 Warp 专业化生产组与消费组各自局部同步，Arrive 后不停步直接推进下一拍。</li><li><strong>DSMEM 双屏障分工与延迟掩盖（Q6, Q11, Q18, Q22）：</strong>如上图解所示，<code>cluster_arrive_relaxed</code> 提前放在计算前，<code>cluster_wait</code> 放在跨块发数前，靠本地 MMA 计算白嫖掩盖块簇握手延迟；随后 <code>mapa</code> 映射目标 Rank 地址，<code>st.async</code> 一步完成“片上 SM-to-SM 推数 + 自动扣减对端 mbarrier 期待字节数”，彻底绕开片外 HBM！</li></ol>"
+    }
+  ]
+}

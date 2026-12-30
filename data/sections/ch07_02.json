@@ -1,0 +1,921 @@
+{
+  "id": "ch07_02",
+  "chapter": 7,
+  "section": "7.2",
+  "title": "Hopper（SM90）革命：WGMMA、TMA、mbarrier 与 Warp 专业化",
+  "subtitle": "解密现代 GPU 异步编程范式的真正分水岭：深入 Warpgroup 级异步 WGMMA、单线程硬件多维搬运引擎 TMA、双倒计数 mbarrier 相位状态机，以及打破寄存器僵局的 Warp 专业化与 setmaxnreg 动态重分配。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "7.1 矩阵专用单元原理：WMMA、PTX mma.sync 与 ldmatrix 片段布局",
+    "3.3 线程块同步栅栏、内存一致性模型与 Hopper DSMEM 块簇同步"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Warpgroup 与异步张量指令 WGMMA",
+      "summary": "理解 Hopper 为何将协同粒度从单 Warp 扩大至 4 Warp（128 线程）Warpgroup，掌握 WGMMA 凭 64 位共享内存描述符直读矩阵免 ldmatrix 及异步记分牌四步协议。"
+    },
+    {
+      "id": "K2",
+      "name": "张量内存加速器（TMA）多维硬件搬运",
+      "summary": "对比 cp.async 与 TMA 的代际差异，掌握主机端 CUtensorMap 描述符编码、设备端单线程异步发起、硬件自动越界填零、自动 Swizzle 落盘与块簇多播机制。"
+    },
+    {
+      "id": "K3",
+      "name": "mbarrier 双倒计数与 Phase Flip 状态机",
+      "summary": "透彻理解 64 位 mbarrier 内部的相位位、线程到达计数与字节交易计数（tx-count）三元组，证明环形缓冲生产者相位 1 与消费者相位 0 实现无分支互锁的机理。"
+    },
+    {
+      "id": "K4",
+      "name": "跨代理（Generic / Async）内存序与围栏",
+      "summary": "明辨通用代理与异步代理的独立内存视图，掌握 fence.mbarrier_init、fence.proxy.async 的必用场景及 mbarrier 等待自带 acquire 语义的免围栏条件。"
+    },
+    {
+      "id": "K5",
+      "name": "Warp 专业化与寄存器动态重分配（setmaxnreg）",
+      "summary": "剖析生产者-消费者分工下的异构寄存器需求冲突，定量核算 SM90 65,536 寄存器池的动态降配（dec）与升配（inc）方案，彻底消除局部内存溢出。"
+    },
+    {
+      "id": "K6",
+      "name": "多级环形流水线抽象与双 WG Ping-Pong 重叠",
+      "summary": "掌握单整型编码 (index, phase) 的流水线状态机、elect_one 单代表释放机制，以及双数学 Warpgroup 借命名屏障错峰重叠 WGMMA 与 Softmax/尾声的高级编排。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、Warpgroup 异步张量革命",
+      "title": "WGMMA 为何必须升级到 128 线程协同并直接从共享内存描述符取数？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在 7.1 节中，Ampere（SM80）的 <code>mma.sync.m16n8k16</code> 已经把单条指令算力推升至 4,096 FLOPs。可到了 Hopper（SM90 / H100）时代，单颗 SM 内的 BF16 张量核心算力暴涨了 3 倍以上（FP8 更是翻倍至 6 倍），如果继续沿用单线程束（32 线程）同步发射 <code>m16n8k16</code> 的老路，硬件会立刻撞上三堵新墙：① <strong>寄存器堆爆炸</strong>：A 和 B 每次都要通过 <code>ldmatrix</code> 先搬进寄存器中转，再喂给张量核心，仅仅装填操作数和累加器就会把每线程 255 个寄存器的上限吃干抹净；② <strong>单指令分块太小</strong>：M=16、N=8 的表面积/体积比（即算术强度）不够高，重复读取同一元素的片上共享内存带宽消耗过大；③ <strong>同步阻塞浪费</strong>：线程束发完 <code>mma.sync</code> 后难以把张量核心计算与标量指令发射彻底异步解耦。</p><p>于是，Hopper 架构引爆了一场从“单 Warp 同步”向<strong>“线程束组异步”</strong>的彻底范式革命——引入了全新的硬件协作层级 <strong>线程束组（Warpgroup，固定由连续 4 个 Warp 共 128 条线程构成，起始 Warp 编号必须为 4 的倍数）</strong>，以及第四代异步矩阵指令 <strong>WGMMA（Warpgroup Matrix Multiply-Accumulate）</strong>。它的四大硬件突破环环相扣：</p><ol><li><strong>巨型计算原子（最高单指令 64×256×16）：</strong>128 条线程协同发射一条 WGMMA 指令，固定计算 <code>M = 64</code> 行，<code>N</code> 可灵活取 8 到 256 之间任意 8 的倍数（如 <code>m64n256k16</code> 单条指令高达 <code>2 × 64 × 256 × 16 = 524,288 FLOPs</code>，是 Ampere 单条 <code>m16n8k16</code> 的整整 <strong>128 倍</strong>！），算术强度大幅拔高。</li><li><strong>共享内存描述符直通（SMEM Descriptor），彻底解放寄存器：</strong>这是 WGMMA 最震撼的物理革新——右操作数 B <strong>永远直接由张量核心从共享内存读取</strong>，左操作数 A 也支持 SS 模式（A、B 均直读共享内存）或 RS 模式（A 在寄存器、B 直读共享内存，极适合 FlashAttention 中间矩阵 P 直接从寄存器喂入）。开发者只需在 64 位整数寄存器里拼出一个轻量级<strong>共享内存矩阵描述符</strong>（编码了起始地址、Swizzle 模式 32B/64B/128B 以及行列跨步），张量核心硬件便自带地址生成与 Swizzle 解码电路直接去共享内存拉数据，彻底省掉了 <code>ldmatrix</code> 和海量输入操作数寄存器！</li><li><strong>真正异步后台执行与记分牌四步协议：</strong>WGMMA 一旦发射就立刻返回控制权，128 条线程可以马上去执行标量指数、缩放或控制流指令，让 CUDA Core / SFU 与张量核心真正并发。为了保证异步读写不发生数据冒险，必须严格遵循硬件四步纪律：<strong>① 围栏对齐</strong>（确保先前对累加器或 A 寄存器的普通写操作对张量核心可见）→ <strong>② 异步连发</strong>（向硬件队列塞入一批 WGMMA 指令）→ <strong>③ 批次提交</strong>（把之前未提交的指令打包为一个编号组 Group）→ <strong>④ 深度等待</strong>（<code>wait_group N</code> 表示最多只允许队列里还有 N 个未完成组，填 0 代表全部算完，填 1 则允许在等待最老一组的同时让新一组继续在后台狂奔）。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"295\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">代际架构范式跃迁：Ampere (SM80) 同步 Warp MMA vs Hopper (SM90) 异步 Warpgroup WGMMA + TMA</text>\n\n  <!-- Top Row: Ampere SM80 -->\n  <rect x=\"20\" y=\"42\" width=\"800\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Ampere (SM80) 同步单 Warp 数据路径（全员搬运 + 全员中转寄存器）</text>\n\n  <rect x=\"36\" y=\"76\" width=\"136\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"104\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HBM 全局显存</text>\n  <text x=\"104\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每线程算地址+判界</text>\n\n  <line x1=\"172\" y1=\"105\" x2=\"218\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"195\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">cp.async</text>\n\n  <rect x=\"224\" y=\"76\" width=\"138\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"293\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">共享内存 SMEM</text>\n  <text x=\"293\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">手算 Swizzle 写入</text>\n\n  <line x1=\"362\" y1=\"105\" x2=\"416\" y2=\"105\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"389\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">ldmatrix</text>\n\n  <rect x=\"422\" y=\"76\" width=\"166\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"505\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">寄存器堆（高压中转）</text>\n  <text x=\"505\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">A + B + D 全占寄存器</text>\n\n  <line x1=\"588\" y1=\"105\" x2=\"632\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"638\" y=\"76\" width=\"166\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"721\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1 Warp 同步 MMA</text>\n  <text x=\"721\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">m16n8k16 阻塞执行</text>\n\n  <!-- Bottom Row: Hopper SM90 -->\n  <rect x=\"20\" y=\"164\" width=\"800\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"36\" y=\"186\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Hopper (SM90) 异步专业化数据路径（单线程 TMA + Warpgroup WGMMA 直读 SMEM）</text>\n\n  <rect x=\"36\" y=\"198\" width=\"152\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">HBM + TMA 硬件引擎</text>\n  <text x=\"112\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1 线程发 1 条多维指令</text>\n  <text x=\"112\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">自带 OOB 填零 + Swizzle</text>\n\n  <line x1=\"188\" y1=\"230\" x2=\"254\" y2=\"230\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"221\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">TMA 异步</text>\n\n  <rect x=\"260\" y=\"198\" width=\"180\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"350\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">共享内存 + mbarrier</text>\n  <text x=\"350\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写完自动扣减 tx-count</text>\n  <text x=\"350\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需 ldmatrix 搬运 B (及 A)</text>\n\n  <line x1=\"440\" y1=\"230\" x2=\"546\" y2=\"230\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"493\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">64位描述符直通</text>\n  <text x=\"493\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">彻底绕过寄存器中转</text>\n\n  <rect x=\"552\" y=\"198\" width=\"252\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"678\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4 Warp (128 线程) 异步 WGMMA</text>\n  <text x=\"678\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">m64n256k16 巨型原子，后台异步运行</text>\n  <text x=\"678\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">累加器 D 留寄存器，同步发射其他指令</text>\n</svg>",
+      "svg_caption": "图 1：Ampere (SM80) 同步单 Warp MMA 路径 vs Hopper (SM90) 异步 TMA + Warpgroup WGMMA 直读共享内存路径全景对比"
+    },
+    {
+      "badge": "二、硬件多维搬运引擎",
+      "title": "张量内存加速器（TMA）：单线程单指令接管 1D~5D 搬运、越界填零与自动 Swizzle",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>虽然 WGMMA 极大提升了张量算力，但数据从 HBM 搬进共享内存的链路若还停留在 Ampere 的 <code>cp.async</code> 时代，整个 SM 仍会陷入“全员打杂算地址”的泥潭：用 <code>cp.async</code> 搬运一个高维张量分块，需要动员 128 甚至 256 条线程，每条线程都得用大量整数乘法、除法和取模算出自己那 16 字节的全局坐标，再用条件分支判断有没有越过矩阵真实边界，最后再手算 XOR Swizzle 偏移。结果整块芯片宝贵的指令发射槽、寄存器和整数 ALU 被搬运琐事吞噬了一大半。</p><p>Hopper 在每个 SM 中硬化了一台专职高维数据搬运的协处理器——<strong>张量内存加速器（TMA，Tensor Memory Accelerator）</strong>。TMA 把搬运工作彻底重构为“主机端预描述 + 设备端单线程点将”两步：</p><ul><li><strong>主机端预编码张量映射（Tensor Map）：</strong>启动核函数之前，CPU 调用驱动接口将 1D 至 5D 全局张量的基址、元素数据类型、各维总尺寸、各维字节步长、单次搬运的 Box 分块大小、L2 预取提升粒度（常见 256B）、越界填充模式以及目标共享内存的 <strong>Swizzle 交错模式（32B / 64B / 128B）</strong>全部打包进一个 64 字节对齐的硬件描述符对象，通过常量参数直接传入 GPU。</li><li><strong>设备端单线程单指令发起（Single-Thread Issue）：</strong>在 GPU 核函数内部，生产者线程束只需通过 <code>elect_one</code> 硬件选举指令推举出 <strong>唯一 1 条线程</strong>，递上目标共享内存地址、描述符指针、多维逻辑坐标 <code>(x, y, ...)</code> 和一个异步屏障地址，发射 <strong>1 条 TMA 批量张量拷贝指令</strong>就大功告成！剩余全部线程纹丝不动，零地址计算、零分支、零寄存器中转！</li><li><strong>硬件自带四大免费外挂：</strong>① <strong>越界自动填零（OOB Fill）</strong>：当矩阵尺寸不是分块大小的整数倍时（例如 Decode 只有 10 行 Token 而 Box 高 64 行），超出边界的 54 行硬件直接给共享内存填 0，绝不越界访问 HBM 也不需要任何 <code>if</code> 判断；② <strong>落盘自动 Swizzle</strong>：数据按行从 HBM 读入，写入共享内存瞬间硬件自动按 128B 异或交错排好，出炉即与 WGMMA 描述符零 Bank 冲突对接；③ <strong>支持块簇多播（Cluster Multicast）</strong>：当多个 CTA 组成线程块簇共享同一份权重或激活时，TMA 只需从 HBM 读取一次数据，经由片上块簇互连网络同时广播写入最多 16 个 CTA 的共享内存中，成倍削减 HBM 带宽压力；④ <strong>支持双向搬运与规约写回</strong>：TMA 不仅能从全局显存搬到共享内存（Load），还能反过来把尾声结果从共享内存整块异步写回甚至原子累加回全局显存（TMA Store / Reduce）。</li></ul><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>对比维度</th><th>Ampere 异步拷贝（cp.async）</th><th>Hopper 张量内存加速器（TMA）</th></tr></thead><tbody><tr><td>发起线程数</td><td>需要整个线程束乃至整个线程块全员参与</td><td>仅需 1 个线程（单线程单指令）即可搬运整块数十 KB 数据</td></tr><tr><td>维度与越界处理</td><td>仅 1D 线性地址（4B/8B/16B），越界需手写分支谓词</td><td>原生 1D~5D 多维坐标寻址，硬件自动越界填零（OOB Fill）</td></tr><tr><td>共享内存 Swizzle</td><td>每条线程必须手动执行位异或运算重算偏移</td><td>硬件在写入 SMEM 瞬间零代价自动完成 32B/64B/128B Swizzle</td></tr><tr><td>完成同步机制</td><td>基于线程私有提交组（commit_group / wait_group）</td><td>硬件直接按完成字节数扣减 mbarrier（tx-count 精确通知全块/全簇）</td></tr><tr><td>跨 CTA 数据共享</td><td>各 CTA 重复读取 HBM 或依赖 L2 命中</td><td>原生支持 Cluster Multicast 一次 HBM 读取广播给同簇多个 CTA</td></tr></tbody></table></div>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、异步同步心脏与跨代理内存序",
+      "title": "mbarrier 双倒计数状态机、Phase Flip 无分支奥秘与 Generic/Async 跨代理围栏",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>当 TMA 在后台默默搬运 16 KB 数据、WGMMA 在另一个硬件单元疯狂算矩阵时，传统的全块同步栅栏已经彻底失效——因为它会把生产者、消费者统统定身卡死，彻底毁掉流水线重叠！Hopper 把一切异步协作的神经中枢统一到了共享内存中一个仅占 8 字节（64 位）的硬件状态对象——<strong>异步内存屏障（mbarrier）</strong>之上。</p><p>要真正写对不死锁的 Hopper 核函数，必须彻底看穿 <code>mbarrier</code> 内部维护的<strong>硬件三元组状态机</strong>：① <strong>1 比特当前阶段位（Phase，0 或 1）</strong>，刚初始化时为 <code>0</code>；② <strong>线程到达倒计数（Pending Arrival Count）</strong>，初值由初始化函数指定，每次线程执行 <code>arrive</code> 就减 1；③ <strong>字节交易倒计数（Pending Transaction Count，简称 tx-count）</strong>，初值为 0。<strong>硬件翻转铁律：当且仅当“线程到达倒计数”与“字节交易倒计数”两者同时归零的瞬间，当前阶段宣告圆满结束，硬件自动把 Phase 位取反（0→1 或 1→0）并将线程到达倒计数自动重装回初始值，准备迎接下一轮！</strong></p><p>结合这条铁律，就能瞬间悟透 TMA 生产者必写的三段式组合拳为何缺一不可：假设 <code>full_bar</code> 初始化期望到达数为 1。生产者代表线程先调用 <strong><code>arrive_and_expect_tx(full_bar, B)</code></strong>——这一条原子硬件动作把 <code>tx-count</code> 加上预期总字节数 <code>B</code>，同时把线程到达计数从 1 减到 0；此时因为 <code>tx-count = B &gt; 0</code>，屏障不会翻转！接着发射 1 条或多条绑定到 <code>full_bar</code> 的 TMA 搬运指令，每有一批字节真正落入共享内存，TMA 硬件就自动把 <code>tx-count</code> 减去对应字节数。待最后 1 个字节安稳落盘，<code>tx-count</code> 归零且到达数早就是 0，<code>full_bar</code> 瞬间自动翻转 Phase 位，唤醒正在睡眠轮询（支持带挂起休眠提示的 <code>try_wait.parity</code>，避免空转烧电和抢占共享内存带宽）的消费者 Warpgroup！<strong>致命反例警告：如果忘了设置 <code>expect_tx</code> 或字节数少算了，到达数一归 0 屏障就当场秒翻，消费者冲进去读到的全是未到达的陈旧脏数据！</strong></p><p>接下来揭秘多级环形缓冲中令无数初学者直呼精妙的<strong>相位奇偶初始化定理</strong>：<code>mbarrier</code> 的等待指令 <code>wait_parity(bar, p)</code> 的语义是<strong>“等待阶段 <code>p</code> 结束”——换言之，只要屏障当前的硬件阶段位不等于 <code>p</code>，就立刻放行；只有相等时才阻塞等待！</strong>对于刚刚初始化的 <code>full_bar</code> 与 <code>empty_bar</code>，硬件初始阶段位都是 <code>0</code>。现在设定：<strong>消费者初始期望相位为 <code>0</code>，生产者初始期望相位为 <code>1</code>（即 <code>phase ^ 1</code>）</strong>：</p><ul><li><strong>第 0 圈（环形缓冲全空）：</strong>生产者首次往槽位写入前调用 <code>wait(empty_bar[s], 1)</code>——因为 <code>empty_bar[s]</code> 当前为 <code>0 ≠ 1</code>，硬件判定“虚构的上一轮早已消费完毕”，<strong>零阻塞直接放行</strong>，完全省掉 <code>if (iter &gt;= stages)</code> 的分支特判！而消费者首次调用 <code>wait(full_bar[s], 0)</code>——因为 <code>full_bar[s]</code> 当前为 <code>0 == 0</code>，被稳稳拦住，直到 TMA 写完将 <code>full_bar[s]</code> 翻为 <code>1</code> 才放行！</li><li><strong>第 1 圈（双方绕满一圈，相位同时异或翻转）：</strong>生产者转回来再次尝试覆盖槽位 <code>s</code>，此时生产者期望相位已翻为 <code>0</code>，调用 <code>wait(empty_bar[s], 0)</code>——倘若消费者还没用完（<code>empty_bar[s]</code> 仍是 <code>0</code>），生产者就会被<strong>精准拦停防止踩踏</strong>！直到消费者算完执行 <code>arrive(empty_bar[s])</code> 把它翻成 <code>1</code>，生产者才获准覆盖槽位！如此周而复始，循环往复至无穷轮！</li></ul><p>最后必须掌握 Hopper 的<strong>双代理内存一致性模型（Generic Proxy vs Async Proxy）</strong>。在 Hopper 芯片内部，普通 CUDA 线程读写共享内存走的是<strong>通用代理（Generic Proxy）</strong>通道，而 TMA 与 WGMMA 硬件引擎访问共享内存走的是独立的<strong>异步代理（Async Proxy）</strong>通道，两大通道之间默认不自动保证彼此写入立即可见！牢记三条跨代理围栏铁律：① <strong>初始化屏障后</strong>，必须执行 <code>fence.mbarrier_init.release.cluster</code>（配合块/簇同步），才能把通用代理初始化好的 <code>mbarrier</code> 安全发布给 TMA 等异步引擎；② <strong>通用写共享内存 → 异步读（如普通线程算完量化缩放写进 SMEM，随后交给 WGMMA 或 TMA Store 读出）</strong>，中间必须插 <code>fence.proxy.async.shared::cta</code> 刷通跨代理可见性；③ <strong>TMA 异步写共享内存 → 通用读</strong>，只要消费者是通过成功等待该 TMA 绑定的 <code>mbarrier</code> 跨过同步点，由于默认 <code>try_wait.parity</code> 自带 <code>.acquire.cta</code> 跨代理同步语义，硬件已经自动保证了写入可见，<strong>无需再多插一道异步代理围栏</strong>。</p>",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"295\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">mbarrier 64 位双倒计数状态机与 2 级环形缓冲 Phase 翻转演化（消除首轮特判的奥秘）</text>\n\n  <!-- Left: 64-bit internal anatomy -->\n  <rect x=\"20\" y=\"42\" width=\"330\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"185\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">64 位 mbarrier 硬件内部结构（位于 SMEM）</text>\n\n  <rect x=\"36\" y=\"78\" width=\"298\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"185\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 当前阶段位 Phase（1 bit：0 ↔ 1 翻转）</text>\n  <text x=\"185\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">刚初始化完成时硬件置为 Phase = 0</text>\n\n  <rect x=\"36\" y=\"126\" width=\"298\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"185\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 线程到达倒计数 Pending Arrival Count</text>\n  <text x=\"185\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">初值由 init(count) 给定，每 arrive 一次减 1</text>\n\n  <rect x=\"36\" y=\"178\" width=\"298\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"185\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 字节交易倒计数 Pending TX Bytes</text>\n  <text x=\"185\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">expect_tx 注入 +B，TMA 落盘后自动 −B</text>\n\n  <rect x=\"36\" y=\"230\" width=\"298\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"185\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双计数同时归 0 → Phase 翻转并自动重装！</text>\n\n  <!-- Right: Phase Flip Timeline -->\n  <rect x=\"368\" y=\"42\" width=\"452\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"594\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">单槽位满/空双屏障 Phase 握手演化（初始皆为 Phase 0）</text>\n\n  <rect x=\"384\" y=\"78\" width=\"420\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"594\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 0 圈（生产者初始相位 p=1，消费者 p=0）</text>\n  <text x=\"594\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生产者 wait(empty, 1)：empty 现为 0≠1 → 瞬间通过不阻塞！</text>\n\n  <line x1=\"594\" y1=\"120\" x2=\"594\" y2=\"136\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"384\" y=\"138\" width=\"420\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"594\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">TMA 写完触发 full_bar 翻转（Phase 0 → 1）</text>\n  <text x=\"594\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">消费者 wait(full, 0)：原 0==0 阻塞，翻为 1≠0 立刻唤醒开算！</text>\n\n  <line x1=\"594\" y1=\"180\" x2=\"594\" y2=\"196\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"384\" y=\"198\" width=\"420\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"594\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 1 圈（双方皆翻转：生产者等 p=0，消费者等 p=1）</text>\n  <text x=\"594\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">此时 empty 仍为 0，生产者 wait(empty, 0) 被精准拦住防覆写！</text>\n  <text x=\"594\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">待消费者 WGMMA 结束 arrive empty（0→1），生产者放行写第 1 圈</text>\n</svg>",
+      "svg_caption": "图 2：64 位 mbarrier 内部双倒计数硬件结构（左）与单槽位 Phase 0/1 无分支互锁演化状态机（右）"
+    },
+    {
+      "badge": "四、Warp 专业化与寄存器重分配",
+      "title": "打破 65,536 寄存器均分僵局：生产者-消费者分工与 setmaxnreg 动态调仓",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>把 TMA 和 WGMMA 塞进同一个线程块后，一个前所未有的硬件资源失衡爆发了。在传统的“同构（Homogeneous）线程块”编程模式中，块内所有线程都既要参与数据搬运，又要参与矩阵乘加，编译器只能按最复杂的计算路径，给全块每一条线程分配<strong>完全相同的寄存器预算</strong>。</p><p>现在我们来算一笔极其残酷的 H100 片上硬件红线账本：H100 每个 SM 总计拥有 <strong>65,536 个 32 位寄存器</strong>（每条线程硬件硬上限为 255 个）。一个典型的 Hopper 高性能 GEMM 或 FlashAttention-3 线程块，为了实现 TMA 与计算彻底解耦并用两个数学计算组交替隐藏尾声延迟，往往配置 <strong>3 个 Warpgroup（共 12 个 Warp = 384 条线程）</strong>：其中 1 个 Warpgroup（128 线程，实际常只需 1 个 Warp 干活）充当专职的 <strong>DMA 生产者</strong>（只负责发几条 TMA 指令和管屏障，满打满算不到 32 个寄存器就绰绰有余），另外 2 个 Warpgroup（256 线程）充当 <strong>Math 消费者</strong>（各持一块 64×128 或 64×256 的 FP32 累加器片段 + 缩放/Softmax 状态，每人渴求高达 <strong>232 个寄存器</strong>）。</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>分配模式（384 线程 / CTA）</th><th>DMA 生产者 WG（128 线程）</th><th>Math 消费者 WG0（128 线程）</th><th>Math 消费者 WG1（128 线程）</th><th>全 SM 寄存器总占用（上限 65,536）</th><th>是否发生寄存器溢出</th></tr></thead><tbody><tr><td>传统静态均分上限</td><td>168 reg/线程（浪费 128 个！）</td><td>168 reg/线程（缺口 64 个！）</td><td>168 reg/线程（缺口 64 个！）</td><td>384 × 168 = 64,512</td><td>严重溢出至 Local Memory，性能腰斩</td></tr><tr><td>Hopper setmaxnreg 动态重分配</td><td>降配至 40 reg/线程（仅占 5,120）</td><td>升配至 232 reg/线程（占 29,696）</td><td>升配至 232 reg/线程（占 29,696）</td><td>5,120 + 59,392 = 64,512</td><td>0 溢出！蓄满全套 FP32 累加器</td></tr></tbody></table></div><p>这正是 Hopper 最具艺术性的微架构神技——<strong>线程束专业化（Warp Specialization）配合硬件寄存器动态重分配指令（<code>setmaxnreg</code>）</strong>！核函数入口一经判定角色分支：DMA 生产者 Warpgroup 立刻执行 <strong><code>setmaxnreg.dec</code></strong>，主动把自己的寄存器配额削减到极低的 <code>40</code>（甚至 <code>24</code>），把省出来的上万个物理寄存器退还给 SM 的硬件寄存器池；与此同时，两个 Math 消费者 Warpgroup 执行 <strong><code>setmaxnreg.inc</code></strong>，从池中动态认领扩容到 <code>232</code>（或 <code>240</code>）个寄存器！</p><p>工程落地时必须谨记 <strong>setmaxnreg 三大硬件铁律</strong>：① <strong>以 Warpgroup 为单位同步执行</strong>：必须是整个 128 线程的 Warpgroup 全员共同执行降配或升配；② <strong>粒度必须为 8 的倍数且不超过 255</strong>（如 24、40、168、232、240）；③ <strong>严防池枯竭死锁</strong>：<code>setmaxnreg.inc</code> 在池中空闲寄存器不足时会阻塞挂起等待其他 Warpgroup 归还，因此生产者分支必须先进入并执行 <code>dec</code>，且在多角色分支分道扬镳之后，绝不允许某一方再误调全块范围的同步栅栏，否则另一方永远到不了而永久锁死！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、工业级多级流水线与乒乓编排",
+      "title": "PipelineStateSimple 单整型编码、elect_one 减竞与双 WG Ping-Pong 极致重叠",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>把 TMA、WGMMA、mbarrier 与 Warp 专业化四大部件组装进生产级推理内核（如 SGLang 集成的 FlashAttention-3 / CuTe DSL 流水线库 <code>pipeline.py</code>）时，代码复杂度和细微竞态极易失控。工业界总结出了三项极其优雅的高阶软件工程范式：</p><ul><li><strong>单整型相位状态机（PipelineStateSimple）：</strong>在环形缓冲区（设级数为 <code>S</code>，常取 2、3、4 等）推进时，传统写法需要同时维护槽位索引 <code>index</code> 和奇偶相位 <code>phase</code> 两个变量，每轮都要写条件判断“如果 <code>index == S</code> 则归零并翻转 <code>phase</code>”。SGLang / FlashAttention 的 <code>PipelineStateSimple</code> 仅用 <strong>1 个 32 位整数 <code>phase_index</code></strong> 就把两者一网打尽：生产者初始化为 <code>S</code>（此时 <code>index = S mod S = 0</code>，<code>phase = S // S = 1</code>），消费者初始化为 <code>0</code>（<code>index = 0, phase = 0</code>）；每轮推进只需一条无分支加法 <code>phase_index += 1</code>！当级数 <code>S</code> 是 2 的幂时，求模与整除自动编译为 1 条位掩码与 1 条右移指令，彻底消灭条件跳转与额外寄存器！</li><li><strong>elect_one 单代表释放机制：</strong>在消费者算完一个共享内存槽位、通知 <code>empty_bar</code> 释放时，如果 128 条线程同时去对共享内存里的同一个 <code>mbarrier</code> 执行 <code>arrive</code>，不仅会产生严重的硬件串行原子争抢，还把 <code>empty_bar</code> 的初始到达计数拉高到 128。工业级做法是先确保线程束内所有线程都已收敛（必要时插入束内同步；若刚从 <code>wgmma.wait_group</code> 走出则硬件本就收敛，可直接省去束内同步），再调用硬件选举指令 <code>elect.sync</code>（<code>elect_one</code>）只挑出每束唯一 1 条活跃线程执行 <code>arrive</code>，将同步争用瞬间压低 32 倍！</li><li><strong>双数学 Warpgroup 乒乓调度（Ping-Pong Scheduling）：</strong>在 FlashAttention-3 中，每个注意力分块既包含计算密集的张量核心操作（Q×K<sup>T</sup> 与 P×V 的 WGMMA），又包含严重依赖特殊函数单元（SFU，计算 <code>exp2</code>）和标量 CUDA Core 的在线 Softmax。如果两个数学 Warpgroup 步调一致同时跑 WGMMA、再同时跑 Softmax，那么在跑 Softmax 时昂贵的张量核心就会大面积空转！通过两个<strong>命名屏障（Named Barrier，硬件支持 16 组独立编号，可指定仅同步 128 或 256 线程，而不打扰 DMA 生产者）</strong>，让 WG0 抢先执行 WGMMA 时 WG1 错峰执行上一块的 Softmax 与尾声写回；WG0 算完 WGMMA 后立刻通过 <code>bar.arrive</code> 释放许可让 WG1 接管张量核心，自己切去算 Softmax——这种“乒乓交错”令张量核心与 SFU 特殊函数单元双双趋近 100% 满载，成为 Hopper 性能横扫千军的终极利器。</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "Hopper (SM90) Warp 专业化异步流水线推演沙盘：TMA + mbarrier + WGMMA 全重叠",
+    "subtitle": "5 步还原 384 线程 CTA 如何通过寄存器重分配、单线程 TMA 搬运、双计数相位翻转与双 WG 乒乓交错跑满 H100",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "按角色分道扬镳 + setmaxnreg 动态寄存器重分配",
+        "desc": "384 线程 CTA 划分为 1 个 DMA 生产者 Warpgroup（128 线程）和 2 个 Math 消费者 Warpgroup（256 线程）。DMA 组立即调用 setmaxnreg.dec 降配至 40 寄存器归还池中，2 个 Math 组调用 setmaxnreg.inc 升配至 232 寄存器。",
+        "metrics": [
+          {
+            "label": "DMA 组配额",
+            "value": "40 reg/线程",
+            "tone": "primary"
+          },
+          {
+            "label": "Math 组配额",
+            "value": "232 reg/线程",
+            "tone": "success"
+          },
+          {
+            "label": "SM 寄存器总耗",
+            "value": "64,512 / 65,536",
+            "tone": "success"
+          },
+          {
+            "label": "局部内存溢出",
+            "value": "0 字节",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：寄存器重分配完成，Math WG0/WG1 成功装下全部 FP32 累加器片段且零溢出。",
+        "points": [
+          "若不采用动态重分配，384 线程均分 65,536 寄存器每人仅 168 个，Math 组必将严重溢出到慢速局部内存。",
+          "重分配粒度硬件固定为 8 的倍数，且必须由整个 128 线程 Warpgroup 同步共同执行。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：Warp 专业化寄存器动态重分配（setmaxnreg 打破 65,536 寄存器均分僵局）</text>\n\n  <rect x=\"24\" y=\"44\" width=\"368\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"208\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">重分配前：384 线程静态均分（被迫溢出！）</text>\n  <rect x=\"42\" y=\"82\" width=\"102\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"93\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">DMA WG</text>\n  <text x=\"93\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">168 reg/线程</text>\n  <text x=\"93\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">浪费 128 个!</text>\n  <rect x=\"156\" y=\"82\" width=\"102\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"207\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Math WG0</text>\n  <text x=\"207\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">168 reg/线程</text>\n  <text x=\"207\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">不够用→Spill</text>\n  <rect x=\"270\" y=\"82\" width=\"102\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"321\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Math WG1</text>\n  <text x=\"321\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">168 reg/线程</text>\n  <text x=\"321\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">不够用→Spill</text>\n  <text x=\"208\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">缺口 64 reg/线程导致大规模局部内存溢出</text>\n\n  <line x1=\"392\" y1=\"125\" x2=\"438\" y2=\"125\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"444\" y=\"44\" width=\"372\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"630\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">重分配后：按角色按需切分（严丝合缝 0 溢出）</text>\n  <rect x=\"462\" y=\"82\" width=\"84\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"504\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">DMA WG</text>\n  <text x=\"504\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">降配 40</text>\n  <text x=\"504\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅占 5,120</text>\n  <rect x=\"558\" y=\"82\" width=\"118\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"617\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math WG0</text>\n  <text x=\"617\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">升配 232</text>\n  <text x=\"617\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">占 29,696</text>\n  <rect x=\"686\" y=\"82\" width=\"114\" height=\"72\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"743\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math WG1</text>\n  <text x=\"743\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">升配 232</text>\n  <text x=\"743\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">占 29,696</text>\n  <text x=\"630\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总计 64,512 ≤ 65,536（SM 寄存器池完美收官）</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "初始化环形 mbarrier 阵列与跨代理可见性发布",
+        "desc": "DMA 代表线程预取主机传入的 CUtensorMap 描述符，初始化全部 S 级环形缓冲的 full_bar 和 empty_bar（硬件初态 Phase 皆为 0），随后执行 fence.mbarrier_init.release.cluster 与块内同步将屏障安全发布给 TMA 异步代理。",
+        "metrics": [
+          {
+            "label": "屏障初始 Phase",
+            "value": "0（硬件默认）",
+            "tone": "primary"
+          },
+          {
+            "label": "Producer 初态",
+            "value": "phase = 1",
+            "tone": "warning"
+          },
+          {
+            "label": "Consumer 初态",
+            "value": "phase = 0",
+            "tone": "primary"
+          },
+          {
+            "label": "跨代理围栏",
+            "value": "fence.mbarrier_init",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：所有 mbarrier 对 TMA 与 WGMMA 异步代理可见，双侧状态机就绪。",
+        "points": [
+          "Producer 初始设 phase = 1（即 PipelineStateSimple 初值为 stages），令第 0 圈 wait(empty, 1) 瞬间无阻塞放行。",
+          "若漏写 fence.mbarrier_init，TMA 异步引擎可能看到未初始化的脏屏障元数据导致不可预测挂死。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：单线程初始化环形 mbarrier 阵列 + 跨代理可见性围栏发布</text>\n\n  <rect x=\"24\" y=\"46\" width=\"246\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">选出 1 条代表线程初始化</text>\n  <text x=\"147\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 预取 CUtensorMap 描述符</text>\n  <text x=\"147\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② full_bar[0..S-1].init(1)</text>\n  <text x=\"147\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ empty_bar[0..S-1].init(N_c)</text>\n  <text x=\"147\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">所有屏障初始 Phase = 0</text>\n\n  <line x1=\"270\" y1=\"124\" x2=\"318\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"324\" y=\"46\" width=\"224\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"436\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">跨代理发布围栏</text>\n  <rect x=\"340\" y=\"88\" width=\"192\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"436\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">fence.mbarrier_init</text>\n  <text x=\"436\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">.release.cluster</text>\n  <text x=\"436\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">+ 块内/块簇同步栅栏</text>\n  <text x=\"436\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">确保 TMA 硬件引擎可见</text>\n\n  <line x1=\"548\" y1=\"124\" x2=\"596\" y2=\"124\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"602\" y=\"46\" width=\"214\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"709\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">双侧初始相位状态设定</text>\n  <rect x=\"618\" y=\"86\" width=\"182\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"709\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Producer：phase = 1</text>\n  <text x=\"709\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">第 0 圈等 empty 秒放行</text>\n  <rect x=\"618\" y=\"142\" width=\"182\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"709\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Consumer：phase = 0</text>\n  <text x=\"709\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">第 0 圈等 full 乖乖挂起</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "单线程注入 tx-count 并发起 TMA 多维硬件搬运",
+        "desc": "DMA 生产者仅用 1 条 elect_one 选出的线程工作：跨过 empty_bar[0] 后，对 full_bar[0] 原子执行 arrive_and_expect_tx(+StageBytes)，随即发射 1 条 2D TMA 指令。TMA 硬件在后台自动完成多维寻址、越界零填充与 128B Swizzle 写入。",
+        "metrics": [
+          {
+            "label": "发起线程数",
+            "value": "1 条线程",
+            "tone": "success"
+          },
+          {
+            "label": "越界处理分支",
+            "value": "0 条（硬件填零）",
+            "tone": "success"
+          },
+          {
+            "label": "Swizzle 计算指令",
+            "value": "0 条（硬件自动）",
+            "tone": "success"
+          },
+          {
+            "label": "屏障等待条件",
+            "value": "tx-count 归 0",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：TMA 引擎正将第 0 级数据灌入共享内存，生产者线程已立刻推进去发射第 1 级预取。",
+        "points": [
+          "先注入预期字节数 tx-count 再发 TMA，保证在所有字节真正写入 SMEM 前 full_bar[0] 绝不会提前翻转。",
+          "TMA 写入数据完全绕过寄存器堆，彻底解放生产者线程与 SM 寄存器带宽。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：生产者单线程注入预期字节数并触发 TMA 多维硬件异步搬运</text>\n\n  <rect x=\"24\" y=\"46\" width=\"232\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"140\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">DMA 生产者唯一代表线程</text>\n  <rect x=\"38\" y=\"82\" width=\"204\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"140\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">① wait(empty[0], 1) 秒过</text>\n  <rect x=\"38\" y=\"122\" width=\"204\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"140\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② arrive_expect_tx(+B)</text>\n  <rect x=\"38\" y=\"162\" width=\"204\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"140\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">③ 发射 TMA 2D(x, y) 搬运</text>\n\n  <line x1=\"256\" y1=\"124\" x2=\"306\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"312\" y=\"46\" width=\"244\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"434\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">硬件 TMA 异步拷贝单元</text>\n  <text x=\"434\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解析 CUtensorMap 多维步长</text>\n  <text x=\"434\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">越界行/列硬件自动填零</text>\n  <text x=\"434\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">落盘自动施加 128B Swizzle</text>\n  <rect x=\"328\" y=\"156\" width=\"212\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"434\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零寄存器占用 · 零地址 ALU 指令</text>\n\n  <line x1=\"556\" y1=\"124\" x2=\"606\" y2=\"124\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"612\" y=\"46\" width=\"204\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"714\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">full_bar[0] 实时状态</text>\n  <text x=\"714\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Arrival Count：1 → 0 ✓</text>\n  <text x=\"714\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">TX Bytes：B → 递减中...</text>\n  <text x=\"714\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未归零前 Phase 保持 0</text>\n  <text x=\"714\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">生产者立刻前去预取 Stage 1!</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "tx-count 归零翻转 full_bar → Warpgroup 直读描述符发射 WGMMA",
+        "desc": "TMA 写入最后 1 字节的瞬间，full_bar[0] 的 tx-count 归零触发硬件自动翻转（Phase 0→1）。Consumer 跨过 wait(full[0], 0)（自带 acquire 可见性），无需任何 ldmatrix，直接用 64 位共享内存描述符按四步协议异步连发 WGMMA。",
+        "metrics": [
+          {
+            "label": "单指令算力示例",
+            "value": "m64n256k16",
+            "tone": "success"
+          },
+          {
+            "label": "ldmatrix 指令数",
+            "value": "0 条（SMEM 直读）",
+            "tone": "success"
+          },
+          {
+            "label": "额外 proxy fence",
+            "value": "0 条（mbar 自带）",
+            "tone": "primary"
+          },
+          {
+            "label": "后台并发度",
+            "value": "TMA + WGMMA 重叠",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：WGMMA 异步点火运行在张量核心中，同时 TMA 正在后台搬运未来两级数据。",
+        "points": [
+          "严格遵循 wgmma.fence → 异步连发 → commit_group → wait_group 四步协议，确保寄存器写后读安全。",
+          "因 mbarrier.try_wait.parity 默认具备 .acquire.cta 语义，TMA 写入共享内存的数据立即可被消费者安全读取。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：TMA 扣零字节计数翻转 full_bar → Math Warpgroup 直读描述符发射 WGMMA</text>\n\n  <rect x=\"24\" y=\"46\" width=\"224\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"136\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">full_bar[0] 硬件翻转</text>\n  <text x=\"136\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最后 1 字节写入 SMEM</text>\n  <text x=\"136\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">TX Bytes 归零 → Phase 0→1</text>\n  <rect x=\"38\" y=\"144\" width=\"196\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"136\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">唤醒 Math Warpgroup</text>\n  <text x=\"136\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">自带 acquire 可见性保证</text>\n\n  <line x1=\"248\" y1=\"124\" x2=\"294\" y2=\"124\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"300\" y=\"46\" width=\"268\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"434\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">WGMMA 异步发射四步协议</text>\n  <rect x=\"316\" y=\"80\" width=\"236\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"434\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① wgmma.fence（锁定寄存器依赖）</text>\n  <rect x=\"316\" y=\"110\" width=\"236\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"434\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 连发多条 m64n256k16 (读 SMEM 描述符)</text>\n  <rect x=\"316\" y=\"140\" width=\"236\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"434\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ wgmma.commit_group（打包记分）</text>\n  <rect x=\"316\" y=\"170\" width=\"236\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"434\" y=\"187\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">④ wgmma.wait_group &lt;N&gt;（非阻塞流水）</text>\n\n  <line x1=\"568\" y1=\"124\" x2=\"614\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"620\" y=\"46\" width=\"196\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"718\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">片上资源并行状态</text>\n  <text x=\"718\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Tensor Core：算 Stage 0</text>\n  <text x=\"718\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">TMA 引擎：搬 Stage 1, 2</text>\n  <text x=\"718\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">CUDA Core：做标量/缩放</text>\n  <text x=\"718\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">三路硬件真异步重叠！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "elect_one 单代表释放槽位 + 双 Math WG 乒乓交错满载",
+        "desc": "Math WG 等待本级 WGMMA 全部用完共享内存后，每束仅由 elect_one 选出的 1 条线程 arrive empty_bar[0]（将其翻至 Phase 1，放行第 1 圈等待的 TMA 生产者）。两个 Math WG 借助命名屏障错峰交替占用 Tensor Core 与 SFU。",
+        "metrics": [
+          {
+            "label": "empty 释放竞态",
+            "value": "降低 32×",
+            "tone": "success"
+          },
+          {
+            "label": "命名屏障范围",
+            "value": "仅 Math WG (不卡 DMA)",
+            "tone": "primary"
+          },
+          {
+            "label": "Tensor Core 利用率",
+            "value": "趋近 100%",
+            "tone": "success"
+          },
+          {
+            "label": "SFU/Softmax 掩盖",
+            "value": "乒乓完全重叠",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：流水线进入稳态巡航，DMA、Tensor Core 与 SFU/CUDA Core 三轨硬件全面打满。",
+        "points": [
+          "命名屏障仅同步参与乒乓交错的数学 Warpgroup，绝不阻塞独立奔跑的 TMA 生产者。",
+          "PipelineStateSimple 仅靠单整型加一即完成环形槽位回绕与 Phase 奇偶翻转，零分支预测开销。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：槽位释放（elect_one arrive）与双 Math Warpgroup 乒乓交错满载甘特图</text>\n\n  <!-- Timeline rows -->\n  <text x=\"18\" y=\"68\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">DMA 生产 WG</text>\n  <rect x=\"128\" y=\"50\" width=\"120\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"188\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">TMA 搬 K0</text>\n  <rect x=\"254\" y=\"50\" width=\"120\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"314\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">TMA 搬 K1</text>\n  <rect x=\"380\" y=\"50\" width=\"120\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">TMA 搬 K2</text>\n  <rect x=\"506\" y=\"50\" width=\"120\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"566\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">TMA 搬 K3</text>\n  <rect x=\"632\" y=\"50\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"722\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">等 empty[0] 覆写下一轮</text>\n\n  <text x=\"18\" y=\"114\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math WG 0</text>\n  <rect x=\"128\" y=\"96\" width=\"84\" height=\"26\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"170\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等 K0</text>\n  <rect x=\"218\" y=\"96\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"308\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">WGMMA 满载计算</text>\n  <rect x=\"404\" y=\"96\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"494\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Softmax / 缩放 / 写回</text>\n  <rect x=\"590\" y=\"96\" width=\"222\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"701\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">WGMMA 下一 Tile（无缝接力）</text>\n\n  <text x=\"18\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Math WG 1</text>\n  <rect x=\"128\" y=\"142\" width=\"268\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"262\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Softmax / 缩放（让出张量核）</text>\n  <rect x=\"404\" y=\"142\" width=\"180\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"494\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">WGMMA 接管张量核！</text>\n  <rect x=\"590\" y=\"142\" width=\"222\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"701\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Softmax / 缩放（错峰执行）</text>\n\n  <rect x=\"128\" y=\"182\" width=\"684\" height=\"30\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"470\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">命名屏障 bar.sync / bar.arrive 协调错峰：Tensor Core 与 SFU/CUDA Core 双双接近 100% 利用率！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的 Hopper 异步硬件体系映射到 SGLang 真实源码：包含 TMA 描述符与设备端指令封装（ptx/async.cuh）、mbarrier 与命名屏障原语（ptx/barrier.cuh），以及 FlashAttention-3 / CuTe DSL 工业级多级流水线状态机（flash_attn/cute/pipeline.py）。",
+    "dictionary": [
+      {
+        "concept": "主机端 TMA 描述符编码",
+        "symbol": "host::tma::make_map",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "note": "调用驱动 cuTensorMapEncodeTiled 将 1D~5D 维度、步长、Box、L2 256B 提升与 Swizzle 编码进 CUtensorMap"
+      },
+      {
+        "concept": "设备端 2D TMA 异步加载与代理围栏",
+        "symbol": "ptx::cp_async_bulk_tensor_2d / fence_proxy_async_shared",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "note": "单线程发射 TMA 2D 搬运并绑定 mbarrier 字节完成计数；代理围栏打通通用写与异步读视图"
+      },
+      {
+        "concept": "mbarrier 双计数与休眠相位等待",
+        "symbol": "ptx::mbar_arrive_expect_tx / mbar_wait_parity_suspend",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "原子完成线程到达 + 注入预期字节数；带休眠提示的相位轮询避免空转浪费共享内存带宽"
+      },
+      {
+        "concept": "屏障初始化发布围栏与命名屏障",
+        "symbol": "ptx::fence_barrier_init / ptx::bar_sync",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "note": "fence.mbarrier_init.release.cluster 向异步代理发布屏障；bar.sync 支持局部线程子集乒乓同步"
+      },
+      {
+        "concept": "单整型流水线相位状态机",
+        "symbol": "PipelineStateSimple / make_pipeline_state",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/pipeline.py",
+        "note": "用单一 Int32 编码 (index, phase)，Producer 初值设为 stages（Phase=1）消除首轮特判"
+      },
+      {
+        "concept": "Warpgroup 寄存器动态重分配",
+        "symbol": "warpgroup_reg_dealloc<40> / warpgroup_reg_alloc<232>",
+        "file": "python/sglang/kernels/jit/csrc/gemm/vidu_s3_int8_sm90.cuh",
+        "note": "真实 SM90 核函数中生产者降配至 40 寄存器、数学消费者升配至 232 寄存器的经典实践"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：TMA 与代理围栏 (ptx/async.cuh)",
+        "title": "主机 CUtensorMap 编码、设备单线程 2D TMA 搬运与跨代理围栏",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh",
+        "lines": "L24-L69, L149-L151, L229-L260",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>彻底替代 Ampere 全员算地址、判越界的 <code>cp.async</code> 模式，让单条线程凭借主机预编码的多维描述符驱动 SM 内的 TMA 硬件引擎完成整块异步搬运、自动越界填零与自动 Swizzle 落盘。</p><p><strong>核心约定与执行步骤：</strong>① 主机端 <code>host::tma::make_map</code> 按最内层维度优先传入 <code>dims</code>、外层字节步长 <code>strides</code>、分块尺寸 <code>box</code> 及默认 <code>L2_256B</code> 提升与 <code>SWIZZLE_128B</code>；② 设备端先用 <code>prefetch_tensormap</code> 预热描述符缓存，再由单线程调用 <code>cp_async_bulk_tensor_2d</code>（或带 <code>.L2::cache_hint</code> 的 <code>_hint</code> 版本保护激活不被一次性权重挤出 L2），硬件搬完自动扣减 <code>bar</code> 的字节计数；③ 若先前由普通线程写了共享内存准备交给 TMA/WGMMA 读，必须调用 <code>fence_proxy_async_shared</code> 刷通跨代理可见性。</p>",
+        "code": "// 设备端预取 TMA 描述符，避免首次发射 TMA 时支付描述符加载延迟\nSGL_DEVICE void prefetch_tensormap(const void* tmap) {\n  asm volatile(\"prefetch.tensormap [%0];\" ::\"l\"(tmap) : \"memory\");\n}\n\n// 设备端单线程发射 2D TMA 异步加载：Global -> Shared，完成时按字节扣减 bar 的 tx-count\ntemplate <SmemAddress Addr, MBarAddress Bar>\nSGL_DEVICE void cp_async_bulk_tensor_2d(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, Bar bar) {\n  asm volatile(\n      \"cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes \"\n      \"[%0], [%1, {%2, %3}], [%4];\"\n      ::\"r\"(to_shared(dst)), // 目标共享内存 32 位偏移（128B 对齐，硬件自动 Swizzle 写入）\n        \"l\"(tmap),           // 64 位主机编码的 CUtensorMap 描述符地址\n        \"r\"(x), \"r\"(y),      // 2D 逻辑元素坐标（x 为最内层 stride-1 维，越界自动填零）\n        \"r\"(to_shared(bar))  // 绑定的 64 位 mbarrier 共享内存偏移\n      : \"memory\");\n}\n\n// 跨代理围栏：确保本线程先前的通用代理共享内存写对后续异步代理（TMA / WGMMA / tcgen05）可见\nSGL_DEVICE void fence_proxy_async_shared() {\n  asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n}\n\n// 主机端封装 cuTensorMapEncodeTiled：编码 1D~5D 形状、步长、Box、Swizzle 与 L2 提升策略\ninline CUtensorMap make_map(\n    const void* base, CUtensorMapDataType dtype, std::initializer_list<cuuint64_t> dims,\n    std::initializer_list<cuuint64_t> strides, std::initializer_list<cuuint32_t> box,\n    const TensorMapParams& params = {}) {\n  CUtensorMap map{};\n  const CUresult res = encode_tiled_fn()(\n      &map, dtype, static_cast<uint32_t>(dims.size()), const_cast<void*>(base),\n      dims.begin(), strides.begin(), box.begin(), kUnitStrides,\n      params.interleave, params.swizzle, params.l2_promotion, params.oob_fill); // 编码生成 64B 描述符\n  CHECK_HOST(res == CUDA_SUCCESS);\n  return map;\n}"
+      },
+      {
+        "tab_label": "卡片 2：mbarrier 与命名屏障 (ptx/barrier.cuh)",
+        "title": "64 位异步屏障全套 PTX 原语：双计数注入、休眠相位等待与局部命名屏障",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh",
+        "lines": "L59-L153",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在 Warp 专业化架构中，全块 <code>__syncthreads()</code> 会把生产者与消费者强行锁死在同一步调，彻底摧毁异步重叠。必须改用支持“字节完成倒计数 + 0/1 相位翻转”的 <code>mbarrier</code> 以及仅同步特定线程子集的硬件命名屏障。</p><p><strong>核心执行逻辑与细节：</strong>① <code>mbar_init</code> 初始化后必须紧接 <code>fence_barrier_init</code>（<code>fence.mbarrier_init.release.cluster</code>）发布给异步代理；② TMA 生产者调用 <code>mbar_arrive_expect_tx</code> 原子注入预期总字节数并完成自身到达；③ 消费者调用 <code>mbar_wait_parity</code> 或带 10ms 休眠提示的 <code>mbar_wait_parity_suspend</code>（避免忙等轮询空耗 SM 与 SMEM 端口），默认具备 <code>.acquire.cta</code> 语义，无需再补代理围栏；④ <code>bar_sync</code> / <code>bar_arrive</code> 利用硬件 16 组命名屏障（0 号即全块同步，1~15 号可自定义线程数）实现双 Math Warpgroup 乒乓错峰。</p>",
+        "code": "// 初始化共享内存中的 64 位 mbarrier，设置每轮期望到达线程数 count（初始 Phase = 0）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_init(Bar bar, uint32_t count) {\n  asm volatile(\"mbarrier.init.shared.b64 [%0], %1;\" ::\"r\"(to_shared(bar)), \"r\"(count) : \"memory\");\n}\n\n// 生产者核心原语：原子完成 1 次线程到达 + 向当前阶段注入预期字节数 bytes（配合 TMA 使用）\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_arrive_expect_tx(Bar bar, uint32_t bytes) {\n  asm volatile(\"mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;\"\n               ::\"r\"(to_shared(bar)), \"r\"(bytes) : \"memory\");\n}\n\n// 消费者休眠相位等待：带 suspendTimeHint(默认 10ms)，挂起等待直到 parity 阶段翻转完成\n// 注意：默认含 .acquire.cta 语义，自动使 TMA 异步写入的共享内存对后续通用读可见！\ntemplate <MBarAddress Bar>\nSGL_DEVICE void mbar_wait_parity_suspend(Bar bar, uint32_t parity, uint32_t suspend_ns = 10'000'000u) {\n  asm volatile(\n      \"{\\n\\t.reg .pred p;\\n\\t\"\n      \"WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\\n\\t\"\n      \"@!p bra WAIT_%=;\\n\\t}\\n\"\n      ::\"r\"(to_shared(bar)), \"r\"(parity), \"r\"(suspend_ns) : \"memory\");\n}\n\n// 将 mbarrier 初始化结果发布给异步代理（TMA / tcgen05）及同簇其他 CTA\nSGL_DEVICE void fence_barrier_init() {\n  asm volatile(\"fence.mbarrier_init.release.cluster;\" ::: \"memory\");\n}\n\n// 硬件命名屏障（id 取 1..15，num_threads 为 32 的倍数）：用于双数学 WG 乒乓错峰，不阻塞 DMA 生产者\ntemplate <bool kAligned = true>\nSGL_DEVICE void bar_sync(uint32_t id, uint32_t num_threads) {\n  asm volatile(\"bar.sync %0, %1;\" ::\"r\"(id), \"r\"(num_threads) : \"memory\");\n}"
+      },
+      {
+        "tab_label": "卡片 3：CuTe 流水线状态机 (pipeline.py)",
+        "title": "FlashAttention 工业级流水线抽象：单整型相位编码与 PipelineTmaAsync",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/pipeline.py",
+        "lines": "L39-L97, L311-L339",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>手写多级环形缓冲时，同时追踪槽位下标与奇偶翻转极易写出越界或相位反相死锁，且每轮循环末尾的“满回绕分支”既消耗指令又破坏编译器展开。</p><p><strong>核心设计精髓：</strong>① <code>PipelineStateSimple</code> 仅用一个 32 位整型 <code>_phase_index</code> 统一表示位置与圈数：<code>index = _phase_index % stages</code>、<code>phase = _phase_index // stages</code>（当级数为 2 的幂时编译期化为位掩码与右移），<code>advance()</code> 仅需无分支自增 1；② <code>make_pipeline_state</code> 把生产者初始化为 <code>Int32(stages)</code>（等价于 <code>index=0, phase=1</code>），把消费者初始化为 <code>0</code>（<code>index=0, phase=0</code>），用数学构造彻底消除第 0 圈特判；③ <code>PipelineTmaAsync.producer_acquire</code> 先等待 <code>sync_object_empty</code> 确保旧数据已被消费，随后根据是否附加额外事务字节调用 <code>arrive</code> 或 <code>arrive_and_expect_tx</code> 锁定 <code>sync_object_full</code>，构成严谨的生产侧闭环。</p>",
+        "code": "# 单整型环形流水线状态机：仅用 1 个 Int32 同时编码槽位 index 与奇偶 phase\nclass PipelineStateSimple:\n    def __init__(self, stages: int, phase_index: Int32):\n        self._stages = stages             # 环形缓冲级数（如 2, 4；2 的幂时 divmod 退化为位运算）\n        self._phase_index = phase_index   # 统一单调递增计数器，消灭分支回绕判断\n\n    @property\n    def index(self) -> Int32:\n        return Int32(0) if const_expr(self._stages == 1) else self._phase_index % self._stages\n\n    @property\n    def phase(self) -> Int32:\n        # PTX 相位只关心奇偶位，直接传整除后的圈号或取模 2 均可正确翻转\n        return self._phase_index if const_expr(self._stages == 1) else self._phase_index // self._stages\n\n    def advance(self):\n        if const_expr(self._stages == 1):\n            self._phase_index ^= 1        # 单级缓冲直接异或翻转相位\n        else:\n            self._phase_index += 1        # 多级缓冲无分支加一，自动完成槽位回绕与相位翻转\n\n# 构造双侧初始状态：核心秘诀——生产者初值设为 stages（即 index=0, phase=1），消费者设为 0！\ndef make_pipeline_state(type: PipelineUserType, stages: int):\n    if type is PipelineUserType.Producer:\n        return PipelineStateSimple(stages, Int32(stages)) # 第 0 圈 wait(empty, 1) 秒过不阻塞\n    elif type is PipelineUserType.Consumer:\n        return PipelineStateSimple(stages, Int32(0))      # 第 0 圈 wait(full, 0) 等待 TMA 落盘\n\n# TMA 异步流水线生产侧获取槽位：先等空槽，再注入事务字节数锁定满屏障\nclass PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):\n    @dsl_user_op\n    def producer_acquire(self, state: PipelineState, try_acquire_token=None, extra_tx_count: int = 0, *, loc=None, ip=None):\n        # ① 若尚未通过非阻塞 try_wait 提前拿到空槽令牌，则阻塞等待消费者释放 empty 屏障\n        if_generate(try_acquire_token is None or try_acquire_token == 0,\n            lambda: self.sync_object_empty.wait(state.index, state.phase, loc=loc, ip=ip), loc=loc, ip=ip)\n        # ② 对 full 屏障执行到达并注册预期 TMA 搬运字节数（防止 TMA 未完提前翻转）\n        if const_expr(extra_tx_count == 0):\n            self.sync_object_full.arrive(state.index, self.producer_mask, loc=loc, ip=ip)\n        else:\n            tx_count = self.sync_object_full.tx_count + extra_tx_count\n            self.sync_object_full.arrive_and_expect_tx(state.index, tx_count, loc=loc, ip=ip)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "Hopper（SM90）的 WGMMA 指令由 4 个连续线程束（共 128 线程）组成的线程束组（Warpgroup）协同异步发射，且操作数 B（及 SS 模式下的操作数 A）可直接凭 64 位共享内存描述符由硬件读取，无需经过 ldmatrix 中转至寄存器。",
+        "ans": "T",
+        "ok": "完全正确！跳过 ldmatrix 直读共享内存描述符是 WGMMA 解放寄存器堆、支持 m64n256k16 巨型原子的核心硬件突破。",
+        "bad": "完全正确！WGMMA 正是通过 128 线程协同 + SMEM 描述符直读，大幅削减了输入操作数寄存器开销并实现了真正的异步后台计算。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "使用 Hopper 张量内存加速器（TMA）搬运二维矩阵分块时，与 cp.async 一样需要线程块内全部 128 条线程共同计算各自负责的 16 字节全局偏移并编写 if 边界保护语句，否则会出现非法显存访问。",
+        "ans": "F",
+        "ok": "排雷精准！TMA 仅需推选 1 条线程发射 1 条指令即可搬运整块，且硬件内置越界零填充（OOB Fill）与自动 Swizzle，彻底消灭逐线程地址计算与边界分支！",
+        "bad": "概念混淆！把 cp.async 的痛点安在了 TMA 头上——TMA 只需单线程单指令发起，硬件依据 CUtensorMap 自动算多维地址并自动对越界元素填零。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "对于刚初始化的 64 位共享内存 mbarrier（初始 Phase = 0，期望线程到达数 count = 1），如果 TMA 生产者忘记调用 expect_tx 注入预期字节数而直接执行普通 arrive 并随后发射 TMA 搬运，那么该 mbarrier 会在 TMA 数据尚未落盘前就提前翻转，导致消费者读到脏数据。",
+        "ans": "T",
+        "ok": "极其敏锐！当 tx-count 为 0 且到达计数刚归零时，硬件立即判定双计数同时为 0 并提前翻转 Phase，消费者瞬间冲入共享内存读到未落盘的陈旧脏数据！",
+        "bad": "完全正确！mbarrier 在到达计数和 tx-count 同时归 0 时立即翻转；漏调 expect_tx 会让 tx-count 始终为 0，从而导致屏障提前错误放行！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Hopper 架构中，如果通用线程使用普通共享内存写指令（st.shared）向共享内存写入了在线量化后的矩阵数据，随后立刻准备发射 WGMMA 或 TMA Store 读取这块数据，中间必须插入 fence.proxy.async.shared::cta 围栏以确保异步代理能看到最新写入。",
+        "ans": "T",
+        "ok": "内存序拿捏极准！普通写入走 Generic Proxy，WGMMA/TMA 走 Async Proxy，从 Generic 写转向 Async 读必须显式通过跨代理围栏打通内存视图。",
+        "bad": "完全正确！Generic Proxy 与 Async Proxy 共享内存视图默认解耦，通用写后交给 TMA/WGMMA 读前必须插 fence.proxy.async.shared::cta，否则会读到陈旧数据。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 Warp 专业化核函数中，调用 setmaxnreg.dec 与 setmaxnreg.inc 进行动态寄存器重分配时，每个线程束（32 线程）可以各自独立修改自己的寄存器上限，无需整个 128 线程 Warpgroup 一致执行。",
+        "ans": "F",
+        "ok": "细节抓得非常牢！setmaxnreg 严格是 Warpgroup（128 线程）级协同指令，必须由同一 Warpgroup 内全部 4 个 Warp 同步一致执行，且目标数必须是 8 的倍数。",
+        "bad": "错误！setmaxnreg 是 Warpgroup（128 线程）级硬件协同操作，绝不能由单个 32 线程 Warp 单独调整，必须整个 Warpgroup 全员参与。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在双数学 Warpgroup 乒乓调度（Ping-Pong）的 FlashAttention-3 核函数中，使用两个硬件命名屏障（Named Barrier）协调 WG0 与 WG1 错峰执行 WGMMA 和 Softmax，比使用全块 __syncthreads() 更优的关键原因在于它不会把独立搬运数据的 DMA 生产者阻塞停顿。",
+        "ans": "T",
+        "ok": "切中要害！命名屏障只同步指定的 128/256 条数学线程，让 DMA 生产者全速后台预取永不中断，同时错峰打满 Tensor Core 与 SFU！",
+        "bad": "完全正确！全块 __syncthreads() 不仅会卡死独立奔跑的 DMA 生产者，在 Warp 专业化分支分流后甚至会直接导致永久死锁，必须用命名屏障精准同步子集。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某 Hopper（SM90）核函数使用单个数学 Warpgroup（128 线程）执行 1 条 BF16 输入、FP32 累加的 WGMMA 指令（形状 m64n256k16，SS 模式即 A、B 均直读共享内存）。请问该单条指令的浮点运算量以及每条线程必须维护的 FP32 累加器寄存器个数分别是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 262,144 FLOPs，每线程 64 个 FP32 累加器寄存器"
+          },
+          {
+            "v": "B",
+            "t": "B. 524,288 FLOPs，每线程 128 个 FP32 累加器寄存器"
+          },
+          {
+            "v": "C",
+            "t": "C. 524,288 FLOPs，每线程 64 个 FP32 累加器寄存器"
+          },
+          {
+            "v": "D",
+            "t": "D. 1,048,576 FLOPs，每线程 256 个 FP32 累加器寄存器"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "计算无懈可击！总运算量 = 2 × 64 × 256 × 16 = 524,288 FLOPs；输出矩阵 D 共有 64 × 256 = 16,384 个 FP32 元素，均分给 128 条线程即每人 16,384 / 128 = 128 个 FP32 寄存器！",
+        "bad": "请按公式核算：FLOPs = 2×64×256×16 = 524,288；D 矩阵元素总数 = 64×256 = 16,384，除以 Warpgroup 的 128 线程得每人恰好 128 个 FP32 寄存器，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "请观察下图某 4 级环形缓冲流水线（stages = 4）的 PipelineStateSimple 状态推进规则：生产者初始化 phase_index = 4，每次推进加 1。请问当生产者连续调用 6 次 advance() 后，此刻生产者的槽位编号 index 与奇偶相位 phase 分别是？",
+        "svg": "<svg viewBox=\"0 0 840 168\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"168\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 4 级环形缓冲流水线（stages = 4）的 PipelineStateSimple 状态推进追踪图</text>\n\n  <rect x=\"28\" y=\"42\" width=\"248\" height=\"108\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">初始化规则（make_pipeline_state）</text>\n  <text x=\"152\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Producer：phase_index 初值 = 4</text>\n  <text x=\"152\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Consumer：phase_index 初值 = 0</text>\n  <text x=\"152\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每次 advance() 执行 phase_index += 1</text>\n\n  <rect x=\"296\" y=\"42\" width=\"248\" height=\"108\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"420\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">解码公式</text>\n  <text x=\"420\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">槽位 index = phase_index mod 4</text>\n  <text x=\"420\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">奇偶 phase = (phase_index // 4) mod 2</text>\n\n  <rect x=\"564\" y=\"42\" width=\"248\" height=\"108\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"688\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">待求目标状态</text>\n  <text x=\"688\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">生产者已经调用 6 次 advance() 后</text>\n  <text x=\"688\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">此刻 Producer 的 (index, phase) = ?</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. index = 2，phase = 0"
+          },
+          {
+            "v": "B",
+            "t": "B. index = 2，phase = 1"
+          },
+          {
+            "v": "C",
+            "t": "C. index = 1，phase = 0"
+          },
+          {
+            "v": "D",
+            "t": "D. index = 3，phase = 1"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "推演精准！phase_index = 4 + 6 = 10 → index = 10 mod 4 = 2；完整圈数 10 // 4 = 2，奇偶相位 2 mod 2 = 0！此时生产者处于第 1 轮覆写槽位 2，会等待 empty_bar[2] 翻离 0 防止踩踏！",
+        "bad": "代入即可秒算：初值 4 经 6 次 advance() 后 phase_index = 10，故 index = 10 mod 4 = 2，phase = (10 // 4) mod 2 = 2 mod 2 = 0，选 A。"
+      },
+      {
+        "id": "mc3",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 Hopper 架构上将矩阵加载引擎从 Ampere cp.async 升级为硬件 TMA 后，能够直接带来哪些真实的硬件级工程收益？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 单条线程发射 1 条指令即可异步搬运整个 2D~5D 矩阵分块，彻底解放其余线程与地址计算 ALU"
+          },
+          {
+            "v": "B",
+            "t": "B. 硬件根据 CUtensorMap 自动完成越界行/列零填充（OOB Fill），省去核函数内部的边界条件判断分支"
+          },
+          {
+            "v": "C",
+            "t": "C. 硬件在写入共享内存的同时零开销完成 32B/64B/128B Swizzle 交错排布，直接与 WGMMA 描述符零冲突衔接"
+          },
+          {
+            "v": "D",
+            "t": "D. 支持 Cluster 多播（Multicast），一次 HBM 读取即可通过片上互连网络同时写入同簇多个 CTA 的共享内存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四大红利全部精准命中！单线程发起、自动 OOB 填零、自动 Swizzle 与 Cluster 多播正是 TMA 颠覆 GPU 数据搬运的四大支柱。",
+        "bad": "A、B、C、D 全部正确！这四点正是 Hopper TMA 相比 cp.async 实现维度碾压的核心硬件特性。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "某 H100（每 SM 65,536 个 32 位寄存器）算子启动单 SM 常驻 1 个 CTA，含 3 个 Warpgroup（1 个 DMA 生产者 + 2 个 Math 消费者，共 384 线程）。若 DMA 生产者通过 setmaxnreg.dec 将配额降至 24 寄存器/线程，请问两个 Math 消费者理论上每人最多可升配至多少寄存器/线程（需满足 8 的倍数且不超过单线程硬件上限 255）？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 200 寄存器/线程"
+          },
+          {
+            "v": "B",
+            "t": "B. 232 寄存器/线程"
+          },
+          {
+            "v": "C",
+            "t": "C. 240 寄存器/线程"
+          },
+          {
+            "v": "D",
+            "t": "D. 256 寄存器/线程"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精算满分！DMA 占用 128 × 24 = 3,072；剩余 65,536 − 3,072 = 62,464 分给 256 条 Math 线程得 62,464 / 256 = 244，向下取 8 的倍数恰好为 240（且 ≤ 255）！",
+        "bad": "我们来精算一下：65,536 − 128×24 = 62,464；62,464 ÷ 256 = 244。受限于硬件 8 的倍数粒度约束，最大合法值为 240（选项 D 既超总量又超单线程硬上限 255），故选 C。"
+      },
+      {
+        "id": "mc5",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 Hopper（SM90）双代理内存序（Generic Proxy 与 Async Proxy）与 mbarrier 同步规则，以下哪些工程判断是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通用线程初始化共享内存中的 mbarrier 后，必须执行 fence.mbarrier_init.release.cluster（加块/簇同步）才能确保 TMA 等异步引擎看到已初始化的屏障"
+          },
+          {
+            "v": "B",
+            "t": "B. 消费者成功等待 TMA 绑定的 mbarrier（mbarrier.try_wait.parity 默认含 .acquire.cta 语义）返回后，其后的通用加载指令可直接安全读取 TMA 刚写入的共享内存，无需再补 fence.proxy.async"
+          },
+          {
+            "v": "C",
+            "t": "C. 当消费者用普通 st.shared 写入尾声结果到共享内存，准备交由 TMA Store 异步写回全局显存前，必须插入 fence.proxy.async.shared::cta"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要在同一个线程块内部，所有共享内存读写天然强一致，因此永远不需要任何代理围栏"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "对跨代理内存序理解炉火纯青！A、B、C 完整涵盖了 mbarrier 发布、TMA Load 免额外围栏以及 Generic 写转 Async 读必插围栏三大场景，D 忽视了双代理隔离而错误。",
+        "bad": "A、B、C 均正确！D 是典型的 Ampere 旧观念误区——Hopper 的异步引擎（TMA/WGMMA）运行在独立 Async Proxy 域，必须严格区分三个场景的代理围栏规则。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 FlashAttention CuTe DSL 流水线（pipeline.py）中，当消费者线程束完成本级共享内存消费准备执行 consumer_release 释放 empty_bar 时，为何通常启用 elect_one_release=True，且在刚执行完 wgmma.wait_group 后可将 syncwarp_before_release 设为 False？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 mbarrier 硬件禁止超过 1 条线程同时执行 arrive 操作，否则会直接触发硬件非法指令异常"
+          },
+          {
+            "v": "B",
+            "t": "B. 仅推选每束唯一 1 条代表线程 arrive 可大幅降低共享内存屏障原子争用并简化到达计数；而 wgmma.wait_group 本身带 .sync.aligned 语义使全束已收敛，故可省去多余的 syncwarp 指令"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了跳过 mbarrier 的相位翻转检查以减少延迟"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 elect_one 会把共享内存数据自动拷贝回寄存器"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "连源码级微优化细节都吃透了！elect_one 减少 32 倍屏障竞争，且利用 wgmma.wait_group 的天然全束收敛性省去冗余 syncwarp，这正是工业级极客优化的典范！",
+        "bad": "正确答案是 B。mbarrier 允许任意数量线程 arrive（故 A 错），但用 elect_one 选 1 代表可将争用降 32 倍；而 wgmma.wait_group.sync.aligned 已令全束收敛，省去额外 syncwarp 可进一步降开销。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "Hopper 架构的 WGMMA 异步张量指令由连续 4 个线程束共【空1】条线程构成的线程束组协同发起；为了防止异步执行期间寄存器读写冲突，必须严格遵循 wgmma.fence → 异步发射 → 【空2】 → wait_group 四步硬件记分牌协议。",
+        "blanks": [
+          {
+            "ph": "空1：单个 Warpgroup 的总线程数",
+            "std": "128",
+            "accept": [
+              "128",
+              "128条",
+              "128线程"
+            ]
+          },
+          {
+            "ph": "空2：打包提交批次的指令/阶段名",
+            "std": "commit_group",
+            "accept": [
+              "commit_group",
+              "wgmma.commit_group",
+              "批次提交",
+              "提交组",
+              "warpgroup_commit_batch"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "Hopper 硬件张量内存加速器（TMA）在主机端通过编码 64 字节对齐的【空1】描述符描述多维张量布局；在设备端发起搬运时，仅需推选【空2】条线程发射 1 条指令即可搬运整个分块并自动完成越界填零与 Swizzle。",
+        "blanks": [
+          {
+            "ph": "空1：主机端编码的描述符类型名",
+            "std": "CUtensorMap",
+            "accept": [
+              "CUtensorMap",
+              "TensorMap",
+              "tensormap",
+              "张量映射",
+              "张量映射描述符",
+              "Tensor Map"
+            ]
+          },
+          {
+            "ph": "空2：发起单次 TMA 指令所需线程数",
+            "std": "1",
+            "accept": [
+              "1",
+              "单",
+              "1条",
+              "一条",
+              "唯一1条",
+              "单个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "64 位 mbarrier 仅在“线程到达倒计数”与【空1】倒计数同时归零时才触发 Phase 翻转；在多级环形流水线中，为实现第 0 圈无阻塞写入空槽且无需首轮特判分支，生产者的初始期望相位必须设为【空2】（填 0 或 1）。",
+        "blanks": [
+          {
+            "ph": "空1：跟踪 TMA 字节落盘的计数器名",
+            "std": "字节交易（tx-count）",
+            "accept": [
+              "tx-count",
+              "tx_count",
+              "字节交易",
+              "字节交易计数",
+              "交易字节",
+              "预期字节",
+              "事务字节",
+              "tx",
+              "bytes"
+            ]
+          },
+          {
+            "ph": "空2：生产者初始相位（0 或 1）",
+            "std": "1",
+            "accept": [
+              "1",
+              "相位1",
+              "Phase 1",
+              "phase=1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 Hopper 双代理内存模型中，通用线程完成共享内存中的 mbarrier 初始化后必须调用【空1】围栏向异步代理发布；而普通线程用 st.shared 写共享内存后准备交由 TMA Store 异步写回前，必须插入【空2】围栏保证跨代理可见性。",
+        "blanks": [
+          {
+            "ph": "空1：屏障初始化发布围栏名",
+            "std": "fence.mbarrier_init",
+            "accept": [
+              "fence.mbarrier_init",
+              "fence.mbarrier_init.release.cluster",
+              "fence_barrier_init",
+              "屏障初始化围栏"
+            ]
+          },
+          {
+            "ph": "空2：异步代理共享内存围栏名",
+            "std": "fence.proxy.async.shared::cta",
+            "accept": [
+              "fence.proxy.async.shared::cta",
+              "fence.proxy.async",
+              "fence_proxy_async_shared",
+              "异步代理围栏",
+              "跨代理围栏"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 Hopper 生产者-消费者线程束专业化内核中，DMA 生产者 Warpgroup 通过硬件指令【空1】主动缩减寄存器配额归还给 SM 寄存器池，使 2 个数学消费者 Warpgroup 得以动态扩容至【空2】个寄存器/线程（在 40 降配方案下）而不发生溢出。",
+        "blanks": [
+          {
+            "ph": "空1：动态缩减寄存器的 PTX 指令名",
+            "std": "setmaxnreg.dec",
+            "accept": [
+              "setmaxnreg.dec",
+              "setmaxnreg",
+              "warpgroup_reg_dealloc",
+              "寄存器降配"
+            ]
+          },
+          {
+            "ph": "空2：DMA 降配 40 时双 Math WG 经典配额",
+            "std": "232",
+            "accept": [
+              "232",
+              "232个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 FlashAttention-3 的双数学 Warpgroup 编排中，借助硬件【空1】协调 WG0 与 WG1 交替错峰执行 WGMMA 与在线 Softmax，这种被称为【空2】的调度策略可令 Tensor Core 与 SFU 特殊函数单元双双趋近满载。",
+        "blanks": [
+          {
+            "ph": "空1：支持局部线程子集同步的硬件原语",
+            "std": "命名屏障（Named Barrier）",
+            "accept": [
+              "命名屏障",
+              "Named Barrier",
+              "bar.sync",
+              "NamedBarrier",
+              "bar.arrive"
+            ]
+          },
+          {
+            "ph": "空2：双 WG 错峰交错调度的经典名称",
+            "std": "乒乓（Ping-Pong）",
+            "accept": [
+              "Ping-Pong",
+              "ping-pong",
+              "乒乓",
+              "乒乓调度",
+              "PingPong"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Hopper 异步双引擎协同分析：WGMMA 描述符直通 + TMA 硬件卸载",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "请从底层微架构演进的视角系统阐述：（1）Hopper WGMMA 相比 Ampere mma.sync 在协同粒度、输入数据路径与执行方式上实现了哪三项本质突破，并说明 SS 模式如何缓解寄存器堆压力；（2）结合 TMA 的主机描述符编码与设备单线程发起机制，对比分析 TMA 如何消除 cp.async 的三大片上性能开销。",
+        "svg": null,
+        "demo": "（1）WGMMA 的三项本质突破与寄存器减压机理：\n  • 协同粒度跃升：从单 Warp（32 线程）扩大至连续 4 个 Warp 组成的 Warpgroup（128 线程），单条指令计算形状最高可达 m64n256k16（524,288 FLOPs，是 Ampere m16n8k16 的 128 倍），极大提高计算表面积/体积比（算术强度）。\n  • 输入数据路径革新（SMEM 描述符直通）：在 SS 模式下，操作数 A 和 B 均无需经过 ldmatrix 装入寄存器，而是由张量核心直接凭 64 位共享内存矩阵描述符（编码基址、Swizzle 模式与跨步）从共享内存直读。以 m64n256k16 为例，仅保留每线程 128 个 FP32 累加器在寄存器中，省下了全部 A/B 输入片段与双缓冲暂存寄存器，根本上缓解了寄存器堆压力。\n  • 执行方式转为真异步：指令发射后立刻归还控制权，遵循 wgmma.fence → 异步连发 → commit_group → wait_group 四步记分牌协议，允许张量核心与 CUDA Core/SFU 后台重叠运行。\n（2）TMA 消除 cp.async 三大片上开销：\n  • 消除全员地址算术与指令发射开销：Host 端通过 cuTensorMapEncodeTiled 预先编码 1D~5D 形状、步长与 Box，Device 端仅需 elect_one 选出 1 条线程发射 1 条指令，其余线程完全解放。\n  • 消除边界条件分支与发散：TMA 硬件原生支持越界零填充（OOB Fill），不对齐的尾部行/列无需手写 if 判断即可安全填零。\n  • 消除手算 Swizzle 与重复 HBM 读取开销：TMA 写入共享内存瞬间自动完成 32B/64B/128B Swizzle 交错排布（直接对齐 WGMMA 无冲突读取），并支持 Cluster Multicast 一次 HBM 读取广播给同簇多个 CTA。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】准确答出 Warpgroup(128 线程) 巨型原子、64 位 SMEM 描述符直读免 ldmatrix 节省寄存器，以及异步四步协议"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】讲清 TMA 的 Host CUtensorMap 预编码 + Device 单线程单指令发起，彻底省去全员地址算术与发射槽"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】准确指出硬件自动越界填零（OOB Fill）、落盘自动 Swizzle 及 Cluster 多播省带宽三大硬件红利"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "mbarrier 双计数相位翻转追踪与跨代理内存序排雷",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "设某 Hopper GEMM 核函数采用 3 级环形共享内存缓冲（stages = 3），每级包含 full_bar[s]（init=1）与 empty_bar[s]（init=4，对应 4 个消费者 Warp 各 elect_one 到达一次）。（1）请逐步追踪第 0 圈（kb = 0）和第 1 圈（kb = 3）访问槽位 s = 0 时，生产者与消费者各自调用 wait 传入的相位参数、两个屏障内部计数与 Phase 位的精确变化过程，证明为何第 0 圈不阻塞而第 1 圈能严格防止覆写未消费数据；（2）指出以下两处代码中哪处必须插入跨代理围栏、哪处可以省略，并给出硬件理由：① 初始化全部 mbarrier 后启动 TMA 前；② 消费者成功从 full_bar 的 wait_parity 返回后准备通用读取共享内存。",
+        "svg": null,
+        "demo": "（1）双圈状态精确追踪（初始：full_bar[0].phase = 0, empty_bar[0].phase = 0；生产者初始 phase_p = 1，消费者初始 phase_c = 0）：\n  • 第 0 圈（kb = 0, s = 0）：\n    ① 生产者调用 wait(empty_bar[0], 1)：硬件检查当前 empty_bar[0].phase = 0 ≠ 1，判定上一轮已完成，无阻塞立刻放行！\n    ② 生产者调用 arrive_and_expect_tx(full_bar[0], B) 并发射 TMA：full_bar[0] 线程计数 1→0、tx-count 0→B（因 tx-count > 0 尚未翻转）。\n    ③ 消费者调用 wait(full_bar[0], 0)：因 full_bar[0].phase = 0 == 0，阻塞挂起等待。\n    ④ TMA 写完最后 1 字节：tx-count B→0，双计数归零触发 full_bar[0].phase 翻转 0→1（线程计数自动重装为 1），消费者被唤醒开算。\n  • 第 1 圈（kb = 3, 绕回 s = 0，此时生产者相位已翻为 phase_p = 0，消费者即将翻为 phase_c = 1）：\n    ① 生产者尝试覆写槽位 0，调用 wait(empty_bar[0], 0)：若第 0 圈消费者尚未算完，empty_bar[0].phase 仍为 0 == 0，生产者被精准拦停，杜绝写后读数据踩踏！\n    ② 待第 0 圈 4 个消费者 Warp 全部用完并各 elect_one 执行 arrive(empty_bar[0])，线程到达计数 4→0（tx-count 恒为 0），触发 empty_bar[0].phase 翻转 0→1，此时生产者立刻解阻安全写入第 1 圈数据。\n（2）跨代理内存序判断：\n  • ① 必须插入 fence.mbarrier_init.release.cluster（加块/簇同步）：mbarrier 初始化是由通用代理写入共享内存的，不加该围栏则处于独立异步代理域的 TMA 引擎可能读到陈旧未初始化的内存导致挂死。\n  • ② 可以省略 fence.proxy.async：PTX 规范保证默认带 .acquire.cta 语义的 mbarrier.try_wait.parity 成功返回时，已自动完成从 TMA 异步写入代理到当前线程通用读取代理的可见性同步。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】清晰追踪第 0 圈：生产者 wait(empty, 1) 因 0≠1 秒过，arrive_and_expect_tx 注入 B，TMA 扣零翻转 full(0→1) 唤醒消费者"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】清晰追踪第 1 圈：生产者相位翻为 0，wait(empty, 0) 因 0==0 拦住防踩踏，待 4 消费者 arrive 翻 empty(0→1) 后放行"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确指出①必插 fence.mbarrier_init.release.cluster，②因 mbarrier wait 自带 acquire 跨代理同步语义可省略额外围栏"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Hopper Warp 专业化寄存器预算核算与死锁规避设计",
+        "pts": 11,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某工程师计划在 H100（每 SM 65,536 个 32 位寄存器）上实现一个包含 1 个 DMA 生产者 Warpgroup（128 线程）和 2 个 Math 消费者 Warpgroup（共 256 线程）的 Warp 专业化矩阵乘内核，单 SM 驻留 1 个 CTA。（1）请定量计算：若不使用动态寄存器重分配，每条线程最多可分配多少寄存器？为何会导致严重性能退化？（2）现拟为 DMA 组调用 setmaxnreg.dec 降配至 40 寄存器，请精确验算两个 Math 组能否同时通过 setmaxnreg.inc 升配至 232 寄存器？还能结余多少寄存器？（3）列举并解释在编写该 Warp 专业化核函数时最容易引发 GPU 永久挂死的 2 个经典错误及规避准则。",
+        "svg": null,
+        "demo": "（1）静态均分核算与退化根因：\n  • 全块共 3 × 128 = 384 条线程，静态均分 65,536 个寄存器，每条线程上限为 ⌊65,536 / 384⌋ = 170，按硬件分配粒度（8 的倍数）向下取整仅 168 寄存器/线程。\n  • 性能退化根因：DMA 生产者实际只需 < 40 个寄存器，平白浪费了超过 16,000 个物理寄存器；而 Math 消费者仅 FP32 累加器片段 + 指针/循环状态就需要 ~232 个寄存器，被迫压到 168 个将把几十个热点累加寄存器溢出到高延迟的 Local Memory（L1/L2/HBM 往返），造成张量核心严重停顿。\n（2）setmaxnreg 动态重分配精确验算：\n  • DMA 生产者占用：128 线程 × 40 寄存器 = 5,120 个；\n  • 2 个 Math 消费者占用：256 线程 × 232 寄存器 = 59,392 个；\n  • 全 SM 合计占用：5,120 + 59,392 = 64,512 ≤ 65,536（且 40、232 均为 8 的倍数且 ≤ 255），完全合法！\n  • 结余寄存器：65,536 − 64,512 = 1,024 个物理寄存器。\n（3）两大经典永久死锁陷阱与规避准则：\n  • 陷阱 1（寄存器池枯竭死锁）：若 DMA 组忘了先执行 setmaxnreg.dec 释放寄存器，或者两个 Math 组申请的增量之和超过了总池 65,536，setmaxnreg.inc 会无限期阻塞等待空闲寄存器归还导致整卡挂死。规避：严格核对总和 ≤ 65,536，并确保低配角色第一时间执行 dec。\n  • 陷阱 2（角色分流后误调全块 __syncthreads()）：DMA 生产者与 Math 消费者进入各自的 if/else 死循环后执行路径完全不同，一旦某一分支内误调全块同步栅栏（Barrier 0），另一分支永远无法抵达造成永久死锁。规避：角色分流后彻底禁用全块 __syncthreads()，生产-消费同步一律用 mbarrier，消费者内部协调一律用指定线程数的命名屏障（Named Barrier）。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】正确算出静态均分每线程上限约 168 寄存器，并解释 DMA 浪费与 Math 溢出至 Local Memory 的性能退化"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准列出 128×40 + 256×232 = 64,512 ≤ 65,536，指出结余 1,024 个且符合 8 的倍数与 ≤255 约束"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确指出“寄存器池未释放/超限导致 inc 死锁”和“角色分流后误用全块 __syncthreads() 死锁”及对应规避法则"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "FlashAttention-3 双 Math Warpgroup 乒乓流水线与状态机工程设计",
+        "pts": 11,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "在 Hopper 版 FlashAttention-3 核函数中，每个线程块包含 1 个 TMA 生产 Warpgroup 和 2 个数学消费 Warpgroup（WG0、WG1），共享 4 级环形 KV 缓冲。（1）解释为何在注意力前向计算中，若 WG0 与 WG1 步调完全一致会严重浪费 H100 的片上算力，并画出/写出利用 2 个命名屏障实现“乒乓（Ping-Pong）”交错重叠的同步握手步骤；（2）结合 SGLang pipeline.py 中的 PipelineStateSimple 与 elect_one 设计，说明如何实现无分支环形推进和低竞争槽位释放。",
+        "svg": null,
+        "demo": "（1）异构算力浪费根因与双 WG 乒乓交错协议：\n  • 根因：FlashAttention 每个分块交替包含“高吞吐张量核心计算（Q×K^T、P×V 的 WGMMA）”和“低吞吐特殊函数单元/标量计算（指数 exp2、Online Softmax 缩放与 rescaling）”。若 WG0 与 WG1 同步齐步走，两者同时抢占 Tensor Core 时相互排队、同时跑 Softmax 时 Tensor Core 全线闲置，算力利用率大打折扣。\n  • 乒乓错峰握手步骤（分配命名屏障 B0 给 WG0、B1 给 WG1，每组参与线程数为 256）：\n    ① 初始发令：WG0 直接进入 WGMMA 独占 Tensor Core；WG1 先在 B1 上等待（或先算错峰准备）。\n    ② 交替接力：WG0 发射完本轮 WGMMA 后立刻调用 bar.arrive(B1, 256) 通知 WG1 接管 Tensor Core，自己无缝切入 SFU 执行 Softmax；与此同时 WG1 被唤醒独占 Tensor Core 执行 WGMMA，完成后反过来调用 bar.arrive(B0, 256) 放行下一轮 WG0。\n    ③ 关键隔离：全程只使用命名屏障，绝不调用全块同步，保障 TMA 生产者持续在后台喂满 4 级 KV 缓冲。\n（2）无分支状态机与低竞争释放设计：\n  • 单整型无分支推进（PipelineStateSimple）：仅维护一个 Int32 计数器 phase_index（生产者初值 = 4 即 index=0, phase=1；消费者初值 = 0 即 index=0, phase=0）。每轮仅执行 phase_index += 1，对于 stages = 4（2 的幂），index = phase_index & 3，phase = (phase_index >> 2) & 1，零条件分支且仅占 1 个寄存器。\n  • elect_one 低竞争释放：消费者完成本级 WGMMA 并确认共享内存消费完毕（wgmma.wait_group 已令全束收敛，无需冗余 syncwarp）后，通过 elect_one 仅推选每束唯一 1 条线程对 empty_bar 执行 arrive，把 128 路原子争用降为 4 路（甚至每 WG 1 路），极大降低共享内存屏障热点。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准分析 WGMMA（张量核）与 Online Softmax（SFU/指数）硬件单元异构导致齐步走时相互空转的本质"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】清晰给出双命名屏障 bar.arrive / bar.sync 交替错峰接力流程，且强调不阻塞 TMA 生产者"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确说明 PipelineStateSimple 单整型（初值 stages vs 0）位运算无分支推进与 elect_one 减竞释放"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：WGMMA 算力核算与 TMA 硬件卸载优势（覆盖判断 1~2、单选 7、多选 9、填空 13~14、解答 19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解一：TMA 硬件单线程多维搬运 vs cp.async 全员手算搬运开销剖析</text>\n\n  <rect x=\"24\" y=\"44\" width=\"380\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Ampere cp.async（每条线程各自为战）</text>\n  <text x=\"214\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">128 线程分别算 (row, col) 与全局字节偏移</text>\n  <text x=\"214\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程执行边界谓词判断防越界访存崩溃</text>\n  <text x=\"214\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程手算 XOR Swizzle 地址并逐个发 16B 拷贝</text>\n  <rect x=\"44\" y=\"160\" width=\"340\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"214\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">代价：消耗大量整数 ALU、地址寄存器与发射槽</text>\n  <text x=\"214\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">高维张量（如 4D/5D Attention）地址算术暴涨</text>\n\n  <rect x=\"436\" y=\"44\" width=\"380\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"626\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Hopper TMA（1 条线程发 1 条指令交给专用引擎）</text>\n  <text x=\"626\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Host 端预封装 64B CUtensorMap（维度/步长/Box/Swizzle）</text>\n  <text x=\"626\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Device 端 elect_one 仅 1 线程发 cp.async.bulk.tensor</text>\n  <text x=\"626\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">硬件自动多维寻址 + 自动越界零填充 + 自动 Swizzle 落盘</text>\n  <rect x=\"456\" y=\"160\" width=\"340\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">红利：释放几乎全部搬运线程与寄存器给计算 Warpgroup</text>\n  <text x=\"626\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">还支持 Cluster 多播一次 HBM 读喂饱多个 CTA！</text>\n</svg>",
+      "svg_caption": "图解一：TMA 硬件单线程多维搬运 vs cp.async 全员手算搬运开销剖析",
+      "body_html": "<p><strong>核心速算核对：</strong>单选 7 考察 <code>m64n256k16</code> 单条 WGMMA 指令的资源账本：总计算量 <code>2 × 64 × 256 × 16 = 524,288 FLOPs</code>；输出累加器矩阵共有 <code>64 × 256 = 16,384</code> 个 FP32 元素，均分给 1 个 Warpgroup 的 <strong>128 条线程</strong>，恰好每条线程占 <strong>128 个 FP32 寄存器</strong>（选 B）。这立刻凸显了为什么 Hopper 必须抛弃 <code>ldmatrix</code>：光累加器就已经占掉了半壁江山，如果 A 和 B 还要全搬进寄存器中转，单线程 255 寄存器硬顶瞬间被撞穿！</p><p><strong>TMA 考点串联：</strong>判断 2、多选 9、填空 14 共同锚定 TMA 的四大本质优势——单线程单指令发起、自动越界零填充（OOB Fill）、落盘自动 Swizzle 以及 Cluster 多播。记住一句话：<strong>TMA 把软件线程从繁重的坐标计算中彻底解放出来，只留 1 条线程当“发令员”！</strong></p>"
+    },
+    {
+      "title": "专题二：mbarrier 相位翻转追踪与跨代理双域内存序（覆盖判断 3~4、单选 8、多选 11、填空 15~16、解答 20）",
+      "svg": "<svg viewBox=\"0 0 840 248\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解二：Generic Proxy（通用代理）与 Async Proxy（异步代理）双域内存序围栏全图</text>\n\n  <rect x=\"24\" y=\"46\" width=\"244\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"146\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">场景 A：初始化 mbarrier 后</text>\n  <text x=\"146\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Generic 线程写 SMEM 初始化</text>\n  <text x=\"146\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">mbarrier.init</text>\n  <rect x=\"40\" y=\"128\" width=\"212\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"146\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">fence.mbarrier_init.release</text>\n  <text x=\"146\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">+ __syncthreads / cluster sync</text>\n  <text x=\"146\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">随后 TMA 方可安全跟踪该屏障</text>\n\n  <rect x=\"298\" y=\"46\" width=\"244\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">场景 B：普通写 SMEM → 异步读</text>\n  <text x=\"420\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">线程用普通 st.shared 写数据</text>\n  <text x=\"420\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">后续交 TMA Store 或 WGMMA 读</text>\n  <rect x=\"314\" y=\"128\" width=\"212\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"420\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">fence.proxy.async.shared::cta</text>\n  <text x=\"420\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">漏写将读到陈旧/未落盘脏数据！</text>\n  <text x=\"420\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">显式打通两个代理的共享内存视图</text>\n\n  <rect x=\"572\" y=\"46\" width=\"244\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"694\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">场景 C：TMA Load → 普通读</text>\n  <text x=\"694\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">TMA 写入 SMEM 并扣减 tx-count</text>\n  <text x=\"694\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">消费者等 mbarrier.try_wait 成功</text>\n  <rect x=\"588\" y=\"128\" width=\"212\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">自带 .acquire.cta 代理同步！</text>\n  <text x=\"694\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">无需再补 fence.proxy.async</text>\n  <text x=\"694\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">通用读或 WGMMA 均可直接消费</text>\n</svg>",
+      "svg_caption": "图解二：Generic Proxy（通用代理）与 Async Proxy（异步代理）三大场景围栏对照图",
+      "body_html": "<p><strong>状态机推演核对：</strong>单选 8 是高频实战题——4 级环形缓冲（<code>stages = 4</code>）中，生产者 <code>phase_index</code> 初值为 <code>4</code>（代表 index=0, phase=1）。调用 6 次 <code>advance()</code> 后变为 <code>4 + 6 = 10</code>：槽位号 <code>10 mod 4 = 2</code>，圈数 <code>10 // 4 = 2</code>，对应奇偶相位 <code>2 mod 2 = 0</code>（选 A）。牢记 <strong>“生产初始 phase = 1、消费初始 phase = 0”</strong> 即可通杀一切环形缓冲相位题！</p><p><strong>跨代理围栏终极口诀（覆盖多选 11、填空 16、解答 20）：</strong>① 写屏障初始化 → <code>fence.mbarrier_init.release.cluster</code>；② 普通写 SMEM → 异步读（WGMMA / TMA Store）→ 必插 <code>fence.proxy.async.shared::cta</code>；③ TMA Load 写 SMEM → 普通读 → 只要经过默认 <code>.acquire.cta</code> 的 <code>mbarrier</code> 等待，<strong>免插额外围栏</strong>！</p>"
+    },
+    {
+      "title": "专题三：Warp 专业化与 setmaxnreg 寄存器硬红线核算（覆盖判断 5、单选 10、填空 17、解答 21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解三：Warp 专业化寄存器硬红线核算与常见死锁排雷（setmaxnreg 8 的倍数约束）</text>\n\n  <rect x=\"24\" y=\"44\" width=\"404\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"226\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">H100 SM 65,536 寄存器核算尺（1 DMA + 2 Math WG）</text>\n  <rect x=\"40\" y=\"84\" width=\"46\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"63\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">40</text>\n  <rect x=\"92\" y=\"84\" width=\"156\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"170\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math WG0：232</text>\n  <rect x=\"254\" y=\"84\" width=\"156\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"332\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math WG1：232</text>\n\n  <text x=\"226\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">128×40 + 128×232 + 128×232 = 5,120 + 59,392 = 64,512</text>\n  <rect x=\"40\" y=\"166\" width=\"370\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"225\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">富余 1,024 寄存器（零 Spill！且单线程上限 ≤ 255）</text>\n  <text x=\"225\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件要求重分配粒度为 8 的倍数（如 24, 40, 232, 240）</text>\n\n  <rect x=\"446\" y=\"44\" width=\"370\" height=\"180\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"631\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">三大工程死锁排雷清单</text>\n  <rect x=\"462\" y=\"80\" width=\"338\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"631\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">✗ 雷 1：DMA WG 忘降配 → Math WG 永远阻塞等池！</text>\n  <rect x=\"462\" y=\"124\" width=\"338\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"631\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">✗ 雷 2：多角色分支后误调 __syncthreads → 永久死锁</text>\n  <rect x=\"462\" y=\"168\" width=\"338\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"631\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">✗ 雷 3：TMA 忘配 expect_tx → 屏障 0 字节秒翻</text>\n  <text x=\"631\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">消费者读到全零/陈旧脏数据（静默精度崩坏）</text>\n</svg>",
+      "svg_caption": "图解三：H100 SM 65,536 寄存器动态重分配账本与三大永久死锁排雷清单",
+      "body_html": "<p><strong>定量核算铁律：</strong>所有 <code>setmaxnreg</code> 计算题紧扣三个硬指标：① 全 SM 物理寄存器池上限 <strong>65,536</strong>；② 单线程硬件硬上限 <strong>255</strong>；③ 重分配步长必须是 <strong>8 的倍数</strong>且按 <strong>128 线程 Warpgroup</strong> 为单位同步执行。</p><ul><li><strong>单选 10 核对：</strong>DMA 降配 24 后占 <code>128 × 24 = 3,072</code>；余下 <code>62,464 ÷ 256 = 244</code>，向下对齐 8 的倍数得 <strong>240</strong>（选 C）。</li><li><strong>解答 21 核对：</strong>经典配置 <code>128 × 40 + 256 × 232 = 5,120 + 59,392 = 64,512 ≤ 65,536</code>，结余 1,024 个，彻底消灭 Local Memory 溢出。阅卷时切记核对是否答出“DMA 忘降配/超池导致 inc 挂起死锁”和“分流后误用全块 <code>__syncthreads()</code> 死锁”两条排雷红线！</li></ul>"
+    },
+    {
+      "title": "专题四：工业级流水线抽象与双 WG Ping-Pong 编排讲评（覆盖判断 6、单选 12、填空 18、解答 22）",
+      "svg": null,
+      "svg_caption": "",
+      "body_html": "<p><strong>架构整合视角：</strong>单选 12 与解答 22 将整节知识收束到 FlashAttention-3 的真实工业代码（<code>pipeline.py</code>）：</p><ul><li><code>PipelineStateSimple</code> 用单个整型自增取代条件回绕，当 <code>stages</code> 为 2 的幂时完全退化为位运算；</li><li><code>elect_one_release=True</code> 结合 <code>wgmma.wait_group</code> 天然收敛的特性，省掉冗余 <code>syncwarp</code> 并把屏障原子争用直降 32 倍；</li><li>双数学 Warpgroup 借由两个局部<strong>命名屏障</strong>（而非全块同步）在 WGMMA（张量核）与 Softmax（SFU 指数单元）之间形成永动机般的<strong>乒乓错峰重叠</strong>，把 H100 的三大异步引擎（TMA + Tensor Core + SFU/CUDA Core）同时推向物理峰值！</li></ul>"
+    }
+  ]
+}

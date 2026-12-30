@@ -1,0 +1,912 @@
+{
+  "id": "ch14_04",
+  "chapter": 14,
+  "section": "14.4",
+  "title": "生产级工程封装：TORCH_LIBRARY、torch.compile 兼容与 AOT/JIT 分发",
+  "subtitle": "打通 GPU 算子从实验室 Demo 走向百万并发线上集群的最后一公里：吃透 PyTorch Dispatcher 与 FakeTensor 无图断裂接入、TVM-FFI + DLPack 零开销跨语言 ABI、AOT 多架构分包与 ABI 对齐，以及多进程并发安全的 JIT 持久化磁盘缓存架构。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "8.4 CUTLASS 3.x/4.x 主循环范式与 Python CuTe DSL 编译实战",
+    "13.4 CUDA Stream 并发队列、Host 启动开销与 CUDA Graph 算子设计约束",
+    "14.2 读懂 PTX 与 SASS：编译管线、寄存器溢出排查与记分牌停顿分析",
+    "14.3 正确性防线：compute-sanitizer 四件套、低精度误差准则与批量不变性"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "PyTorch Dispatcher 与 TORCH_LIBRARY 算子注册体系",
+      "summary": "掌握 PyTorch 分发器按 DispatchKey 路由的核心机制，精通 TORCH_LIBRARY_FRAGMENT、Schema 签名契约（Tensor! 原地修改、Tensor? 可选参数、SymInt 符号维度）以及接口定义与 CUDA 实现解耦。"
+    },
+    {
+      "id": "K2",
+      "name": "torch.compile 零图断裂集成与 FakeTensor（Meta）推导",
+      "summary": "理解裸 pybind11 扩展引发 Graph Break 的根本原因，掌握通过 FakeTensor（Meta 后端）零显存推导输出元数据、显式声明 mutates_args 副作用以无缝融入 TorchDynamo、AOTAutograd、Inductor 与 CUDA Graph。"
+    },
+    {
+      "id": "K3",
+      "name": "TVM-FFI 与 DLPack 零开销跨语言 ABI 架构",
+      "summary": "剖析传统 libtorch C++ 扩展在编译耗时与 ABI 耦合上的沉重包袱，深入理解 TVM-FFI 配合标准 DLPack 零拷贝张量视图、宿主显存池分配回调及单次合并元数据分配（FromBlobContext）的轻量工程范式。"
+    },
+    {
+      "id": "K4",
+      "name": "AOT 预编译构建体系（CMake 分库、CXX11 ABI 与 Python SABI）",
+      "summary": "结合 SGLang AOT CMakeLists.txt 吃透多架构编译选项隔离（SM90 fast_math vs SM100+ 精确数学双库）、_GLIBCXX_USE_CXX11_ABI 自动对齐、Python 稳定 ABI（USE_SABI）以及多核编译内存防 OOM 控制。"
+    },
+    {
+      "id": "K5",
+      "name": "JIT 运行时特化与并发安全持久化缓存架构",
+      "summary": "吃透 SGLang cute_aot_cache.py 的生产级磁盘缓存设计：多维 SHA-256 指纹自动失效、RTLD_GLOBAL 运行时符号预载、fcntl.flock 共享/排他锁、临时文件 os.replace 原子切换以及基于 inode 核验防 TOCTOU 竞态的坏档淘汰。"
+    },
+    {
+      "id": "K6",
+      "name": "工业级算子分发路线选型（AOT vs JIT 缓存 vs Triton）",
+      "summary": "能够从冷启动延迟、模板组合爆炸、二进制 Wheel 体积、动态架构特化与维护成本五个维度，为大模型推理引擎中不同类别的算子制定最优的混合分层分发策略。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、从裸扩展到 PyTorch Dispatcher 与 torch.compile 零图断裂",
+      "title": "为什么裸 pybind11 会毁掉整图优化？TORCH_LIBRARY 契约与 FakeTensor 推导揭秘",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>许多初学者写出一个实测比原生实现快 <code>3×</code> 的 CUDA 核函数后，习惯性地用几行 <code>pybind11</code> 把它包装成 Python 函数便直接塞进大模型前向传播里。然而一旦线上开启 <strong><code>torch.compile</code></strong> 与 <strong>CUDA Graph</strong> 加速，监控面板却惨不忍睹——端到端延迟非但没降，反而比原来更慢！根本症结在于：<strong>裸 <code>pybind11</code> 绑定函数对 PyTorch 编译器而言是一个完全不透明的黑盒，每次调用都会强行劈开计算图，引发灾难性的图断裂（Graph Break）！</strong></p><p>现代 PyTorch（2.x 生态）底层围绕<strong>中央调度分发器（Dispatcher）</strong>构建了极其严谨的算子契约体系。要让一个手写 CUDA 算子成为 PyTorch 与 <code>torch.compile</code> 生态的“一等公民”，必须按两步完成正规化接入：</p><ol><li><strong>第一步：使用 <code>TORCH_LIBRARY</code> / <code>TORCH_LIBRARY_FRAGMENT</code> 完成契约与实现解耦。</strong>不同于 <code>pybind11</code> 把 C++ 函数名直接硬绑给 Python，PyTorch 注册机制严格拆分为<strong>“声明算子契约（Schema Definition）”</strong>与<strong>“按设备派发键挂载实现（Backend Implementation）”</strong>两层：<ul><li><strong>为什么大型库优先用 <code>TORCH_LIBRARY_FRAGMENT</code>？</strong>一个生产级算子库（如 <code>sgl_kernel</code>）往往横跨注意力、归一化、量化、MoE、通信等几十个独立源文件，但全部归属同一个命名空间；普通注册宏在一个命名空间内只能出现一次，而片段宏允许各个模块各自独立追加注册而不发生符号冲突。</li><li><strong>Schema 契约的四大核心符号：</strong>Schema 绝不是可有可无的注释，它是编译图分析器的法律依据——<strong>感叹号（<code>Tensor!</code>）</strong>显式宣告该张量会被算子<strong>原地修改（In-place Mutation）</strong>，编译器绝不可把上游读取重排到它后面或误删该节点；<strong>问号（<code>Tensor?</code>）</strong>表示可选参数（可传空值，例如可选偏置）；<strong>复合符号（<code>Tensor!?</code>）</strong>表示“既可选、非空时又原地修改”（典型如融合旋转位置编码里的可选 Key 张量）；<strong>符号整型（<code>SymInt</code>）</strong>允许把动态批大小或序列长度作为符号表达式传入，避免批大小每次变化都触发 <code>torch.compile</code> 重新编译！</li><li><strong>多后端按派发键（DispatchKey）正交挂载：</strong>同一份 Schema 下，可以分别向 <code>CUDA</code> 键注册真实 GPU 核函数、向 <code>Autograd</code> 键注册反向传播、向 <code>Meta</code> 键注册无数据推导，互不干扰。</li></ul></li><li><strong>第二步：补齐 <code>FakeTensor</code>（Meta 推导）打通 <code>torch.compile</code> 全图捕获。</strong>当 <code>torch.compile</code> 背后的 <strong>TorchDynamo</strong> 与 <strong>AOTAutograd</strong> 追踪模型代码时，它们并不会真的在 GPU 上分配数十 GB 显存去执行前向，而是构造一批<strong>不持有任何真实显存数据、仅携带形状（Shape）、步长（Stride）、数据类型与设备标签的轻量“假张量（FakeTensor）”</strong>沿整张计算图干跑一遍，用以推导内存复用计划与 TorchInductor 融合边界。<ul><li>如果一个自定义算子缺失 Meta/Fake 推导函数，干跑器遇到它就彻底“瞎眼”——既不知道输出张量长什么样，也不知道它有没有改写输入，只能被迫<strong>断图退回 Python 逐行执行</strong>！</li><li>补齐 Fake 推导极其轻量：对于返回新张量的算子，仅需依据输入假张量的维度与类型返回一个同样规格的空假张量（零显存消耗）；对于纯原地修改的算子（如 SGLang 的原地融合归一化或原地量化，Schema 中用 <code>Tensor!</code> 标记或装饰器中显式传入 <code>mutates_args</code>），Fake 推导甚至可直接返回空，但<strong>必须精确列出所有被修改的输入参数名</strong>——一旦漏报副作用，AOTAutograd 可能会认为你的原地算子毫无产出而直接把它从计算图里优化删掉，酿成极其隐蔽的静默算错事故！</li></ul></li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 330\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"330\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">生产级算子接入框架双路径：PyTorch Dispatcher + FakeTensor（上）与 TVM-FFI + DLPack 零开销 ABI（下）</text>\n\n  <!-- Top path: TORCH_LIBRARY + torch.compile -->\n  <rect x=\"18\" y=\"40\" width=\"804\" height=\"134\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① PyTorch 官方调度体系：借 TORCH_LIBRARY + FakeTensor(Meta) 彻底消灭 torch.compile 图断裂（Graph Break）</text>\n\n  <rect x=\"30\" y=\"74\" width=\"136\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"98\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">模型 Python 代码</text>\n  <text x=\"98\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">torch.ops.sgl_kernel</text>\n  <text x=\"98\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">.rmsnorm(...)</text>\n\n  <line x1=\"166\" y1=\"105\" x2=\"196\" y2=\"105\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"202\" y=\"74\" width=\"170\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"287\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Dispatcher + Schema</text>\n  <text x=\"287\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">声明 Tensor! 原地修改</text>\n  <text x=\"287\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">与 SymInt 动态符号维</text>\n\n  <!-- Branch A: Compile time Meta/FakeTensor -->\n  <line x1=\"372\" y1=\"90\" x2=\"412\" y2=\"82\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"418\" y=\"66\" width=\"388\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"612\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">编译追踪期（Meta 派发键）→ FakeTensor 零显存推导输出形状/步长/类型 → 整图融合不断裂！</text>\n\n  <!-- Branch B: Runtime CUDA -->\n  <line x1=\"372\" y1=\"120\" x2=\"412\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"418\" y=\"110\" width=\"388\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"612\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">真实执行期（CUDA 派发键）→ 直达 AOT 编译的 C++/CUDA 核函数执行（支持 CUDA Graph）</text>\n\n  <text x=\"420\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">反面警示：裸 pybind11 函数无 Schema/FakeTensor，Dynamo 无法感知副作用与输出形状 → 强制图断裂退回 Eager！</text>\n\n  <!-- Bottom path: TVM-FFI + DLPack -->\n  <rect x=\"18\" y=\"186\" width=\"804\" height=\"130\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"32\" y=\"206\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 现代跨框架轻量 ABI：TVM-FFI + DLPack（摆脱庞大 libtorch 头文件耦合，亚微秒级零拷贝穿透）</text>\n\n  <rect x=\"30\" y=\"220\" width=\"160\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"110\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">PyTorch / JAX / CuPy</text>\n  <text x=\"110\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">任意框架 GPU 张量</text>\n  <text x=\"110\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零数据拷贝暴露指针</text>\n\n  <line x1=\"190\" y1=\"250\" x2=\"220\" y2=\"250\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"226\" y=\"220\" width=\"204\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"328\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">标准 C ABI：DLTensor 视图</text>\n  <text x=\"328\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">data / device / dtype / shape / stride</text>\n  <text x=\"328\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不依赖 C++ ABI 版本与 libtorch！</text>\n\n  <line x1=\"430\" y1=\"250\" x2=\"460\" y2=\"250\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"466\" y=\"220\" width=\"340\" height=\"60\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"636\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SGLang JIT 内核 / CuTe DSL（ffi.h）</text>\n  <text x=\"636\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">TVMFFIEnvTensorAlloc 借宿宿主显存池分配工作区</text>\n  <text x=\"636\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">JIT 编译时间暴降 10×，一次导出跨 PyTorch 版本通用！</text>\n\n  <text x=\"420\" y=\"304\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">强强联合：底层核函数以轻量 TVM-FFI 编译分发，上层由自定义算子装饰器统一桥接进 PyTorch Dispatcher 与 torch.compile！</text>\n</svg>",
+      "svg_caption": "图 1：PyTorch Dispatcher + FakeTensor(Meta) 零图断裂接入链路（上）与 TVM-FFI + DLPack 零开销跨框架 ABI 链路（下）"
+    },
+    {
+      "badge": "二、TVM-FFI 与 DLPack：挣脱 libtorch 耦合的零开销跨语言 ABI",
+      "title": "为什么新一代算子库（FlashInfer / SGLang JIT）纷纷转向 TVM-FFI 与 DLPack？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>传统 C++/CUDA 算子扩展强绑定 PyTorch 的 <code>libtorch</code> 头文件（如 <code>torch/extension.h</code> 或 <code>torch/all.h</code>）。在 AOT 离线构建少数基础算子时尚可忍受，但在需要<strong>运行时按需编译（JIT）</strong>或<strong>跨框架多版本分发</strong>的现代大模型算子生态中，强绑定 <code>libtorch</code> 暴露出三大难以承受的工程痛点：</p><ol><li><strong>头文件巨重导致 JIT 编译龟速：</strong>仅仅包含一遍 PyTorch C++ 核心头文件，前端预处理器就要展开数十万行复杂模板，哪怕你写的 CUDA 核函数只有 50 行，单次 JIT 编译也要白白耗掉 <code>15~30 秒</code> 在解析宿主框架头文件上！</li><li><strong>脆弱的 C++ 二进制接口（ABI）锁定：</strong>不同 PyTorch 发行版、不同 GCC 工具链甚至 C++11 字符串新旧 ABI 标志（<code>_GLIBCXX_USE_CXX11_ABI</code> 取 <code>0</code> 还是 <code>1</code>）只要有一处不匹配，编译好的动态库加载瞬间便会报出臭名昭著的未定义符号崩溃，迫使发行方为每一种“PyTorch 版本 × CUDA 版本 × Python 版本”组合维护几十上百份庞大安装包！</li><li><strong>框架孤岛效应：</strong>绑定了 PyTorch 张量类的底层内核无法零拷贝直接服务于 JAX、CuPy、MLC 或纯 C++ 推理服务。</li></ol><p>为此，新一代工业级内核架构（包括 SGLang JIT 内核框架、CuTe DSL 导出后端与 FlashInfer）全面拥抱了 <strong>DLPack 标准内存视图 + TVM-FFI（极简跨语言函数接口）</strong> 方案：</p><ul><li><strong>DLPack 零拷贝张量标准：</strong>DLPack 是一套极度精简、全行业通用的纯 C 结构体契约（<code>DLTensor</code> 与带释放回调的 <code>DLManagedTensor</code>），仅用几十个字节就完整描述了裸数据指针、设备编号、维度数、数据类型、形状数组、步长数组与字节偏移。PyTorch、JAX、NumPy 等几乎所有张量库均原生支持零数据拷贝导出为 DLPack 视图，彻底摆脱了 C++ 类内存布局版本漂移的噩梦！</li><li><strong>宿主显存池协同与单次合并分配（如 SGLang <code>ffi.h</code> 所示）：</strong>纯 C ABI 的难点在于“核函数内部需要申请临时工作区（Workspace）显存时该找谁要？”——绝不能直接调裸 <code>cudaMalloc</code>（会触发全局设备同步卡死并破坏 CUDA Graph 录制！）。TVM-FFI 通过环境分配器回调接口（<code>TVMFFIEnvTensorAlloc</code>），让底层轻量 C++ 核函数直接向当前宿主（如 PyTorch 的高速显存缓存池）安全借用临时显存张量；更进一步，当从裸指针零拷贝封装张量视图时，将上下文删除器、形状数组与步长数组通过<strong>单次连续内存分配</strong>紧凑拼接在同一块小内存中，并利用 C++20 空基类尺寸消除特性（<code>[[no_unique_address]]</code>）让无状态删除器占用零字节，把每次跨语言调用开销死死压在<strong>亚微秒级</strong>，且一份编译产物可无缝通吃多个 PyTorch 小版本与 CuTe DSL 导出模块！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、AOT 预编译构建与 JIT 并发安全持久化缓存双轨架构",
+      "title": "如何兼得“开机零冷启动”与“千种变体不爆盘”？解剖 AOT 分库与 JIT 磁盘缓存工程细节",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>将算子封装成合法接口后，最后一个决定用户体验与运维生死的工程命题是：<strong>何时编译、如何打包、如何在多卡多进程集群中安全高效加载？</strong>目前工业界已演进出 <strong>AOT 离线预编译</strong> 与 <strong>JIT 运行时特化 + 持久化磁盘缓存</strong> 双轨互补架构，各自沉淀了大量血泪换来的魔鬼细节：</p><p><strong>一、AOT 离线预编译构建体系（以 SGLang <code>aot/CMakeLists.txt</code> 为典范）：</strong></p><ul><li><strong>按架构分目录隔离编译策略：</strong>并非所有芯片都适合同一套激进数学开关！在 SGLang 的构建脚本中，同一批算子源码被分别编译进 <code>sgl_kernel/sm90</code>（专门开启 <code>-use_fast_math</code> 榨取 Hopper 极限吞吐）与 <code>sgl_kernel/sm100</code>（刻意关闭全局 <code>-use_fast_math</code> 保持 Blackwell 低比特缩放与精确数学语义一致），运行时按检测到的计算能力自动导入对应子目录的动态库。</li><li><strong>三大防翻车构建护栏：</strong>① 构建期主动执行一小段 Python 命令自动探测当前安装的 PyTorch 对应的 <strong>C++11 ABI 开关</strong>（<code>0</code> 或 <code>1</code>），强制同步传递给主机与 CUDA 编译器，根治导入时的链接符号错配；② 启用 <strong>Python 稳定有限接口（Limited API / SABI）</strong>，让编出的二进制共享库一份通吃多个 Python 3.x 次版本，无需为 3.10/3.11/3.12 重复编译；③ 将 <code>nvcc --threads</code> 抽离为可调构建参数，避免多文件并行与单文件多线程相乘把低内存宿主机瞬间吃爆 OOM，同时开启 <code>--compress-mode=size</code> 压缩多架构 Fatbin 体积。</li></ul><p><strong>二、JIT 运行时特化与多进程并发安全持久化缓存（以 SGLang <code>cute_aot_cache.py</code> 为典范）：</strong></p><p>对于 FlashAttention-3/4、稀疏 MLA、块缩放 FP8/NVFP4 GEMM 这类参数组合高达数万种（头维 × 精度 × 因果/滑窗 × 分页 × 稀疏 × 批量不变性）的复杂算子，AOT 全量预编译会导致构建耗时数小时、安装包膨胀数 GB，根本行不通！<strong>JIT 按需特化</strong>只编译当前模型真正用到的那几个具体组合，并把编译好的目标文件（<code>.o</code>）写入持久化磁盘缓存，供同节点多卡进程复用及服务重启后毫秒级热载。但要在 8 卡甚至多节点共享文件系统下做到<strong>零竞态、零脏读、零崩溃</strong>，必须攻克四大系统级并发陷阱：</p><ol><li><strong>多维 SHA-256 源码与环境指纹（防陈旧二进制污染）：</strong>绝不能只拿算子名字当缓存文件名！因为哪怕只改了一行源码、升级了 CUTLASS/CUDA/TVM-FFI 版本、切换了主机 CPU 架构（导出的目标文件同样包含主机侧包装机器码！）或换了目标 GPU 架构，旧缓存立即失效。正确做法是将<strong>所有相关源码字节内容、Python 主次版本、宿主平台架构、CUTLASS 版本、CUDA 版本、ABI 开关与目标 SM 架构</strong>联合计算 SHA-256 指纹作为顶级缓存目录，任何维度变动天然自动失效隔离！</li><li><strong><code>RTLD_GLOBAL</code> 运行时库预加载（根治加载缓存时的未定义符号）：</strong>磁盘导出的独立算子对象文件需要调用 CuTe 运行时动态库中的底层符号（如 <code>_cudaLibraryLoadData</code>）。若默认按局部符号表加载运行时库，后续经 <code>dlopen</code> 加载的缓存对象将看不到这些符号而报错；必须在加载前用 <code>RTLD_GLOBAL</code> 模式提前把运行时库预载进全局符号表！</li><li><strong><code>fcntl.flock</code> 读写锁 + 临时文件原子替换（<code>os.replace</code>）：</strong>当 8 张卡的 8 个进程同时冷启动并命中同一个未编译算子时，若无锁保护，8 个进程会同时向同一个目标路径写文件，互相踩碎二进制导致段错误！规范方案是：① 读缓存加<strong>共享读锁（<code>LOCK_SH</code>）</strong>允许多进程高并发同时读取；② 写缓存加<strong>排他写锁（<code>LOCK_EX</code>）</strong>，先二次复查目标文件是否已被抢先落盘（Double-Check 避免重复编译），再写往同目录隐藏临时文件 <code>.&lt;hash&gt;.tmp.o</code>，写完后执行 POSIX 原子重命名 <code>os.replace</code> 一步切换为正式文件——哪怕写到一半进程被强杀，也绝不会留下半截残缺文件毒害后来者！</li><li><strong>失效缓存文件的 <code>inode</code> 守卫淘汰（根治 TOCTOU 竞态误删）：</strong>如果某进程在共享读锁下加载磁盘缓存失败（例如文件损坏），需要删除它触发重编。但因为 Unix 文件锁 <code>flock</code> 无法直接从共享锁原子升级为排他锁，必须先释放共享锁再申请排他锁——就在这极短的空窗期内，另一进程可能已经抢先删除了坏文件并发布了一份完好的新文件！因此，SGLang 在发现坏文件时先记录其底层文件系统 <strong><code>inode</code> 编号（<code>st_ino</code>）</strong>，待拿到排他锁后再次核验当前路径的 <code>inode</code> 仍严格等于旧坏文件的 <code>inode</code> 才执行删除，堪称教科书级的并发防御设计！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">生产级分发双轨架构：AOT 预编译多架构分包（左）vs JIT 运行时特化与并发安全持久化缓存（右）</text>\n\n  <!-- Left: AOT CMake -->\n  <rect x=\"18\" y=\"42\" width=\"386\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"211\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">AOT 预编译 Wheel（CMakeLists.txt）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"358\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"211\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">环境 ABI 严格对齐探测</text>\n  <text x=\"211\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自动对齐 _GLIBCXX_USE_CXX11_ABI + Python SABI</text>\n\n  <line x1=\"211\" y1=\"128\" x2=\"211\" y2=\"144\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"32\" y=\"148\" width=\"172\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"118\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sgl_kernel/sm90</text>\n  <text x=\"118\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">开启 -use_fast_math</text>\n  <text x=\"118\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">榨取 SM90 极速数学</text>\n\n  <rect x=\"218\" y=\"148\" width=\"172\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"304\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">sgl_kernel/sm100</text>\n  <text x=\"304\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">精确数学（无 fast_math）</text>\n  <text x=\"304\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">sm_100f / sm_120a</text>\n\n  <rect x=\"32\" y=\"222\" width=\"358\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"211\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">优势：零冷启动延迟，开机即跑</text>\n  <text x=\"211\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">短板：模板组合爆炸令编译耗数小时、Wheel 臃肿</text>\n  <text x=\"211\" y=\"278\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：签名稳定、变体少的高频基础核（Norm/激活）</text>\n\n  <!-- Right: JIT Persistent Cache -->\n  <rect x=\"420\" y=\"42\" width=\"402\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"621\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">JIT 按需特化 + 持久化缓存（cute_aot_cache.py）</text>\n\n  <rect x=\"434\" y=\"76\" width=\"374\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"621\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 多维 SHA-256 指纹自动失效隔离</text>\n  <text x=\"621\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">源码字节 + Python + Host CPU + CUTLASS + CUDA + ABI + Arch</text>\n\n  <line x1=\"621\" y1=\"128\" x2=\"621\" y2=\"144\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"434\" y=\"148\" width=\"374\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"621\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 8 卡多进程并发安全读写（fcntl.flock）</text>\n  <text x=\"621\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读盘加共享锁（LOCK_SH）+ RTLD_GLOBAL 预载依赖</text>\n  <text x=\"621\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写盘加排他锁（LOCK_EX）→ 写 .tmp.o → os.replace 原子切换</text>\n\n  <rect x=\"434\" y=\"222\" width=\"374\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"621\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 损坏对象安全淘汰与两级加速</text>\n  <text x=\"621\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">热路径：内存字典 O(1) 命中；重启热载：磁盘 .o 毫秒加载</text>\n  <text x=\"621\" y=\"278\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">加载异常先记 inode 再获排他锁核验 inode 才 unlink，防误删新档！</text>\n</svg>",
+      "svg_caption": "图 2：AOT 离线多架构分库预编译体系（左）vs JIT 运行时特化与并发安全持久化缓存架构（右）"
+    },
+    {
+      "badge": "四、工业级算子分发路线选型与全书工程闭环",
+      "title": "AOT、JIT 持久化缓存还是 Triton？大型推理引擎的分层演进全景",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>站在整本教材最后一节的高度俯瞰，一个成熟的工业级大模型推理引擎（如 SGLang）绝不会把鸡蛋全放在同一种编译分发篮子里，而是依据算子的<strong>参数组合爆炸程度、硬件特性敏感度与冷启动诉求</strong>，构建清晰的三层混合分发架构：</p><table class=\"tb-table\"><thead><tr><th>分发路线</th><th>核心特点与冷启动耗时</th><th>最适用的典型算子</th><th>核心工程短板与规避手段</th></tr></thead><tbody><tr><td><strong>AOT 离线预编译（CMake + PyTorch Dispatcher）</strong></td><td>开机即用（<strong>0 ms</strong> 冷启动），部署端无需安装 <code>nvcc</code> 工具链</td><td>签名简单、模板组合少的高频基础核：RMSNorm、SwiGLU、RoPE、Custom AllReduce、基础量化与 KV 搬运</td><td>模板变体多时编译极慢、Wheel 臃肿；需借 <code>USE_SABI</code>、<code>--compress-mode=size</code> 与精简实例化（如仅保留推理前向、裁掉反向）瘦身</td></tr><tr><td><strong>运行时 JIT + 持久化缓存（C++/CuTe DSL + TVM-FFI）</strong></td><td>首次按需特化（数秒），热重启/多进程共享缓存（<strong>&lt; 10 ms</strong>），可针对具体隐藏维与稀疏模式生成极限常量折叠代码</td><td>高维组合爆炸的旗舰核：FlashAttention-3/4、MLA、复杂 FP8/NVFP4 分组 MoE、前沿 Blackwell 专属内核</td><td>需部署端含编译器或预热好缓存目录；借助多维 SHA-256 指纹 + <code>flock</code> 读写锁 + 原子替换 + 容器镜像预热缓存彻底消除冷启动痛点</td></tr><tr><td><strong>Triton 块级编译器（自动缓存 + Autotune）</strong></td><td>纯 Python 极速开发与动态形状友好，迭代效率极高，天然跨多厂商 GPU</td><td>快速迭代的业务融合算子、MoE 路由门控、中低算术强度访存融合核以及原型探索</td><td>对 Hopper/Blackwell 最底层异步指令微操与极端寄存器压榨略逊于手写 CUDA/CuTe；可与前两者在同一引擎中无缝混编</td></tr></tbody></table><p>至此，你已经完成了《CUDA 与大模型 GPU 算子开发原理与源码精讲》从第 0 章内存与浮点先修、第 1~6 章 GPU 底层与 SGEMM 极限、第 7~13 章现代张量核心/编译栈/注意力/量化/MoE/多卡通信，到第 14 章“<strong>性能剖析（Nsys/NCU）→ 编译汇编（PTX/SASS）→ 正确性防线（Sanitizer/ULP/批量不变性）→ 生产级封装分发（TORCH_LIBRARY/TVM-FFI/AOT+JIT）</strong>”的完整工程师闭环！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "算子生产化封装与分发五级蜕变沙盘：从裸 Demo 到 8 卡集群零故障上线",
+    "subtitle": "步步推演一个高性能 CUDA 算子如何扫清图断裂、ABI 泥潭、并发写坏缓存等全部工程暗礁，蜕变为工业级生产算子库",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "裸 pybind11 踩坑现场：torch.compile 遭遇致命 Graph Break，加速反变减速",
+        "desc": "刚写完的融合归一化核函数直接通过裸 pybind11 暴露给 Python，一开启 torch.compile 立刻在算子边界发生 Graph Break！TorchDynamo 既看不懂它是否会原地改写输入张量，又无法在不跑真实显存的前提下推导输出形状，整张计算图被拦腰斩断，Inductor 融合与 CUDA Graph 全部失效！",
+        "metrics": [
+          {
+            "label": "图断裂次数",
+            "value": "每层 +2 次（严重）",
+            "tone": "warning"
+          },
+          {
+            "label": "副作用可见性",
+            "value": "黑盒不可感知",
+            "tone": "warning"
+          },
+          {
+            "label": "CUDA Graph 捕获",
+            "value": "被迫中断碎片化",
+            "tone": "warning"
+          },
+          {
+            "label": "端到端收益",
+            "value": "不升反降 (-12%)",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "痛点确认：算子单跑再快，一旦破坏了上层框架的整图编译与图录制，端到端收益就会化为泡影",
+        "points": [
+          "生产级算子必须主动融入框架的中央调度器，向编译器公开形状推导规则与原地修改副作用契约。",
+          "切勿把开发期快速验证用的裸 pybind11 绑定直接推向开启 torch.compile 的线上推理服务。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · 初级封装陷阱：裸 pybind11 暴露核函数导致 torch.compile 图断裂</text>\n\n  <rect x=\"18\" y=\"42\" width=\"604\" height=\"86\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"32\" y=\"61\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">现状：用裸 pybind11 直接绑定 C++ 函数后接入 torch.compile(fullgraph=True)</text>\n  <rect x=\"32\" y=\"74\" width=\"144\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"104\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子图 1（Linear）</text>\n  <line x1=\"176\" y1=\"93\" x2=\"198\" y2=\"93\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"202\" y=\"74\" width=\"224\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"314\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Graph Break! 退回 Python Eager</text>\n  <line x1=\"426\" y1=\"93\" x2=\"448\" y2=\"93\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"452\" y=\"74\" width=\"156\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"530\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">子图 2（被腰斩！）</text>\n\n  <rect x=\"18\" y=\"140\" width=\"604\" height=\"88\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"32\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">为什么 TorchDynamo 拒绝把裸 C++ 扩展编入计算图？三大黑盒盲区：</text>\n  <text x=\"32\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">① 缺乏规范算子 Schema：编译器不知道哪些输入会被原地篡改（可能破坏上游张量复用与梯度）</text>\n  <text x=\"32\" y=\"202\" font-size=\"12\" fill=\"var(--foreground)\">② 缺乏 FakeTensor/Meta 推导：无法在不分配显存的前提下推算输出张量的形状、步长与数据类型</text>\n  <text x=\"32\" y=\"220\" font-size=\"12\" fill=\"var(--error)\">③ 结果：Inductor 融合被切碎、CUDA Graph 整图录制中断，手写算子省的时间全赔回给 Python 调度！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "接入 TORCH_LIBRARY_FRAGMENT：规范化 Schema 声明 Tensor! 与 SymInt",
+        "desc": "参照 SGLang common_extension.cc，改用 TORCH_LIBRARY_FRAGMENT 把接口注册进 sgl_kernel 命名空间：在 Schema 中用 Tensor! 精确标注会被原地写回的 input 与 residual，用 Tensor? 兼容可选参数，用 SymInt 承接动态批大小；再用 m.impl(..., torch::kCUDA, ...) 将接口契约与 CUDA 核函数实现彻底解耦。",
+        "metrics": [
+          {
+            "label": "注册方式",
+            "value": "TORCH_LIBRARY_FRAGMENT",
+            "tone": "primary"
+          },
+          {
+            "label": "原地副作用声明",
+            "value": "Tensor! 精确标注 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "动态形状支持",
+            "value": "SymInt 免重复特化",
+            "tone": "primary"
+          },
+          {
+            "label": "多文件扩展性",
+            "value": "零命名空间冲突",
+            "tone": "success"
+          }
+        ],
+        "status_line": "契约建立：PyTorch Dispatcher 现在完全认识该算子的参数类型、可选性、动态维度与原地写回边界",
+        "points": [
+          "多源文件共享同一自定义算子命名空间时必须使用 TORCH_LIBRARY_FRAGMENT 而非 TORCH_LIBRARY，否则链接/加载期报重复定义。",
+          "Schema 中的 Tensor! 是编译器调度内存复用与依赖保序的铁律依据，绝不可漏标。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · 接入 TORCH_LIBRARY_FRAGMENT：精确 Schema 签名与后端解耦注册</text>\n\n  <rect x=\"18\" y=\"42\" width=\"604\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"32\" y=\"61\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">严格声明算子契约（参照 SGLang common_extension.cc）：</text>\n  <rect x=\"32\" y=\"72\" width=\"576\" height=\"48\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps, bool enable_pdl) -&gt; ()</text>\n  <text x=\"320\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">关键符号语义：Tensor! 显式宣告原地修改副作用 · Tensor? 可选空张量 · SymInt 承载动态符号维度</text>\n\n  <rect x=\"18\" y=\"146\" width=\"294\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"165\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">为什么用 FRAGMENT 而非 LIBRARY？</text>\n  <text x=\"32\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">• 大型库常分多个 .cc 模块注册同名命名空间</text>\n  <text x=\"32\" y=\"208\" font-size=\"12\" fill=\"var(--foreground)\">• FRAGMENT 允许追加定义且不触发重复冲突</text>\n\n  <rect x=\"328\" y=\"146\" width=\"294\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"475\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">按 DispatchKey 分发解耦</text>\n  <text x=\"342\" y=\"188\" font-size=\"12\" fill=\"var(--foreground)\">• m.def() 仅定义接口与副作用契约</text>\n  <text x=\"342\" y=\"208\" font-size=\"12\" fill=\"var(--foreground)\">• m.impl(..., kCUDA) 独立挂载 GPU 核实现</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "补齐 FakeTensor（Meta）推导：Graph Break 清零，无缝合入整图与 CUDA Graph",
+        "desc": "为注册好的算子补上轻量 FakeTensor（Meta）推导函数（或使用 SGLang @register_custom_op 装饰器声明 mutates_args 与 out_shape）。当 TorchDynamo 追踪模型时，自动路由至 Meta 推导在零显存消耗下推演输出形状与步长，Graph Break 彻底清零！前后 PyTorch 算子重获 Inductor 融合，整层顺滑录进单个 CUDA Graph，端到端延迟骤降 18%！",
+        "metrics": [
+          {
+            "label": "Graph Breaks",
+            "value": "0 次（全图捕获 ✓）",
+            "tone": "success"
+          },
+          {
+            "label": "编译追踪显存",
+            "value": "0 B（纯 Meta 干跑）",
+            "tone": "success"
+          },
+          {
+            "label": "opcheck 自动化校验",
+            "value": "通过（副作用一致）",
+            "tone": "success"
+          },
+          {
+            "label": "端到端延迟改善",
+            "value": "-18%（整图就绪）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "编译打通：自定义算子正式成为 torch.compile 与 CUDA Graph 生态的一等公民",
+        "points": [
+          "FakeTensor 推导只做形状/步长/类型元数据计算，绝不能触发真实 GPU 核函数或读取张量具体数值。",
+          "原地修改算子若漏填 mutates_args，编译器可能误以为其无输出依赖而直接优化剔除，酿成静默数值灾难。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · 补齐 FakeTensor（Meta 后端推导）：实现 torch.compile 零图断裂全图捕获</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">TorchDynamo 追踪阶段：遇到自定义算子时自动路由至 FakeTensor / Meta 推导函数</text>\n  <rect x=\"32\" y=\"72\" width=\"166\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FakeTensor 输入</text>\n  <text x=\"115\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅含形状/类型，0 显存</text>\n  <line x1=\"198\" y1=\"92\" x2=\"222\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"226\" y=\"72\" width=\"184\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"318\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">register_fake 推导</text>\n  <text x=\"318\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">返回 empty_like + mutates</text>\n  <line x1=\"410\" y1=\"92\" x2=\"434\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"438\" y=\"72\" width=\"170\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"523\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单一完整 FX 计算图</text>\n  <text x=\"523\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Graph Breaks = 0！</text>\n\n  <rect x=\"18\" y=\"136\" width=\"604\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"32\" y=\"156\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">三大生产红利即刻兑现（配合 SGLang @register_custom_op 装饰器）：</text>\n  <text x=\"32\" y=\"179\" font-size=\"12\" fill=\"var(--foreground)\">• 精确声明 mutates_args=[&quot;input&quot;, &quot;residual&quot;] → AOTAutograd 与 Inductor 严格保序，绝不误删原地写回！</text>\n  <text x=\"32\" y=\"199\" font-size=\"12\" fill=\"var(--foreground)\">• 自定义算子前后相邻的 PyTorch 碎片操作可被 Inductor 正常融合，同时整层无损录制为单个 CUDA Graph！</text>\n  <text x=\"32\" y=\"219\" font-size=\"12\" fill=\"var(--success)\">• 端到端小批次推理延迟再降 18%，且通过 torch.library.opcheck 自动检验全部契约！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "切换 TVM-FFI + DLPack 轻量 ABI：编译提速 10× 并彻底摆脱 libtorch 版本绑定",
+        "desc": "面对拥有上百种模板特化的前沿 JIT / CuTe DSL 算子，移除沉重的 libtorch 头文件依赖，全面采用 SGLang ffi.h 的 TVM-FFI + DLPack 架构：外部张量零拷贝转为标准 C 结构体 DLTensor，临时工作区通过 TVMFFIEnvTensorAlloc 借宿 PyTorch 显存缓存池（杜绝 cudaMalloc 同步卡顿），from_blob 单次合并分配上下文与形状步长数组，单次 JIT 编译暴降数倍且跨 PyTorch 版本 ABI 稳如磐石！",
+        "metrics": [
+          {
+            "label": "libtorch 头文件依赖",
+            "value": "0 行（彻底解耦）",
+            "tone": "success"
+          },
+          {
+            "label": "张量跨语言传递",
+            "value": "DLPack 零拷贝",
+            "tone": "success"
+          },
+          {
+            "label": "工作区分配途径",
+            "value": "宿主显存池回调",
+            "tone": "primary"
+          },
+          {
+            "label": "JIT 编译提速",
+            "value": "前端解析耗时 -80%+",
+            "tone": "success"
+          }
+        ],
+        "status_line": "ABI 瘦身：亚微秒调用开销 + 摆脱 _GLIBCXX_USE_CXX11_ABI 与框架头文件泥潭",
+        "points": [
+          "在核函数内部临时工作区绝不能直接裸调 cudaMalloc，必须经由宿主环境分配器回调复用缓存池，方可兼容 CUDA Graph。",
+          "单次 malloc 合并布局 Context + shape + stride 与 [[no_unique_address]] 是高并发 FFI 桥接层的极致降开销手法。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · 切换 TVM-FFI + DLPack 轻量 ABI：挣脱 libtorch 编译泥潭与 ABI 噩梦</text>\n\n  <!-- Left: Old libtorch JIT -->\n  <rect x=\"18\" y=\"40\" width=\"292\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"164\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">传统绑定 libtorch C++ 扩展痛点</text>\n  <text x=\"32\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">• 头文件巨重：每次 JIT 含 torch/all.h</text>\n  <text x=\"32\" y=\"108\" font-size=\"12\" fill=\"var(--error)\">  光预处理 C++ 前端就耗 15~30 秒！</text>\n  <text x=\"32\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 强耦合 _GLIBCXX_USE_CXX11_ABI</text>\n  <text x=\"32\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">  升级小版 PyTorch 产物立即符号崩溃</text>\n  <text x=\"32\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">• 无法被 JAX / CuPy / 纯 C++ 复用</text>\n  <text x=\"32\" y=\"206\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">维护多版本 PyTorch Wheel 成本极高</text>\n\n  <line x1=\"310\" y1=\"132\" x2=\"334\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Right: TVM-FFI + DLPack -->\n  <rect x=\"340\" y=\"40\" width=\"282\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"481\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SGLang TVM-FFI + DLPack（ffi.h）</text>\n  <text x=\"354\" y=\"88\" font-size=\"12\" fill=\"var(--success)\">✓ 零 libtorch 头文件依赖，纯轻量 C ABI</text>\n  <text x=\"354\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">✓ DLTensor 零拷贝直传裸指针与步长</text>\n  <text x=\"354\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">✓ TVMFFIEnvTensorAlloc 借宿 PyTorch</text>\n  <text x=\"354\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">  现成显存缓存池分配临时工作区</text>\n  <text x=\"354\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">✓ FromBlobContext 单次 malloc 合并</text>\n  <text x=\"354\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">  shape 与 stride，减少碎片与分配开销</text>\n  <text x=\"354\" y=\"216\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">JIT 编译快数倍，跨版本 ABI 稳如磐石</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "8 卡并发持久化缓存与 AOT 分层部署：服务重启从 90 秒缩至 0.5 秒零竞态",
+        "desc": "最后落盘生产部署：固定签名基础核走 AOT CMake（SM90 fast_math 与 SM100+ 精确数学分目录双库 + 自动对齐 CXX11 ABI + Python SABI），高维变体核走 cute_aot_cache.py 持久化磁盘缓存——多维 SHA-256 指纹自动隔离源码/CUDA/架构变动，8 卡冷启动靠 fcntl.flock 排他写锁 + 临时文件 os.replace 原子切换由单卡编译、7 卡共享锁秒读（预载 RTLD_GLOBAL），坏文件以 inode 核验防 TOCTOU 误删！",
+        "metrics": [
+          {
+            "label": "8 卡重启热载耗时",
+            "value": "90s → <0.5s",
+            "tone": "success"
+          },
+          {
+            "label": "并发写入安全性",
+            "value": "flock + os.replace 原子",
+            "tone": "success"
+          },
+          {
+            "label": "坏档自愈机制",
+            "value": "inode 核验防竞态误删",
+            "tone": "primary"
+          },
+          {
+            "label": "缓存防污染防线",
+            "value": "7 维 SHA-256 强指纹",
+            "tone": "success"
+          }
+        ],
+        "status_line": "全书工程闭环圆满收官：稳定、安全、高速、易维护的工业级 GPU 算子交付体系正式建成！",
+        "points": [
+          "多进程并发读写磁盘缓存必须同时配齐“读写锁防写撞 + 原子 rename 防半截文件 + inode 校验防淘汰竞态”三件套。",
+          "AOT 承接高频固定核零启动，JIT 持久化缓存承接组合爆炸前沿核，是大模型推理引擎的最优分层分发范式。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · 8 卡并发安全部署：多维指纹持久化 JIT 缓存与 AOT 分层协作</text>\n\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"32\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">8 卡 TP 节点同时冷启动（cute_aot_cache.py 并发安全状态机）：</text>\n\n  <rect x=\"32\" y=\"72\" width=\"136\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"100\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Rank 0 抢得写锁</text>\n  <text x=\"100\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">编译写 .tmp.o 后</text>\n  <text x=\"100\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">os.replace 原子切换</text>\n\n  <line x1=\"168\" y1=\"101\" x2=\"192\" y2=\"101\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"196\" y=\"72\" width=\"192\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"292\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Rank 1..7 共享锁直读</text>\n  <text x=\"292\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先 RTLD_GLOBAL 预载运行时</text>\n  <text x=\"292\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">跳过重复编译，毫秒加载 .o！</text>\n\n  <line x1=\"388\" y1=\"101\" x2=\"412\" y2=\"101\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"416\" y=\"72\" width=\"192\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"512\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">故障自愈（inode 守卫）</text>\n  <text x=\"512\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">坏文件记下 st_ino → 升排他锁</text>\n  <text x=\"512\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅当 inode 未变才 unlink 淘汰</text>\n\n  <rect x=\"18\" y=\"156\" width=\"604\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">生产终极分层架构：高频稳定基础核走 AOT（sm90/sm100 双库）+ 高维变体核走 JIT 持久化缓存！</text>\n  <text x=\"320\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">源码/CUDA/驱动任意变更自动刷新 SHA-256 指纹目录；服务重启热载速度从 90 秒骤降至 &lt; 0.5 秒！</text>\n  <text x=\"320\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">至此完成从“硬件原理 → 核函数编写 → 剖析调优 → 正确性防线 → 生产分发”的全栈闭环！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面逐一精读 SGLang 生产工程体系的四根顶梁柱源码：PyTorch Dispatcher 注册（common_extension.cc）、AOT 多架构 CMake 构建（CMakeLists.txt）、TVM-FFI + DLPack 零拷贝封装（ffi.h）以及并发安全持久化 JIT 缓存（cute_aot_cache.py）。",
+    "dictionary": [
+      {
+        "concept": "PyTorch 算子契约与后端解耦注册",
+        "symbol": "TORCH_LIBRARY_FRAGMENT / m.def / m.impl",
+        "file": "python/sglang/kernels/aot/csrc/common_extension.cc",
+        "note": "声明含 Tensor! 原地修改、Tensor!? 可选原地及 SymInt 动态维的严格 Schema，并绑定 torch::kCUDA 实现"
+      },
+      {
+        "concept": "AOT 架构分库与 ABI/SABI 构建",
+        "symbol": "common_ops_sm90_build / common_ops_sm100_build",
+        "file": "python/sglang/kernels/aot/CMakeLists.txt",
+        "note": "区分 SM90 fast_math 与 SM100+ 精确数学安装到不同子目录，自动对齐 CXX11 ABI 并启用 USE_SABI"
+      },
+      {
+        "concept": "TVM-FFI 宿主分配器与零拷贝视图",
+        "symbol": "empty() / from_blob() / FromBlobContext",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ffi.h",
+        "note": "通过 TVMFFIEnvTensorAlloc 借用宿主显存池，并以单次 malloc 紧凑封装 DLManagedTensor 零拷贝视图"
+      },
+      {
+        "concept": "多维环境与源码 SHA-256 指纹",
+        "symbol": "_compute_source_fingerprint()",
+        "file": "python/sglang/kernels/jit/cute_aot_cache.py",
+        "note": "哈希 Python/主机平台/CUTLASS/CUDA/TVM-FFI/目标架构及全部源码字节，实现变动自动失效隔离"
+      },
+      {
+        "concept": "并发安全读写锁与原子写盘替换",
+        "symbol": "FileLock / _try_export_to_storage()",
+        "file": "python/sglang/kernels/jit/cute_aot_cache.py",
+        "note": "以 fcntl.flock 实现共享读/排他写锁，先写隐藏临时 .tmp.o 再 os.replace 原子落盘杜绝半截残档"
+      },
+      {
+        "concept": "RTLD_GLOBAL 预载与 inode 安全淘汰",
+        "symbol": "_preload_runtime_libraries() / _discard_invalid_object()",
+        "file": "python/sglang/kernels/jit/cute_aot_cache.py",
+        "note": "全局预载运行时动态库消除未定义符号，损坏对象淘汰前核验 st_ino 杜绝锁切换间隙误删他进程新档"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：TORCH_LIBRARY Schema 注册",
+        "title": "common_extension.cc：规范化 Schema 契约（Tensor! / Tensor!? / SymInt）与 CUDA 派发绑定",
+        "file": "python/sglang/kernels/aot/csrc/common_extension.cc",
+        "lines": "L23-L238",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>大型推理算子库包含数十个原地修改、可选参数和动态维度的自定义核函数，若缺乏精确的 PyTorch Dispatcher Schema 注册，<code>torch.compile</code> 既无法识别哪些张量会被原地改写，也无法追踪动态形状，从而被迫触发图断裂或误优化。</p><p><strong>核心执行机制：</strong>使用 <code>TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)</code> 允许多个编译单元向同一命名空间增量注册；每条算子先用 <code>m.def(...)</code> 精确刻画输入输出契约——例如 <code>fused_add_rmsnorm</code> 标明 <code>Tensor! input, Tensor! residual</code> 双原地修改、<code>rotary_embedding</code> 标明 <code>Tensor!? key</code>（可选且非空时原地修改）、量化矩阵乘标明 <code>SymInt m, SymInt n</code> 支持符号动态维；随后通过 <code>m.impl(..., torch::kCUDA, &amp;func)</code> 将 CUDA 设备实现独立挂载至调度表。</p>",
+        "code": "// 文件：python/sglang/kernels/aot/csrc/common_extension.cc\n// 使用 FRAGMENT 宏支持跨多个 .cc 模块向同一个 sgl_kernel 命名空间增量追加算子\nTORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {\n  // 1. 常规非原地融合归一化：output 带感叹号 Tensor! 宣告为原地写入缓冲，返回空元组 ()\n  m.def(\"rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, bool enable_pdl) -> ()\");\n  m.impl(\"rmsnorm\", torch::kCUDA, &rmsnorm);\n\n  // 2. 双原地修改算子：同时标记 input 与 residual 为 Tensor!，严防 torch.compile 错乱重排依赖\n  m.def(\"fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps, bool enable_pdl) -> ()\");\n  m.impl(\"fused_add_rmsnorm\", torch::kCUDA, &sgl_fused_add_rmsnorm);\n\n  // 3. 复合修饰符 Tensor!? ：key 参数既允许传 None（?），非空时又会被原地旋转修改（!）\n  m.def(\n      \"rotary_embedding(Tensor positions, Tensor! query,\"\n      \"                 Tensor!? key, int head_size,\"\n      \"                 Tensor cos_sin_cache, bool is_neox) -> ()\");\n  m.impl(\"rotary_embedding\", torch::kCUDA, &rotary_embedding);\n\n  // 4. 带返回值的矩阵乘 + 可选偏置（Tensor? bias）与数据类型枚举（ScalarType）\n  m.def(\n      \"fp8_scaled_mm(Tensor mat_a, Tensor mat_b, Tensor scales_a, Tensor scales_b, ScalarType out_dtype, Tensor? \"\n      \"bias) -> Tensor\");\n  m.impl(\"fp8_scaled_mm\", torch::kCUDA, &fp8_scaled_mm);\n\n  // 5. 动态符号维度 SymInt：让 torch.compile 动态形状（如变长 token 数）无需每次重编计算图\n  m.def(\n      \"ggml_dequantize(Tensor W, int type, SymInt m, SymInt n, ScalarType? dtype) -> Tensor\");\n  m.impl(\"ggml_dequantize\", torch::kCUDA, &ggml_dequantize);\n}"
+      },
+      {
+        "tab_label": "卡片 2：AOT 多架构分库与 ABI 对齐",
+        "title": "CMakeLists.txt：SM90 fast_math 与 SM100+ 精确数学双库隔离、CXX11 ABI 探测与 SABI",
+        "file": "python/sglang/kernels/aot/CMakeLists.txt",
+        "lines": "L183-L298",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>单一 AOT 共享库如果全局开启 <code>-use_fast_math</code>，虽能提速 SM90 某些超越函数，却可能破坏 SM100+ Blackwell 架构上的精确数学/低比特缩放契约；同时，如果编出的 C++ 扩展与用户环境中 PyTorch 的 <code>_GLIBCXX_USE_CXX11_ABI</code> 或 Python 次版本不一致，上线即报致命链接符号错配！</p><p><strong>核心执行机制：</strong>CMake 脚本先为 Fatbin 配齐 <code>sm_100f</code>（家族兼容）、<code>sm_120a</code>、<code>sm_90a</code> 与 <code>--compress-mode=size</code> 体积压缩；随后用同一份 <code>SOURCES</code> 分别构造 <code>common_ops_sm90_build</code>（加 <code>-use_fast_math</code>，装入 <code>sgl_kernel/sm90</code>）与 <code>common_ops_sm100_build</code>（精确数学，装入 <code>sgl_kernel/sm100</code>），且均开启 <code>USE_SABI</code> 实现跨 Python 3.x 稳定 ABI；构建期自动调 Python 查出 PyTorch 的 <code>_GLIBCXX_USE_CXX11_ABI</code> 并同步注入主机与 CUDA 编译标志。</p>",
+        "code": "# 文件：python/sglang/kernels/aot/CMakeLists.txt\n# 1. 多架构 Fatbin 配置：sm_100f 一包覆盖 Blackwell sm_100/103/107，配合 --compress-mode=size 瘦身\nlist(APPEND SGL_KERNEL_CUDA_FLAGS\n    \"-gencode=arch=compute_100f,code=sm_100f\"\n    \"-gencode=arch=compute_120a,code=sm_120a\"\n    \"--compress-mode=size\"\n)\n\n# 2. SM90 专属库：附加 -use_fast_math 追求极速，启用 USE_SABI（Python 稳定 ABI），输出至 sm90/ 子目录\nPython_add_library(common_ops_sm90_build MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})\ntarget_compile_options(common_ops_sm90_build PRIVATE\n    $<$<COMPILE_LANGUAGE:CUDA>:${SGL_KERNEL_CUDA_FLAGS} -use_fast_math>\n)\nset_target_properties(common_ops_sm90_build PROPERTIES\n    OUTPUT_NAME \"common_ops\"\n    LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}/sm90\"\n)\n\n# 3. SM100+ 专属库：同源源码、不加 -use_fast_math 守住精确数学语义，输出至独立 sm100/ 子目录避免冲突\nPython_add_library(common_ops_sm100_build MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})\ntarget_compile_options(common_ops_sm100_build PRIVATE\n    $<$<COMPILE_LANGUAGE:CUDA>:${SGL_KERNEL_CUDA_FLAGS}>\n)\nset_target_properties(common_ops_sm100_build PROPERTIES\n    OUTPUT_NAME \"common_ops\"\n    LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}/sm100\"\n)\n\n# 4. 自动探测当前环境 PyTorch 的 C++11 ABI 开关，强制同步至 CXX 与 CUDA 标志杜绝链接崩溃！\nexecute_process(\n    COMMAND ${Python3_EXECUTABLE} -c \"import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))\"\n    OUTPUT_VARIABLE TORCH_CXX11_ABI\n    OUTPUT_STRIP_TRAILING_WHITESPACE\n)\nset(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}\")\nset(CMAKE_CUDA_FLAGS \"${CMAKE_CUDA_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}\")"
+      },
+      {
+        "tab_label": "卡片 3：TVM-FFI + DLPack 零拷贝桥接",
+        "title": "ffi.h：脱离 libtorch 依赖，通过宿主显存池回调与单次合并分配构造 DLPack 张量",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/ffi.h",
+        "lines": "L17-L113",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>运行时 JIT 编译的算子如果引入庞大 <code>libtorch</code> 头文件，单次编译会额外白耗十几秒且强耦合 PyTorch 版本；同时，底层内核需要安全地向宿主显存缓存池申请临时工作区（绝不能调阻塞式的裸 <code>cudaMalloc</code>），并在裸显存指针转张量时避免多次碎片化堆分配。</p><p><strong>核心执行机制：</strong><code>ffi.h</code> 完全不依赖任何 PyTorch 头文件，仅基于轻量 <code>dlpack.h</code> 与 <code>tvm/ffi</code>：① <code>empty()</code> 与 <code>alloc_workspace_tensor()</code> 通过 <code>::TVMFFIEnvTensorAlloc</code> 回调直接从宿主（PyTorch）显存缓存池分配 1D 字节工作区，天然兼容 CUDA Graph；② <code>from_blob()</code> 利用 <code>[[no_unique_address]]</code> 消除空删除器体积，并通过<strong>单次 <code>std::malloc</code> 连续分配 <code>FromBlobContext + shape[] + stride[]</code></strong>，封装成标准 <code>DLManagedTensor</code> 零拷贝交付上层，析构时按序回调自定义删除器并一次性释放，将 FFI 桥接开销压至极致。</p>",
+        "code": "// 文件：python/sglang/kernels/jit/include/sgl_kernel/ffi.h（零 libtorch 头文件依赖！）\nnamespace sglang::host::ffi {\n\n// 1. 通过 TVMFFIEnvTensorAlloc 回调直接向宿主框架（如 PyTorch 显存池）申请张量，免 cudaMalloc 同步卡顿\ninline Tensor empty(ShapeView shape, DLDataType dtype, DLDevice device) {\n  return Tensor::FromEnvAlloc(::TVMFFIEnvTensorAlloc, shape, dtype, device);\n}\n\n// 2. 紧凑上下文结构：[[no_unique_address]] 让默认空删除器占 0 字节；shape 与 stride 紧接结构体尾连续排布\ntemplate <typename Fn>\nstruct FromBlobContext {\n  [[no_unique_address]] Fn deleter;\n  int64_t dimension;\n  int64_t* get_shape()  { return reinterpret_cast<int64_t*>(this + 1); }\n  int64_t* get_stride() { return this->get_shape() + dimension; }\n};\n\n// 3. 零拷贝裸指针封包：仅 1 次 std::malloc 合并分配 Context + shape + stride，大幅削减堆分配碎片\ntemplate <typename Fn = _dummy_deleter>\ninline Tensor from_blob(void* data, ShapeView shape, DLDataType dtype, DLDevice device, Fn&& deleter = {}, ...) {\n  using Context = FromBlobContext<std::decay_t<Fn>>;\n  const auto ndim = shape.size();\n  auto ptr = std::malloc(sizeof(Context) + sizeof(int64_t) * ndim * 2); // 单次合并分配三段内存\n  auto ctx = static_cast<Context*>(ptr);\n  std::construct_at(ctx, std::forward<Fn>(deleter), static_cast<int64_t>(ndim));\n  // ... 填充 shape 与 stride（默认按行主序计算紧凑步长）...\n  const auto tensor = DLTensor{data, device, static_cast<int32_t>(ndim), dtype, ctx->get_shape(), ctx->get_stride(), byte_offset};\n  // 生命周期结束时，DLPack 自动回调此释放器：先释放用户裸缓冲，再析构 Context 并一次 free\n  const auto blob_deleter = [](DLManagedTensor* self) {\n    auto ctx = static_cast<Context*>(self->manager_ctx);\n    ctx->deleter(self->dl_tensor.data);\n    std::destroy_at(ctx);\n    std::free(ctx);\n  };\n  auto managed_tensor = DLManagedTensor{tensor, ctx, blob_deleter};\n  return Tensor::FromDLPack(&managed_tensor); // 零拷贝移交 DLPack 视图\n}\n\n// 4. 按需申请 1D uint8 临时工作区（供 Split-KV / 分组 GEMM 内部使用，复用宿主显存池）\ninline Tensor alloc_workspace_tensor(size_t required_bytes, DLDevice device) {\n  if (required_bytes == 0) return {};\n  DLDataType u8 = {kDLUInt, 8, 1};\n  int64_t shape[] = {static_cast<int64_t>(required_bytes)};\n  return ffi::empty(tvm::ffi::ShapeView(shape, 1), u8, device);\n}\n}  // namespace sglang::host::ffi"
+      },
+      {
+        "tab_label": "卡片 4：多进程并发安全持久化 JIT 缓存",
+        "title": "cute_aot_cache.py：7 维 SHA-256 指纹、RTLD_GLOBAL 预载、flock 原子落盘与 inode 坏档淘汰",
+        "file": "python/sglang/kernels/jit/cute_aot_cache.py",
+        "lines": "L46-L378",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>CuTe DSL 编译复杂注意力核需耗时数秒至数十秒，若不落盘缓存，每次服务重启与 8 卡多进程启动都要重复煎熬；但多进程共享磁盘缓存极易遭遇三大隐蔽灾难：① 改了源码/升了 CUDA 却误载陈旧二进制；② 多个进程同时写同一 <code>.o</code> 踩出半截坏文件或 dlopen 找不到运行时符号；③ 删除坏文件时因读写锁切换间隙把别人刚写好的新文件误删！</p><p><strong>核心执行机制：</strong><code>_compute_source_fingerprint</code> 将 Python 版本、主机 CPU 架构、CUTLASS/CUDA/TVM-FFI 版本、目标 SM 架构与全部源码字节混算 SHA-256 隔离目录；<code>_preload_runtime_libraries</code> 用 <code>RTLD_GLOBAL</code> 预载运行时动态库消除未定义符号；写盘由 <code>FileLock(exclusive=True)</code> 保护，先写隐藏 <code>.tmp.o</code> 再 <code>os.replace</code> 原子替换；一旦共享读锁下加载损坏文件，记下 <code>st_ino</code> 后转排他锁二次比对 <code>inode</code> 才 <code>unlink</code>，堪称并发文件系统编程典范！</p>",
+        "code": "# 文件：python/sglang/kernels/jit/cute_aot_cache.py\n# 1. 多维 SHA-256 环境与源码指纹：任意依赖、主机架构（含主机包装码）、SM 架构或源码变动自动换目录失效\ndef _compute_source_fingerprint(source_paths, enable_tvm_ffi: bool, target_arch: str) -> str:\n    h = hashlib.sha256()\n    h.update(f\"py{sys.version_info.major}.{sys.version_info.minor}\".encode())\n    h.update(f\"host={sys.platform}-{platform.machine()}\".encode())  # 导出对象含主机侧机器码，必入指纹！\n    h.update(f\"cutlass={cutlass.__version__}\".encode())\n    h.update(f\"cuda={getattr(cutlass, 'CUDA_VERSION', 'unknown')}\".encode())\n    h.update(f\"tvm_ffi={enable_tvm_ffi}\".encode())\n    h.update(f\"arch={target_arch}\".encode())\n    # ... 遍历 source_paths 全部 .py 源码相对路径、字节长度与完整内容更新哈希 ...\n    return h.hexdigest()\n\n# 2. 预载运行时库至 RTLD_GLOBAL：确保后续 dlopen 缓存 .o 时可见 _cudaLibraryLoadData 等全局符号\ndef _preload_runtime_libraries(enable_tvm_ffi: bool) -> None:\n    for raw_path in cute.runtime.find_runtime_libraries(enable_tvm_ffi=enable_tvm_ffi):\n        if Path(raw_path).is_file():\n            _runtime_library_handles.append(ctypes.CDLL(str(raw_path), mode=ctypes.RTLD_GLOBAL))\n\n# 3. 并发安全原子写盘：排他锁 + 二次检查 + 隐藏临时文件 + POSIX os.replace 原子切换\ndef _try_export_to_storage(self, key, fn) -> None:\n    sha256_hex = self._key_to_hash(key)\n    with FileLock(self._lock_path(sha256_hex), exclusive=True, timeout=self.LOCK_TIMEOUT_SECONDS):\n        obj_path = self.cache_path / f\"{sha256_hex}.o\"\n        if obj_path.exists():\n            return  # Double-Check：其他并发 Rank 已抢先导出，直接跳过\n        temp_obj_path = self.cache_path / f\".{sha256_hex}.tmp.o\"\n        try:\n            fn.export_to_c(object_file_path=str(temp_obj_path), function_name=self.EXPORT_FUNCTION_PREFIX)\n            os.replace(temp_obj_path, obj_path)  # 原子替换！读端要么看不见、要么读到 100% 完整文件\n        finally:\n            temp_obj_path.unlink(missing_ok=True)\n\n# 4. 损坏对象 inode 守卫淘汰：flock 无法直接升级锁，先记坏档 inode，拿排他锁后核验 inode 未变才 unlink！\ndef _discard_invalid_object(self, sha256_hex: str, obj_path: Path, invalid_inode: int) -> None:\n    with FileLock(self._lock_path(sha256_hex), exclusive=True, timeout=self.LOCK_TIMEOUT_SECONDS):\n        if obj_path.stat().st_ino == invalid_inode:  # 防 TOCTOU 竞态误删其他进程刚发布的完好新档！\n            obj_path.unlink()"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "当一个大型 CUDA 算子库需要从多个独立的 C++ 源文件向同一个 PyTorch 算子命名空间（例如 sgl_kernel）追加注册各自负责的算子时，应当使用 TORCH_LIBRARY_FRAGMENT 而不是在每个文件里重复使用 TORCH_LIBRARY。",
+        "ans": "T",
+        "ok": "工程注册规范极其扎实！同一命名空间只允许一个主 TORCH_LIBRARY 块，跨多文件增量追加必须使用 TORCH_LIBRARY_FRAGMENT，避免加载时触发重复定义报错。",
+        "bad": "完全正确！TORCH_LIBRARY_FRAGMENT 正是 PyTorch 官方专门为多模块分文件共同注册同一命名空间设计的宏。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "对于一个原地修改输入张量且不返回任何新张量的自定义 CUDA 算子（如 fused_add_rmsnorm），因为没有返回值需要推导形状，所以在注册到 torch.compile 时无需在 Schema 中标注 Tensor! 或在装饰器中声明 mutates_args。",
+        "ans": "F",
+        "ok": "成功躲开最致命的编译器静默错算陷阱！若不声明 Tensor! / mutates_args，AOTAutograd 与 Inductor 会认为该算子既无返回值又无任何副作用（纯死代码），轻则错乱重排读写顺序，重则直接将其从计算图中整块优化删除！",
+        "bad": "极其危险的认知！正因为原地算子没有返回值，编译器完全依赖 Schema 中的 Tensor! 或 mutates_args 来感知副作用；漏报会导致编译器错误重排甚至直接删掉你的算子调用！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在基于 TVM-FFI 和 DLPack 的轻量算子封装（如 SGLang ffi.h）中，内核如果需要申请一块临时工作区显存，最佳做法是在 C++ 扩展里直接调用原生 cudaMalloc 分配完再 cudaFree 释放，以摆脱 PyTorch 的一切依赖。",
+        "ans": "F",
+        "ok": "严守 CUDA Graph 与低延迟底线！原生 cudaMalloc / cudaFree 会触发隐式全局同步并直接禁止在 CUDA Graph 捕获期间运行；正确做法是如 ffi.h 所示，通过 TVMFFIEnvTensorAlloc 回调向宿主（PyTorch）显存缓存池零同步借用临时张量！",
+        "bad": "严重生产事故雷区！在算子执行路径中调用裸 cudaMalloc / cudaFree 会造成微秒级同步停顿并彻底破坏 CUDA Graph 录制。必须经 TVMFFIEnvTensorAlloc 回调借用宿主缓存池！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 SGLang 的 AOT 构建脚本 CMakeLists.txt 中，之所以把同一套常见算子源码分别编译为 sm90（开启 -use_fast_math）与 sm100（不开启全局 -use_fast_math）两个子目录动态库，是为了在不牺牲 Hopper 性能的同时保护 Blackwell 架构的精确数学契约。",
+        "ans": "T",
+        "ok": "对 SGLang 真实 AOT 构建体系了如指掌！分目录双库构建既释放了 SM90 的快速数学吞吐，又防止全局 fast_math 污染 SM100+ 的低比特/精确数值路径。",
+        "bad": "完全正确！在 CMakeLists.txt 中 common_ops_sm90_build 与 common_ops_sm100_build 同源双编、分装于 sgl_kernel/sm90 与 sm100 目录，正是这一架构精细化治理的真实体现。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在多进程持久化 JIT 磁盘缓存设计中，由于缓存对象包含的是最终跑在 GPU 上的 CUBIN，因此计算缓存目录的 SHA-256 指纹时只需要哈希 GPU 架构（如 sm_90）和 CUDA 源码即可，无需把宿主 CPU 平台架构（如 x86_64 vs aarch64）纳入哈希。",
+        "ans": "F",
+        "ok": "一针见血！导出的 .o / .so 对象文件同时包含了运行在 CPU 上的主机侧包装与参数解包机器码！若共享 NFS 存储挂载在 x86_64 与 ARM Grace 混合节点间而未将 host 平台写入指纹，ARM 节点加载 x86 机器码将当场段错误崩溃！",
+        "bad": "隐蔽跨平台大坑！正如 cute_aot_cache.py 注释强调的：“Exported objects contain host machine code, not just GPU code.”，必须把 host=sys.platform-machine 纳入 SHA-256 指纹！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "对于参数组合高度爆炸的前沿注意力内核（如 FlashAttention-3/4 支持几十种头维、精度、因果/滑窗、稀疏与批量不变性组合），相比把全部组合离线 AOT 预编译塞进安装包，采用运行时 JIT 按需特化配合持久化磁盘缓存能更优雅地解决编译耗时与 Wheel 体积膨胀问题。",
+        "ans": "T",
+        "ok": "架构选型权衡极其老道！AOT 适合固定签名高频基础核，JIT + 持久化缓存专治高维组合模板爆炸，两者互补正是 SGLang 的分层分发基石。",
+        "bad": "完全正确！组合爆炸的注意力与定制 GEMM 若全量 AOT 会导致数小时构建与数 GB Wheel，JIT 按需特化 + 持久化磁盘缓存才是工业界最优解。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang `common_extension.cc` 中注册融合旋转位置编码算子时，其 Schema 写为 `rotary_embedding(Tensor positions, Tensor! query, Tensor!? key, int head_size, Tensor cos_sin_cache, bool is_neox) -> ()`。其中对参数 `key` 的类型修饰 `Tensor!?` 精确表达了什么含义？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. key 是一个必须非空、只读不可修改的浮点张量"
+          },
+          {
+            "v": "B",
+            "t": "B. key 是一个可选张量（调用方可传 None）；且当它非空时，算子会对其进行原地修改（In-place Mutation）"
+          },
+          {
+            "v": "C",
+            "t": "C. key 只能存放于 CPU 内存且算子会将其释放回收"
+          },
+          {
+            "v": "D",
+            "t": "D. key 的维度必须等于 1，否则会抛出断言异常"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "Schema 符号语义秒杀！`?` 代表可选（optional，可传 None），`!` 代表原地写回（mutate），合体 `Tensor!?` 正好契合 MLA 或单 Q 旋转时 key 可为空、非空时原地施加 RoPE 的真实需求！",
+        "bad": "正确答案为 B。在 PyTorch Schema 语法中，`!` 声明原地修改，`?` 声明可选参数，因此 `Tensor!?` 表示“可选、非空时原地修改”。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了让你手写的自定义 CUDA 算子能够零图断裂地运行在 `torch.compile(fullgraph=True)` 与 CUDA Graph 环境下，下列哪些措施是正确且必要的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通过 TORCH_LIBRARY 或自定义算子装饰器注册完整的参数 Schema，并用 Tensor! 或 mutates_args 显式声明全部原地修改张量"
+          },
+          {
+            "v": "B",
+            "t": "B. 注册对应的 FakeTensor（Meta 后端）推导函数，在不分配真实 GPU 显存、不启动真实核函数的前提下精确推算输出张量的形状、步长与数据类型"
+          },
+          {
+            "v": "C",
+            "t": "C. 对于需要处理动态 batch / token 数的尺寸参数，在 Schema 中使用 SymInt 而非固化具体常量"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 FakeTensor 推导函数内部调用 `.item()` 把 GPU 张量的第一个元素拷回 CPU 做 if 分支判断以决定输出形状"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "A、B、C 全是 torch.compile 一等公民三宝！D 踩中大雷：FakeTensor 根本没有真实数据（无法读取 `.item()`），且在追踪期读取张量具体数值会引发数据依赖型图断裂！",
+        "bad": "正确选项为 A、B、C。FakeTensor 只保存元数据没有真实显存数据，在 Fake 推导中读取 `.item()` 会直接报错或触发图断裂。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "阅读 SGLang `ffi.h` 中 `from_blob()` 的实现代码，它使用单次 `std::malloc(sizeof(Context) + sizeof(int64_t) * ndim * 2)` 连续分配上下文、形状数组与步长数组，并在 `FromBlobContext` 的删除器成员上标注了 C++20 `[[no_unique_address]]`。这样设计的核心工程意图是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 为了把张量全部浮点数据从 CPU 深度拷贝到新分配的堆内存里"
+          },
+          {
+            "v": "B",
+            "t": "B. 将原本需要 3 次独立堆分配的元数据合并为 1 次连续分配以降低调用延迟与内存碎片，同时让默认无状态空删除器占用 0 字节，配合 DLManagedTensor 实现极低开销的零拷贝跨语言视图封装"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了绕过操作系统显存保护直接读写物理 PCIe 寄存器"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 C++20 标准禁止对结构体调用超过一次 malloc"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "把系统级 C++ 优化细节吃得透彻！一次 malloc 打包三段元数据既降系统调用开销又保缓存局部性，`[[no_unique_address]]` 省掉空删除器的 8 字节对齐填充，完美诠释亚微秒 FFI 桥接美学！",
+        "bad": "正确答案为 B。`from_blob` 对底层显存数据本身完全零拷贝，仅将包装所需的 Context、shape 和 stride 元数据合并为 1 次紧凑堆分配以压低延迟与碎片。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在离线构建 AOT CUDA PyTorch C++ 扩展（如 `CMakeLists.txt`）时，如果在编译期没有主动探测并与当前环境中的 PyTorch 对齐 `_GLIBCXX_USE_CXX11_ABI`（0 或 1），部署导入该扩展库时最可能发生哪种故障？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 显存带宽自动降半但算子仍能正常执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 导入共享库瞬间触发动态链接器未定义符号错误（如 undefined symbol 涉及 std::string / std::__cxx11::basic_string），扩展彻底无法加载"
+          },
+          {
+            "v": "C",
+            "t": "C. 算子所有 FP16 计算自动降级成 FP8"
+          },
+          {
+            "v": "D",
+            "t": "D. nvcc 会自动切换到 Python 解释器逐行运行核函数"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "C++ ABI 排障经典真题秒杀！新旧 ABI 下 `std::string` 与 `std::list` 的修饰名（Mangled Name，带不带 `__cxx11` 命名空间）完全不同，一旦与 PyTorch 主库不匹配，import 瞬间直接炸 `undefined symbol`！",
+        "bad": "正确答案为 B。`_GLIBCXX_USE_CXX11_ABI` 决定了标准库容器（尤其是 `std::string`）的底层符号修饰规则，必须与宿主机 PyTorch 的 `torch._C._GLIBCXX_USE_CXX11_ABI` 严格一致，否则动态库加载即刻报错。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】剖析 SGLang `cute_aot_cache.py` 针对 8 卡多进程共享磁盘持久化 JIT 缓存的并发防御代码，下列哪些设计机制共同守住了“零脏读、零崩溃、零误删”底线？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 导出目标文件时持有 fcntl.flock 排他锁，先写入隐藏临时文件 `.{hash}.tmp.o`，写完后调用 POSIX 原子操作 `os.replace` 切换为正式 `.o` 文件"
+          },
+          {
+            "v": "B",
+            "t": "B. 在调用 `cute.runtime.load_module` 加载磁盘 `.o` 之前，先用 `ctypes.CDLL(..., mode=ctypes.RTLD_GLOBAL)` 预加载运行时依赖库，防止动态解析报 undefined symbol"
+          },
+          {
+            "v": "C",
+            "t": "C. 读缓存加载失败需要淘汰坏文件时，先记下其 `st_ino`（inode），释放共享锁并获取排他锁后再次核验路径的 `st_ino` 仍未变化才执行 `unlink`，防止误删期间被他进程重写的新文件"
+          },
+          {
+            "v": "D",
+            "t": "D. 所有 8 个并发进程无需任何文件锁，直接以追加模式同时向同一个 `.o` 文件写入机器码，最后由驱动自行去重"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "操作系统级并发编程满分！A（写锁+原子 rename 防半截残档）、B（RTLD_GLOBAL 防符号不可见）、C（inode 守卫防 TOCTOU 竞态误删）三箭齐发，堪称工业级缓存工程范本；D 纯属自毁文件！",
+        "bad": "正确选项为 A、B、C。无锁并发写入同一二进制目标文件会立刻踩碎 ELF/CUBIN 结构导致加载段错误。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "某大模型推理框架团队需要决定以下两组算子的编译分发策略：① 算子组甲为 RMSNorm、SiLU-and-Mul、RoPE（接口稳定、组合少、几乎所有模型每层必用、要求冷启动毫秒级）；② 算子组乙为新一代 Blackwell FlashAttention-4 与分组块稀疏 MLA（头维、滑窗、FP8/BF16、批量不变性等组合高达数千种，且需要随新架构高频迭代）。最合理的工业分层方案是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 两组全部强制离线 AOT 预编译全部数千种组合，哪怕安装包达到 8 GB、编译耗时 10 小时"
+          },
+          {
+            "v": "B",
+            "t": "B. 两组全部放弃缓存，每次进程启动都现场从零重编，不落磁盘"
+          },
+          {
+            "v": "C",
+            "t": "C. 算子组甲走 AOT 离线预编译（配合 SABI 与 Fatbin 压缩）确保 0 ms 冷启动；算子组乙走 JIT / CuTe DSL 按需特化配合多维指纹持久化磁盘缓存（上线前可按部署型号预热缓存镜像）"
+          },
+          {
+            "v": "D",
+            "t": "D. 两组全部改用纯 Python NumPy 循环实现以彻底消除编译问题"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "顶级架构师的务实决策！按“稳定低维基础核走 AOT + 组合爆炸旗舰核走 JIT 持久化缓存（可预热）”分层治理，正是 SGLang `aot/` 与 `jit/` 双目录并存的真实工程架构逻辑！",
+        "bad": "正确答案为 C。A 会导致构建爆炸与包体积失控，B 会让每次重启白等数十秒，唯有 C 结合两者所长，兼顾零启动高频核与按需特化复杂核。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 PyTorch `TORCH_LIBRARY` 的算子 Schema 签名中，给张量类型后添加感叹号 `Tensor!` 用于显式声明该参数会被 （空1）；而使用 （空2） 类型替代普通整型，可让动态批大小或序列长度以符号形式传入 `torch.compile`，避免尺寸变化反复触发重编。",
+        "blanks": [
+          {
+            "ph": "空1：感叹号表达的副作用",
+            "std": "原地修改（In-place Mutation）",
+            "accept": [
+              "原地修改",
+              "原地写入",
+              "in-place",
+              "In-place",
+              "mutate",
+              "原地变更",
+              "原地修改（In-place Mutation）"
+            ]
+          },
+          {
+            "ph": "空2：符号化动态整型名",
+            "std": "SymInt",
+            "accept": [
+              "SymInt",
+              "symint",
+              "符号整数",
+              "符号整型"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "裸 pybind11 扩展在 `torch.compile` 追踪时会强制切断计算图造成 （空1）；通过在 `Meta` 派发键注册基于 （空2） 的轻量元数据推导函数，即可在零 GPU 显存消耗下推演输出形状与类型，实现全图无断裂捕获。",
+        "blanks": [
+          {
+            "ph": "空1：计算图被切碎现象名",
+            "std": "图断裂（Graph Break）",
+            "accept": [
+              "图断裂",
+              "Graph Break",
+              "graph break",
+              "GraphBreak",
+              "图断裂（Graph Break）"
+            ]
+          },
+          {
+            "ph": "空2：零显存假张量名",
+            "std": "FakeTensor",
+            "accept": [
+              "FakeTensor",
+              "fake tensor",
+              "假张量",
+              "MetaTensor",
+              "FakeTensor/Meta"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "SGLang JIT 核框架借助跨框架零拷贝张量内存标准 （空1） 与极简 C ABI 桥梁 （空2），彻底剥离了沉重的 `libtorch` 头文件依赖，并经由环境回调接口安全借用宿主显存池分配临时工作区。",
+        "blanks": [
+          {
+            "ph": "空1：跨框架张量标准名",
+            "std": "DLPack",
+            "accept": [
+              "DLPack",
+              "dlpack",
+              "DLTensor",
+              "DLManagedTensor"
+            ]
+          },
+          {
+            "ph": "空2：跨语言轻量 FFI 名",
+            "std": "TVM-FFI",
+            "accept": [
+              "TVM-FFI",
+              "tvm-ffi",
+              "tvm_ffi",
+              "TVM FFI"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 AOT CMake 构建扩展时，必须自动探测并与宿主机 PyTorch 保持严格一致的 C++ 标准库链接开关是 （空1）；而启用 Python 的稳定有限接口 （空2），可让单份编译好的扩展库跨多个 Python 3.x 次版本通用。",
+        "blanks": [
+          {
+            "ph": "空1：C++11 ABI 宏开关",
+            "std": "_GLIBCXX_USE_CXX11_ABI",
+            "accept": [
+              "_GLIBCXX_USE_CXX11_ABI",
+              "GLIBCXX_USE_CXX11_ABI",
+              "CXX11_ABI",
+              "C++11 ABI"
+            ]
+          },
+          {
+            "ph": "空2：Python 稳定 ABI 简称",
+            "std": "SABI（Limited API）",
+            "accept": [
+              "SABI",
+              "USE_SABI",
+              "Limited API",
+              "Stable ABI",
+              "SABI（Limited API）",
+              "sabi"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SGLang 的 `cute_aot_cache.py` 中，为了防止多个并发进程同时导出同一算子踩坏缓存文件，写入时先持有 `fcntl.flock` 排他锁写入临时文件，再通过 POSIX 原子操作 （空1） 切换为正式 `.o` 文件；而淘汰损坏缓存对象前，必须核验文件底层 （空2） 未改变，防止锁切换空窗期误删他进程刚发布的新档。",
+        "blanks": [
+          {
+            "ph": "空1：原子替换系统调用/函数",
+            "std": "os.replace",
+            "accept": [
+              "os.replace",
+              "os.replace()",
+              "rename",
+              "原子重命名",
+              "原子替换"
+            ]
+          },
+          {
+            "ph": "空2：文件系统唯一节点号",
+            "std": "inode（st_ino）",
+            "accept": [
+              "inode",
+              "st_ino",
+              "inode编号",
+              "inode（st_ino）",
+              "索引节点"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在磁盘加载已缓存的 CuTe DSL 目标文件前，必须先以 （空1） 标志预加载运行时共享库使底层符号全局可见；而在整体分发架构上，基础稳定高频算子优先走 （空2） 离线预编译保零启动延迟，高维组合爆炸算子则走 JIT 持久化缓存。",
+        "blanks": [
+          {
+            "ph": "空1：dlopen 全局符号标志",
+            "std": "RTLD_GLOBAL",
+            "accept": [
+              "RTLD_GLOBAL",
+              "ctypes.RTLD_GLOBAL",
+              "rtld_global"
+            ]
+          },
+          {
+            "ph": "空2：离线预编译路线简称",
+            "std": "AOT",
+            "accept": [
+              "AOT",
+              "aot",
+              "Ahead-of-Time",
+              "AOT预编译"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "PyTorch Dispatcher + FakeTensor 消除 torch.compile 图断裂实战设计",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "你新写了一个高性能 CUDA 融合算子 `fused_rmsnorm_fp8_quant`：输入为 `x`（形状 `[M, N]`，BF16，允许动态 `M`）、`residual`（形状 `[M, N]`，BF16，**原地更新**残差和）、`weight`（形状 `[N]`，BF16）以及可选偏置 `bias`（形状 `[N]`，可传 `None`），输出为两个新张量——量化后的 `x_fp8`（`[M, N]`，FP8 E4M3）和每行分组缩放因子 `scales`（`[M, N // 128]`，FP32）。请完整设计其生产接入方案：(1) 写出符合 PyTorch 规范的 `TORCH_LIBRARY_FRAGMENT` Schema 字符串（精确标注原地修改、可选参数与动态维度）及 CUDA 派发绑定方式；(2) 描述其 `FakeTensor`（Meta）推导函数的精确输入输出行为与副作用声明，并解释为什么遗漏 `residual` 的原地标记会引发严重事故；(3) 说明接入完成后如何用官方工具验证图捕获零断裂与契约正确性。",
+        "svg": null,
+        "demo": "(1) 规范 `TORCH_LIBRARY_FRAGMENT` Schema 设计：\n`fused_rmsnorm_fp8_quant(Tensor x, Tensor! residual, Tensor weight, Tensor? bias, SymInt group_size, float eps) -> (Tensor, Tensor)`\n• `Tensor! residual`：精确宣告 `residual` 被原地更新，编译器严禁越界重排对其读写。\n• `Tensor? bias`：精准表达可选偏置（允许传 `None`）。\n• `SymInt group_size`（且输入 `x` 的第 0 维本身即带符号形状）：保证动态批大小 `M` 变化时免去重复编译。\n• 后端解耦挂载：`m.impl(\"fused_rmsnorm_fp8_quant\", torch::kCUDA, &fused_rmsnorm_fp8_quant_cuda);`。\n(2) `FakeTensor`（Meta）推导设计及漏报危害：\n• Meta 推导函数接收 FakeTensor 形态的 `x, residual, weight, bias`（零真实显存数据），仅通过读取 `x.shape` 与 `x.device` 做轻量校验（如 `assert N % group_size == 0`），然后构造并返回一对空 FakeTensor：`x_fp8 = x.new_empty(x.shape, dtype=torch.float8_e4m3fn)` 与 `scales = x.new_empty((M, N // group_size), dtype=torch.float32)`，不启动任何 GPU 核函数。\n• 遗漏 `Tensor! residual`（或在 Python 装饰器中漏填 `mutates_args=[\"residual\"]`）的严重后果：TorchDynamo / AOTAutograd / Inductor 会误以为该算子对 `residual` 是只读操作，从而可能把下游对 `residual` 的读取提前到算子之前、或者错误地把 `residual` 与其他只读缓冲区共享内存，导致极其隐蔽的静默数值错乱！\n(3) 契约与图捕获自动化验证：\n• 调用 `torch.library.opcheck(torch.ops.sgl_kernel.fused_rmsnorm_fp8_quant, sample_inputs)`，自动核验 Schema 副作用一致性、FakeTensor 推导与真实 CUDA 输出形状/步长/类型的一致性以及 AOTAutograd 兼容性。\n• 使用 `torch.compile(fn, fullgraph=True)` 分别在多个不同动态 `M` 下追踪执行，确认 `0 Graph Breaks` 且可顺利录制并重放 CUDA Graph。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】写出完全规范的 Schema（精确使用 `Tensor! residual`、`Tensor? bias`、返回 `(Tensor, Tensor)` 及 `SymInt`）与 `m.impl(..., kCUDA)` 解耦绑定。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】清晰给出零显存 FakeTensor 推导逻辑（返回 `[M, N]` FP8 与 `[M, N//128]` FP32 空张量），并透彻剖析漏标原地修改引发重排/错算的机制。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】给出 `torch.library.opcheck` 与 `torch.compile(fullgraph=True)` 多动态尺寸验证及 CUDA Graph 兼容验收步骤。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "TVM-FFI + DLPack 零拷贝架构 vs 传统 libtorch 扩展深度对比",
+        "pts": 10,
+        "ks": [
+          "K3"
+        ],
+        "prompt": "结合 SGLang `jit/include/sgl_kernel/ffi.h` 的源码实现，系统剖析新一代 JIT 内核框架选择 TVM-FFI + DLPack 而非直接包含 `torch/extension.h` 的工程动因：(1) 从 JIT 编译耗时、ABI 版本稳定性与跨框架复用三个维度对比两者的本质差异；(2) 剖析 `ffi.h` 中 `alloc_workspace_tensor` 借 `TVMFFIEnvTensorAlloc` 分配工作区以及 `from_blob` 单次 `malloc` 合并布局 `FromBlobContext + shape + stride` 两处设计的底层性能收益与 CUDA Graph 兼容性意义。",
+        "svg": null,
+        "demo": "(1) TVM-FFI + DLPack vs 传统 `libtorch` 扩展三维度对比：\n• JIT 编译耗时：`torch/extension.h` 引入庞大的 ATen/c10 模板头文件，每次现场编译前端预处理动辄消耗 15~30 秒；而 `dlpack.h` + `tvm/ffi` 是极简纯 C / 轻量 C++ 头文件，编译耗时骤降数倍至十倍。\n• ABI 版本稳定性：`libtorch` 强绑定特定版本 PyTorch 的 C++ 类内存布局与 `_GLIBCXX_USE_CXX11_ABI` 符号修饰，小版本升级即易崩溃；DLPack 与 TVM-FFI 基于稳定的纯 C ABI 结构体（`DLTensor`），一次导出的二进制对象可跨多个 PyTorch 次版本与编译器版本稳健运行。\n• 跨框架复用：暴露标准 DLPack 视图的内核可零拷贝同时服务于 PyTorch、JAX、CuPy 乃至独立 C++ 引擎，打破单一框架锁死。\n(2) `ffi.h` 两处精妙底层设计解析：\n• `alloc_workspace_tensor` 借用 `TVMFFIEnvTensorAlloc`：在 Split-KV 或 MoE 核函数需要临时字节工作区时，绝不能直接调用原生 `cudaMalloc/cudaFree`（会触发设备全局同步停顿，且在 CUDA Graph 捕获期间直接非法报错）；通过宿主环境分配回调直接复用 PyTorch 现成的缓存池（Caching Allocator），兼顾亚微秒级零同步分配与 CUDA Graph 100% 兼容！\n• `from_blob` 单次连续 `malloc` + `[[no_unique_address]]`：将 `FromBlobContext`、动态长度的 `shape[]` 和 `stride[]` 合并为 1 次连续堆分配（仅 `sizeof(Context) + 2*ndim*8 B`），比 3 次零散 `new/vector` 分配大幅削减系统调用开销与内存碎片并提升 CPU L1 缓存命中；空删除器在 C++20 `[[no_unique_address]]` 加持下占 0 字节；析构时由 `DLManagedTensor` 回调有序销毁并一次性 `free`，在零拷贝封装裸指针的同时将每次调用开销压到亚微秒级。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 5,
+            "label": "【5分】从 JIT 编译速度（头文件重量）、C++ ABI 跨版本稳定性与跨框架（PyTorch/JAX/C++）零拷贝复用三维度精准对比两者差异。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 5,
+            "label": "【5分】准确剖析 `TVMFFIEnvTensorAlloc` 复用宿主缓存池规避 `cudaMalloc` 同步/断图雷区，以及 `from_blob` 单次合并分配 + `[[no_unique_address]]` 降碎片降延迟机理。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "8 卡多进程并发持久化 JIT 缓存的竞态排雷与安全架构设计",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某大模型服务在 8 卡节点上启动 8 个 Tensor Parallel 进程并共享同一个持久化 JIT 编译缓存目录（参照 SGLang `cute_aot_cache.py`）。团队上线初期相继遭遇了四起诡异事故：① 升级 CUTLASS 版本或把缓存挂载到 ARM+x86 混部集群后，进程加载旧缓存瞬间段错误崩溃；② 8 个进程首次冷启动同时命中同一未缓存算子，偶发读到写到一半的残缺 `.o` 文件；③ 缓存命中加载 `.o` 时频繁报错 `undefined symbol: _cudaLibraryLoadData`；④ 当进程 A 检测到某缓存损坏并尝试删除它时，意外删掉了进程 B 刚刚重新编译发布的新文件！\n请逐一剖析这四起事故的底层成因，并给出 `cute_aot_cache.py` 中对应的根治方案。",
+        "svg": null,
+        "demo": "四起生产级并发/加载事故成因与根治方案：\n• 事故 ①（升级/混部加载旧档段错误）：成因在于缓存键漏掉了依赖版本或主机平台信息——导出的 `.o` 对象不仅含 GPU CUBIN，还含 CPU 侧主机包装机器码！根治方案（`_compute_source_fingerprint`）：将 Python 主次版本、`host=platform-machine`（区分 x86_64/aarch64）、CUTLASS 版本、CUDA 版本、TVM-FFI 开关及版本、目标 SM 架构以及全部关联源码字节联合哈希生成 SHA-256 指纹子目录，任意一项变动自动隔离失效。\n• 事故 ②（8 进程同时冷写踩出残缺文件）：成因在于缺乏跨进程同步且直接向正式目标文件流式写入，写到一半被他进程读走或被 OOM 杀死留下半截坏档。根治方案（`FileLock` + 原子替换）：读端持 `fcntl.flock` 共享锁（`LOCK_SH`），写端持排他锁（`LOCK_EX`），拿锁后先 Double-Check 目标 `.o` 是否已存在（避免 8 进程重复编 8 遍），然后先写入同目录隐藏临时文件 `.{hash}.tmp.o`，写完后调用 POSIX 原子操作 `os.replace(tmp, target)` 一步切换，读端永远只见完整的旧档或新档。\n• 事故 ③（`undefined symbol: _cudaLibraryLoadData`）：成因在于框架默认加载 CuTe 运行时动态库时未使用全局符号可见标志（默认 `RTLD_LOCAL`），导致后续通过 `dlopen` 加载的磁盘缓存 `.o/.so` 无法解析运行时库导出的底层符号。根治方案（`_preload_runtime_libraries`）：加载任何磁盘缓存对象之前，先用 `ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)` 预加载全部运行时库并持有句柄防卸载。\n• 事故 ④（坏档清理误删他进程新档，经典 TOCTOU 竞态）：成因在于 `flock` 无法直接把共享读锁原子升级为排他写锁；进程 A 释放共享锁去抢排他锁的间隙里，进程 B 抢先完成了重新导出与原子替换，进程 A 拿到排他锁后盲目 `unlink(obj_path)` 就把 B 的完好新档删了！根治方案（`_discard_invalid_object`）：A 在共享锁内加载失败时立即记下损坏文件的 `invalid_inode = obj_path.stat().st_ino`；释放读锁并重新获取排他锁后，必须二次核验 `obj_path.stat().st_ino == invalid_inode` 仍严格相等才执行 `unlink`，否则说明文件已被他进程焕新，安全跳过！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位事故 ① 因缺失多维环境/主机 CPU 机器码指纹，给出 7 维 SHA-256 目录隔离方案。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位事故 ② 因并发裸写残缺档，给出 `flock` 读写锁 + Double-Check + 临时文件 `os.replace` 原子替换方案。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位事故 ③ 因局部符号表隔离，给出 `ctypes.CDLL(..., mode=RTLD_GLOBAL)` 预载运行时库方案。"
+          },
+          {
+            "id": "es3_r4",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】透彻剖析事故 ④ 中 `flock` 无法原子升锁引发的 TOCTOU 误删竞态，给出记录并二次校验 `st_ino`（inode）才 `unlink` 的安全淘汰机制。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "大模型推理引擎全栈算子工程构建与分发架构顶层设计",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "假如你作为首席算子架构师，需要从零为一个横跨 A100（SM80）、H100（SM90）、B200/B300（SM100f）与 RTX 5090（SM120a）的新一代大模型推理引擎规划生产级构建与分发架构。引擎既包含高频基础算子（RMSNorm、RoPE、SwiGLU、Custom AllReduce），又包含组合爆炸的高阶算子（FA-3/FA-4 变体、MLA、FP8/NVFP4 分组 MoE），还包含快速试验的业务融合核。请系统论述：(1) 如何划分 AOT 预编译、JIT 持久化缓存与 Triton 三层职责边界；(2) 针对 AOT 层，列举构建脚本（参照 SGLang `CMakeLists.txt`）中必须落地的关键构建工程项（含架构双库隔离、ABI 对齐、Python SABI、Fatbin 压缩与编译防 OOM 策略）；(3) 针对生产容器部署，如何彻底消除 JIT 层的冷启动延迟痛点。",
+        "svg": null,
+        "demo": "(1) 三层混合分发职责边界规划：\n• AOT 离线预编译层：承接接口稳定、模板变体少、每层必调的基石算子（RMSNorm、RoPE、SwiGLU、Custom AllReduce、基础 KV 搬运），确保用户 `pip install` 后开机 0 ms 启动、且生产机器无需完整 `nvcc` 即可运行基础链路。\n• JIT 运行时特化 + 持久化磁盘缓存层（C++ / CuTe DSL + TVM-FFI）：承接组合爆炸且高度依赖硬件专属指令的旗舰算子（FA-3/4、MLA、FP8/NVFP4 Grouped MoE），只为实际运行的模型尺寸/精度/特性编译特化代码，避免数小时离线构建与数 GB Wheel 爆炸，并靠多维指纹磁盘缓存跨重启复用。\n• Triton 块级编译层：承接高速迭代的门控路由、中阶访存融合核以及跨硬件原型探索，释放研发人效。\n(2) AOT 层 CMake 必须落地的五大工程项：\n• 架构精细双库隔离：如 SGLang 将 SM90（开启 `-use_fast_math`）与 SM100+（精确数学）同源双编至独立子目录，运行期按卡号动态加载对应库，兼顾性能与低比特数学精度契约。\n• 精准 `-gencode` 与体积压缩：按需组合 `sm_80`、`sm_90a`、`sm_100f`（家族一包覆盖 100/103/107）、`sm_120a` 并开启 `--compress-mode=size`，必要时裁掉推理期永不使用的反向传播核。\n• C++11 ABI 自动对齐：构建期探测宿主机 PyTorch 的 `torch._C._GLIBCXX_USE_CXX11_ABI` 并强制注入 CXX/CUDA 标志，杜绝导入链接崩溃。\n• Python 稳定接口（`USE_SABI`）：一份 Wheel 跨多个 Python 3.x 次版本通用，成倍削减 CI 发布矩阵。\n• 编译防 OOM 与加速：将 `nvcc --threads` 独立参数化避免与 `CMAKE_BUILD_PARALLEL_LEVEL` 相乘撑爆内存，同时开启 `ccache` 加速增量构建。\n(3) 生产容器彻底消除 JIT 冷启动延迟的落地手段：\n• 在 CI 构建推理服务 Docker 镜像或上线前预热流水线阶段，针对目标线上 GPU 架构与部署的主力模型配置执行一次干跑预热（Dry-Run Warmup），提前生成经过 SHA-256 指纹校验的全部持久化 `.o` 缓存对象，直接打包进只读镜像层或挂载高速共享只读缓存卷（如集群级共享存储），使线上扩缩容新拉起的 8 卡 Pod 直接在 0.5 秒内通过共享锁热载全部旗舰算子，兼得 JIT 极致特化与 AOT 级极速上线！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】清晰合理划分 AOT（稳定基础核）、JIT+缓存（高维组合旗舰核）与 Triton（快速迭代融合核）三层边界与依据。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】系统答出 AOT 构建五大工程要点（SM90/SM100 分库、架构后缀与 Fatbin 压缩、CXX11 ABI 自动对齐、Python SABI、并行线程防 OOM/ccache）。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】提出基于目标架构/模型预热持久化缓存并随容器镜像或共享卷分发的热载部署策略，彻底打通 JIT 冷启动痛点。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：PyTorch Dispatcher 注册契约与 torch.compile 零图断裂机制（对应 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：TORCH_LIBRARY Schema 符号契约与 torch.compile 无断裂追踪双轨图</text>\n\n  <!-- Left: Schema symbols cheat sheet -->\n  <rect x=\"18\" y=\"42\" width=\"398\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"217\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">PyTorch Schema 四大必考修饰符号（common_extension.cc）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"370\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"217\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--error)\">Tensor! out</tspan>：显式宣告原地写回（Mutate），禁被编译器重排/消除</text>\n\n  <rect x=\"32\" y=\"114\" width=\"370\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"217\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--warning)\">Tensor? bias</tspan>：可选张量参数（可传 None，C++ 对应 optional）</text>\n\n  <rect x=\"32\" y=\"152\" width=\"370\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"217\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--primary)\">Tensor!? key</tspan>：既可能为空、非空时又会被原地修改（如 RoPE key）</text>\n\n  <rect x=\"32\" y=\"190\" width=\"370\" height=\"30\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"217\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\"><tspan font-weight=\"700\" fill=\"var(--success)\">SymInt m</tspan>：符号化动态整数，支持 torch.compile 动态 batch 免重编</text>\n\n  <!-- Right: Why FakeTensor matters -->\n  <rect x=\"430\" y=\"42\" width=\"392\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FakeTensor（Meta 后端）如何保住全图编译？</text>\n\n  <rect x=\"444\" y=\"76\" width=\"364\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"626\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">缺失 FakeTensor 或漏报 mutates_args 的双杀灾难</text>\n  <text x=\"626\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 缺 Meta 推导 → 无法推理下游形状，torch.compile 直接报错/断图</text>\n  <text x=\"626\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">② 漏报原地修改 → 编译器误认为纯读操作，错误复用/重排酿成静默算错！</text>\n\n  <rect x=\"444\" y=\"148\" width=\"364\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"626\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正解：Schema 精确标注 + register_fake 零显存推演</text>\n  <text x=\"626\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅在元数据结构上演算输出 shape/stride/dtype，不启动 GPU 核</text>\n  <text x=\"626\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">配合 torch.library.opcheck 自动化校验 AOTAutograd 与 Fake 一致性</text>\n</svg>",
+      "svg_caption": "图解 1：PyTorch Schema 四大核心符号速查与 FakeTensor(Meta) 零图断裂防错架构",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q1(T)、Q2(F)；单选/多选 Q7(B)、Q8(A,B,C)；填空 Q13(原地修改 / SymInt)、Q14(图断裂 / FakeTensor)。</p><p><strong>高频考点深度复盘：</strong></p><ul><li><strong>Schema 里的感叹号决定生死（Q2 / Q7 / Q13 / Q19）：</strong><code>Tensor!</code> 不是装饰品，它是 <code>torch.compile</code> 内部依赖图与内存复用的法定依据。凡是原地修改算子（如 <code>fused_add_rmsnorm</code>、原地 RoPE <code>Tensor!? key</code>），哪怕没有返回值也<strong>必须</strong>声明 <code>Tensor!</code> 或 <code>mutates_args</code>，否则编译器会当成无副作用纯读操作错误重排甚至直接剪枝删掉！</li><li><strong>FakeTensor 与 opcheck 闭环（Q8 / Q14 / Q19）：</strong>FakeTensor 仅携带形状、步长与类型元数据，零 GPU 显存，因此严禁在 Fake 推导里读具体数值（如 <code>.item()</code>）。写完注册后养成习惯跑一遍 <code>torch.library.opcheck</code> 与 <code>torch.compile(fullgraph=True)</code>，把图断裂与副作用隐患扼杀在本地！</li></ul>"
+    },
+    {
+      "title": "专题二：TVM-FFI + DLPack 零拷贝设计与 AOT 多架构构建护栏（对应 Q3, Q4, Q9, Q10, Q15, Q16, Q20, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：TVM-FFI / DLPack 零拷贝单块内存布局（ffi.h）与 AOT 双库 ABI 对齐剖析</text>\n\n  <!-- Left: FromBlobContext single malloc layout -->\n  <rect x=\"18\" y=\"42\" width=\"398\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"217\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">ffi.h::from_blob 单次合并分配布局（零拷贝 + 低碎片）</text>\n\n  <rect x=\"32\" y=\"78\" width=\"118\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"91\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">FromBlobContext</text>\n  <text x=\"91\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">deleter + ndim</text>\n\n  <rect x=\"152\" y=\"78\" width=\"124\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"214\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">shape[0..ndim-1]</text>\n  <text x=\"214\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">紧贴结构体末尾</text>\n\n  <rect x=\"278\" y=\"78\" width=\"124\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"340\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">stride[0..ndim-1]</text>\n  <text x=\"340\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">紧贴 shape 之后</text>\n\n  <text x=\"217\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1 次 std::malloc(sizeof(Context) + 2×ndim×8 B) 全包！</text>\n  <text x=\"217\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">DLManagedTensor.deleter 释放时：先调自定义 deleter → destroy_at → free</text>\n  <text x=\"217\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">亮点：[[no_unique_address]] 让空删除器占 0 字节，</text>\n  <text x=\"217\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">alloc_workspace_tensor 复用宿主显存池避免 cudaMalloc 同步卡顿！</text>\n\n  <!-- Right: AOT CMake dual build -->\n  <rect x=\"430\" y=\"42\" width=\"392\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"626\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">AOT CMakeLists.txt 三大工程细节防踩坑</text>\n\n  <rect x=\"444\" y=\"76\" width=\"364\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"626\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① SM90 (-use_fast_math) vs SM100+ (精确数学) 分目录装库</text>\n  <text x=\"626\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免全局 fast_math 破坏 Blackwell 低比特/高精度数学契约</text>\n\n  <rect x=\"444\" y=\"124\" width=\"364\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"626\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">② 动态探测 torch._C._GLIBCXX_USE_CXX11_ABI</text>\n  <text x=\"626\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若与当前 PyTorch 相反，链接/导入期必报 std::string undefined symbol！</text>\n\n  <rect x=\"444\" y=\"172\" width=\"364\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ USE_SABI（Python 稳定 ABI）+ C++20 强制要求</text>\n  <text x=\"626\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单份 Wheel 跨多个 Python 3.x 次版本运行，大幅降低 CI 矩阵爆炸</text>\n</svg>",
+      "svg_caption": "图解 2：ffi.h 单次合并内存零拷贝布局与 CMakeLists.txt 三大 AOT 构建护栏",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q3(F)、Q4(T)；单选 Q9(B)、Q10(B)；填空 Q15(DLPack / TVM-FFI)、Q16(_GLIBCXX_USE_CXX11_ABI / SABI)。</p><p><strong>源码与构建易错点解析：</strong></p><ul><li><strong>绝不裸调 <code>cudaMalloc</code>（Q3 / Q20）：</strong>无论是基于 PyTorch 还是轻量 TVM-FFI，内核临时工作区都必须经宿主缓存池回调（<code>TVMFFIEnvTensorAlloc</code>）分配，这样既省去驱动全局同步停顿，又能无损穿过 CUDA Graph 捕获！同时 <code>from_blob</code> 把 <code>Context + shape + stride</code> 打包进 1 次连续 <code>malloc</code> 并配 C++20 <code>[[no_unique_address]]</code>，将每帧 FFI 桥接开销压缩到极致。</li><li><strong>AOT 跨版本与双库避坑（Q4 / Q10 / Q16 / Q22）：</strong>SM90 开 <code>-use_fast_math</code>、SM100+ 守精确数学分目录独立安装；自动探测 <code>_GLIBCXX_USE_CXX11_ABI</code> 防 <code>std::string</code> 符号炸裂；加上 <code>USE_SABI</code> 一包通吃多个 Python 3.x——每一条都是大型开源库踩坑沉淀的黄金准则！</li></ul>"
+    },
+    {
+      "title": "专题三：并发安全持久化 JIT 缓存与三层混合分发选型（对应 Q5, Q6, Q11, Q12, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：持久化 JIT 磁盘缓存并发防竞态（flock + 原子替换 + inode 守卫）与选型矩阵</text>\n\n  <!-- Left: Concurrency safety -->\n  <rect x=\"18\" y=\"42\" width=\"404\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"220\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">cute_aot_cache.py 四重并发与加载防线剖析</text>\n\n  <text x=\"32\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">1. <tspan font-weight=\"700\" fill=\"var(--primary)\">RTLD_GLOBAL 预载运行时</tspan>：使 _cudaLibraryLoadData 对</text>\n  <text x=\"48\" y=\"106\" font-size=\"12\" fill=\"var(--muted-foreground)\">后续 dlopen 的缓存 .o/.so 可见，根治 undefined symbol 崩溃</text>\n\n  <text x=\"32\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">2. <tspan font-weight=\"700\" fill=\"var(--success)\">LOCK_EX + 临时文件 + os.replace</tspan>：杜绝写到一半进程</text>\n  <text x=\"48\" y=\"148\" font-size=\"12\" fill=\"var(--muted-foreground)\">被杀留下半截残缺文件，POSIX rename 保证读端只见完整新档</text>\n\n  <text x=\"32\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">3. <tspan font-weight=\"700\" fill=\"var(--warning)\">失效淘汰 inode 核验（防 TOCTOU 竞态）</tspan>：flock 不可从共享</text>\n  <text x=\"48\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">升级为排他锁；先释读锁再拿写锁期间可能已有他进程重写新档，</text>\n  <text x=\"48\" y=\"208\" font-size=\"12\" fill=\"var(--error)\">必须校验 obj_path.stat().st_ino == invalid_inode 才 unlink！</text>\n\n  <!-- Right: Distribution strategy choice -->\n  <rect x=\"436\" y=\"42\" width=\"386\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"629\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">AOT vs JIT+缓存 vs Triton 工业选型速查</text>\n\n  <rect x=\"450\" y=\"76\" width=\"358\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"629\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">AOT 预编译：开机 0 ms 启动，适合固定签名高频基础算子</text>\n  <text x=\"629\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 RMSNorm / SwiGLU / RoPE / Custom AllReduce</text>\n\n  <rect x=\"450\" y=\"124\" width=\"358\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"629\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">JIT + 持久化缓存：按需特化，根治高维组合模板爆炸</text>\n  <text x=\"629\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 FA-3/FA-4 / 稀疏 MLA / 定制形状 FP8/NVFP4 GEMM</text>\n\n  <rect x=\"450\" y=\"172\" width=\"358\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"629\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Triton：极速原型与中阶融合核（天然动态形状 + 自缓存）</text>\n  <text x=\"629\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 MoE 路由门控、中低算术强度快速迭代业务融合算子</text>\n</svg>",
+      "svg_caption": "图解 3：cute_aot_cache.py 四重并发/符号防线与 AOT/JIT/Triton 分层选型矩阵",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q5(F)、Q6(T)；多选/单选 Q11(A,B,C)、Q12(C)；填空 Q17(os.replace / inode)、Q18(RTLD_GLOBAL / AOT)。</p><p><strong>压轴系统工程题阅卷精讲（Q21 / Q22）：</strong></p><ul><li><strong>四起经典并发/加载事故全复盘（Q5 / Q11 / Q17 / Q21）：</strong>① 导出对象含主机侧包装码，故 <code>host=platform-machine</code> 必进 SHA-256 指纹；② 写盘走“排他锁 → Double-Check → 隐藏临时档 → <code>os.replace</code> 原子替换”杜绝半截坏档；③ 加载缓存前 <code>RTLD_GLOBAL</code> 预载运行时动态库杜绝 <code>undefined symbol</code>；④ 因为 <code>flock</code> 不支持从共享读锁原子升排他写锁，淘汰坏档前必须二次校验 <code>st_ino</code>（inode）防止 TOCTOU 竞态误删他进程刚发布的新档！</li><li><strong>工业级分层演进观（Q6 / Q12 / Q22）：</strong>不要陷入“全 AOT”或“全 JIT”的极端教条：稳定高频基础核走 AOT 保 0 ms 启动，组合爆炸旗舰核走 JIT + 持久化缓存（生产容器内提前预热镜像层消除冷启动），快速原型与业务融合核走 Triton，才是顶级大模型推理系统的最终答案！</li></ul>"
+    }
+  ]
+}

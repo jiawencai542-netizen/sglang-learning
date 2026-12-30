@@ -1,0 +1,903 @@
+{
+  "id": "ch10_03",
+  "chapter": 10,
+  "section": "10.3",
+  "title": "Decode 专属优化：PagedAttention 页表寻址、Split-KV 与 LSE 归并",
+  "subtitle": "攻克大模型自回归解码阶段的核心性能死穴：从 Decode 极端访存受限与 SM 饥饿出发，深度解剖 PagedAttention 虚拟页表寻址、Warp 洗牌指针广播 Gather、Split-KV 两阶段并行扩张以及基于 LogSumExp（LSE）的无损状态归并双工程范式。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "10.1 显存墙破局：FlashAttention-1/2 分块 SRAM 驻留与循环重排",
+    "2.2 全局内存合并访存（Memory Coalescing）与扇区事务精算",
+    "4.1 Warp 洗牌指令（Shuffle）与零共享内存蝶形寄存器通信",
+    "5.3 安全 Softmax 到单遍流式 Online Softmax 的数学递推推导"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Decode 极端访存受限与常规 FA-2 并行度塌缩",
+      "summary": "定量对比 Prefill 与 Decode（N_q = 1）的算术强度悬殊差距（从 >300 骤降至 ~1 或 g FLOPs/Byte），诊断小 Batch 长上下文下网格数仅为 B×H_kv 引发的全卡 SM 严重饥饿。"
+    },
+    {
+      "id": "K2",
+      "name": "PagedAttention 虚拟分页与快速页表二级寻址",
+      "summary": "掌握操作系统虚拟分页思想如何根除 KV Cache 连续预分配碎片并赋能前缀树零拷贝共享，熟练推演 FastDivmod 单指令拆分逻辑页号与页内偏移及越界保护逻辑。"
+    },
+    {
+      "id": "K3",
+      "name": "非连续页表高效 Gather：Warp 洗牌共享指针与 128-bit 搬运",
+      "summary": "精析 SGLang PagedKVManager 如何通过协作预查页表 + Warp 洗牌广播 64 位行基址将页表访问削减 gmem_threads_per_row 倍，联手发起 128-bit cp.async 合并读，并明辨分页与 TMA 的边界。"
+    },
+    {
+      "id": "K4",
+      "name": "Split-KV（FlashDecoding）沿上下文切分并行与两阶段解耦",
+      "summary": "理解沿 KV 长度切分为 S 份如何将网格并行度扩张 S 倍打满 HBM 带宽，掌握第一阶段直接输出 FP32 局部 O_partial 与标量 LSE_partial（空分片写 -∞）的无锁并行设计。"
+    },
+    {
+      "id": "K5",
+      "name": "基于 LogSumExp（LSE）的无损状态归并推导与数值安全",
+      "summary": "严密证明多/双分片注意力状态仅凭局部输出 O_s 与标量 LSE_s 即可精确无损合成全局注意力结果，掌握减全局最大 LSE 防溢出及全空/±inf 守卫防 NaN 的完整边界处理。"
+    },
+    {
+      "id": "K6",
+      "name": "双工程归并内核范式：merge_attn_states 与 flash_fwd_combine",
+      "summary": "对比专攻前缀/后缀两段合并的 128-bit 向量化 CUDA 核（merge_attn_states.cu）与专攻任意多 Split 合并的 CuTe DSL 4 级流水线核（flash_fwd_combine.py，含 Swizzle sLSE、空片短路与 PDL）。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、Decode 阶段的两大性能死穴",
+      "title": "为什么 Prefill 神挡杀神的 FlashAttention-2/3 一到 Decode 阶段就集体失灵？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>大模型在线推理分为截然不同的两个阶段：处理全部输入提示词的<strong>预填充（Prefill）</strong>，以及逐 Token 自回归吐字的<strong>解码（Decode）</strong>。在第 10.1 与 10.2 节中，FlashAttention 凭借高算术强度在 Prefill 阶段把 Tensor Core 算力压榨到了 75% 以上。然而一旦切入 Decode 阶段，查询序列长度骤降为 <strong><code>N_q = 1</code></strong>（每个请求每步只吐出 1 个新 Token），却依然要与长达数万乃至数十万的历史上下文 KV Cache（<code>N_k</code>）做全量注意力——整个算子的物理特性瞬间发生天翻地覆的逆转！</p><p>首先，<strong>计算形态从稠密矩阵乘（GEMM）退化为矩阵-向量乘（GEMV），算术强度断崖式坍塌</strong>。对单个注意力头而言，每读入 <code>N_k</code> 个历史 Token 的 BF16 键与值向量（共 <code>2 N_k d × 2 B = 4 N_k d</code> 字节），仅能换来 <code>2 N_k d</code>（算 <code>QKᵀ</code>）加上 <code>2 N_k d</code>（算 <code>PV</code>）合计 <code>4 N_k d</code> 次浮点运算。两者一除，算术强度竟然惨跌至区区 <strong><code>1 FLOP/Byte</code></strong>！即便采用分组查询注意力（GQA，例如分组比 <code>g = 8</code>，8 个 Query 头共享同一份 KV）并开启 PackGQA，算术强度也只有约 <strong><code>8 FLOPs/Byte</code></strong>，距离 H100 的屋顶线拐点（295 FLOPs/Byte）差了整整两个数量级！因此，<strong>Decode 阶段的唯一胜负手绝不是张量核心峰值算力，而是能否把 GPU 高达数 TB/s 的 HBM 显存带宽吃干榨净！</strong></p><p>然而，把标准 FlashAttention-2/3 直接用于长上下文小批次 Decode 时，连 HBM 带宽都远远吃不满——症结在于<strong>严重的 SM 并行度饥饿（Wave Under-Utilization）</strong>。回忆 10.1 节 FA-2 的并行网格公式：总线程块数等于 <code>B × H × ⌈N_q / B_r⌉</code>（启用 PackGQA 时进一步合并为 <code>B × H_kv × 1</code>）。设想一个极其常见的长上下文代码生成场景：批次大小 <code>B = 2</code>、KV 头数 <code>H_kv = 4</code>、上下文长度 <code>N_k = 32,768</code>，运行在拥有 <strong>132 颗 SM</strong> 的 H100 上。此时常规 FA-2 全卡竟然只发射了 <strong><code>2 × 4 = 8</code> 个线程块</strong>！其余整整 124 颗 SM 彻底无事可干（全卡 94% 硬件空转），区区 8 颗 SM 根本无法发出足够多的并发内存事务来填满 HBM3 总线，导致单 Token 解码延迟暴涨十余倍！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、PagedAttention 虚拟分页与高效 Gather",
+      "title": "打破连续显存碎片枷锁：二级页表寻址与 SGLang Warp 洗牌共享指针 Gather",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>在解决并行度之前，推理引擎还必须解决 KV Cache 的<strong>物理存储布局问题</strong>。早期推理框架为每条请求预先分配一块按最大长度（如 32K）连续排布的显存，然而真实请求的生成长度不可预知且参差不齐，导致超过 60%~80% 的宝贵显存被内部预留空洞与外部碎片白白吞噬，更无法让共享相同系统提示词或对话前缀的多条请求复用同一份 KV 缓存。</p><p><strong>PagedAttention</strong> 绝妙地把操作系统虚拟内存的<strong>分页（Paging）机制</strong>移植到了 GPU 显存中：它将全局 KV 显存池切分为成千上万个固定大小的<strong>物理页（Page / Block）</strong>，每页容纳 <code>page_size</code> 个 Token（典型如 1、16、64 或 128）。每条逻辑序列不再占用连续显存，而是维护一张极轻量的整型<strong>二级页表（Page Table）</strong>，记录第 <code>i</code> 个逻辑页对应的物理页帧编号。当注意力内核需要读取某条序列第 <code>t</code> 个逻辑 Token 的 KV 数据时，先加上可选左填充偏移 <code>logical_token = t + leftpad</code>，随后通过一次整数整除与取余算出逻辑页号 <code>page_idx = ⌊logical_token / page_size⌋</code> 与页内偏移 <code>page_offset = logical_token mod page_size</code>，再查页表拿到真实物理页号 <code>page = PageTable[batch][page_idx]</code>，最后拼出物理显存地址！若多个请求共享同一段系统提示词（例如 SGLang 的 RadixAttention 前缀树缓存），只需让它们的页表前几项同时指向相同的物理页帧，即可实现<strong>零拷贝、零冗余</strong>的跨请求前缀共享。</p><p>然而，分页化在底层 CUDA 内核上引入了新的访存挑战：物理页在 HBM 中是跳跃离散分布的，且查询页表本身就是一次间接访存（Indirect Memory Access）。如果在加载一行 <code>d = 128</code> 维（256 字节）的 K/V 向量时，让负责该行的 8 条线程（每条搬 16 字节）各自算一遍整数除法、各自去 HBM 读一遍同一个页表项，就会把昂贵的整数除法与页表读取流量直接放大 8 倍！SGLang 的 <code>PagedKVManager</code>（<code>paged_kv.py</code>）给出了堪称教科书级的底层优化方案：</p><ol><li><strong>快速整除取余（<code>FastDivmodDivisorV2</code>）：</strong>在主机端将 <code>page_size</code> 预编码为乘法魔数与移位量，设备端无需慢速 32 位整数除法，仅用一条高速乘法与移位即可同时吐出商 <code>page_idx</code> 与余数 <code>page_offset</code>，并对越界行使用 <code>valid</code> 谓词安全护航（越界直接置页号 0 不触发页表访存）；</li><li><strong>全块协作预查页表 + 寄存器缓存行基址：</strong>在搬运整个 <code>tile_n</code> 块之前，全块线程按行均匀分工——每条线程只需查询 <code>⌈tile_n / num_threads⌉</code>（典型仅为 1~2 行！）的物理页号，并提前算好这 1~2 行的 64 位全局显存物理基址存入线程私有寄存器数组；</li><li><strong>Warp 洗牌广播行基址 + 128-bit 合并异步 Gather：</strong>真正沿头维 <code>d</code> 搬运第 <code>m</code> 行时，负责该行的 <code>gmem_threads_per_row</code>（典型为 8）条线程绝不重查页表，而是直接调用单周期寄存器洗牌指令 <code>shuffle_sync</code>，从组内恰好持有第 <code>m</code> 行基址的那一条线程手中把 64 位物理地址广播给全组 8 条线程！随后 8 条线程各自加上连续的列字节偏移，齐发 <strong>128-bit（16 字节）<code>cp.async</code></strong> 异步搬运指令——8×16B = 128B 精确命中一个完整的 HBM 缓存行，将页表访问量与地址计算指令直降 8 倍，同时把离散物理页整整齐齐地聚拢（Gather）进片上共享内存供后续张量核心满载消费！此外要注意硬件边界：当 <code>page_size</code> 较小（如 16）或不整除 <code>tile_n</code>（128）时，多页拼接无法用单条 TMA 盒子完成，必须走这套基于 <code>cp.async</code> 的非 TMA 分页 Gather 路径；只有当 <code>page_size</code> 与 <code>tile_n</code> 严格对齐（如页长 128）时，才可退化为按页直接发射硬件 TMA！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">PagedAttention 虚拟分页映射（左）与 SGLang Warp 洗牌广播指针 Gather 机制（右）</text>\n\n  <!-- Left: Paged KV Table Mapping -->\n  <rect x=\"18\" y=\"40\" width=\"404\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"220\" y=\"61\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">虚拟逻辑序列 → 二级页表 → 非连续物理 KV 页池</text>\n\n  <!-- Logical sequence -->\n  <rect x=\"32\" y=\"74\" width=\"110\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"87\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">逻辑 Token</text>\n  <text x=\"87\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">t = 0..47</text>\n\n  <line x1=\"142\" y1=\"103\" x2=\"174\" y2=\"103\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"158\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">÷16</text>\n\n  <!-- Page Table -->\n  <rect x=\"180\" y=\"74\" width=\"108\" height=\"106\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"234\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">页表 PageTable</text>\n  <text x=\"234\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逻辑页 0 → 物理 7</text>\n  <text x=\"234\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逻辑页 1 → 物理 2</text>\n  <text x=\"234\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逻辑页 2 → 物理 11</text>\n\n  <!-- Physical KV Pool -->\n  <rect x=\"318\" y=\"74\" width=\"90\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"363\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">物理页 #2</text>\n  <rect x=\"318\" y=\"112\" width=\"90\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"363\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">物理页 #7</text>\n  <rect x=\"318\" y=\"150\" width=\"90\" height=\"32\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"363\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">物理页 #11</text>\n\n  <line x1=\"288\" y1=\"110\" x2=\"316\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"288\" y1=\"131\" x2=\"316\" y2=\"90\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"288\" y1=\"152\" x2=\"316\" y2=\"166\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"32\" y=\"196\" width=\"376\" height=\"88\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"44\" y=\"216\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分页管理核心收益：</text>\n  <text x=\"44\" y=\"236\" font-size=\"12\" fill=\"var(--foreground)\">• 彻底消灭按 max_seq_len 预分配造成的 60%+ 显存碎片</text>\n  <text x=\"44\" y=\"255\" font-size=\"12\" fill=\"var(--foreground)\">• 不同请求的公共系统提示词只需页表指向同一物理页零拷贝共享</text>\n  <text x=\"44\" y=\"274\" font-size=\"12\" fill=\"var(--primary)\">• FastDivmod 单指令算 (page_idx, page_offset) 免昂贵整数除法</text>\n\n  <!-- Right: Warp Shuffle Pointer Sharing -->\n  <rect x=\"436\" y=\"40\" width=\"386\" height=\"258\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"629\" y=\"61\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">PagedKVManager：Warp 洗牌共享行基址 + 128b 合并 Gather</text>\n\n  <rect x=\"450\" y=\"74\" width=\"358\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"629\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 协作预查页表（避免同行 8 线程重复读页表 8 遍）</text>\n  <text x=\"629\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程仅查 1 个 Token 的物理页号并算出 64 位基址存入寄存器 tPrXPtr</text>\n  <text x=\"629\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（例：T0 存第 0 行基址，T1 存第 1 行基址 … T7 存第 7 行基址）</text>\n\n  <line x1=\"629\" y1=\"136\" x2=\"629\" y2=\"156\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"450\" y=\"160\" width=\"358\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"629\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 行搬运时经 Warp Shuffle 寄存器直连广播行基址</text>\n  <text x=\"629\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">搬第 m 行时，组内 8 条线程从第 (m mod 8) 号线程洗牌取该行基址</text>\n\n  <line x1=\"629\" y1=\"218\" x2=\"629\" y2=\"236\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"450\" y=\"240\" width=\"358\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"629\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 8 线程联手沿头维发起 128-bit cp.async 合并搬入 SMEM</text>\n  <text x=\"629\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">8×16B = 128B 精确命中一个 HBM 缓存行，页表访存立降 8 倍！</text>\n</svg>",
+      "svg_caption": "图 1：PagedAttention 虚拟逻辑页到非连续物理页池的映射（左）与 SGLang PagedKVManager 协作预查+Warp 洗牌广播基址 Gather 机制（右）"
+    },
+    {
+      "badge": "三、Split-KV 并行扩张与 LSE 无损归并",
+      "title": "FlashDecoding（Split-KV）两阶段解耦与 LogSumExp（LSE）无损数学证明",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>攻克了分页寻址后，如何彻底治好 Decode 阶段 94% SM 闲置的并行度饥饿？既然 <code>N_q = 1</code> 在查询维上已经切无可切，唯一足够庞大可供切分的维度就是长达数万甚至数十万的<strong>历史键值序列长度 <code>N_k</code></strong>！这正是 <strong>Split-KV（又称 FlashDecoding）</strong>两阶段并行范式的核心思想：</p><ul><li><strong>第一阶段（沿 KV 长度切分为 <code>S</code> 份无锁并行）：</strong>调度器将每条序列的有效 KV 块区间 <code>[n_block_min, n_block_max)</code> 均匀切分为 <code>S</code> 个互不重叠的子区间，为每个分片发射一个独立的线程块（CTA）。于是全卡发射网格瞬间从 <code>B × H_kv</code> 暴增 <code>S</code> 倍至 <strong><code>B × H_kv × S</code></strong>（例如前述 8 CTA 切 16 片后立刻跃升为 128 CTA，几乎占满 132 颗 SM！）。每个分片独立复用成熟的 FlashAttention 主循环，只扫描自己那 <code>1/S</code> 的 KV 块，算完后无需任何跨 SM 原子锁竞争，直接将自己那一段的局部注意力输出向量 <strong><code>O_partial[s]</code>（保持 FP32 高精度防止多片舍入累积）</strong>以及一个仅 4 字节的标量统计量 <strong><code>LSE_partial[s] = m_s + ln(l_s)</code></strong> 写出到临时显存缓冲区。若因序列长度较短导致尾部某些分片没有分到任何 KV 块（即 <code>n_min ≥ n_max</code>），该空分片直接跳过计算并将 <code>LSE_partial[s]</code> 记为 <code>-∞</code>。</li><li><strong>第二阶段（基于 LSE 的无损归并 Combine）：</strong>发射一个极轻量的归并内核，读取全部 <code>S</code> 个分片的 <code>(O_partial[s], LSE_partial[s])</code>，在片上精确合成最终的全局输出 <code>O_final</code>（降精度回 BF16/FP16）与全局 <code>LSE_final</code>。</li></ul><p>很多初学者会疑惑：每个分片只知道自己那一段的局部最大值 <code>m_s</code> 与局部指数和 <code>l_s</code>，把它们打包成<strong>唯一一个标量 <code>LSE_s = m_s + ln(l_s)</code></strong> 就真的足以零误差复原整条序列的全局注意力结果吗？下面我们给出极其简洁而严密的<strong>代数等价性证明</strong>：</p><p>设全局完整序列被划分为互不相交的 <code>S</code> 个子集 <code>I_0, I_1, ..., I_{S-1}</code>。对第 <code>s</code> 个分片，由对数和指数的定义立得其未平移的真实指数分母总和为 <code>Z_s = Σ_{j ∈ I_s} exp(S_j) = exp(m_s) · Σ_{j ∈ I_s} exp(S_j - m_s) = exp(m_s) · l_s = exp(m_s + ln l_s) = exp(LSE_s)</code>！同理，因为分片局部输出 <code>O_s = (Σ_{j ∈ I_s} exp(S_j) · V_j) / Z_s</code>，所以该分片贡献的未归一化输出分子恰好等于 <code>Z_s · O_s = exp(LSE_s) · O_s</code>。于是，全序列的精确全局输出就是所有分片分子之和除以所有分片分母之和：<code>O_global = (Σ_s exp(LSE_s) · O_s) / (Σ_s exp(LSE_s))</code>！</p><p>然而直接计算 <code>exp(LSE_s)</code> 存在剧烈的数值上溢风险（只要 <code>LSE_s &gt; 88.7</code>，FP32 指数便瞬间溢出为 <code>+∞</code>）。因此，只需套用与安全 Softmax 如出一辙的<strong>减去最大峰值技巧</strong>：先求所有分片的全局峰值 <strong><code>M = max_s(LSE_s)</code></strong>，分子分母同除以 <code>exp(M)</code>，得到绝对安全、严格落入 <code>[0, 1]</code> 区间的无溢出归并公式：</p><p><code>e_s = exp(LSE_s - M)</code>，<code>Z = Σ_s e_s</code>，分片精确权重 <strong><code>w_s = e_s / Z</code></strong>，最终输出 <strong><code>O_final = Σ_s w_s · O_s</code></strong>，最终全局统计量 <strong><code>LSE_final = M + ln(Z)</code></strong>！</p><p>请特别留意两条决定线上稳定性的<strong>边界数值守卫</strong>：① 对于空分片，<code>LSE_s = -∞</code> 代入得 <code>exp(-∞ - M) = 0</code>，自动获得严格为 0 的归并权重，绝不污染最终输出；② 极端情况下若所有分片全部为空（例如全被掩码屏蔽导致所有 <code>LSE_s = -∞</code>），此时 <code>M = -∞</code>，直接计算 <code>(-∞) - (-∞)</code> 会爆发 <code>NaN</code>！工业代码必须显式守卫：一旦检测到 <code>M == -∞</code> 则将基准钳制为 <code>0.0</code>，且当 <code>Z == 0</code> 或 <code>NaN</code> 时将倒数 <code>inv_sum</code> 置 <code>0.0</code>，确保输出干净归零绝不传播 NaN！</p>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Decode 长上下文破局：Split-KV 两阶段并行切分与基于 LSE 的无损状态归并</text>\n\n  <!-- Stage 1 -->\n  <rect x=\"18\" y=\"42\" width=\"440\" height=\"256\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"238\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">阶段一：Split-KV 沿上下文长度切分为 S 个独立 CTA 并行</text>\n\n  <rect x=\"34\" y=\"76\" width=\"408\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"238\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">单个 Decode Query（N_q = 1）广播至 S 个独立 Split CTA</text>\n\n  <!-- 4 splits -->\n  <rect x=\"34\" y=\"124\" width=\"96\" height=\"92\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"82\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split 0</text>\n  <text x=\"82\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">KV [0..N/4)</text>\n  <text x=\"82\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">输出 FP32 O₀</text>\n  <text x=\"82\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">输出 LSE₀</text>\n\n  <rect x=\"138\" y=\"124\" width=\"96\" height=\"92\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"186\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split 1</text>\n  <text x=\"186\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">KV [N/4..N/2)</text>\n  <text x=\"186\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">输出 FP32 O₁</text>\n  <text x=\"186\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">输出 LSE₁</text>\n\n  <rect x=\"242\" y=\"124\" width=\"96\" height=\"92\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"290\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split 2</text>\n  <text x=\"290\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">KV [N/2..3N/4)</text>\n  <text x=\"290\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">输出 FP32 O₂</text>\n  <text x=\"290\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">输出 LSE₂</text>\n\n  <rect x=\"346\" y=\"124\" width=\"96\" height=\"92\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\" stroke-dasharray=\"3,2\"/>\n  <text x=\"394\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">Split 3 (空)</text>\n  <text x=\"394\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">超出 seqlen</text>\n  <text x=\"394\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接跳过</text>\n  <text x=\"394\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">LSE₃ = -∞</text>\n\n  <rect x=\"34\" y=\"228\" width=\"408\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"238\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">网格并行度暴增 S 倍（B × H_kv × S）瞬间打满全卡 HBM 带宽！</text>\n  <text x=\"238\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无跨 SM 原子锁竞争；局部 O 以 FP32 写出保障多片归并精度</text>\n\n  <!-- Arrow between stages -->\n  <line x1=\"458\" y1=\"170\" x2=\"492\" y2=\"170\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"475\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">PDL</text>\n\n  <!-- Stage 2 -->\n  <rect x=\"498\" y=\"42\" width=\"324\" height=\"256\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"660\" y=\"63\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">阶段二：Combine 核函数 LSE 无损归并</text>\n\n  <rect x=\"514\" y=\"76\" width=\"292\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"660\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 找全局峰值防指数溢出 + 记录最大有效片</text>\n  <text x=\"660\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">M = max_s(LSE_s)；发现 Split 3 为 -∞ 直接短路</text>\n\n  <rect x=\"514\" y=\"138\" width=\"292\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"660\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 重建各分片精确归一化权重与总 LSE</text>\n  <text x=\"660\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">e_s = exp(LSE_s - M) ， Z = Σ_s e_s</text>\n  <text x=\"660\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">w_s = e_s / Z ， LSE_out = M + ln(Z)</text>\n\n  <rect x=\"514\" y=\"216\" width=\"292\" height=\"70\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"660\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 4 级流水读 O_partial 加权汇总写回最终 O</text>\n  <text x=\"660\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">O_final = Σ_s (w_s · O_s)（FP32 累加转 BF16）</text>\n  <text x=\"660\" y=\"275\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">数学上与未切分全序列精确注意力完全等价！</text>\n</svg>",
+      "svg_caption": "图 2：Decode 阶段 Split-KV 并行扩张（左）与第二阶段基于 LSE 减峰防溢出无损归并（右）全景数据流"
+    },
+    {
+      "badge": "四、工业级归并内核双工程范式",
+      "title": "前缀/后缀双状态归并（merge_attn_states）vs 多分片流水归并（flash_fwd_combine）",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在 SGLang 等现代大模型推理引擎中，基于 LSE 的无损归并不仅用于 Split-KV，还广泛应用于 <strong>RadixAttention 前缀缓存复用（Prefix + Suffix 分离计算）</strong>、<strong>Chunked Prefill（已缓存历史 + 当前新块拼接）</strong> 以及<strong>分布式上下文并行（Ring Attention / Cascade Attention）</strong>。根据待合并分片数量 <code>S</code> 的不同，工业界沉淀出两种截然不同但同样极致的高性能归并内核范式：</p><ul><li><strong>范式一：双状态直通归并核（对应 <code>merge_attn_states.cu</code>，专攻 <code>S = 2</code> 场景）：</strong>当系统把“共享前缀段”和“独享后缀段”拆成两次独立注意力计算（例如前缀段采用高算术强度的共享批处理，后缀段采用各自独立分页计算），最后只需合并 <code>(O_prefix, LSE_prefix)</code> 与 <code>(O_suffix, LSE_suffix)</code> 两个状态。此时没有任何跨分片共享内存归约的必要！每个 CUDA 线程沿头维 <code>d</code> 认领一个 <strong>128-bit 宽位向量包（<code>uint4</code>，BF16/FP16 下一次抓 8 个元素，FP32 下一次抓 4 个元素）</strong>，只需读入 2 个标量 LSE 算出权重 <code>p_scale</code> 与 <code>s_scale</code>，随即 1 条 128-bit 读指令加载前缀包、1 条 128-bit 读指令加载后缀包，在寄存器里全部升精度为 FP32 执行乘加融合 <code>p_out * p_scale + s_out * s_scale</code>，转回半精度 1 条 128-bit 写出！且同一注意力头下仅由 <code>pack_idx == 0</code> 的唯一 1 条线程写出合并后的 <code>output_lse</code>，零共享内存、零同步屏障、单遍极速打满 HBM 带宽！</li><li><strong>范式二：任意多分片流水归并核（对应 <code>flash_fwd_combine.py</code>，专攻 Split-KV <code>S</code> 达 16~256 场景）：</strong>当分片数 <code>S</code> 扩大至数十甚至上百时，所有线程若反复直接去 HBM 读 <code>LSE_partial</code> 与 <code>O_partial</code> 会陷入严重的非合并随机访存与长延迟停顿。因此 SGLang 的 CuTe DSL <code>FlashAttentionForwardCombine</code> 倾注了五大微架构黑科技：① <strong>Swizzled <code>sLSE</code> 共享内存转置：</strong>先将 <code>(max_splits, tile_m)</code> 的 <code>LSE_partial</code> 异步搬入施加 XOR Swizzle（如 <code>Swizzle(3,2,3)</code>）的共享内存 <code>sLSE</code>，再零 Bank 冲突转置读入寄存器，用线程束内洗牌规约（<code>warp_reduction_max/sum</code>）一次算清所有分片的归一化权重 <code>w_s</code> 与总 LSE 并回存 <code>sLSE</code>；② <strong><code>sMaxValidSplit</code> 空分片短路早退：</strong>在归约 LSE 时顺手记录每个 Token 最后一个非 <code>-∞</code> 的有效分片索引 <code>max_valid_split</code>，后续累加 <code>O_partial</code> 循环一旦扫过该索引便立刻提前终止，对短序列零浪费！③ <strong>4 级 <code>cp.async</code> 异步流水线预取 <code>O_partial</code>：</strong>开辟 4 级环形共享内存缓冲 <code>sO</code>，主循环一边对当前分片执行 FP32 乘加 <code>tOrO += w_s · O_partial[s]</code>，一边异步预取未来 3 步之后的分片，彻底隐藏 HBM 读取延迟；④ <strong>免全块同步的线程私有槽位设计：</strong>每个线程只读自己用 <code>cp.async</code> 写进 <code>sO</code> 的专属通道，因此在主循环内部等待 <code>cp_async_wait_group</code> 后<strong>完全不需要 <code>__syncthreads()</code></strong>；⑤ <strong>PDL（Programmatic Dependent Launch）内核级联重叠：</strong>在 Hopper/Blackwell 上开启 <code>use_pdl=True</code>，使第二阶段 Combine 核函数在第一阶段 Split-KV 尾声尚未彻底退场时就提前启动初始化页表/地址计算，直至真正需要读 <code>LSE_partial</code> 前才调用 <code>griddepcontrol_wait()</code> 精准衔接，把两阶段内核切换间隙压榨到微秒级！</li></ul><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>工程维度</th><th>merge_attn_states.cu（双状态合并）</th><th>flash_fwd_combine.py（多分片 Combine）</th></tr></thead><tbody><tr><td>典型应用场景</td><td>RadixAttention 前缀+后缀合并、Chunked Prefill、双段 Cascade</td><td>Decode 长上下文 Split-KV（S = 2 ~ 256 动态分片）</td></tr><tr><td>共享内存与同步</td><td>零共享内存、零块内同步屏障（纯寄存器流式吞吐）</td><td>Swizzled sLSE（防 Bank 冲突）+ 4 级 sO 环形缓冲 + 单次 LSE 同步</td></tr><tr><td>防溢出与空片处理</td><td>将 ±inf 规范为 -∞，减 max_lse 后算双权重 p_scale/s_scale</td><td>减 lse_max + 守卫 inv_sum=0 + sMaxValidSplit 提前截断空分片循环</td></tr><tr><td>HBM 延迟隐藏手段</td><td>128-bit uint4 向量化满载合并访存 + 高并发轻量 CTA</td><td>4 级 cp.async 预取流水 + 预计算 64 位行指针 + PDL 跨核重叠启动</td></tr><tr><td>LSE 写回防竞态</td><td>仅 pack_idx == 0 的 1 条线程写出合并后 output_lse</td><td>仅 k_block == 0 且负责 s == 0 的 1 条线程写出最终 mLSE</td></tr></tbody></table></div>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "Decode 专属全链路：PagedAttention + Split-KV + LSE 归并动态推演沙盘",
+    "subtitle": "追踪一条 32K 长上下文 Decode 请求（B=2, H_kv=4, g=8, page_size=16）如何突破 SM 饥饿、页表跳跃与多分片合成三大关卡",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "Decode 访存墙告警：启动 Split-KV 将发射网格扩张 16 倍喂饱全卡 SM",
+        "desc": "当两条 32K 长上下文请求进入单步 Decode（N_q = 1）时，若采用常规 FA-2 网格仅能发射 2 × 4 = 8 个线程块，H100 上 94% 的 SM 彻底闲置。引擎动态激活 Split-KV（S = 16）并叠加 PackGQA（同组 8 头折叠进同一 CTA），网格数瞬间暴增至 128 个 CTA，每个分片只需扫 2,048 Token，瞬间填满全卡 SM 并拉满 HBM 带宽！",
+        "metrics": [
+          {
+            "label": "Decode GQA 算术强度",
+            "value": "≈ 8 FLOPs/Byte",
+            "tone": "warning"
+          },
+          {
+            "label": "切分前活跃 CTA",
+            "value": "8 / 132 SM (6%)",
+            "tone": "warning"
+          },
+          {
+            "label": "Split-KV 活跃 CTA",
+            "value": "128 / 132 SM (97%)",
+            "tone": "success"
+          },
+          {
+            "label": "单分片扫描长度",
+            "value": "2,048 Token (16块)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前阶段：调度决策——沿上下文长度切分 16 片，彻底消灭 SM 空转饥饿",
+        "points": [
+          "Decode 阶段深处 Roofline 极左下方访存受限区，提升并发访存 CTA 数量比追求大块 GEMM 算力更关键。",
+          "配合 PackGQA 将同组 8 个 Query 头打包，同一份 32K 历史 KV 缓存全卡只需从 HBM 读 1 遍而非 8 遍。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">第 1 步：Decode 访存墙告警与 Split-KV 网格扩张决策</text>\n\n  <rect x=\"20\" y=\"42\" width=\"500\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"270\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">痛点现场：Batch = 2，H_kv = 4（GQA g=8），上下文 N_k = 32,768，N_q = 1</text>\n  <text x=\"36\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">• 常规 FA-2（不切 KV）网格总数 = B × H_kv × 1 = 2 × 4 = 仅 8 个 CTA！</text>\n  <text x=\"36\" y=\"106\" font-size=\"12\" fill=\"var(--error)\">• 在 132 SM 的 H100 上，124 颗 SM 彻底闲置（94% 硬件空转），带宽仅吃 6%！</text>\n  <text x=\"36\" y=\"124\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 每加载 1 字节 KV 仅算 ~8 FLOPs（远低于 295 拐点），纯 HBM 带宽受限</text>\n\n  <line x1=\"270\" y1=\"134\" x2=\"270\" y2=\"156\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"20\" y=\"160\" width=\"500\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"270\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">破局：启用 Split-KV（S = 16）+ PackGQA（单 CTA 覆盖同组 8 头）</text>\n  <text x=\"36\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">• 网格数瞬间扩容 16 倍 → 2 × 4 × 16 = 128 个 CTA，几乎填满全部 132 颗 SM！</text>\n  <text x=\"36\" y=\"224\" font-size=\"12\" fill=\"var(--primary)\">• 每个 CTA 仅需流式扫描 32,768 / 16 = 2,048 Token（16 个 KV 块），延迟直降 10 倍+</text>\n  <text x=\"36\" y=\"244\" font-size=\"12\" fill=\"var(--success)\">• 128 个 CTA 齐发 HBM 读请求，迅速打满 3.35 TB/s 物理显存带宽！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "FastDivmod 逻辑转物理页寻址与全块协作页表预加载",
+        "desc": "进入分页 KV 池寻址阶段：各线程协作认领当前 KV 块（tile_n = 128）的 1~2 行，用无除法指令的 FastDivmod 将逻辑 Token 索引一步拆解为 (page_idx, page_offset)，带越界谓词查询 mPageTable 获取跳跃的物理页帧号，并直接拼出 64 位物理全局显存行基址暂存入私有寄存器数组 tPrXPtr。",
+        "metrics": [
+          {
+            "label": "整除取余开销",
+            "value": "FastDivmod 无除法",
+            "tone": "success"
+          },
+          {
+            "label": "每线程预查页表数",
+            "value": "仅 1~2 行",
+            "tone": "primary"
+          },
+          {
+            "label": "越界保护策略",
+            "value": "valid=False 置页 0",
+            "tone": "success"
+          },
+          {
+            "label": "物理显存碎片率",
+            "value": "< 4%（分页消除）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：页表翻译——协作预查并缓存 64 位物理行基址到寄存器",
+        "points": [
+          "因为页表是离散随机映射，提前用 FastDivmod 算出指针存入寄存器，避免在头维内循环里反复算地址。",
+          "共享系统前缀的多条请求在页表中指向相同的物理页号，天然实现零拷贝前缀复用。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 2 步：FastDivmod 逻辑转物理页寻址与页表预加载</text>\n\n  <rect x=\"20\" y=\"42\" width=\"198\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"119\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">逻辑坐标拆解</text>\n  <text x=\"32\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">逻辑行号：row_idx = 2067</text>\n  <text x=\"32\" y=\"108\" font-size=\"12\" fill=\"var(--primary)\">单指令 FastDivmod(÷16)：</text>\n  <text x=\"32\" y=\"126\" font-size=\"12\" fill=\"var(--success)\">page_idx = 129，offset = 3</text>\n\n  <line x1=\"218\" y1=\"88\" x2=\"256\" y2=\"88\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"262\" y=\"42\" width=\"258\" height=\"92\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"391\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">查询二级页表 mPageTable</text>\n  <text x=\"274\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">越界检查：row_idx &lt; seqlen_k (有效)</text>\n  <text x=\"274\" y=\"108\" font-size=\"12\" fill=\"var(--warning)\">查表：page = PageTable[b][129] = 412</text>\n  <text x=\"274\" y=\"126\" font-size=\"12\" fill=\"var(--muted-foreground)\">无效越界行安全置 0 防非法访存</text>\n\n  <rect x=\"20\" y=\"150\" width=\"500\" height=\"104\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全块线程协作预取整个 n_block 的页表项（每线程仅负重 1~2 项）</text>\n  <text x=\"36\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">• 假设 tile_n = 128 行，加载线程数 = 128，则每条线程只查 1 行的页号与偏移</text>\n  <text x=\"36\" y=\"216\" font-size=\"12\" fill=\"var(--primary)\">• 立即将 (page, offset) 换算为 64 位物理全局显存指针存入私有寄存器 tPrXPtr</text>\n  <text x=\"36\" y=\"236\" font-size=\"12\" fill=\"var(--success)\">• 避免传统写法中同一行的 8~16 条线程把同一个页表项重复读取十余遍的浪费！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "Warp 洗牌广播物理行基址 + 128-bit cp.async 合并 Gather",
+        "desc": "开始把非连续物理页中的 K/V 聚拢进片上共享内存：搬运第 m 行（d = 128 维，256 字节）时，同组的 8 条线程通过单周期寄存器洗牌指令 shuffle_sync，直接从组内持有该行基址的那条线程拷贝出 64 位指针，随即 8 条线程齐发 128-bit cp.async 指令沿头维合并抓取，页表访问与地址算术直降 8 倍！",
+        "metrics": [
+          {
+            "label": "页表重复查询倍率",
+            "value": "降至 1/8（洗牌复用）",
+            "tone": "success"
+          },
+          {
+            "label": "单线程搬运宽度",
+            "value": "128-bit (16 字节)",
+            "tone": "primary"
+          },
+          {
+            "label": "组内合并扇区宽度",
+            "value": "128 B（100% 合并）",
+            "tone": "success"
+          },
+          {
+            "label": "共享内存落盘形态",
+            "value": "连续规整 Tile",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前阶段：非连续分页 Gather——离散页表透明化为规整片上张量块",
+        "points": [
+          "虽然页与页之间在 HBM 中不连续，但单个 Token 内部的 d = 128 个元素是严格连续且 16B 对齐的，因此 8 线程沿头维合并访问依然能达到接近 100% 扇区效率！",
+          "数据落入片上共享内存后完全抹平了分页跳跃，后续张量核心计算与常规连续内存内核毫无二致。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第 3 步：Warp 洗牌共享物理行基址与 128-bit 异步合并 Gather</text>\n\n  <rect x=\"20\" y=\"42\" width=\"500\" height=\"90\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"270\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">搬运第 m 行 K/V 时：同行 8 条线程（width = 8）通过寄存器洗牌取指针</text>\n  <rect x=\"34\" y=\"76\" width=\"84\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"76\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">持有线程</text>\n  <text x=\"76\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">存行 m 基址</text>\n  <line x1=\"118\" y1=\"97\" x2=\"162\" y2=\"97\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"140\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">洗牌</text>\n  <rect x=\"168\" y=\"76\" width=\"336\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"336\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同行 8 条线程瞬间同步拿到同一 64 位物理行基址！</text>\n  <text x=\"336\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零共享内存占用、零全局显存二次读取，单周期寄存器直通</text>\n\n  <rect x=\"20\" y=\"146\" width=\"500\" height=\"108\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">128-bit 宽位异步拷贝（cp.async）沿头维 d = 128 合并填满 128B 缓存行</text>\n  <text x=\"36\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">• 每条线程连续抓取 8 个 BF16（16 字节），8 条线程拼成 128 字节连续扇区合并访问</text>\n  <text x=\"36\" y=\"212\" font-size=\"12\" fill=\"var(--success)\">• 数据直接从非连续物理页异步落盘进规整的片上 SMEM，彻底屏蔽物理页跳跃不连续！</text>\n  <text x=\"36\" y=\"232\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 注：仅当 page_size 足够大且整除 tile_n（如 128）时才能改用硬件 TMA 整页搬运</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "16 个分片无锁并行输出 FP32 局部 O_partial 与标量 LSE_partial",
+        "desc": "16 个 Split CTA 互不干扰地跑完各自的局部 Online Softmax：各分片将其负责的 2,048 Token 聚合结果直接从寄存器以 FP32 高精度写出到 O_partial[s]（跳过共享内存 sO 中转与块同步），同时写出标量 LSE_partial[s]。若某短请求的尾部空分片无 KV 可算，则直接跳过计算并安全记录 LSE = -∞。",
+        "metrics": [
+          {
+            "label": "跨分片原子锁竞争",
+            "value": "0 次（完全解耦）",
+            "tone": "success"
+          },
+          {
+            "label": "局部 O 存储精度",
+            "value": "FP32（防舍入累积）",
+            "tone": "primary"
+          },
+          {
+            "label": "空分片 LSE 标记",
+            "value": "-∞（零权重免疫）",
+            "tone": "warning"
+          },
+          {
+            "label": "单分片附加统计量",
+            "value": "仅 4 字节标量 LSE",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：阶段一尾声——全部局部注意力状态落盘，准备移交 Combine 内核",
+        "points": [
+          "局部结果必须以 FP32 写出，否则 16~64 个分片各自的半精度截断误差会在后续加权求和中明显放大。",
+          "配合 Hopper/Blackwell 的 PDL 机制，阶段二 Combine 核函数此时已开始提前预热启动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 4 步：各 Split 分片独立执行 Online Softmax，写出 FP32 O_partial 与 LSE</text>\n\n  <rect x=\"20\" y=\"42\" width=\"156\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"98\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split 0 (局部高相关)</text>\n  <text x=\"32\" y=\"87\" font-size=\"12\" fill=\"var(--foreground)\">扫描块 0..15</text>\n  <text x=\"32\" y=\"107\" font-size=\"12\" fill=\"var(--primary)\">局部峰值 m₀ = 6.2</text>\n  <text x=\"32\" y=\"127\" font-size=\"12\" fill=\"var(--warning)\">LSE₀ = 8.50</text>\n  <text x=\"32\" y=\"146\" font-size=\"12\" fill=\"var(--success)\">写出 FP32 O₀</text>\n\n  <rect x=\"192\" y=\"42\" width=\"156\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split 1 (中等相关)</text>\n  <text x=\"204\" y=\"87\" font-size=\"12\" fill=\"var(--foreground)\">扫描块 16..31</text>\n  <text x=\"204\" y=\"107\" font-size=\"12\" fill=\"var(--primary)\">局部峰值 m₁ = 4.1</text>\n  <text x=\"204\" y=\"127\" font-size=\"12\" fill=\"var(--warning)\">LSE₁ = 6.50</text>\n  <text x=\"204\" y=\"146\" font-size=\"12\" fill=\"var(--success)\">写出 FP32 O₁</text>\n\n  <rect x=\"364\" y=\"42\" width=\"156\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-dasharray=\"4,2\"/>\n  <text x=\"442\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Split 15 (越界空分片)</text>\n  <text x=\"376\" y=\"87\" font-size=\"12\" fill=\"var(--muted-foreground)\">n_min ≥ n_max</text>\n  <text x=\"376\" y=\"107\" font-size=\"12\" fill=\"var(--muted-foreground)\">零 KV 读取直接跳过</text>\n  <text x=\"376\" y=\"127\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">LSE₁₅ = -∞</text>\n  <text x=\"376\" y=\"146\" font-size=\"12\" fill=\"var(--muted-foreground)\">归并权重严格为 0</text>\n\n  <rect x=\"20\" y=\"170\" width=\"500\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">为何 Split-KV 尾声直接从寄存器写 FP32 O_partial 而跳过共享内存 sO？</text>\n  <text x=\"36\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">• 局部结果 O_partial 必须保持 FP32 高精度（避免多片 BF16 舍入误差累积）；</text>\n  <text x=\"36\" y=\"236\" font-size=\"12\" fill=\"var(--success)\">• 寄存器直接写出至独立分片槽位，省去共享内存倒腾与全块 Epilogue 同步屏障！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "Combine 内核减峰防溢出 LSE 归并、空片短路与 4 级流水合成最终输出",
+        "desc": "阶段二归并核先把 LSE_partial 异步读入带 XOR Swizzle 的共享内存 sLSE，经 Warp 归约算出全局最大峰值 M、各分片无溢出归一化权重 w_s 与最大有效分片号 max_valid_split（直接短路跳过后续空分片！）。随后启动 4 级 cp.async 环形流水预取有效 O_partial，在寄存器内以 FP32 累加 Σ w_s·O_s，最终降回 BF16 合并写回 HBM，数学上与未切分精确注意力分毫不差！",
+        "metrics": [
+          {
+            "label": "O_partial 预取深度",
+            "value": "4 级 cp.async 流水",
+            "tone": "primary"
+          },
+          {
+            "label": "空分片短路加速",
+            "value": "sMaxValidSplit 截断",
+            "tone": "success"
+          },
+          {
+            "label": "数学等价误差",
+            "value": "0（无损精确等价）",
+            "tone": "success"
+          },
+          {
+            "label": "端到端 Decode 提速",
+            "value": "最高 6~10×",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前阶段：阶段二完成——最终精准输出 O 与全局 LSE 落盘，开启下个 Token 解码",
+        "points": [
+          "在主累加循环中，因每条线程只消费自己通过 cp.async 搬进 sO 的私有列通道，等待拷贝完成后无需全块同步栅栏！",
+          "全局 LSE 仅由 k_block == 0 的单一代表线程写出一次，避免多头维分块并发写冲突。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"540\" height=\"270\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"270\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第 5 步：Combine 核函数 LSE 减峰防溢出 + 空分片短路 + 4 级流水归并</text>\n\n  <rect x=\"20\" y=\"42\" width=\"244\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"142\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 读 sLSE（Swizzle 零冲突）算权重</text>\n  <text x=\"32\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">• Warp 归约求全局 M = max_s(LSE_s)</text>\n  <text x=\"32\" y=\"106\" font-size=\"12\" fill=\"var(--primary)\">• 记录最大非 -∞ 下标 max_valid_split</text>\n  <text x=\"32\" y=\"126\" font-size=\"12\" fill=\"var(--success)\">• w_s = exp(LSE_s - M) / Σ exp(LSE_j - M)</text>\n  <text x=\"32\" y=\"142\" font-size=\"12\" fill=\"var(--muted-foreground)\">（-∞ 分片权重自然归 0，且提前截断循环）</text>\n\n  <line x1=\"264\" y1=\"95\" x2=\"294\" y2=\"95\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"300\" y=\"42\" width=\"220\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"410\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 4 级异步流水累加 O_partial</text>\n  <text x=\"312\" y=\"86\" font-size=\"12\" fill=\"var(--foreground)\">• cp.async 提前 3 步预取后续分片</text>\n  <text x=\"312\" y=\"106\" font-size=\"12\" fill=\"var(--primary)\">• if w_s &gt; 0: O += w_s · O_partial[s]</text>\n  <text x=\"312\" y=\"126\" font-size=\"12\" fill=\"var(--success)\">• 全部有效分片累加完转 BF16 写出</text>\n  <text x=\"312\" y=\"142\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 同时仅 1 线程写回 LSE_out = M+ln(Z)</text>\n\n  <rect x=\"20\" y=\"164\" width=\"500\" height=\"90\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"270\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">数值实例校验（LSE₀ = 8.50, LSE₁ = 6.50, LSE₁₅ = -∞）</text>\n  <text x=\"36\" y=\"210\" font-size=\"12\" fill=\"var(--foreground)\">• M = 8.50 → e₀ = e⁰ = 1.0，e₁ = e⁻² ≈ 0.1353，e₁₅ = 0；总分母 Z = 1.1353</text>\n  <text x=\"36\" y=\"232\" font-size=\"12\" fill=\"var(--success)\">• 精确权重 w₀ = 88.08%，w₁ = 11.92%；最终输出 O = 0.8808·O₀ + 0.1192·O₁（无损！）</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "本节三张源码卡片精准对应 Decode 专属优化的三大真实工业组件：① `paged_kv.py` 的页表寻址与洗牌共享指针 Gather；② `flash_fwd_combine.py` 的多 Split 4 级流水线无损归并；③ `merge_attn_states.cu` 的前缀/后缀双状态 128-bit 向量化极速归并。先细读中文逻辑剖析，再逐行精读源码。",
+    "dictionary": [
+      {
+        "concept": "单 Token 逻辑转物理页解析函数",
+        "symbol": "resolve_paged_token / FastDivmodDivisorV2",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/paged_kv.py",
+        "note": "一条快速整除取余算出 (page_idx, page_offset)，带 valid 谓词安全读取二级页表"
+      },
+      {
+        "concept": "分页 KV 协作加载管理器",
+        "symbol": "PagedKVManager.load_page_table / load_KV",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/paged_kv.py",
+        "note": "协作预查页表存 64 位行指针，搬运时借 utils.shuffle_sync 广播给同行线程发起 128-bit cp.async"
+      },
+      {
+        "concept": "Split-KV 多分片无损归并核",
+        "symbol": "FlashAttentionForwardCombine",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py",
+        "note": "支持 2~256 分片、Swizzled sLSE 零冲突规约、max_valid_split 短路、4 级流水预取与 PDL 重叠"
+      },
+      {
+        "concept": "空分片提前截断表",
+        "symbol": "sMaxValidSplit / max_valid_split",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py",
+        "note": "记录每行最后一个非 -inf 的有效分片编号，主循环越过该编号立即终止，免读无效分片"
+      },
+      {
+        "concept": "双状态（前缀+后缀）极速归并核",
+        "symbol": "merge_attn_states_kernel / merge_state_v2",
+        "file": "python/sglang/kernels/aot/csrc/attention/merge_attn_states.cu",
+        "note": "零 SMEM、uint4 128-bit 向量化读两段局部输出，FP32 减 max_lse 加权融合，单线程写合并 LSE"
+      },
+      {
+        "concept": "程序化依赖内核启动（PDL）",
+        "symbol": "griddepcontrol_wait / use_pdl",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py",
+        "note": "在 Hopper/Blackwell 上重叠 Split-KV 尾声与 Combine 启动初始化，读局部结果前精准等待"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：PagedKV 页表解析与洗牌广播指针",
+        "title": "paged_kv.py：FastDivmod 查页表、协作预存基址与 Warp 洗牌共享 128-bit Gather",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/paged_kv.py",
+        "lines": "L16-L41, L165-L200, L265-L286",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>彻底消灭分页 KV Cache 的不连续随机访存开销与同行多线程重复读页表、重复算整数除法的巨大浪费。</p><p><strong>核心执行流水：</strong>① <code>resolve_paged_token</code> 对 <code>logical_token = token_index + leftpad</code> 施加 <code>FastDivmodDivisorV2</code> 单指令整除取余，并用 <code>valid</code> 谓词护航页表读取防越界段错误；② <code>load_page_table</code> 与 <code>compute_X_ptr</code> 让每条线程只预查自己负责的那 1~2 行并提前算好 64 位物理全局地址存入寄存器 <code>tPrXPtr</code>；③ 在 <code>load_KV</code> 遍历行 <code>m</code> 时，最精彩的一行是 <code>utils.shuffle_sync(tPrXPtr[m // gmem_threads_per_row], m % gmem_threads_per_row, width=gmem_threads_per_row)</code>——通过寄存器级 Warp 洗牌把第 <code>m</code> 行物理地址零拷贝广播给同行全部 8 条线程，随即调用 <code>_copy_row_async</code> 联手发射 128-bit 合并 <code>cp.async</code> 填满片上共享内存！</p>",
+        "code": "# 1. 单 Token 逻辑坐标 -> (物理页帧号, 页内偏移) 的快速无除法解析\n@cute.jit\ndef resolve_paged_token(page_table_row, token_index: Int32, page_size, valid=True, leftpad=0):\n    logical_token = token_index + leftpad            # 叠加左侧填充偏移\n    if const_expr(isinstance(page_size, FastDivmodDivisorV2)):\n        page_idx, page_offset = divmod(logical_token, page_size)  # 单指令魔数乘移位同时得商与余数\n    else:\n        page_idx = logical_token // page_size\n        page_offset = logical_token % page_size\n    page = page_table_row[page_idx] if valid else 0  # 越界行由 valid 护航返回安全页 0，不触发非法读\n    return page, page_offset\n\n# 2. 全块线程协作预查页表，每线程仅负责 1~2 行并缓存 64 位物理行基址\n@cute.jit\ndef load_page_table(self, n_block: Int32):\n    for i in cutlass.range(self.page_entry_per_thread, unroll=1):\n        row = (i * self.num_threads\n               + (self.thread_idx % self.gmem_threads_per_row) * (self.num_threads // self.gmem_threads_per_row)\n               + (self.thread_idx // self.gmem_threads_per_row))\n        row_idx = n_block * self.n_block_size + row\n        is_valid = ((i + 1) * self.num_threads <= self.n_block_size or row < self.n_block_size) and row_idx < self.seqlen_k\n        page, page_offset = resolve_paged_token(self.mPageTable, row_idx, self.page_size_divmod, is_valid, self.leftpad_k)\n        self.tPrPage[i] = page                       # 暂存物理页号到私有寄存器\n        self.tPrPageOffset[i] = page_offset          # 暂存页内偏移到私有寄存器\n\n# 3. 搬运第 m 行时经 Warp Shuffle 广播 64 位物理基址给同行全部线程，齐发 128-bit cp.async\nfor m in cutlass.range_constexpr(cute.size(tXsX, mode=[1])):\n    if tXcX[0, m, 0][0] < self.n_block_size:\n        row_valid = tXc0X[0, m, 0][0] < seqlenk_row_limit\n        should_load = cute.make_fragment_like(tXsX[(0, None), m, 0], cute.Boolean)\n        should_load.fill(row_valid)\n        # 精髓：同行 gmem_threads_per_row 条线程从持有线程寄存器洗牌获取行基址，页表访存立降 8 倍！\n        x_ptr_i64 = utils.shuffle_sync(\n            tPrXPtr[m // self.gmem_threads_per_row],\n            m % self.gmem_threads_per_row,\n            width=self.gmem_threads_per_row,\n        )\n        x_gmem_ptr = cute.make_ptr(self.mK_paged.element_type, x_ptr_i64, cute.AddressSpace.gmem, assumed_align=16)\n        mX_paged_cur = cute.make_tensor(x_gmem_ptr, cute.make_layout((head_dim,)))\n        mX_paged_cur_copy = cute.tiled_divide(mX_paged_cur, (self.async_copy_elems,))\n        self._copy_row_async(tXsX, tXcX, mX_paged_cur_copy, m, should_load, tXpX)  # 128b 合并异步拷贝进 SMEM"
+      },
+      {
+        "tab_label": "卡片 2：Split-KV 多分片 4 级流水 Combine 核",
+        "title": "flash_fwd_combine.py：LSE 减峰防溢出规约、空片短路与免同步 4 级 cp.async 累加",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py",
+        "lines": "L575-L619, L664-L695",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>在 Split-KV 切出 16~256 个分片时，如何以零 Bank 冲突、无数值溢出且接近 HBM 满带宽的速度完成多路 FP32 局部结果归并。</p><p><strong>核心设计逻辑：</strong>① 先从带 XOR Swizzle 保护的 <code>sLSE</code> 转置读入寄存器，用 <code>warp_reduction_max</code> 算全局最大峰值 <code>lse_max</code>，并同步记录最大非 <code>-inf</code> 有效分片索引 <code>max_valid_split</code>；② 针对全空行守卫 <code>lse_max_cur = 0.0 if lse_max == -inf else lse_max</code>，以 <code>exp2((lse - lse_max_cur) * LOG2_E)</code> 极速求权重与分母 <code>lse_sum_cur</code>，再以 <code>inv_sum = 0.0</code> 守卫零除与 NaN，算出归一化权重写回 <code>sLSE</code>；③ 累加 <code>O_partial</code> 时仅迭代到 <code>thr_max_valid_split</code> 立即短路退出，配合 4 级环形 <code>cp.async</code> 预取（等待 <code>cp_async_wait_group(stages - 1)</code> 后因各线程读自有通道故<strong>彻底免去 <code>__syncthreads()</code></strong>），并在 <code>scale[m] &gt; 0.0</code> 时做 FP32 加权累加！</p>",
+        "code": "# 1. Step 4：沿 split 维做 Warp 级 LSE 归约（防溢出 + 空分片截断 + NaN 守卫）\nfor m in cutlass.range(cute.size(ts2rrLSE, mode=[2]), unroll_full=True):\n    threads_per_col = const_expr(self.smem_threads_per_col_lse)\n    # 束内规约求所有分片的全局最大 LSE，作为防溢出平移基准\n    lse_max = cute.arch.warp_reduction_max(\n        ts2rrLSE[None, None, m].load().reduce(cute.ReductionOp.MAX, init_val=-Float32.inf, reduction_profile=0),\n        threads_in_group=threads_per_col,\n    )\n    # 记录最后一个有效（非 -inf）分片编号，供后续主循环短路早退跳过空分片！\n    max_valid_idx = -1\n    for s in cutlass.range(cute.size(ts2rrLSE, mode=[1]), unroll_full=True):\n        if ts2rrLSE[0, s, m] != -Float32.inf:\n            max_valid_idx = ts2rcLSE[0, s, 0][0]\n    max_valid_split[m] = cute.arch.warp_reduction_max(max_valid_idx, threads_in_group=threads_per_col)\n    # 全空行安全守卫：防止 (-inf) - (-inf) 产生 NaN\n    lse_max_cur = 0.0 if lse_max == -Float32.inf else lse_max\n    LOG2_E = math.log2(math.e)\n    lse_sum_cur = 0.0\n    for s in cutlass.range(cute.size(ts2rrLSE, mode=[1]), unroll_full=True):\n        scale = cute.math.exp2(ts2rrLSE[0, s, m] * LOG2_E - (lse_max_cur * LOG2_E), fastmath=True)\n        lse_sum_cur += scale\n        ts2rrLSE[0, s, m] = scale                    # 暂存未归一化分子权重\n    lse_sum_cur = cute.arch.warp_reduction_sum(lse_sum_cur, threads_in_group=threads_per_col)\n    lse_sum[m] = cute.math.log(lse_sum_cur, fastmath=True) + lse_max  # 最终全局 LSE\n    inv_sum = 0.0 if (lse_sum_cur == 0.0 or lse_sum_cur != lse_sum_cur) else 1.0 / lse_sum_cur\n    ts2rrLSE[None, None, m].store(ts2rrLSE[None, None, m].load() * inv_sum)  # 归一化为精确权重 w_s\n\n# 2. Step 6：4 级 cp.async 流水预取 O_partial 并做 FP32 加权累加（仅扫到最大有效分片！）\nfor s in cutlass.range(thr_max_valid_split + 1, unroll=4):\n    for m in cutlass.range(num_rows, unroll_full=True):\n        scale[m] = sLSE[s, tOcO[0, m, 0][0]]         # 从 SMEM 读取第 s 分片精确权重 w_s\n    split_to_load = s + self.stages - 1\n    if split_to_load <= thr_max_valid_split:\n        load_O_partial(split_to_load, stage_load)    # 异步预取未来第 s+3 个分片的 O_partial\n    cute.arch.cp_async_commit_group()\n    stage_load = 0 if stage_load == self.stages - 1 else stage_load + 1\n    cute.arch.cp_async_wait_group(self.stages - 1)   # 等当前槽位就绪（各线程读私有槽，免 __syncthreads！）\n    cute.autovec_copy(tOsO_partial[None, None, None, stage_compute], tOrO_partial)\n    stage_compute = 0 if stage_compute == self.stages - 1 else stage_compute + 1\n    for m in cutlass.range(num_rows, unroll_full=True):\n        if tOhidx[m] >= 0 and scale[m] > 0.0:        # 零权重分片直接跳过计算\n            tOrO[None, m, None].store(tOrO[None, m, None].load() + scale[m] * tOrO_partial[None, m, None].load().to(Float32))"
+      },
+      {
+        "tab_label": "卡片 3：双状态前缀/后缀 128-bit 极速归并",
+        "title": "merge_attn_states.cu：零 SMEM、uint4 宽位读写与 FP32 FMA 双状态无损合并",
+        "file": "python/sglang/kernels/aot/csrc/attention/merge_attn_states.cu",
+        "lines": "L33-L108",
+        "explain_html": "<p><strong>解决的瓶颈：</strong>在 SGLang 的 RadixAttention 前缀复用、Chunked Prefill 或两阶段 Cascade Attention 场景中，需要将“前缀注意力状态 <code>(prefix_output, prefix_lse)</code>”与“后缀注意力状态 <code>(suffix_output, suffix_lse)</code>”极速合二为一。</p><p><strong>极致带宽设计：</strong>由于只有两段状态，内核彻底抛弃共享内存与块内同步，采用全扁平化 1D 线程映射：每个头按 <strong>128-bit（<code>uint4</code>，16 字节，BF16/FP16 下一次处理 8 元素）</strong>切分为 <code>threads_per_head = head_size / pack_size</code> 条线程。每条线程读出 <code>p_lse</code> 与 <code>s_lse</code>，先用 <code>std::isinf</code> 将任意无穷大统一规范为 <code>-∞</code>，减去 <code>max_lse</code> 算出安全权重 <code>p_scale</code> 与 <code>s_scale</code>；随即用 <code>uint4</code> 一次性向量化加载两段 8 元素包，循环展开逐元素升精度为 FP32 执行乘加 <code>p_out_f * p_scale + s_out_f * s_scale</code>，最后 1 条 128-bit 写出！并严格限定仅 <code>pack_idx == 0</code> 的唯一代表线程写出合并后的 <code>output_lse</code>，彻底杜绝多余写事务与竞争。</p>",
+        "code": "// 双状态（Prefix + Suffix）无损注意力归并内核（128-bit uint4 向量化，零共享内存）\ntemplate <typename scalar_t, const uint NUM_THREADS>\n__global__ void merge_attn_states_kernel(\n    scalar_t* output, float* output_lse,\n    const scalar_t* prefix_output, const float* prefix_lse,\n    const scalar_t* suffix_output, const float* suffix_lse,\n    const uint num_tokens, const uint num_heads, const uint head_size) {\n  using pack_128b_t = uint4;                         // 每次读写 16 字节（BF16/FP16=8 元素，FP32=4 元素）\n  const uint pack_size = 16 / sizeof(scalar_t);\n  const uint threads_per_head = head_size / pack_size;\n  const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;\n  if (global_idx >= num_tokens * num_heads * threads_per_head) return;\n\n  // 一维线程编号拆解为 (token_idx, head_idx, pack_idx)\n  const uint token_head_idx = global_idx / threads_per_head;\n  const uint pack_idx = global_idx % threads_per_head;\n  const uint token_idx = token_head_idx / num_heads;\n  const uint head_idx = token_head_idx % num_heads;\n  const uint head_offset = token_idx * num_heads * head_size + head_idx * head_size;\n\n  // 1. 读取两段 LSE，将 ±inf 统一规范为 -inf 防止数值异常\n  float p_lse = prefix_lse[token_idx * num_heads + head_idx];\n  float s_lse = suffix_lse[token_idx * num_heads + head_idx];\n  p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;\n  s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;\n\n  // 2. 减全局峰值 max_lse 防 expf 上溢，计算精确归一化归并权重\n  const float max_lse = fmaxf(p_lse, s_lse);\n  const float p_se = expf(p_lse - max_lse);\n  const float s_se = expf(s_lse - max_lse);\n  const float out_se = p_se + s_se;\n  const float p_scale = p_se / out_se;\n  const float s_scale = s_se / out_se;\n\n  // 3. 128-bit 向量化读两段局部输出 -> FP32 高精度 FMA 融合 -> 128-bit 合并写回\n  pack_128b_t p_out_pack = reinterpret_cast<const pack_128b_t*>(prefix_output + head_offset)[pack_idx];\n  pack_128b_t s_out_pack = reinterpret_cast<const pack_128b_t*>(suffix_output + head_offset)[pack_idx];\n  pack_128b_t o_out_pack;\n#pragma unroll\n  for (uint i = 0; i < pack_size; ++i) {\n    const float p_out_f = to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]);\n    const float s_out_f = to_float(reinterpret_cast<const scalar_t*>(&s_out_pack)[i]);\n    const float o_out_f = p_out_f * p_scale + (s_out_f * s_scale);  // 始终用 FP32 融合保精\n    from_float(reinterpret_cast<scalar_t*>(&o_out_pack)[i], o_out_f);\n  }\n  reinterpret_cast<pack_128b_t*>(output + head_offset)[pack_idx] = o_out_pack;\n\n  // 4. 每个 (token, head) 仅由 pack_idx == 0 的唯一线程写回合并后的新 LSE\n  if (output_lse != nullptr && pack_idx == 0) {\n    output_lse[token_idx * num_heads + head_idx] = logf(out_se) + max_lse;\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在大模型自回归 Decode 阶段（N_q = 1），单个 MHA 注意力头每读取历史 KV Cache 执行注意力计算，其算术强度仅有约 1 FLOP/Byte，属于极端访存受限（Memory-Bound）算子；因此 Decode 调优的首要目标是打满 HBM 显存带宽而非追求更高的 Tensor Core 算力峰值。",
+        "ans": "T",
+        "ok": "对 Roofline 第一性原理掌握通透！4N_k d 次浮点计算除以 4N_k d 字节 BF16 KV 读取，算术强度精准等于 1 FLOP/Byte（即便 GQA g=8 也仅 8 FLOPs/Byte），彻底受制于 HBM 带宽！",
+        "bad": "完全正确！Decode 阶段 N_q = 1 退化为 GEMV，算术强度仅 ~1 FLOP/Byte（远低于 295 的 H100 拐点），核心瓶颈就是 HBM 显存带宽利用率。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "PagedAttention 将 KV Cache 切分为固定大小的物理页并通过二级页表寻址，不仅消除了按最大序列长度连续预分配带来的大量显存碎片，还使共享同一系统提示词前缀的多条请求能够直接通过页表指向同一组物理页实现零拷贝共享。",
+        "ans": "T",
+        "ok": "虚拟分页的两大黄金红利把握精准：消灭显存碎片 + 前缀树零拷贝共享（正是 SGLang RadixAttention 的存储基石）！",
+        "bad": "完全正确！分页解耦了逻辑连续性与物理连续性，既把显存碎片率从 60%+ 压到 <4%，又天然支持跨请求共享公共前缀物理页。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 SGLang 的 PagedKVManager 分页 Gather 实现中，为了让加载同一 Token 行的 8 条线程都能拿到物理地址，最快的做法是让这 8 条线程各自独立计算一次整数除法并各自从 HBM 读一次相同的页表项。",
+        "ans": "F",
+        "ok": "火眼金睛！8 条线程重复算除法、重复读同一页表项会把页表流量与地址计算放大 8 倍！SGLang 的高明之处在于：全块协作每线程只预查 1~2 行并存 64 位基址到寄存器，搬运时借 Warp Shuffle（shuffle_sync）单周期广播给同行 8 条线程！",
+        "bad": "性能反模式！重复查表会把页表开销放大 8 倍；PagedKVManager 采用“协作预查 + Warp Shuffle 广播基址 + 128-bit 合并 cp.async”，将页表开销直降 8 倍！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "启用 Split-KV（FlashDecoding）将长上下文沿 KV 长度切分为 S 个分片并行计算时，因为多个分片最终都要合并出同一个查询 Token 的输出，所以在第一阶段各分片之间必须频繁使用全局内存原子加（atomicAdd）来同步更新最终输出矩阵 O。",
+        "ans": "F",
+        "ok": "架构解耦意识极强！第一阶段各分片完全无锁并行，各自写到互不重叠的 FP32 临时槽位 O_partial[s] 与 LSE_partial[s]，彻底没有跨 SM 原子锁竞争，所有归并留给极轻量的第二阶段 Combine 核完成！",
+        "bad": "千万不能跨 SM 原子加！不仅因为各分片局部 Softmax 分母不同无法直接相加，高并发原子锁也会摧毁带宽；Split-KV 是彻底无锁的两阶段架构。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "只要第一阶段每个 Split 分片精确输出了该分片的局部注意力输出向量 O_s 以及对应的标量对数和指数 LSE_s = m_s + ln(l_s)，第二阶段就能够在线性时间内以与未切分全序列精确注意力完全数学等价（零算法近似误差）的结果将其无损合成。",
+        "ans": "T",
+        "ok": "代数等价性掌握无懈可击！因为 exp(LSE_s) 恰好等于该分片未平移的真实指数分母总和 Z_s，故 O_s 与 LSE_s 完整保留了精确复原全局 Softmax 分子与分母的全部信息！",
+        "bad": "完全正确！LSE 归并绝不是近似算法，而是严格数学恒等变形：Z_s = exp(LSE_s)，借减全局最大 M = max_s(LSE_s) 即可数值稳定且无损精确合成！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SGLang 的 flash_fwd_combine.py 多分片归并内核中，即使某个短请求被静态分配了最大 64 个分片且后 56 个分片的 LSE 均为 -∞，主累加循环依然必须老老实实从 HBM 读取全部 64 个分片的 O_partial 乘以 0 累加，以防止线程束分化。",
+        "ans": "F",
+        "ok": "源码细节如数家珍！flash_fwd_combine.py 专门在归约 LSE 时维护了 sMaxValidSplit（记录每行最后一个非 -inf 有效分片索引），主循环只扫到 thr_max_valid_split 便立刻提前短路终止，一字节无效 O_partial 都不读！",
+        "bad": "忽略了空分片短路优化！Combine 核在 sMaxValidSplit 中记下最大有效分片号，超出后主循环立刻截断早退，省下海量无效 HBM 读取！"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某 GQA 模型共有 32 个 Query 头、4 个 KV 头（分组比 g = 8），头维 d = 128，采用 BF16（2 字节/元素）存储 KV Cache。在单步 Decode（N_q = 1）且启用 PackGQA 使同组 8 个 Query 头共享一次 KV 读取的理想条件下，当上下文长度 N_k = 65,536 时，该注意力算子的理论算术强度大约是多少？属于哪种瓶颈？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 1 FLOP/Byte，访存受限"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 8 FLOPs/Byte（32 N_k d 浮点运算 / 4 N_k d 字节 KV 读取），依然深度访存受限"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 512 FLOPs/Byte，已跨越 H100 拐点进入计算受限"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 128 FLOPs/Byte，恰好等于头维 d"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "算术强度信手拈来！1 份 KV 占 2 × N_k × d × 2B = 4 N_k d 字节；服务的 8 个 Query 头共产生 8 × 4 N_k d = 32 N_k d FLOPs；两者相除恰好等于分组比 g = 8 FLOPs/Byte，远低于 H100 的 295 拐点，深度访存受限！",
+        "bad": "快速公式记心中：BF16 Decode 算术强度 ≈ g（GQA 分组比）FLOPs/Byte！这里每读 4 N_k d 字节 KV 算 8 × 4 N_k d = 32 N_k d FLOPs，比值为 8 FLOPs/Byte，深度访存受限，故选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 PagedAttention 中，设页大小 page_size = 16，某请求左填充 leftpad = 4，页表 mPageTable[b] = [10, 25, 7, 33, 18, ...]。现需定位该请求第 token_index = 46 个逻辑 Token 的物理存储位置，那么 resolve_paged_token 返回的 (物理页号 page, 页内偏移 page_offset) 分别是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. (7, 14)"
+          },
+          {
+            "v": "B",
+            "t": "B. (33, 2)"
+          },
+          {
+            "v": "C",
+            "t": "C. (25, 14)"
+          },
+          {
+            "v": "D",
+            "t": "D. (18, 2)"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "一步不差！logical_token = 46 + 4 = 50；50 ÷ 16 商 page_idx = 3，余 page_offset = 2；查页表下标 3（0-indexed：[10, 25, 7, 33]）得物理页号 33，故返回 (33, 2)！",
+        "bad": "小心 leftpad 与 0-indexed！先加左填充：46 + 4 = 50；再除以 16：50 = 3 × 16 + 2，故逻辑页号 3、页内偏移 2；页表第 3 项为 33，返回 (33, 2)，选 B！"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在 SGLang 的 paged_kv.py（PagedKVManager）中，针对离散物理页的 KV 加载采用了哪些底层硬件优化策略？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 使用 FastDivmodDivisorV2 在设备端以乘法与移位取代慢速 32 位整数除法，单次算出逻辑页号与页内偏移"
+          },
+          {
+            "v": "B",
+            "t": "B. 全块线程协作预查页表并将 64 位物理行基址缓存在寄存器中，实际搬运某行时通过 Warp Shuffle（shuffle_sync）将基址广播给同行全部线程"
+          },
+          {
+            "v": "C",
+            "t": "C. 同行线程沿头维 d 联手发起 128-bit（16 字节）异步拷贝 cp.async，充分利用单 Token 内部头维连续对齐特性实现 100% 缓存行合并"
+          },
+          {
+            "v": "D",
+            "t": "D. 无论 page_size 是 1 还是 16，都强制使用单条 Hopper/Blackwell 硬件 TMA 整块加载跨越 8 个不连续物理页的 128 行矩阵"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部精准击中！A、B、C 是 PagedKVManager 的三大核心支柱；D 错在硬件 TMA 要求单个拷贝盒子内部在全局显存物理连续，page_size=1 或 16 跨多离散页无法用单条 TMA 盒子完成，必须走 cp.async Gather！",
+        "bad": "注意 D 违背了 TMA 物理约束！硬件 TMA 只能搬运物理连续多维块，小页跨多离散页必须回退至 PagedKVManager 的 cp.async + shuffle_sync 路径，故正确为 ABC。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在拥有 132 颗 SM 的 H100 上执行 BF16 Decode，当前批次 B = 4，模型 KV 头数 H_kv = 4（启用 PackGQA），每条序列上下文长度均高达 64K Token。若希望第一阶段 Split-KV 发射的总线程块数恰好接近全卡 SM 数量（一波流吃满 132 颗 SM，避免波次量化长尾浪费），分片数 S 应优先选择？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. S = 1（总 16 个 CTA）"
+          },
+          {
+            "v": "B",
+            "t": "B. S = 8（总 4 × 4 × 8 = 128 个 CTA ≤ 132 SM，完美一波流满载）"
+          },
+          {
+            "v": "C",
+            "t": "C. S = 9（总 144 个 CTA，触发两波执行且第二波仅 12 颗 SM 干活造成严重尾效应）"
+          },
+          {
+            "v": "D",
+            "t": "D. S = 1024（总 16,384 个 CTA，虽能拉满 SM 但第二阶段归并开销极低）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "一波流波次量化神算！4×4×8 = 128 CTA，恰好落在 132 SM 的单波上限内（97% 满载、零尾波气泡）；反观 S=9 仅多出 12 个 CTA 却硬生生拖成两波，延迟几乎翻倍！S=1024 则会让第二阶段 Combine 读写与开销暴涨。",
+        "bad": "结合第 7.4 节波次量化精算：总 CTA = B × H_kv × S = 16 × S。S = 8 得 128 ≤ 132（单波满载 97%）；S = 9 得 144 > 132（被迫两波，第二波 91% SM 闲置！），故选 B！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图所示的前缀（Prefix）与后缀（Suffix）双段注意力状态归并问题：已知 O_p = [2.0, 4.0], LSE_p = 10.0；O_s = [6.0, 0.0], LSE_s = 10.0。经无损 LSE 归并后，最终输出向量 O_out 与新的全局统计量 LSE_out 精确等于？",
+        "svg": "<svg viewBox=\"0 0 700 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"700\" height=\"165\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"350\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某请求采用 Prefix Cache + Suffix 新上下文两段式注意力计算，现需合并两段状态</text>\n\n  <rect x=\"28\" y=\"42\" width=\"210\" height=\"82\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"133\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Prefix（共享前缀段）</text>\n  <text x=\"133\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">局部输出 O_p = [2.0, 4.0]</text>\n  <text x=\"133\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">LSE_p = 10.0</text>\n\n  <rect x=\"256\" y=\"42\" width=\"210\" height=\"82\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"361\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Suffix（独享后缀段）</text>\n  <text x=\"361\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">局部输出 O_s = [6.0, 0.0]</text>\n  <text x=\"361\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">LSE_s = 10.0</text>\n\n  <line x1=\"466\" y1=\"83\" x2=\"508\" y2=\"83\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"514\" y=\"42\" width=\"158\" height=\"82\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-dasharray=\"4,2\"/>\n  <text x=\"593\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">合并输出</text>\n  <text x=\"593\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">O_out = ?</text>\n  <text x=\"593\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">LSE_out = ?</text>\n\n  <text x=\"350\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">请根据 LSE 无损状态归并公式，精确选出合并后的输出向量 O_out 与新统计量 LSE_out</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. O_out = [4.0, 2.0]，LSE_out = 10.0"
+          },
+          {
+            "v": "B",
+            "t": "B. O_out = [4.0, 2.0]，LSE_out = 10.0 + ln(2) ≈ 10.693"
+          },
+          {
+            "v": "C",
+            "t": "C. O_out = [8.0, 4.0]，LSE_out = 20.0"
+          },
+          {
+            "v": "D",
+            "t": "D. O_out = [4.0, 2.0]，LSE_out = 20.0"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准手算满分！M = max(10, 10) = 10；e_p = e⁰ = 1，e_s = e⁰ = 1；总分母 Z = 2；两段权重各占 1/2，故 O_out = 0.5×[2,4] + 0.5×[6,0] = [4.0, 2.0]；且合并后总指数和翻倍，故 LSE_out = M + ln(2) = 10.0 + ln(2)！",
+        "bad": "切忌把 LSE_out 错当成 max(LSE)！两段 LSE 相等说明各自真实分母 Z_p = Z_s = e¹⁰，合起来总分母变为 2·e¹⁰，取对数即 ln(2·e¹⁰) = 10 + ln(2) ≈ 10.693，故选 B！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）对比 SGLang 中的双状态归并核（merge_attn_states.cu）与多分片归并核（flash_fwd_combine.py），下列关于它们底层微架构优化的描述中，哪些是真实准确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. merge_attn_states.cu 无需共享内存，每条线程用 uint4（128-bit）一次性读写 8 个 BF16/FP16 元素并在 FP32 下执行乘加融合"
+          },
+          {
+            "v": "B",
+            "t": "B. flash_fwd_combine.py 为避免读取 sLSE 转置时发生共享内存 Bank 冲突，对 sLSE 施加了按 m_block_smem 自适应选择的 XOR Swizzle 布局"
+          },
+          {
+            "v": "C",
+            "t": "C. flash_fwd_combine.py 在支持 PDL 的硬件上可与第一阶段 Split-KV 内核重叠启动，在真正读取 LSE_partial 前调用 griddepcontrol_wait() 同步依赖"
+          },
+          {
+            "v": "D",
+            "t": "D. 为防重复写入冲突，merge_attn_states.cu 仅由 pack_idx == 0 的线程写回 output_lse，而 flash_fwd_combine.py 仅由 k_block == 0 且负责 s == 0 的线程写回最终 mLSE"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "全选 ABCD，四大工业级源码细节一字不差！你已经具备直接通读并手写生产级推理归并算子的实力！",
+        "bad": "这道多选题 ABCD 四条全都是两份真实源码里的硬核工程设计——建议对照 Tab 3 卡片 2 与卡片 3 逐行核实这四项优化！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "单步 Decode（N_q = 1）本质上将 Prefill 的高算术强度矩阵-矩阵乘（GEMM）退化为极低算术强度的（空1）；在标准 BF16 MHA 下其算术强度仅约 1 FLOP/Byte，采用分组比为 g 的 GQA 并打包同组头后，算术强度可提升至约（空2）FLOPs/Byte。",
+        "blanks": [
+          {
+            "ph": "空1：退化后的运算形态缩写",
+            "std": "GEMV",
+            "accept": [
+              "GEMV",
+              "gemv",
+              "矩阵向量乘",
+              "矩阵-向量乘"
+            ]
+          },
+          {
+            "ph": "空2：GQA 打包后算术强度表达式",
+            "std": "g",
+            "accept": [
+              "g",
+              "G",
+              "g FLOPs/Byte",
+              "qhead_per_kvhead"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "PagedAttention 借鉴操作系统（空1）思想，将连续逻辑序列经二级页表映射到离散物理页池；为避免慢速 32 位整数除法，SGLang 使用（空2）原语单指令算出逻辑页号与页内偏移。",
+        "blanks": [
+          {
+            "ph": "空1：操作系统内存管理机制",
+            "std": "虚拟分页",
+            "accept": [
+              "虚拟分页",
+              "虚拟内存",
+              "分页",
+              "分页内存",
+              "Paging",
+              "Virtual Memory"
+            ]
+          },
+          {
+            "ph": "空2：CuTe 快速整除取余类",
+            "std": "FastDivmodDivisorV2",
+            "accept": [
+              "FastDivmodDivisorV2",
+              "FastDivmod",
+              "fastdivmod",
+              "快速整除取余",
+              "divmod"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 PagedKVManager.load_KV 中，搬运同一行 KV 的多条线程通过（空1）寄存器指令从持有线程获取 64 位物理基址，随后沿头维齐发宽度为（空2）bit 的异步拷贝指令实现 100% 扇区合并读取。",
+        "blanks": [
+          {
+            "ph": "空1：寄存器直连广播原语",
+            "std": "Warp Shuffle",
+            "accept": [
+              "Warp Shuffle",
+              "shuffle_sync",
+              "Shuffle",
+              "洗牌",
+              "Warp洗牌",
+              "线程束洗牌"
+            ]
+          },
+          {
+            "ph": "空2：单线程向量拷贝位宽",
+            "std": "128",
+            "accept": [
+              "128",
+              "128-bit",
+              "128位",
+              "128b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "Split-KV（又称 FlashDecoding）沿（空1）维度将长上下文切分为 S 份并行执行，第一阶段将局部输出以（空2）高精度写出至临时缓冲 O_partial，空分片的 LSE 记为 -∞。",
+        "blanks": [
+          {
+            "ph": "空1：切分的张量维度名称",
+            "std": "KV 序列长度",
+            "accept": [
+              "KV 序列长度",
+              "KV长度",
+              "KV",
+              "序列长度",
+              "上下文长度",
+              "seqlen_k",
+              "N_k"
+            ]
+          },
+          {
+            "ph": "空2：局部输出暂存浮点精度",
+            "std": "FP32",
+            "accept": [
+              "FP32",
+              "fp32",
+              "Float32",
+              "float32",
+              "单精度"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "合并两个局部注意力状态 (O_1, LSE_1) 与 (O_2, LSE_2) 时，若 LSE_1 = 5.0、LSE_2 = 5.0 + ln(3)，则全局峰值 M = 5.0 + ln(3)，此时状态 1 占最终输出的精确权重 w_1 等于（空1）（写最简分数或小数），合并后的全局统计量 LSE_out = 5.0 + （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：状态 1 的权重值",
+            "std": "0.25",
+            "accept": [
+              "0.25",
+              "1/4",
+              "25%"
+            ]
+          },
+          {
+            "ph": "空2：对数增量项",
+            "std": "ln(4)",
+            "accept": [
+              "ln(4)",
+              "log(4)",
+              "2ln(2)",
+              "2*ln(2)",
+              "1.386"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 flash_fwd_combine.py 中，记录每行最后一个非 -∞ 有效分片以提前短路主循环的共享内存数组名为（空1）；在支持异步内核级联的架构上，通过开启（空2）（英文缩写）重叠 Split-KV 尾声与 Combine 启动开销。",
+        "blanks": [
+          {
+            "ph": "空1：最大有效分片共享数组名",
+            "std": "sMaxValidSplit",
+            "accept": [
+              "sMaxValidSplit",
+              "max_valid_split"
+            ]
+          },
+          {
+            "ph": "空2：程序化依赖启动英文缩写",
+            "std": "PDL",
+            "accept": [
+              "PDL",
+              "pdl",
+              "Programmatic Dependent Launch"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Decode 瓶颈定量诊断与 Split-KV 一波流并行度设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K4"
+        ],
+        "prompt": "某大模型推理服务部署在 H100（132 SM，HBM3 带宽 3.35 TB/s，BF16 算力 989 TFLOPS）上。模型配置为 64 个 Query 头、8 个 KV 头（GQA 分组比 g = 8）、头维 d = 128、BF16 存储。当前在线 Decode 批次 B = 2，每条请求历史上下文 N_k = 65,536，单步 N_q = 1。请：① 定量计算该批请求的 KV Cache 总读取字节数与总浮点运算量，求出理论算术强度并对照 H100 屋顶线确定性能瓶颈；② 计算不启用 Split-KV 时（假设启用 PackGQA）全卡发射的线程块数，解释为何实测带宽极低；③ 给出最优 Split-KV 分片数 S 的选择（兼顾单波满载与最小归并开销），并估算理想满带宽下的注意力理论最低耗时。",
+        "svg": null,
+        "demo": "1. 访存量、计算量与算术强度核算：\n   • KV 读取字节数 = B × H_kv × 2(K和V) × N_k × d × 2B = 2 × 8 × 2 × 65536 × 128 × 2 B = 536,870,912 B = 512 MB（≈ 0.537 GB）。\n   • 总浮点运算量（64 个 Q 头，每头 QKᵀ 与 PV 各 2 N_k d）= B × H_q × 4 N_k d = 2 × 64 × 4 × 65536 × 128 ≈ 4.295 GFLOPs。\n   • 理论算术强度 = 4.295×10⁹ / 536.87×10⁶ = 8.0 FLOPs/Byte（恰好等于 GQA 分组比 g = 8），远低于 H100 的 295 FLOPs/Byte 屋顶线拐点，属于极端 HBM 带宽受限算子。\n2. 不切分时的 SM 饥饿分析：\n   • 启用 PackGQA 且不切分 KV 时，网格 CTA 数 = B × H_kv × ⌈(1×8)/B_r⌉ = 2 × 8 × 1 = 仅 16 个 CTA！\n   • 132 颗 SM 中有 116 颗（87.9%）彻底闲置，仅靠 16 颗 SM 发出的并发内存事务无法填满 HBM3 总线管道，导致实测有效带宽暴跌。\n3. 最优 Split-KV 分片数 S 与理论最低耗时：\n   • 为实现“单波满载 132 SM 且不溢出进入第二波”，需满足 16 × S ≤ 132，取最大整数 S = 8！\n   • 此时发射 16 × 8 = 128 个 CTA（覆盖 97% SM，完美一波流，零尾波气泡，且第二阶段仅需合并 8 份极轻量的局部结果）。\n   • 理想满带宽（3.35 TB/s）下，读取 536.87 MB KV 的理论下界耗时 = 0.53687 GB / 3350 GB/s ≈ 0.160 ms（160 微秒）。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】精准算出 KV 总读取 512 MB（0.537 GB）、浮点量 4.295 GFLOPs 与算术强度 8 FLOPs/Byte，定性为极端访存受限"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】算出常规仅发射 16 CTA（87.9% SM 闲置），准确解释并发内存事务不足拉垮实测带宽"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】由 16×S ≤ 132 推得最优 S = 8（128 CTA 单波流），并正确算出理论下界耗时约 0.16 ms"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "PagedAttention 离散页表 Gather 微架构优化剖析",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "prompt": "在工业级分页注意力内核（如 SGLang paged_kv.py）中，物理页在 HBM 中离散排布，很容易导致严重的指令膨胀与非合并访存。请系统回答：① 写出逻辑 Token 坐标（含 leftpad）到物理显存地址的完整两级映射步骤，并说明如何消除 32 位整数除法及保护越界 Token；② 详细拆解 PagedKVManager 如何通过“协作预查页表 + Warp 洗牌广播指针 + 128-bit 异步拷贝”将页表读取开销降低 8 倍且保证 HBM 扇区 100% 合并；③ 对比分析在何种 page_size 条件下可改用 Hopper/Blackwell 硬件 TMA 加载分页 KV，何种条件下必须保留 cp.async 路径。",
+        "svg": null,
+        "demo": "1. 两级页表映射与越界/无除法护航：\n   • 步骤：logical_token = token_index + leftpad → 借助预编译乘移魔数的 FastDivmodDivisorV2 一条高速指令同时算出商 page_idx = ⌊logical_token / page_size⌋ 与余数 page_offset = logical_token mod page_size → 在满足逻辑有效谓词 valid（row_idx < seqlen_k 且在 tile_n 内）时查 mPageTable[batch][page_idx] 获取物理页号 page（无效则置 0，不访存防非法地址越界）→ 结合头号与头维偏移拼出物理基址。\n2. PagedKVManager 三步高效 Gather 机理：\n   • 协作预查：搬运 tile_n 块前，全块 num_threads 条线程按行均分，每条线程仅查 ⌈tile_n / num_threads⌉（典型 1~2 行）页表并提前算出 64 位物理行基址存入寄存器数组 tPrXPtr；\n   • Warp 洗牌共享：设每行由 gmem_threads_per_row = 8 条线程沿头维协作加载，搬运第 m 行时，8 条线程调用单周期 utils.shuffle_sync(tPrXPtr[m//8], m%8, width=8)，从持有线程寄存器直取该行 64 位基址，免去另外 7 条线程重复查页表与算地址（页表流量立降 8 倍！）；\n   • 128-bit 合并 cp.async：因为单 Token 内头维 d = 128（256 字节）在物理页内部严格连续且 16B 对齐，8 条线程各自抓 16 字节（8 个 BF16），恰好拼成 128 字节完整缓存行，通过 cp.async 直接异步落盘进规整 SMEM，彻底消除物理页跳跃对后续张量核心的影响。\n3. 硬件 TMA vs cp.async 分页边界：\n   • 硬件 TMA 要求单次加载盒子的物理内存连续。当 page_size 足够大且整除 tile_n（如 page_size = 128 == tile_n，或 64 拆两次 TMA）时，单页内物理连续可直接发单线程 TMA 享硬件自动 Swizzle；但当推理框架采用极细粒度分页（如 page_size = 1 或 16，旨在最大化 RadixAttention 树级前缀复用）时，一个 128 行 KV 块横跨 8~128 个离散物理页，无法用单条 TMA 覆盖，必须走这套高效率 cp.async + Warp 洗牌 Gather 路径！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】完整写出含 leftpad、FastDivmod 消除除法、valid 谓词护航防越界查表的二级地址翻译步骤"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准拆解协作预存 tPrXPtr、shuffle_sync 广播行基址降 8 倍页表开销与沿连续头维 128-bit 合并 cp.async"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】清晰界定大页对齐（如 page_size=128）走 TMA 与细粒度小页（1/16）走 cp.async 的硬件分界动因"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "LSE 多分片无损状态归并严格数学证明与数值防溢出推导",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "设某条查询向量对完整历史上下文 K, V 的打分集合被切分为 S 个互不相交的分片 I_0, ..., I_{S-1}。第 s 个分片独立运行精确注意力后，仅返回局部归一化输出向量 O_s 与标量统计量 LSE_s = m_s + ln(l_s)（其中 m_s 为分片内打分最大值，l_s = Σ_{j∈I_s} exp(S_j - m_s)）。请：① 严格证明仅凭 {(O_s, LSE_s)} 即可无损重构全局精确注意力输出 O_global 与全局统计量 LSE_global；② 推导引入全局峰值 M = max_s(LSE_s) 的防溢出实现公式，并说明如何处理“部分分片为空（LSE_s = -∞）”与“全部分片均为空（M = -∞）”两种极端边界；③ 代入具体数值检验：设 S = 3，LSE = [12.0, 12.0 + ln(2), -∞]，局部输出标量 O = [3.0, 6.0, 999.0]，求最终输出 O_final 与 LSE_final。",
+        "svg": null,
+        "demo": "1. 无损重构严格数学证明：\n   • 对任意分片 s，其未平移的真实指数和 Z_s = Σ_{j∈I_s} exp(S_j) = exp(m_s) · Σ_{j∈I_s} exp(S_j - m_s) = exp(m_s) · l_s = exp(m_s + ln l_s) = exp(LSE_s)。\n   • 又局部归一化输出定义 O_s = (Σ_{j∈I_s} exp(S_j) V_j) / Z_s，故该分片精确未归一化分子 N_s = Z_s · O_s = exp(LSE_s) · O_s。\n   • 全序列分子与分母满足可加性：N_global = Σ_s N_s = Σ_s exp(LSE_s)·O_s，Z_global = Σ_s Z_s = Σ_s exp(LSE_s)。\n   • 因此 O_global = N_global / Z_global = (Σ_s exp(LSE_s)·O_s) / (Σ_s exp(LSE_s))，且 LSE_global = ln(Z_global) = ln(Σ_s exp(LSE_s))，数学上严格无损等价！\n2. 减峰防溢出公式与极端边界守卫：\n   • 令 M = max_s(LSE_s)，分子分母同乘 exp(-M)，记 e_s = exp(LSE_s - M) ∈ [0, 1]，Z = Σ_s e_s ∈ [1, S]，权重 w_s = e_s / Z，则 O_global = Σ_s w_s · O_s，LSE_global = M + ln(Z)。因指数自变量 LSE_s - M ≤ 0，彻底根除 FP32 exp 上溢风险！\n   • 部分空分片：其 LSE_s = -∞，故 e_s = exp(-∞ - M) = 0，w_s = 0，彻底屏蔽无效垃圾数据。\n   • 全部分片皆空（M = -∞）：此时直接算 (-∞) - (-∞) 会产生 NaN！必须守卫：令安全基准 M_safe = (M == -∞) ? 0.0 : M，得所有 e_s = 0、Z = 0；再守卫 inv_Z = (Z == 0 || isnan(Z)) ? 0.0 : 1.0 / Z，确保最终权重与输出干净为 0，绝不传播 NaN。\n3. 数值代入验算：\n   • M = max(12.0, 12.0 + ln(2), -∞) = 12.0 + ln(2)。\n   • e_0 = exp(-ln 2) = 0.5；e_1 = exp(0) = 1.0；e_2 = exp(-∞) = 0（999.0 垃圾值被彻底屏蔽！）。\n   • 总归一化分母 Z = 0.5 + 1.0 + 0 = 1.5。\n   • 权重 w_0 = 0.5 / 1.5 = 1/3，w_1 = 1.0 / 1.5 = 2/3，w_2 = 0。\n   • 最终输出 O_final = (1/3)×3.0 + (2/3)×6.0 = 1.0 + 4.0 = 5.0。\n   • 最终统计量 LSE_final = 12.0 + ln(2) + ln(1.5) = 12.0 + ln(3) ≈ 13.0986。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】严密导出 Z_s = exp(LSE_s)、N_s = exp(LSE_s)·O_s 及全局分子分母可加性等价证明"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】给出减全局峰值 M 防溢出公式，并完整写出部分空片与全空行（M=-∞ 防 NaN）双守卫逻辑"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准算出 w=[1/3, 2/3, 0]、O_final = 5.0 以及 LSE_final = 12.0 + ln(3)"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "工业级双轨归并核架构对比与端到端低延迟工程调优",
+        "pts": 12,
+        "ks": [
+          "K6"
+        ],
+        "prompt": "对比 SGLang 真实生产代码库中的两套归并算子——merge_attn_states.cu 与 flash_fwd_combine.py，请系统解答：① 两者各自面向什么推理调度场景？为何 merge_attn_states.cu 可以彻底不用共享内存和块内同步屏障，而 flash_fwd_combine.py 却必须精心设计带 XOR Swizzle 的 sLSE 与 4 级环形 sO 缓冲？② 详细拆解 flash_fwd_combine.py 内部的四大底层提速技巧（Swizzle 防 Bank 冲突、sMaxValidSplit 短路、主循环免 __syncthreads() 的原因，以及 Hopper/Blackwell PDL 跨核依赖启动机制）。",
+        "svg": null,
+        "demo": "1. 场景定位与存储架构分野：\n   • merge_attn_states.cu 专攻双状态合并（S = 2），典型服务于 RadixAttention 公共前缀 + 独享后缀分离计算、Chunked Prefill（历史缓存 + 本轮新块）及双段 Cascade Attention。因每头只需读 2 个标量 LSE 和 2 份 128-bit 向量包（uint4），没有跨线程归约，直接在寄存器里升 FP32 做一次 FMA 乘加即合并写回，零 SMEM 与零同步是最短路径。\n   • flash_fwd_combine.py 专攻 Decode Split-KV 场景（S 可达 16~256 个动态分片）。若让所有线程直接对上百个分片反复从 HBM 随机读 LSE 和 O_partial，会陷入严重的非合并访存与高 HBM 延迟停顿；因此必须借共享内存 sLSE 完成跨分片并行加载与转置归约，并用多级 sO 缓冲配合 cp.async 隐藏读取延迟。\n2. flash_fwd_combine.py 四大底层提速绝技：\n   • Swizzled sLSE 零冲突转置：按 m_block_smem（8/16/32/64/128）自适应施加 XOR Swizzle（如 make_swizzle(3,2,3)），使“按行合并写 SMEM”与“按 split 列转置读入寄存器做 Warp 规约”双方向彻底 0-Way Bank 冲突；\n   • sMaxValidSplit 空分片短路：在规约 LSE 时记录每行最后一个非 -inf 有效分片索引并写入 sMaxValidSplit，主循环上界直接截断为组内最大有效分片号，彻底省掉短序列尾部数十个无效空分片的 HBM 读取与计算；\n   • 主循环免 __syncthreads()：虽然使用 4 级环形共享内存 sO 预取 O_partial，但每条线程只从 sO 读回自己刚才用 cp.async 搬进来的专属通道数据（无跨线程数据交换），因此只需 cp_async_wait_group 确认自身异步拷贝完工即可直接读 SMEM，彻底省掉循环内昂贵的全块同步屏障！\n   • PDL（Programmatic Dependent Launch）：在 Hopper/Blackwell 上允许 Combine 核在第一阶段 Split-KV 尾声尚未完全退出时提前启动、并行完成网格/指针/页表初始化，直到真正要读取 LSE_partial 前才调用 griddepcontrol_wait() 精准衔接，把两阶段内核间的启动间隙压缩至极致。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准区分双状态（Radix/Chunked Prefill）零 SMEM 直通架构 vs 多分片 Split-KV 必须用 SMEM 规约+多级预取的动因"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】讲透 Swizzled sLSE 消除转置 Bank 冲突与 sMaxValidSplit 截断空分片循环的机理"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确解释“线程仅读自有 cp.async 通道故主循环免 __syncthreads()”以及 PDL griddepcontrol_wait 跨核重叠原理"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Decode 极端访存墙与 Split-KV 一波流并行扩张（核对 tf1, tf4, mc1, mc4, fl1, fl4, es1）",
+      "svg": "<svg viewBox=\"0 0 840 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：Prefill vs Decode（MHA / GQA）Roofline 算术强度悬殊对比与 Split-KV 带宽救赎</text>\n\n  <!-- Left: Roofline -->\n  <rect x=\"20\" y=\"40\" width=\"400\" height=\"184\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"220\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">H100 Roofline 定位（拐点 ≈ 295 FLOPs/Byte）</text>\n  <line x1=\"56\" y1=\"186\" x2=\"395\" y2=\"186\" stroke=\"var(--foreground)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"56\" y1=\"186\" x2=\"56\" y2=\"74\" stroke=\"var(--foreground)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <!-- Roofline polyline -->\n  <polyline points=\"56,186 245,86 388,86\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <circle cx=\"84\" cy=\"171\" r=\"6\" fill=\"var(--error)\"/>\n  <text x=\"95\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Decode MHA (AI ≈ 1)</text>\n  <circle cx=\"122\" cy=\"151\" r=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"133\" y=\"155\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Decode GQA g=8 (AI ≈ 8)</text>\n  <circle cx=\"310\" cy=\"86\" r=\"6\" fill=\"var(--success)\"/>\n  <text x=\"310\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Prefill FA-3 (AI &gt; 300)</text>\n  <text x=\"225\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Decode 牢牢锁死在左下方极限访存受限斜坡！优化目标 = 打满 HBM 带宽</text>\n\n  <!-- Right: Split-KV Parallelism -->\n  <rect x=\"436\" y=\"40\" width=\"384\" height=\"184\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"628\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">长上下文小 Batch Decode（B=2, H_kv=4, H100=132 SM）</text>\n  <text x=\"454\" y=\"88\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">常规 FA-2（S=1）：仅发射 8 个 CTA</text>\n  <rect x=\"454\" y=\"96\" width=\"346\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <rect x=\"454\" y=\"96\" width=\"22\" height=\"22\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.55\"/>\n  <text x=\"635\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">6% SM 忙碌 · 94% SM 彻底闲置！</text>\n\n  <text x=\"454\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Split-KV（S=16）：发射 128 个 CTA</text>\n  <rect x=\"454\" y=\"156\" width=\"346\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <rect x=\"454\" y=\"156\" width=\"335\" height=\"22\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.35\"/>\n  <text x=\"627\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">97% SM 满载 · HBM 带宽利用率飙升 10 倍+！</text>\n  <text x=\"628\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">代价仅增加一次极轻量的第二阶段 LSE 归并内核调用</text>\n</svg>",
+      "svg_caption": "图解 1：Decode 算术强度 Roofline 定位（左）与 Split-KV 破除 SM 饥饿效应对比（右）",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf1(T)</code>、<code>tf4(F)</code>；<code>mc1(B)</code>、<code>mc4(B)</code>；<code>fl1(GEMV ; g)</code>、<code>fl4(KV 序列长度 ; FP32)</code>。</p><p><strong>核心心法总结：</strong>① 牢记 BF16 Decode 的极速心算公式：<strong>算术强度 ≈ 分组比 <code>g</code> FLOPs/Byte</strong>（MHA 时 <code>g=1</code>，GQA 8:1 时 <code>g=8</code>），无论如何都远远低于现代 GPU 200~300 的屋顶线拐点，因此优化的全部重心就是<strong>拉满并发 CTA 吃透 HBM 带宽</strong>；② 选择分片数 <code>S</code> 切忌盲目求大——<code>mc4</code> 与 <code>es1</code> 是极经典的波次量化考点：使 <code>B × H_kv × S</code> 尽量逼近但不超过物理 SM 总数（如 128 ≤ 132），即可实现“一波流 97% 满载 + 极轻 Combine 负担”，比多出 12 个 CTA 硬拖成两波（<code>S=9 → 144</code>）快将近一倍！</p>"
+    },
+    {
+      "title": "专题二：PagedAttention 二级页表寻址与 Warp 洗牌 Gather 工程（核对 tf2~tf3, mc2~mc3, fl2~fl3, es2）",
+      "svg": "<svg viewBox=\"0 0 840 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"235\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：PagedKV 普通重复查表 vs SGLang Warp 洗牌广播指针（PagedKVManager）正误对比</text>\n\n  <!-- Left: Naive -->\n  <rect x=\"20\" y=\"42\" width=\"390\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"215\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">朴素实现：同行 8 线程各自独立查页表</text>\n  <text x=\"36\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 搬第 m 行（d=128，8 线程各搬 16B）时：</text>\n  <text x=\"36\" y=\"114\" font-size=\"12\" fill=\"var(--error)\">  T0..T7 各自算一遍 divmod、各自读一遍 PageTable[b][p]</text>\n  <text x=\"36\" y=\"136\" font-size=\"12\" fill=\"var(--error)\">  页表访存流量与地址计算指令直接放大 8 倍！</text>\n  <text x=\"36\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若每条线程都要缓存多行指针，寄存器消耗同样放大 8 倍</text>\n  <text x=\"36\" y=\"196\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">结论：页表查询沦为高延迟指令与 L1 缓存拥堵源</text>\n\n  <!-- Right: SGLang Warp Shuffle -->\n  <rect x=\"430\" y=\"42\" width=\"390\" height=\"176\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"625\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">SGLang 方案：协作预查 + shuffle_sync 广播行基址</text>\n  <text x=\"446\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 预查阶段：每条线程仅查 1 行页号并算好 64 位指针存寄存器</text>\n  <text x=\"446\" y=\"114\" font-size=\"12\" fill=\"var(--primary)\">• 搬第 m 行时，8 线程经 shuffle_sync 从持有线程直取行基址</text>\n  <text x=\"446\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• 随即 8 线程各自加列偏移 0..112B，齐发 128-bit cp.async</text>\n  <text x=\"446\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">• 越界行由 valid 谓词安全护航，不读非法页表地址</text>\n  <text x=\"446\" y=\"196\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结论：页表查询与地址算术直降 8 倍，128B 扇区 100% 合并！</text>\n</svg>",
+      "svg_caption": "图解 2：朴素重复查页表 vs SGLang 协作预查 + Warp Shuffle 广播指针 128-bit 合并 Gather 双轨对比",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf2(T)</code>、<code>tf3(F)</code>；<code>mc2(B)</code>、<code>mc3(ABC)</code>；<code>fl2(虚拟分页 ; FastDivmodDivisorV2)</code>、<code>fl3(Warp Shuffle ; 128)</code>。</p><p><strong>实战避坑指南：</strong>① 做页表地址换算题（如 <code>mc2</code>）时务必按三步走：先加 <code>leftpad</code>（46+4=50），再除以 <code>page_size</code> 得 0-indexed 逻辑页号与页内偏移（50 = 3×16 + 2），最后查表下标 3 得 33；② 理解 <code>PagedKVManager</code> 时要看懂“物理页之间虽不连续，但单 Token 内部 <code>d=128</code> 维严格连续”这一关键结构，所以同行 8 条线程通过 <code>shuffle_sync</code> 共享 1 次查表指针，再沿头维齐发 128-bit <code>cp.async</code>，既把页表流量压缩 8 倍，又拿满 128B 缓存行合并度！</p>"
+    },
+    {
+      "title": "专题三：LSE 无损归并代数证明与双工业内核深度剖析（核对 tf5~tf6, mc5~mc6, fl5~fl6, es3~es4）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：LSE 无损归并代数等价性证明与数值安全防线（双状态 vs 多分片统一视角）</text>\n\n  <rect x=\"20\" y=\"42\" width=\"420\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"230\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">严密代数等价证明（为何只需 O_s 与标量 LSE_s 即可精确复原）</text>\n  <text x=\"34\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">① 分片 s 的真实指数分母总和恰好等于：Z_s = Σ_{j∈s} e^{S_j} = e^{LSE_s}</text>\n  <text x=\"34\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">② 分片 s 的未归一化分子向量恰好等于：N_s = Z_s · O_s = e^{LSE_s} · O_s</text>\n  <text x=\"34\" y=\"132\" font-size=\"12\" fill=\"var(--primary)\">③ 全局精确分子 = Σ_s e^{LSE_s} · O_s，全局精确分母 = Σ_s e^{LSE_s}</text>\n  <text x=\"34\" y=\"156\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 分子分母同除以 e^M（M = max_s LSE_s）彻底防止 FP32 指数上溢：</text>\n  <text x=\"34\" y=\"180\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">   O_out = Σ_s [ e^{LSE_s - M} / Σ_j e^{LSE_j - M} ] · O_s</text>\n  <text x=\"34\" y=\"204\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">   LSE_out = M + ln( Σ_s e^{LSE_s - M} )</text>\n\n  <rect x=\"456\" y=\"42\" width=\"364\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"638\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">工程三大数值与性能边界守卫（必考易错点）</text>\n  <text x=\"470\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">• 守卫 1（防 +∞/NaN）：先将所有 ±inf 规范化为 -∞，</text>\n  <text x=\"470\" y=\"108\" font-size=\"12\" fill=\"var(--muted-foreground)\">  且全分片皆为 -∞ 时设 lse_max_cur = 0、inv_sum = 0</text>\n  <text x=\"470\" y=\"134\" font-size=\"12\" fill=\"var(--primary)\">• 守卫 2（防重复写 LSE）：同头多维仅由 pack_idx == 0</text>\n  <text x=\"470\" y=\"152\" font-size=\"12\" fill=\"var(--muted-foreground)\">  或 k_block == 0 的唯一代表线程写出合并后的 LSE_out</text>\n  <text x=\"470\" y=\"178\" font-size=\"12\" fill=\"var(--success)\">• 守卫 3（空分片短路）：记录 max_valid_split，超出后</text>\n  <text x=\"470\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">  立刻截断循环，绝不白读无用分片的 O_partial</text>\n</svg>",
+      "svg_caption": "图解 3：LSE 无损状态归并严格数学证明与三大工程边界守卫全景图",
+      "body_html": "<p><strong>客观题速核：</strong><code>tf5(T)</code>、<code>tf6(F)</code>；<code>mc5(B)</code>、<code>mc6(ABCD)</code>；<code>fl5(0.25 ; ln(4))</code>、<code>fl6(sMaxValidSplit ; PDL)</code>。</p><p><strong>数值与阅卷点拨：</strong>① <code>mc5</code> 与 <code>fl5</code> 是考研/面试高频手算题！切记 <code>LSE_out</code> 绝不是 <code>max(LSE)</code>，而是 <code>M + ln(Σ exp(LSE_s - M))</code>：在 <code>fl5</code> 中，两段差值为 <code>ln(3)</code>，故未归一化分母比值为 <code>1 : 3</code>，权重分别为 <code>1/4 (0.25)</code> 与 <code>3/4 (0.75)</code>，总指数和相对 <code>e^5</code> 放大了 <code>1 + 3 = 4</code> 倍，因此 <code>LSE_out = 5.0 + ln(4)</code>！② <code>es4</code> 阅卷时务必答出 <code>flash_fwd_combine.py</code> 主循环不需要全块同步的本质原因（每线程只读自身 <code>cp.async</code> 写入的私有通道），这是区分“背概念”与“真读懂工业源码”的分水岭！</p>"
+    }
+  ]
+}

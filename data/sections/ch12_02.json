@@ -1,0 +1,914 @@
+{
+  "id": "ch12_02",
+  "chapter": 12,
+  "section": "12.2",
+  "title": "Decode 极低延迟 MoE：单 Token 融合、持久化专家与 SM120 NVFP4 MoE",
+  "subtitle": "直面自回归生成阶段极小批量（M = 1..8）的启动开销风暴与权重访存墙，系统拆解工业界三大极限低延迟路线：单 Token 零原子 Warp 对齐核、SM100 持久化单核超级专家引擎（四角色专业化 + 单调 Epoch + 融合三槽 AllReduce），以及消费级 Blackwell SM120 低 M NVFP4 三核 PDL 接力算子。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "第 7 章 7.3 节 Blackwell SM100/SM120 硬分界与 7.4 节持久化内核及 PDL",
+    "第 11 章 11.2 节 Marlin 免分支位反量化与 11.4 节 NVFP4/MXFP4 微缩放",
+    "第 12 章 12.1 节 Fused MoE 四阶段全链路架构"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Decode 极小批量 MoE 的性能瓶颈转移",
+      "summary": "理解当 M=1..8 时 MoE 彻底沦为核函数启动延迟与专家权重流式带宽双瓶颈，剖析通用四阶段拆分在微秒级 Decode 下的退化根源。"
+    },
+    {
+      "id": "K2",
+      "name": "单 Token 极简 Warp 对齐融合核",
+      "summary": "掌握利用单词元 Top-K 专家互异不变性，用单个 32 线程束、零共享内存、零原子操作在 ~1.5 μs 内取代双核重排的机理及投票前缀计数。"
+    },
+    {
+      "id": "K3",
+      "name": "SM100 持久化超级融合专家核微架构",
+      "summary": "深入理解单次核函数融通路由、量化、FC1/FC2 与归约的四角色 Warp 专业化、SM 物理域权重亲和切分、Split-K 末段汇合与块级细粒度接力。"
+    },
+    {
+      "id": "K4",
+      "name": "无清零单调 Epoch、环形负载均衡与三槽 AllReduce",
+      "summary": "掌握用 64 位单调递增 Epoch 彻底消除每步 cudaMemset、环形多窗口确定性专家迁移均衡，以及三槽循环缓冲区防竞态与哨兵值转义机制。"
+    },
+    {
+      "id": "K5",
+      "name": "消费级 SM120 低 M NVFP4 MoE 核心设计",
+      "summary": "理解无 TMEM 架构下片上硬件匹配指令即时去重路由、Marlin 权重作左矩阵 A / 词元作右矩阵 B 的几何翻转，以及零分支位级 E2M1 反量化偏移抵消。"
+    },
+    {
+      "id": "K6",
+      "name": "流式权重防缓存污染与 PDL 精准触发时序",
+      "summary": "掌握 L1 不分配与 L2 优先驱逐缓存策略保护复用激活，以及通过精准控制 PDL 触发时机避免下游挤占 SM 并利用等待窗口执行 L2 预取。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、Decode 极小批量瓶颈转移与三大破局路线",
+      "title": "当 Batch 跌至 1~8：从“算力填满”转向“逐微秒压榨启动与权重带宽”",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>第 12.1 节建立的通用 Fused MoE 四阶段流水线在 Prefill 或大批量并发场景（数百到数千词元）下表现卓越，但一旦进入面向极致交互体验的低延迟自回归解码（Decode）阶段——例如单用户实时推理（M = 1）或投机解码单次验证（M = 4~8）——硬件瓶颈的性质会发生<strong>根本性翻转</strong>。</p>\n<p>首先，<strong>算术强度断崖式跌落至纯权重访存受限</strong>：以 256 专家激活 8 个、隐维 2048~8192 的模型为例，当仅处理 1 个词元时，每个被激活的专家只服务这 1 行激活向量！即便采用 4 比特量化，每读取 1 字节专家权重也仅执行约 4 次浮点乘加（算术强度 ≈ 2~4 FLOPs/Byte），远低于现代 GPU 数百 FLOPs/Byte 的屋顶线拐点。此时，计算时间几乎完全取决于“把这 8 个专家的权重从片外 HBM 拉入片上需要多少微秒”，权重压缩比（从 BF16 到 FP8 再到 4-bit NVFP4/MXFP4）直接决定了理论延迟下限。</p>\n<p>其次，<strong>多核启动间隙与元数据重排开销反客为主</strong>：通用 Fused MoE 需要串联门控、对齐建表、散射重排、指针推算、Gate/Up 分组乘、激活、Down 分组乘与归并汇总共 7~8 个独立核函数。哪怕借助 CUDA 图消除了 CPU 下发开销，核函数之间隐式的全卡栅栏等待（Grid Drain）与尾部 SM 拖尾也会在每次切换间白白消耗 2~4 微秒；仅仅为了给 8 个专家做一次通用双核对齐重排就需要约 4.4 微秒，而在 4-bit 量化下全部 8 个专家真正的矩阵乘耗时可能也不过二十几微秒！</p>\n<p>为了把 Decode MoE 推向硬件物理极限，SGLang 在生产代码中沿着硬件代际与接入形态演化出<strong>三条相辅相成的极致低延迟路线</strong>：① 针对 M = 1 仍需对接通用 MoE 后端的轻量替换——单束极简对齐核；② 针对数据中心 Blackwell（SM100）的终极单核形态——持久化超级融合专家引擎；③ 针对消费级 Blackwell（SM120，无 TMEM）的 1..8 词元专属——三核紧耦合 PDL + NVFP4 算子。</p>",
+      "svg": "<svg viewBox=\"0 0 880 286\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"286\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Decode 极小批量（M = 1..8）MoE 的三大低延迟破局架构全景对比</text>\n\n  <!-- Path 1 -->\n  <rect x=\"18\" y=\"44\" width=\"268\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <rect x=\"18\" y=\"44\" width=\"268\" height=\"28\" rx=\"8\" fill=\"var(--primary)\"/>\n  <text x=\"152\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">路线 1：单 Token 单束极简融合对齐</text>\n  <text x=\"32\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适用：M = 1 通用下游分组乘接入</text>\n  <text x=\"32\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 利用单词元 Top-K 专家互异不变性</text>\n  <text x=\"32\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 仅启 1 个 Warp（32 线程）替代双核</text>\n  <text x=\"32\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• K 轮洗牌比较定升序排名，零原子</text>\n  <text x=\"32\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">• 投票计数无效前缀 + 首尾 PDL 接力</text>\n  <rect x=\"30\" y=\"198\" width=\"244\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">对齐耗时：~4.4 μs → ~1.5 μs</text>\n  <text x=\"152\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零共享内存 · 零直方图 · 零前缀扫描</text>\n\n  <!-- Path 2 -->\n  <rect x=\"306\" y=\"44\" width=\"268\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <rect x=\"306\" y=\"44\" width=\"268\" height=\"28\" rx=\"8\" fill=\"var(--warning)\"/>\n  <text x=\"440\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">路线 2：SM100 持久化超级融合核</text>\n  <text x=\"320\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">适用：数据中心 Blackwell 极致单核</text>\n  <text x=\"320\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 路由→负载均衡→FC1→FC2→AR 一核完</text>\n  <text x=\"320\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• 按硬件 SM 物理域切分，同域读权重</text>\n  <text x=\"320\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 8-Warp 四角色异步流水 + 512 列 TMEM</text>\n  <text x=\"320\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">• 单调 64 位 Epoch + 三槽免清零 AR</text>\n  <rect x=\"318\" y=\"198\" width=\"244\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"440\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">核函数启动次数：8+ 次 → 1 次</text>\n  <text x=\"440\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零 cudaMemset · 细粒度块级跨阶段流水</text>\n\n  <!-- Path 3 -->\n  <rect x=\"594\" y=\"44\" width=\"268\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <rect x=\"594\" y=\"44\" width=\"268\" height=\"28\" rx=\"8\" fill=\"var(--success)\"/>\n  <text x=\"728\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">路线 3：SM120 低 M NVFP4 三核接力</text>\n  <text x=\"608\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">适用：RTX 5090 (无 TMEM) 1..8 Token</text>\n  <text x=\"608\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 取消独立对齐核，束内匹配指令即时去重</text>\n  <text x=\"608\" y=\"136\" font-size=\"12\" fill=\"var(--foreground)\">• Marlin 权重作左矩阵 A，1..8 词元作 B</text>\n  <text x=\"608\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 纯位操作免分支 E2M1→BF16 反量化</text>\n  <text x=\"608\" y=\"180\" font-size=\"12\" fill=\"var(--foreground)\">• 权重绕过 L1 分配 + PDL 窗口预取 L2</text>\n  <rect x=\"606\" y=\"198\" width=\"244\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"728\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">完美匹配 m16n8k16 零行填充浪费</text>\n  <text x=\"728\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">3 核 PDL 紧耦合 · 适配消费级 SM120</text>\n</svg>",
+      "svg_caption": "图 1：Decode 极小批量（M=1..8）MoE 三大极限低延迟工程路线全景对比"
+    },
+    {
+      "badge": "二、路线 1：单 Token 单束极简融合对齐核",
+      "title": "利用单词元专家互异不变性，单 Warp 1.5 微秒彻底消灭直方图与原子操作",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>当系统在 M = 1 场景下仍希望复用成熟的高吞吐 Grouped GEMM 后端，但想砍掉前面 4.4 微秒的通用重排双核时，一个极其锋利的算法洞察应运而生：<strong>对于单个词元，门控 Top-K 选出的 K 个专家编号天然互不相同！</strong></p>\n<p>这条看似平平无奇的不变性，瞬间瓦解了通用对齐核的全部繁重基础设施：既然每个被选中的专家在当前批次中都<strong>恰好只分到 1 个词元</strong>，那么就根本不存在统计直方图、向上取整累加、两级前缀扫描、二分查找块归属和全局原子散射的必要！对齐后的目标布局完全确定：把选出的 K 个专家按编号升序排成 K 个独立对齐块，第 r 号块归属排名第 r 的专家，该块的第 0 个槽位写入该专家在原始 Top-K 数组中的原始位置，块内其余 B_M − 1 个槽位全部填入越界哨兵 K，对齐后总槽位数恒等于 K × B_M。</p>\n<p>基于此，单 Token 极简融合核仅启动<strong>1 个线程块、1 个线程束（仅 32 条线程）</strong>，在寄存器内零共享内存、零原子操作一气呵成：</p>\n<ul>\n  <li><strong>束内全广播极速求排名：</strong>前 K 条通道（K ≤ 32）各自从全局显存读入 1 个专家编号，其余通道填最大正整数。随后仅执行 K 轮线程束寄存器广播对比，每条通道统计有多少个其他专家编号严格小于自己（若出现重复编号则按通道号更小者排前以保鲁棒），立即得到自己唯一的升序块编号 rank！全过程不过几十条寄存器级指令，耗时几十纳秒。</li>\n  <li><strong>并发写实槽与协同填哨兵：</strong>前 K 条通道直接把专家编号写入专家映射表的第 rank 项、把自身原始槽号写入重排表的第 rank × B_M 项；与此同时，全束 32 条线程以步长 32 协同遍历 0 到 K × B_M − 1，凡是下标不能被 B_M 整除的位置全部填入哨兵 K，100% 合并写回。</li>\n  <li><strong>单指令统计无效前缀与 PDL 无缝衔接：</strong>在专家并行（EP）模式下，非本卡专家可能被标记为负数（如 -1），排在升序最前端。核函数利用一条线程束投票指令叠加硬件比特计数（Popcount），直接算出负数无效专家的个数并与总槽数打包成 64 位整型一次写出，供下游直接跳过前缀空块；并在入口与出口嵌入<strong>程序化依赖启动（PDL）</strong>原语，使单 Token 对齐延迟从 4.4 微秒骤降至 1.5 微秒，且尾延迟几乎完全隐藏在前后算子重叠中。</li>\n</ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、路线 2：SM100 持久化超级融合专家引擎",
+      "title": "单次启动融通全链路：物理域切分、四角色 Warp 专业化与打破阶段硬栅栏",
+      "k_ids": [
+        "K3",
+        "K6"
+      ],
+      "body_html": "<p>单 Token 极简对齐虽然压缩了重排开销，但路由、量化、升维乘、激活、降维乘、归一化与跨卡通信之间依然存在多次核函数切换。在数据中心 Blackwell（SM100）上，SGLang 的持久化超级专家引擎（Ergo Persistent Experts）走出了终极一步——<strong>把从门控 Logits 读取到 8 卡 AllReduce 写回最终隐状态的全部 7 个阶段，彻底焊死在单个合作持久化核函数中</strong>，全层仅启动 1 次，每颗 SM 驻留 1 个 256 线程（8 个 Warp）的线程块。</p>\n<p>要在单核内同时兼顾极致并发度、极低同步开销和 256 专家权重流式带宽，该引擎融合了四大系统级微架构绝技：</p>\n<ul>\n  <li><strong>每块片上自路由与确定性静态切分：</strong>既然 T ≤ 8 且 E = 256，所有词元的门控打分总量不超过 8 KB，每个驻留 CTA 直接在入口处用前 T 个 Warp 并发读入打分、在寄存器中用 8 元素排序网络与硬件最大值归约选出 Top-8，彻底省去外部路由核与全局广播。为了解决小批量下少数专家无法喂饱整卡上百颗 SM 的难题，系统把全部活跃专家的 FC1 与 FC2 切分为极细粒度的工作单元（每专家每域 512 单元），按硬件查询的 <strong>SM 物理编号与双 HBM 物理域归属</strong>静态切片：属于域 0 的 SM 只读域 0 的本地权重镜像，属于域 1 的 SM 只读域 1 的权重镜像，彻底杜绝跨片互连带来的带宽折损！</li>\n  <li><strong>Split-K 末段汇合（Finisher 协议）：</strong>静态均匀切片必然使某些输出瓦片的 K 维被切分到相邻的多颗 CTA 上执行。核函数没有采用高争用的全局原子加来合并部分和，而是规定：凡是未到达该瓦片 K 维终点的前驱 CTA，只需把片上累加结果写出到专属的全局部分和槽位，并以带释放语义的存储指令将对应标志置为当前版本号；唯独负责该瓦片 K 维最后一段的<strong>终结者（Finisher）CTA</strong> 轮询等待前驱标志就绪后，向量化读回各段部分和完成最终累加并执行后续激活量化，把跨 CTA 同步精确局部化到仅相关的几个相邻块！</li>\n  <li><strong>8-Warp 四角色异步专业化与提前预拉：</strong>借鉴第 7 章的 Hopper/Blackwell 专业化范式，块内 8 个 Warp 被赋予截然不同的硬件职责：<strong>0 号束</strong>专职充当 TMA 权重异步生产者，驱动 8 级环形共享内存缓冲，甚至在输入词元量化完成之前就抢跑发射首批权重加载以掩盖片外延迟，并显式挂上<strong>L2 缓存优先驱逐策略</strong>防止一次性的庞大权重冲刷掉反复使用的激活与标志；<strong>1 号束</strong>仅选举 1 条线程连续向片上 512 列张量内存（TMEM）发射原生 MXFP4 × MXFP8 块缩放矩阵乘指令，并采用 4 路累加器环形轮转；<strong>4~7 号束（128 线程）</strong>充当 Epilogue 消费者，从 TMEM 读出累加结果完成 Split-K 汇合、平方 ReLU 激活与动态 MXFP8 量化，每算完一个中间块就立刻发布其细粒度就绪标志；<strong>2 号束</strong>专职充当 FC2 激活加载者，按 8 块为一组轮询这些细粒度标志，只要 FC1 上半批专家的某组中间激活刚落地，立刻触发异步加载供 FC2 消费——<strong>彻底打破“必须等全部 FC1 算完才能启动 FC2”的全卡硬栅栏</strong>！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 300\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"300\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图 2：持久化超级核四角色异步流水线（上）与 SM120 PDL 预取隐藏窗口（下）</text>\n\n  <!-- Upper half: Ergo 4-role warp specialization -->\n  <rect x=\"18\" y=\"40\" width=\"844\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"60\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">【上半部】SM100 持久化专家核 8-Warp 四角色异步协同（全块 256 线程，每 SM 驻留 1 CTA）</text>\n\n  <rect x=\"34\" y=\"72\" width=\"184\" height=\"76\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"126\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 0：权重生产者</text>\n  <text x=\"126\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">8 级环形 SMEM 预拉</text>\n  <text x=\"126\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">TMA + L2::evict_first</text>\n\n  <line x1=\"220\" y1=\"110\" x2=\"244\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"248\" y=\"72\" width=\"188\" height=\"76\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"342\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Warp 1：UMMA 发射者</text>\n  <text x=\"342\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单线程选举发 tcgen05</text>\n  <text x=\"342\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">MXFP4×MXFP8 → 4 路 TMEM</text>\n\n  <line x1=\"438\" y1=\"110\" x2=\"462\" y2=\"110\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"466\" y=\"72\" width=\"188\" height=\"76\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"560\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp 4..7：Epilogue 组</text>\n  <text x=\"560\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Split-K 汇合 + 激活量化</text>\n  <text x=\"560\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐块发布 hFlag = epoch</text>\n\n  <line x1=\"656\" y1=\"110\" x2=\"680\" y2=\"110\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"684\" y=\"72\" width=\"164\" height=\"76\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"766\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 2：激活加载者</text>\n  <text x=\"766\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">轮询 hFlag == epoch</text>\n  <text x=\"766\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">就绪即拉入供 FC2 消费</text>\n\n  <!-- Lower half: SM120 PDL Overlap Timeline -->\n  <rect x=\"18\" y=\"174\" width=\"844\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"34\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">【下半部】SM120 NVFP4 MoE 三核 PDL 尾延迟重叠与 L2 预取窗口时序（时间轴 →）</text>\n\n  <rect x=\"34\" y=\"206\" width=\"320\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"194\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">gate_up_kernel：K 切分乘加 + SwiGLU 写 act → 末行发 PDLTrigger</text>\n\n  <rect x=\"240\" y=\"244\" width=\"210\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"345\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">down：先建路由+L2 预取权重!</text>\n\n  <rect x=\"454\" y=\"244\" width=\"242\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"575\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">PDLWait 放行 → 即算 Down×w</text>\n\n  <rect x=\"700\" y=\"244\" width=\"146\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"773\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sum 向量归约</text>\n\n  <line x1=\"354\" y1=\"236\" x2=\"452\" y2=\"256\" stroke=\"var(--error)\" stroke-width=\"2\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"410\" y=\"226\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">act 就绪放行信号</text>\n</svg>",
+      "svg_caption": "图 2：SM100 持久化超级核 8-Warp 四角色异步协同（上）与 SM120 PDL 预取掩盖时序（下）"
+    },
+    {
+      "badge": "四、持久化单核的三项系统级状态机绝技",
+      "title": "免清零单调 Epoch、环形多窗口负载均衡与三槽循环融合 AllReduce",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>单核超级融合的难点不仅在于算力调度，更在于如何在长达数万步的自回归推理中以<strong>零额外清零成本、零死锁风险</strong>安全复用所有片外工作区与跨卡通信缓冲区。持久化专家引擎为此设计了三套精密的并发状态机：</p>\n<p><strong>第一，单调递增 64 位 Epoch 状态机彻底消灭每步显存清零。</strong>在常规多线程块协作核中，用于同步的标志数组（如 Split-K 部分和标志、FC1→FC2 中间激活标志、FC2 输出就绪标志）每次启动前都必须调用显存清零操作（cudaMemset）重置为 0，否则会误读上一轮留下的“1”。而持久化核在全局维护一个 64 位单调递增的版本计数器（Epoch）：每次核函数进入时，所有 CTA 以获取语义读取当前版本号并加 1 作为本轮专属印记；上一轮遗留在标志数组里的旧值（等于本轮减 1）天然被判为“未就绪”！当各 CTA 全部完成任务准备退出时，每个块执行一次原子计数器自增，<strong>唯独最后一个退出的 CTA 负责把计数器复零并以释放语义将最新 Epoch 写回全局计数器</strong>。64 位无符号整数即便每秒执行百万次推理也需数万年才回绕，由此实现永久零清零复用！</p>\n<p><strong>第二，环形多窗口确定性专家负载均衡。</strong>在 8 卡专家并行（每卡默认分管 256 / 8 = 32 个专家）下，Decode 极小批次极易出现极端偏斜——例如某一轮 64 条路由中恰有 20 个不同专家同时扎堆落在第 2 号卡上，其余 7 卡却几乎空转！该引擎允许每张卡按显存余量额外存放相邻前 1 跳或前 2 跳卡的备份权重（构成 1~3 个窗口）。每个 CTA 在片上基于全局一致的路由存在位图，在单个线程束内用纯寄存器确定性算法求出最优均衡上限 T_m 与每卡应顺时针溢出迁移 1 跳和 2 跳的专家个数。8 张卡上的数百个 CTA 无需任何跨卡协商消息，就能独立推算出完全一致的动态负载迁移方案，将最慢卡的长尾延迟削峰填谷！</p>\n<p><strong>第三，三槽循环融合 AllReduce 与哨兵值转义。</strong>当各卡算完本地专家的 RMSNorm 与加权汇总后，无需退出核函数去调用外部 NCCL 集合通信，而是在尾部的收官单元中直接向 8 张对等卡（Peer）的映射显存地址推送本卡半精度打包结果，再轮询拉取全部 8 卡数据就地 FP32 累加写出。为了同样免去每次通信前的显存清零，通信缓冲开辟了 <strong>3 份循环槽位（按版本号模 3 轮转）</strong>：本轮向槽 cp 写入与读取，在收集完毕后顺手把前前轮的槽 clr 重置为空标志（全 1 比特 0xFFFFFFFF），留出第 3 个槽位作为快慢卡之间的安全隔离带，彻底防止快卡抢先进入下一轮时覆盖慢卡尚未读走的旧数据！同时，由于空标志是全 1 比特，若某对半精度有效数据恰好比特位也等于全 1（NaN 比特模式），发送前强制将其转义为一个等价的非哨兵比特模式，彻底杜绝接收方永久误判为空槽的隐蔽死锁。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、路线 3：消费级 SM120 低 M NVFP4 MoE 与 PDL 工程铁律",
+      "title": "无 TMEM 下的三大精妙翻转：硬件匹配即时去重、权重作 A、PDL 预取窗口",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>第 7 章指出，消费级 Blackwell（如 GeForce RTX 5090，架构代号 SM120）与数据中心 SM100 存在显著的硬件硬分界：SM120 移除了 256 KB 独立张量内存（TMEM）与异步第五代张量核心指令（tcgen05），转而保留了高主频的 Warp 级矩阵乘指令（m16n8k16）与程序化依赖启动（PDL）。面对 1~8 词元的超低延迟 Decode MoE（如 Marlin 重排后的 4 比特 NVFP4 权重 × BF16 激活，即 W4A16 形态），SGLang 专门打造了高度紧凑的三核 PDL 接力引擎，蕴含四项教科书级的微架构巧思：</p>\n<table class=\"tb-table\">\n  <thead>\n    <tr><th>核心设计维度</th><th>具体硬件实现机制</th><th>带来的延迟与吞吐收益</th></tr>\n  </thead>\n  <tbody>\n    <tr>\n      <td><strong>片上即时去重路由</strong></td>\n      <td>彻底取消独立对齐重排核！1~4 词元（≤32 条路由）时由 0 号束单条硬件匹配指令（同值通道聚类）配合首置位查找（FFS）与比特计数，将相同专家合并并按升序填入片上共享路由表。</td>\n      <td>仅耗时数十个时钟周期、零全局读写、零原子冲突，直接省去整个对齐重排核函数。</td>\n    </tr>\n    <tr>\n      <td><strong>操作数几何翻转</strong></td>\n      <td>把 Marlin 16×64 离线重排的 4-bit 权重块作为张量核心指令（m16n8k16）的<strong>左矩阵 A</strong>（M=16 完美切分 64 列权重），把仅 1~8 行的路由词元激活作为<strong>右矩阵 B</strong>（N=8 天生容纳全部 1~8 词元）。</td>\n      <td>彻底消灭常规左矩阵放激活导致的高达 87.5% 空行浪费，且免去对齐填充块与哨兵越界判断。</td>\n    </tr>\n    <tr>\n      <td><strong>免分支位操作反量化</strong></td>\n      <td>权重读取显式加 <strong>L1 不分配提示</strong>防缓存污染；通过纯位移与按位掩码从 32 位打包字提取成对 E2M1 符号与幅值，用字节置换指令加固定指数偏移直译 FP8 块缩放因子为 BF16×2，相乘即得张量核心 A 片段，最后统一乘 2⁻¹¹¹ 一次性抵消 Marlin 2¹¹⁹ 预缩放与位技巧 2⁻⁸ 残留。</td>\n      <td>全程 0 分支、0 查找表，将 4-bit 解码延迟完全隐藏在寄存器流水线与权重访存间隙中。</td>\n    </tr>\n    <tr>\n      <td><strong>PDL 精准触发与 L2 预取窗口</strong></td>\n      <td>Gate/Up 核仅在写完中间激活后的<strong>最末尾</strong>才触发下游 Down 核的 PDL 信号（防止过早触发导致 Down 核 CTA 抢占 SM 反把 Gate/Up 尾波挤出）；而 Down 核一经启动，在阻塞等待激活就绪之前，率先完成片上路由构建并向 L2 缓存批量发射全部权重与缩放因子的<strong>异步预取指令</strong>！</td>\n      <td>既避免下游空占 SM 槽位，又把 Down 核的元数据解析与首批权重 HBM 延迟几乎 100% 掩盖在 Gate/Up 尾波执行窗口之内！</td>\n    </tr>\n  </tbody>\n</table>\n<p>这一系列从“为什么过早发 PDL 会变慢”到“如何借 PDL 等待窗口预取 L2 权重”、再到“流式一次性权重严禁污染 L1/L2 缓存”的实战铁律，正是区分入门级能跑通的算子与顶尖工业级微秒算子的分水岭。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "Decode 极低延迟 MoE 状态演化沙盘（T=2 词元 · Top-4 · 8 路由 → 5 去重专家）",
+    "subtitle": "从通用 8 核碎片瓶颈出发，逐步推演片上硬件匹配即时去重、权重作 A 几何翻转与位级反量化、SM100 持久化四角色接力，以及单调 Epoch 与三槽融合 AllReduce 的微架构状态变迁。",
+    "steps": [
+      {
+        "badge": "第 1 步 · Decode 瓶颈诊断",
+        "title": "2 词元 Top-4 路由剖析：为何通用 8 核链路彻底失效？",
+        "desc": "当批次仅有 T=2 个词元（共 8 条路由，实际去重后仅激活 5 个专家，每专家仅 1~2 行）时，通用 Fused MoE 的 8 次独立核启动、双核对齐重排与全卡栅栏会引入 20~30 微秒的纯结构开销，甚至超过有效权重搬运与计算本身。",
+        "metrics": [
+          {
+            "label": "总路由 / 去重专家",
+            "value": "8 路由 / 5 专家",
+            "tone": "primary"
+          },
+          {
+            "label": "单专家最大行数",
+            "value": "仅 2 行",
+            "tone": "warning"
+          },
+          {
+            "label": "算术强度定位",
+            "value": "纯权重访存受限",
+            "tone": "warning"
+          },
+          {
+            "label": "常规对齐+启动损耗",
+            "value": "~20–30 μs",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：识别 5 个活跃专家 E3(1), E9(2), E15(2), E27(1), E42(2)，亟需免对齐核与低比特流式执行。",
+        "points": [
+          "在 1~8 词元 Decode 下，权重体积压缩（BF16→NVFP4 缩减 4 倍）与消除核函数切换气泡是降低延迟的唯二主抓手。",
+          "对于仅 8 条路由，全局直方图与原子散射纯属杀鸡用牛刀，完全可以移至片上寄存器数十周期内实时解决。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：Decode 极小批次痛点透视（T=2 词元 · Top-4 · 共 8 条路由）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"374\" height=\"192\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"211\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">常规通用 Fused MoE 的 8 核碎片链路</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">① topk_softmax → ② moe_align_block_size</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">③ count_and_sort → ④ get_group_starts</text>\n  <text x=\"40\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">⑤ Gate/Up GEMM → ⑥ SwiGLU 激活</text>\n  <text x=\"40\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">⑦ Down GEMM → ⑧ moe_sum_reduce</text>\n  <rect x=\"38\" y=\"178\" width=\"346\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"211\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">对齐+启动间隙白耗 ~20-30 μs！</text>\n  <text x=\"211\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">且单专家仅 1~2 行，FP8 权重大幅低于算力拐点</text>\n\n  <line x1=\"402\" y1=\"142\" x2=\"428\" y2=\"142\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"432\" y=\"46\" width=\"364\" height=\"192\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"614\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">本沙盘输入路由（2 词元 × Top-4 = 8 路由）</text>\n  <text x=\"448\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">Token 0 (路由 0..3)：命中专家 [ 15,  3,  42,  9 ]</text>\n  <text x=\"448\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">Token 1 (路由 4..7)：命中专家 [  9, 42,  15, 27 ]</text>\n  <rect x=\"446\" y=\"148\" width=\"336\" height=\"74\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"614\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心洞察：仅 5 个去重活跃专家！</text>\n  <text x=\"614\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">E3(1行), E9(2行), E15(2行), E27(1行), E42(2行)</text>\n  <text x=\"614\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">完全可在片上单 Warp 内数十周期即时建表！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步 · 片上即时去重路由",
+        "title": "单 Warp 硬件匹配指令聚类同专家，30 周期零原子建表",
+        "desc": "跳过独立对齐核，在计算核入口由 Warp 0 读入 8 个专家编号。一条 __match_any_sync 硬件指令瞬间求出所有相同专家的通道位掩码，最低通道作为唯一代表记录命中计数，其余通道用低位掩码比特计数算出自己的专家内局部行号。",
+        "metrics": [
+          {
+            "label": "外部对齐核次数",
+            "value": "0 次（彻底消除）",
+            "tone": "success"
+          },
+          {
+            "label": "原子操作次数",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "建表延迟",
+            "value": "~30 时钟周期",
+            "tone": "success"
+          },
+          {
+            "label": "去重专家槽数",
+            "value": "slots = 5",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：共享内存 Routing 表已按专家编号升序排定 5 个槽位 [E3, E9, E15, E27, E42] 及对应路由列表。",
+        "points": [
+          "相同专家（如 E9 被路由 3 与 4 同时命中）被自动合并为一个权重读取槽位，权重只需从 HBM 加载 1 次即可同时服务 2 个词元！",
+          "当 M=1 时若仍需对接常规 Grouped GEMM，则使用 align_single_token_kernel 单 Warp 排名法把 4.4 μs 压至 1.5 μs。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：免独立对齐核——单束 __match_any_sync 硬件位图即时去重路由</text>\n\n  <rect x=\"24\" y=\"46\" width=\"396\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"222\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 0 前 8 条通道的寄存器原语推演</text>\n  <text x=\"38\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">lane 0 (E15)：same=0b01000001 → 首个代表! count=2, pos=0</text>\n  <text x=\"38\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">lane 1 (E3) ：same=0b00000010 → 首个代表! count=1, pos=0</text>\n  <text x=\"38\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">lane 2 (E42)：same=0b00100100 → 首个代表! count=2, pos=0</text>\n  <text x=\"38\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">lane 3 (E9) ：same=0b00011000 → 首个代表! count=2, pos=0</text>\n  <text x=\"38\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">lane 4 (E9) ：非首个代表，pos = popc(低位掩码) = 1</text>\n  <text x=\"38\" y=\"204\" font-size=\"12\" fill=\"var(--muted-foreground)\">lane 5(E42)/6(E15)：非首个，pos=1；lane 7(E27)：首个!</text>\n  <text x=\"38\" y=\"228\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">firsts 位图 popc = 5（精确得出 5 个去重专家槽！）</text>\n\n  <line x1=\"424\" y1=\"144\" x2=\"448\" y2=\"144\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"452\" y=\"46\" width=\"344\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"624\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">片上共享内存升序路由表 Routing</text>\n  <text x=\"468\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">槽 0 → E3  (count=1) : 路由 [ 1 ]</text>\n  <text x=\"468\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">槽 1 → E9  (count=2) : 路由 [ 3, 4 ]</text>\n  <text x=\"468\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">槽 2 → E15 (count=2) : 路由 [ 0, 6 ]</text>\n  <text x=\"468\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">槽 3 → E27 (count=1) : 路由 [ 7 ]</text>\n  <text x=\"468\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">槽 4 → E42 (count=2) : 路由 [ 2, 5 ]</text>\n  <text x=\"468\" y=\"224\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">0 次原子操作 · 0 次全局写 · ~30 周期完成！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步 · 几何翻转与免分支反量化",
+        "title": "SM120 权重作 A / 词元作 B 完美契合 m16n8k16，绕过 L1 加载解码",
+        "desc": "在无 TMEM 的 SM120 上，将 Marlin 重排的 4-bit NVFP4 权重用 L1::no_allocate 流式读入，经纯位移/掩码与 __byte_perm 零分支反量化为 BF16 并作为 mma.m16n8k16 的左操作数 A，而最多 8 个路由词元激活作为右操作数 B，彻底免除 16 行填零浪费。",
+        "metrics": [
+          {
+            "label": "左/右矩阵角色",
+            "value": "A=权重 / B=激活",
+            "tone": "primary"
+          },
+          {
+            "label": "L1 缓存保护",
+            "value": "L1::no_allocate",
+            "tone": "success"
+          },
+          {
+            "label": "反量化分支数",
+            "value": "0 分支 / 0 查表",
+            "tone": "success"
+          },
+          {
+            "label": "全局指数补偿",
+            "value": "× 2⁻¹¹¹ 精确抵消",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：Gate/Up 以每专家每 64 列 1 CTA 执行 K 维切分乘加，末尾才发 PDLTrigger 放行已预取权重的 Down 核。",
+        "points": [
+          "Down 核在 PDLWaitPrimary 放行前先完成片上建表并批量发射 prefetch.global.L2，把权重 HBM 延迟藏进 Gate/Up 尾波窗口。",
+          "Gate/Up 刻意在最末行触发 PDL，避免 Down 核 CTA 过早进驻把 Gate/Up 尾波挤出 SM 造成负优化。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：SM120 权重作 A 矩阵翻转、绕过 L1 加载与零分支 NVFP4 反量化</text>\n\n  <rect x=\"24\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">流式 4-bit 权重加载与免分支位解码</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. ld.global.nc.L1::no_allocate 读 16B Marlin 权重</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--muted-foreground)\">   → 一次性读取的庞大权重绝不挤占 L1 缓存！</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">2. e2m1_pair 位移+掩码提取符号位与 3 位尾指</text>\n  <text x=\"40\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">3. __byte_perm + ×16 + 0x6F806F80 解码 FP8 缩放</text>\n  <text x=\"40\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. bf16x2 向量乘直接产出 mma A 片段，0 查表/0 分支！</text>\n  <text x=\"40\" y=\"218\" font-size=\"12\" fill=\"var(--primary)\">最终乘 2^-111 精确抵消 Marlin 2^119 × 位移 2^-8</text>\n\n  <line x1=\"408\" y1=\"143\" x2=\"432\" y2=\"143\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"436\" y=\"46\" width=\"360\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"616\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">张量核心 mma.m16n8k16 角色几何翻转</text>\n  <rect x=\"454\" y=\"84\" width=\"140\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"524\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">A 操作数 (16×16)</text>\n  <text x=\"524\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Marlin 转置权重块</text>\n\n  <text x=\"610\" y=\"122\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">×</text>\n\n  <rect x=\"626\" y=\"84\" width=\"154\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"703\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">B 操作数 (16×8)</text>\n  <text x=\"703\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最多 8 个路由词元</text>\n\n  <rect x=\"454\" y=\"166\" width=\"326\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"617\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">输出 N=64 列天然拆成 4 组 m=16（100% 满载）</text>\n  <text x=\"617\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">1..8 个活跃词元完美落入 n=8 窄维，零跨块填充！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步 · SM100 持久化超级流水",
+        "title": "SM 物理域切分、Split-K 末段汇合与 hFlag 打破 FC1/FC2 硬栅栏",
+        "desc": "转向数据中心 Blackwell SM100 超级融合核：每个 CTA 按 %smid 只读同物理域权重镜像；4 组角色 Warp 各司其职（TMA 预拉配 L2::evict_first、单线程发 tcgen05 UMMA、Epilogue 做 Split-K 汇合与量化发布 hFlag、Loader 按 8-chunk 组轮询即刻喂给 FC2）。",
+        "metrics": [
+          {
+            "label": "全层核启动数",
+            "value": "1 次持久化核",
+            "tone": "success"
+          },
+          {
+            "label": "SMEM 环形深度",
+            "value": "8 级 (17 KB/级)",
+            "tone": "primary"
+          },
+          {
+            "label": "片上张量内存",
+            "value": "512 列 TMEM",
+            "tone": "primary"
+          },
+          {
+            "label": "FC1/FC2 重叠",
+            "value": "hFlag 块级细粒度",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：FC1 上半批专家刚算出首批中间激活即被 Loader 拉入启动 FC2，消除全卡等待气泡。",
+        "points": [
+          "物理域亲和切分确保每颗 SM 仅访问近端 HBM 权重副本，避免跨 Die 带宽衰减。",
+          "Split-K 汇合采用前驱写 part + partFlag、末段 finisher 汇总机制，把跨块同步范围锁死在最小必要集合内。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：SM100 持久化超级核——物理域切分、Split-K 汇合与 hFlag 细粒度接力</text>\n\n  <rect x=\"22\" y=\"46\" width=\"240\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 硬件 SM 物理域亲和切分</text>\n  <text x=\"36\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 读 %smid 查 smDom 表</text>\n  <text x=\"36\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• Dom 0 仅读 wimg[0] 镜像</text>\n  <text x=\"36\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• Dom 1 仅读 wimg[1] 镜像</text>\n  <text x=\"36\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">避免跨片 HBM 互连掉速！</text>\n  <text x=\"36\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">所有活跃专家均匀切 512 单元</text>\n  <text x=\"36\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">平摊给本域全部驻留 CTA</text>\n\n  <line x1=\"266\" y1=\"144\" x2=\"290\" y2=\"144\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"294\" y=\"46\" width=\"246\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"417\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 块内 Split-K 末段汇合</text>\n  <text x=\"308\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 非末段 CTA：写出部分和 part</text>\n  <text x=\"308\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">  并 st.release 置 partFlag=epoch</text>\n  <text x=\"308\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">• 末段 finisher CTA：轮询前面</text>\n  <text x=\"308\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">  各段 partFlag 累加汇总</text>\n  <text x=\"308\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 立即做平方 ReLU + MXFP8 量化</text>\n  <text x=\"308\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">  写回 h 并置 hFlag[slot,tile]=epoch</text>\n\n  <line x1=\"544\" y1=\"144\" x2=\"568\" y2=\"144\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"572\" y=\"46\" width=\"226\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"685\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 打破 FC1/FC2 全卡硬栅栏</text>\n  <text x=\"586\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 专家分为上半 A 组与下半 B 组</text>\n  <text x=\"586\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• FC1(A) 刚算完就发 hFlag</text>\n  <text x=\"586\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">• Warp 2 loader 按 8-chunk 组</text>\n  <text x=\"586\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">  轮询 hFlag 立刻拉入 SMEM</text>\n  <text x=\"586\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FC1(B) 与 FC2(A) 深度重叠！</text>\n  <text x=\"586\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">消除全卡栅栏长尾等待气泡</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步 · 单调 Epoch 与三槽 AllReduce",
+        "title": "末块推进 64 位版本号零清零复用，三槽隔离完成 8 卡融合归约",
+        "desc": "核函数收官阶段直接执行 RMSNorm、加权汇总与 8 卡三槽循环 AllReduce（本轮写槽 cp、顺手清空前前槽 clr，并对全 1 哨兵值做安全转义防死锁）；全部 CTA 完工后由最后一个退出块原子复位计数并释放推进 64 位 epoch，永久免除 cudaMemset。",
+        "metrics": [
+          {
+            "label": "每步 memset 开销",
+            "value": "0 次 / 0 μs",
+            "tone": "success"
+          },
+          {
+            "label": "AR 循环槽数",
+            "value": "3 槽 (epoch % 3)",
+            "tone": "primary"
+          },
+          {
+            "label": "哨兵防死锁转义",
+            "value": "0xFFFF→0x7FFF",
+            "tone": "warning"
+          },
+          {
+            "label": "跨卡负载均衡",
+            "value": "环形 1~3 窗口",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：8 卡最终隐状态已就地归约落地，全局 Epoch 推进至 +1，全套工作区无缝就绪迎接下一个 Decode 词元！",
+        "points": [
+          "三槽循环缓冲既让发送方无需等待慢卡读完即可清空安全历史槽，又免除了独立清零内核。",
+          "环形多窗口负载均衡在不增加任何跨卡协商通信的前提下，将热点专家无缝平滑迁移到邻居空闲卡上执行。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：无清零单调 Epoch 推进、三槽循环 AllReduce 与 PDL 尾延迟清零</text>\n\n  <rect x=\"24\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">单调递增 64 位 Epoch 状态机（零 cudaMemset）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 本轮启动入口：epoch = ldAcquire(epochPtr) + 1</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 上轮遗留的 flag = epoch−1 天然视为“未就绪”</text>\n  <text x=\"40\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 所有 CTA 结束时原子递增 donePtr（0..G−1）</text>\n  <text x=\"40\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 唯独最后一个完成 CTA (done == G−1) 复位计数</text>\n  <text x=\"40\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  并执行 stRelease(epochPtr, epoch) 正式封箱！</text>\n  <text x=\"40\" y=\"216\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨轮次省去全部 flag 数组的 memset 启动与写流量</text>\n\n  <rect x=\"424\" y=\"46\" width=\"372\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"610\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">三槽循环融合 AllReduce（epoch mod 3）</text>\n  <rect x=\"444\" y=\"84\" width=\"102\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"495\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">槽 cp</text>\n  <text x=\"495\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本轮推拉累加</text>\n\n  <rect x=\"558\" y=\"84\" width=\"102\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"609\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">槽 clr</text>\n  <text x=\"609\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">顺手回填 0xFF</text>\n\n  <rect x=\"672\" y=\"84\" width=\"106\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\"/>\n  <text x=\"725\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">第 3 槽</text>\n  <text x=\"725\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">下轮无竞态备用</text>\n\n  <text x=\"444\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 直接用 st.relaxed.sys.global 广播至 8 卡 peer</text>\n  <text x=\"444\" y=\"186\" font-size=\"12\" fill=\"var(--foreground)\">• 若有效数据恰等于哨兵 0xffffffff，转义为 0x7fff7fff</text>\n  <text x=\"444\" y=\"212\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 单核收官即输出全集群归约完毕的最终隐状态！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "结合 SGLang JIT 核函数目录中三份最具代表性的生产源码，逐行验证单 Token 单 Warp 对齐核、SM100 持久化超级专家引擎，以及 SM120 低 M NVFP4 三核 PDL 接力的真实底层指令与同步机制。",
+    "dictionary": [
+      {
+        "concept": "单 Token 单束零原子对齐核",
+        "symbol": "align_single_token_kernel<kUsePDL, ...>",
+        "file": "python/sglang/kernels/jit/csrc/moe/align_single_token.cuh",
+        "note": "仅启 1 Block × 32 线程，借 __shfl_sync 算出 Top-K 升序排名并协同填哨兵，配 __ballot_sync 统计无效前缀与首尾 PDL。"
+      },
+      {
+        "concept": "SM100 持久化超级融合专家主核",
+        "symbol": "ergoExpertsKernel / makeCut / produceLoop / mmaLoopWarp",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "单核融通路由、环形多窗口负载均衡、物理域切分、8-Warp 四角色 tcgen05 异步流水、单调 Epoch 推进与融合三槽 AllReduce。"
+      },
+      {
+        "concept": "跨轮次免清零 64 位单调 Epoch",
+        "symbol": "ldAcquire(p.epochPtr) + 1 / stRelease(p.epochPtr, epoch)",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "所有中间标志以 epoch 验明正身，最后一个退出的 CTA 原子复位计数并发布新 epoch，彻底消除每步 cudaMemset。"
+      },
+      {
+        "concept": "三槽循环融合 AllReduce 与哨兵转义",
+        "symbol": "arSlots(epoch, cp, clr) / finalUnit",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "用 epoch % 3 隔离读写槽与历史清理槽，对撞上空槽哨兵 0xffffffff 的有效打包数据自动转义为 0x7fff7fff。"
+      },
+      {
+        "concept": "SM120 片上硬件匹配即时去重路由",
+        "symbol": "build_routing_warp<kTok> (__match_any_sync / __ffs / __popc)",
+        "file": "python/sglang/kernels/jit/csrc/moe/nvfp4_moe_lowm_sm120.cuh",
+        "note": "≤32 条路由时仅用 Warp 0 借助硬件匹配指令聚类同专家并计算局部行号与计数，彻底省去外部对齐重排核。"
+      },
+      {
+        "concept": "SM120 免分支 NVFP4 反量化与 PDL 预取",
+        "symbol": "e2m1_pair / nvfp4_scale / ldg_weight / down_kernel",
+        "file": "python/sglang/kernels/jit/csrc/moe/nvfp4_moe_lowm_sm120.cuh",
+        "note": "以 L1::no_allocate 读权重、纯位操作直出 BF16×2 A 片段，并在 down_kernel PDLWait 之前抢跑发射 prefetch.global.L2。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：单 Token 单束对齐",
+        "title": "align_single_token_kernel：单 Warp 1.5 μs 零原子排名与 PDL 接力",
+        "file": "python/sglang/kernels/jit/csrc/moe/align_single_token.cuh",
+        "lines": "L31-L74",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>在 M = 1 解码场景下，传统 <code>moe_align_block_size</code> + <code>count_and_sort_expert_tokens</code> 双核组合需要约 4.4 μs 且做了大量针对多词元的直方图、扫描与原子散射冗余工作。</p><p><strong>核心执行逻辑：</strong>① 利用单词元 Top-K 专家互异的特性，全核仅启动 1 个 Block、1 个 Warp（32 线程），入口先执行 <code>PDLWaitPrimary</code> 等待上游门控写完 <code>topk_ids</code>；② 用 <code>topk</code> 轮 <code>__shfl_sync</code> 全广播对比算出每条通道的升序排名 <code>rank</code>（同值按 lane 破平局）；③ 前 <code>topk</code> 线程直写 <code>expert_ids[rank]</code> 与每块首槽 <code>sorted_ids[rank * bs]</code>，全束 32 线程协同把非块首槽填满哨兵 <code>topk</code>；④ 可选通过 <code>__ballot_sync</code> + <code>__popc</code> 统计负数无效专家前缀个数打包写出，最后发射 <code>PDLTriggerSecondary</code> 唤醒下游分组乘。</p>",
+        "code": "// 仅启动 <<<1, 32>>> 单个 Warp，用 ~1.5us 替代 ~4.4us 的双核通用对齐重排\ntemplate <bool kUsePDL, bool kWriteInactivePrefixCount = false>\n__global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_constant__ params) {\n  const uint32_t lane = threadIdx.x;  // 单个 Warp 内的通道号 0..31\n  const uint32_t topk = params.topk;\n  const uint32_t bs = params.block_size;\n\n  device::PDLWaitPrimary<kUsePDL>();  // 等待前序门控核通过 PDL 释放 topk_ids\n\n  // 前 topk 通道读取专家号，其余空闲通道填 INT32_MAX 确保不干扰排名\n  int32_t my_id = (lane < topk) ? params.topk_ids[lane] : INT32_MAX;\n\n  // 零共享内存、零原子操作：K 轮束内广播直接算出升序排名 rank（含平局保底）\n  uint32_t rank = 0;\n  for (uint32_t j = 0; j < topk; ++j) {\n    int32_t other = __shfl_sync(0xffffffff, my_id, j);\n    if (other < my_id || (other == my_id && j < lane)) {\n      rank++;\n    }\n  }\n\n  // 每个专家恰好占 1 块：块首槽存原始槽位号 lane，块归属写 expert_ids[rank]\n  if (lane < topk) {\n    params.expert_ids[rank] = my_id;\n    params.sorted_ids[rank * bs] = static_cast<int32_t>(lane);\n  }\n  // 全 Warp 32 线程协同合并写回：非块首槽一律填入越界哨兵 numel (= topk)\n  for (uint32_t p = lane; p < topk * bs; p += 32) {\n    if (p % bs != 0) {\n      params.sorted_ids[p] = static_cast<int32_t>(topk);\n    }\n  }\n  // 可选 EP 扩展：单条 __ballot_sync + __popc 统计无效负专家前缀个数并 64-bit 打包写出\n  if constexpr (kWriteInactivePrefixCount) {\n    const uint32_t inactive = __ballot_sync(0xffffffff, lane < topk && my_id < 0);\n    if (lane == 0) {\n      *reinterpret_cast<int2*>(params.num_post) = make_int2(topk * bs, __popc(inactive));\n    }\n  } else if (lane == 0) {\n    params.num_post[0] = static_cast<int32_t>(topk * bs);\n  }\n\n  device::PDLTriggerSecondary<kUsePDL>();  // 通知下游 GEMM 核进入主计算\n}"
+      },
+      {
+        "tab_label": "卡片 2：SM100 持久化超级核",
+        "title": "ergoExpertsKernel：物理域切分、四角色异步流水与免清零 Epoch 收官",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "lines": "L1481-L1614",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>彻底消除多核切换的 Grid Drain 尾延迟、每步 <code>cudaMemset</code> 清零成本、跨 HBM 物理域权重衰减，以及 FC1 与 FC2 之间的全卡硬同步停顿。</p><p><strong>核心执行逻辑：</strong>① 入口读取单调递增版本号 <code>epoch = ldAcquire(p.epochPtr) + 1</code>，初始化 mbarrier 并由 Warp 1 分配 512 列 TMEM；② 块内完成自路由 <code>route</code> 与确定性环形多窗口负载均衡 <code>place</code>；③ 读取硬件 <code>%smid</code> 查询物理域归属并调用 <code>makeCut</code> 静态切分任务，甚至在输入量化 <code>quantBatch</code> 之前就提前发射首批 <code>nEarly</code> 级权重 TMA 加载（带 <code>L2::evict_first</code>）隐藏访存延迟；④ 随后 8 个 Warp 按四角色分化并行推进；⑤ 释放 TMEM、执行融合 RMSNorm 与三槽 AllReduce（<code>finalUnit</code>），最终由原子计数的最后一个完成 CTA 推进全局 <code>epochPtr</code> 封箱。</p>",
+        "code": "// 全层单次启动的合作持久化超级核：每 SM 驻留 1 CTA (256 线程 = 8 Warps)\n__global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant__ Params const p) {\n  int const tid = threadIdx.x, warp = tid >> 5, G = gridDim.x;\n  RouteIn const ri = routeLoad(p);                      // 1. 向量预载门控 Logits 与 Bias\n  uint64_t const epoch = ldAcquire(p.epochPtr) + 1ull;  // 2. 取单调递增版本号，免去全套 memset!\n  if (warp == 1) tmemAlloc(smBase + kSmMisc + kMsTmem, kTmCols); // Warp 1 申请 512 列 TMEM\n\n  loadX(p, 0, xv);          // 3. 预取输入激活，与片上自路由及环形多窗口均衡重叠\n  route(p, ms, ri);         //    块内确定性 Top-8 路由与重归一化\n  __syncthreads();\n  place(p, ms);             //    环形 1..3 窗口确定性专家负载均衡，算出本地槽表 slotWin\n\n  uint32_t smid;\n  asm volatile(\"mov.u32 %0, %%smid;\" : \"=r\"(smid));     // 4. 读物理 SM 编号绑定同域权重镜像\n  int const sd = p.smDom[smid];\n  Cut c;\n  makeCut(c, E, sd >> 8, sd & 0xff, p.nDom[sd >> 8]);   //    按物理域均匀切分 4 张工作单元清单\n  // 抢跑发射首批权重 TMA 异步加载（配合 L2::evict_first 防污染），与输入动态 MXFP8 量化重叠!\n  int const nEarly = min(c.n[kLists], kStages);\n  if (tid < nEarly) issueUnit(p, smBase, barBase, c, tid, slotWin, policyEvictFirst());\n  quantBatch(sm, 0, xv);\n  fenceProxyAsyncShared(); __syncthreads(); tcFenceAfter();\n\n  // 5. 四角色 Warp 专业化并行推进（彻底打破 FC1/FC2 全卡硬栅栏）\n  if (warp == 0) {\n    if ((tid & 31) == 0) produceLoop(p, smBase, barBase, c, slotWin, nEarly); // TMA 权重生产者\n  } else if (warp == 1) {\n    mmaLoopWarp(p, smBase, barBase, tmem, c, prog);     // 单线程选举发 tcgen05 MXFP4×MXFP8 UMMA\n  } else if (warp == 2) {\n    loaderLoop(p, sm, smBase, barBase, c, epoch);       // 按 hFlag==epoch 细粒度拉取 FC2 激活\n  } else if (warp >= 4) {\n    epilogueLoop(p, ms, barBase, tmem, c, epoch);       // Split-K 末段汇合 + 激活量化 + 发布标志\n  }\n  __syncthreads();\n  if (warp == 1) tmemDealloc(tmem, kTmCols);            // 6. 释放 TMEM，进入融合 Norm + 三槽 AR\n  if (static_cast<int>(blockIdx.x) < p.T * kFinalPerTok) finalUnit(p, ms, blockIdx.x, epoch);\n  else if (static_cast<int>(blockIdx.x) < kTok * kFinalPerTok && p.arPeer[0]) arClearSlice(p, blockIdx.x, epoch);\n\n  // 7. 末块推进全局单调 Epoch：零 cudaMemset 跨轮次安全复用全部标志数组\n  if (tid == 0) {\n    __threadfence();\n    uint32_t* donePtr = reinterpret_cast<uint32_t*>(p.epochPtr + 1);\n    if (atomicAdd(donePtr, 1u) == static_cast<uint32_t>(G) - 1) {\n      *donePtr = 0u; __threadfence();\n      stRelease(p.epochPtr, epoch);  // 唯独最后一个退出 CTA 发布新版本号\n    }\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3：SM120 NVFP4 低 M 核",
+        "title": "nvfp4_moe_lowm_sm120.cuh：束内匹配去重、免分支位解码与 PDL 预取窗口",
+        "file": "python/sglang/kernels/jit/csrc/moe/nvfp4_moe_lowm_sm120.cuh",
+        "lines": "L65-L162 & L334-L353",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>消费级 Blackwell（SM120）无 TMEM 与 tcgen05，且在 1..8 Token Decode 下通用对齐与常规左矩阵放激活方案会产生严重空算与缓存污染。</p><p><strong>核心执行逻辑：</strong>① <code>build_routing_warp</code> 在 ≤32 条路由时仅用 Warp 0 调用 <code>__match_any_sync</code> 瞬间聚类相同专家、<code>__ffs</code> 选定唯一代表、<code>__popc</code> 计算专家内局部行号，数十周期内原地建出升序去重表；② <code>e2m1_pair</code> 与 <code>nvfp4_scale</code> 配合 <code>L1::no_allocate</code> 权重加载，零分支把 4-bit E2M1 与 8-bit 缩放直接映射成 BF16×2 作为 <code>mma.m16n8k16</code> 的左操作数 A（1..8 词元作右操作数 B）；③ <code>down_kernel</code> 极巧妙地在调用 <code>PDLWaitPrimary</code> 之前抢跑建完路由表并批量发射 <code>prefetch.global.L2</code> 预取权重，将权重 HBM 延迟无缝藏进 <code>gate_up_kernel</code> 的尾波窗口中！</p>",
+        "code": "// 1. 免分支位操作反量化：从打包 32-bit 字直出 BF16x2 片段，零查找表零分支\ntemplate <int kShift>\n__device__ __forceinline__ uint32_t e2m1_pair(uint32_t q) {\n  uint32_t sign = kShift ? (q << kShift) & 0x80008000u : q & 0x80008000u;         // 提取双符号位\n  uint32_t magnitude = (kShift <= 6 ? q >> (6 - kShift) : q << (kShift - 6)) & 0x01C001C0u;\n  return sign | magnitude;  // 拼出带固定指数偏置的成对 BF16 尾指位\n}\ntemplate <int kByte>\n__device__ __forceinline__ uint32_t nvfp4_scale(uint32_t word) {\n  // 字节置换取 1B 缩放并偏移为 BF16x2，最终乘 kGlobalToOut (2^-111) 一次性抵消 2^119 * 2^-8\n  return __byte_perm(word, 0, 0x4040 | (kByte << 8) | kByte) * 16u + 0x6F806F80u;\n}\n__device__ __forceinline__ uint4 ldg_weight(const uint32_t* p) {\n  uint4 r;\n  // 流式一次性权重显式禁用 L1 分配，防止把复用的激活挤出片上缓存\n  asm volatile(\"ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\"\n               : \"=r\"(r.x), \"=r\"(r.y), \"=r\"(r.z), \"=r\"(r.w) : \"l\"(p));\n  return r;\n}\n\n// 2. 取消外部对齐核：Warp 0 借助 __match_any_sync 硬件指令即时聚类去重（<=32 路由）\nint const id = valid ? raw : 0x7fffffff;\nunsigned const same = __match_any_sync(kFull, id);          // 单指令获得全部同专家通道掩码\nbool const first = valid && (__ffs(same) - 1) == lane;      // 最低通道作该专家唯一代表\nint const pos = __popc(same & ((1u << lane) - 1u));         // 零原子算出专家内局部行号 0..count-1\nif (first) { r.expert[rank] = id; r.count[rank] = __popc(same); }\nunsigned const firsts = __ballot_sync(kFull, first);\nif (lane == 0) r.slots = __popc(firsts);                    // 统计去重后的实际活跃专家数\n\n// 3. down_kernel 的 PDL 预取掩盖绝技：在 PDLWaitPrimary 阻塞前先建路由并把权重预取进 L2!\nbuild_routing(topk_ids, tokens * kTopK, num_experts, r, s_ids, s_first);\nif (active) {\n  for (int kt = lane >> 2; kt < kDownKTiles; kt += 8) {\n    prefetch_l2(w + static_cast<int64_t>(kt) * kDownNTiles * kTileWords + (lane & 3) * 32);\n    if ((lane & 3) == 0) prefetch_l2(s + kt * kHidden);\n  }\n}\ndevice::PDLWaitPrimary<true>();       // 此时权重已在途冲向 L2，等 gate_up 写完 act 即刻放行!\ndevice::PDLTriggerSecondary<true>();  // 立刻允许 sum_kernel 准备接力"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "当大模型 MoE 推理进入 M = 1 的单词元 Decode 阶段时，每个被激活的专家只服务 1 行激活向量，算子彻底沦为极低算术强度的权重访存受限（Weight-Memory-Bound）与核函数启动延迟双瓶颈。",
+        "ans": "T",
+        "ok": "第一性原理判断精准！单 Token 下每读 1 字节专家权重仅做寥寥数次乘加，压低权重比特数（如 4-bit）与压榨多核启动气泡是唯二破局手段。",
+        "bad": "完全正确！M=1 Decode 既严重受制于专家权重流式 HBM 带宽，又会被多核切换的启动间隙与对齐重排开销反噬。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在单 Token 极简融合对齐核（align_single_token_kernel）中，由于单个词元的 Top-K 专家编号互不相同，核函数仅需启动 1 个 Warp（32 线程）通过束内广播比较即可确定升序块排名，全程无需共享内存、直方图统计与全局原子操作。",
+        "ans": "T",
+        "ok": "对单 Token 结构不变性的把握炉火纯青！单 Warp 仅需 ~1.5 μs 即可取代 ~4.4 μs 的双核对齐重排，并支持首尾 PDL 接力。",
+        "bad": "完全正确！正是因为单个词元的 K 个专家各占 1 块且互不重复，才能彻底省掉直方图、前缀和与原子散射，单 Warp 零原子一气呵成。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 SM100 持久化超级专家核（ergoExpertsKernel）中，为了确保中间激活完全正确，所有 CTA 在完成全部活跃专家的 FC1 计算后，必须先执行一次全网格合作栅栏同步（grid.sync()），才能开始加载任何专家的 FC2 权重与激活。",
+        "ans": "F",
+        "ok": "一针见血识破误区！ergoExpertsKernel 刻意取消了全网格粗粒度硬栅栏，改为由 Epilogue 每算完 1 块中间激活就发布细粒度 hFlag=epoch，由 Warp 2 loader 轮询到 8-chunk 组就绪即刻拉入供 FC2 消费，实现 FC1 与 FC2 深度重叠！",
+        "bad": "经典陷阱！全网格栅栏会引发严重尾延迟气泡；Ergo 引擎通过把专家拆为 A/B 两半并采用块级 hFlag 细粒度轮询，让 FC1(B) 与 FC2(A) 并发重叠执行。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在持久化专家核中引入 64 位单调递增 Epoch 版本号后，每次核函数启动前仍需调用 cudaMemset 将 partFlag、hFlag 和 yFlag 标志数组清零，否则会与上一轮的标志发生冲突。",
+        "ans": "F",
+        "ok": "排雷精准！单调递增 Epoch 的核心使命恰恰就是彻底消灭每步 cudaMemset：本轮比对 flag == epoch，上轮遗留的 epoch−1 天然被视为未就绪！",
+        "bad": "恰好相反！单调递增 Epoch 使得每轮只需把标志写为递增的 epoch，上一轮残留的旧版本号天然无效，从而彻底免除了每步推理前的 cudaMemset 开销。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在消费级 Blackwell（SM120）的低 M NVFP4 MoE 核中，将 Marlin 重排的 4-bit 权重反量化后作为 mma.m16n8k16 的左操作数 A、将 1~8 行路由词元激活作为右操作数 B，能够完美匹配指令几何（n=8）并彻底消除左矩阵放激活时的空行填充浪费。",
+        "ans": "T",
+        "ok": "矩阵角色翻转直觉满分！64 列权重正好拆为 4 组 m=16 满载，而 1~8 个路由词元天生落入 n=8 窄维，零浪费且免对齐块！",
+        "bad": "完全正确！这是低 M W4A16/NVFP4 算子在 SM120 上击败常规左矩阵放激活设计的核心几何技巧。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 SM120 NVFP4 MoE 的三核 PDL 接力中，gate_up_kernel 应该在刚进入核函数计算主循环时就尽早调用 PDLTriggerSecondary 唤醒 down_kernel，越早触发整体端到端延迟一定越低。",
+        "ans": "F",
+        "ok": "顶级工程实战意识！源码实测明确指出：若过早触发，down_kernel 的大量驻留 CTA 会反向把 gate_up 尚未排上的尾波 CTA 挤出 SM 导致整体变慢，因此必须在写完 act 后的最末尾触发！",
+        "bad": "极其隐蔽的实战大坑！过早触发会导致下游等待中的 CTA 抢占 SM 资源挤走上游尾波（Resource Crowding），因此 gate_up_kernel 刻意在末尾才发射 PDLTriggerSecondary。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "请结合下方看图推演：在单 Token 对齐核（align_single_token_kernel）中，M=1、topk=4、block_size=64，前 4 条通道读入专家号依次为 [45, 12, 88, 19]。请问 lane=3（专家号 19）算出的升序排名 rank、写入的 sorted_ids 下标以及非块首槽的填充哨兵值依次是多少？",
+        "svg": "<svg viewBox=\"0 0 820 176\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"176\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图推演：单 Token 对齐核（align_single_token_kernel）中 1 个 Warp 处理 Top-4 路由</text>\n\n  <rect x=\"26\" y=\"44\" width=\"180\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">lane = 0</text>\n  <text x=\"116\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">my_id = 45</text>\n\n  <rect x=\"220\" y=\"44\" width=\"180\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"310\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">lane = 1</text>\n  <text x=\"310\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">my_id = 12</text>\n\n  <rect x=\"414\" y=\"44\" width=\"180\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"504\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">lane = 2</text>\n  <text x=\"504\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">my_id = 88</text>\n\n  <rect x=\"608\" y=\"44\" width=\"186\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"701\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">lane = 3</text>\n  <text x=\"701\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">my_id = 19</text>\n\n  <rect x=\"26\" y=\"128\" width=\"768\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">条件：M=1, topk=4, block_size=64。求 lane=3 算出的排名 rank、写入的 sorted_ids 下标及非首槽填充哨兵值！</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. rank = 1；写入 sorted_ids[64] = 3；非块首槽填哨兵 4"
+          },
+          {
+            "v": "B",
+            "t": "B. rank = 1；写入 sorted_ids[64] = 19；非块首槽填哨兵 256"
+          },
+          {
+            "v": "C",
+            "t": "C. rank = 2；写入 sorted_ids[128] = 3；非块首槽填哨兵 4"
+          },
+          {
+            "v": "D",
+            "t": "D. rank = 1；写入 sorted_ids[3] = 64；非块首槽填哨兵 -1"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "逐字节完全精确！4 个专家升序为 [12, 19, 45, 88]，故 19 的 rank=1；第 1 块首槽下标为 1×64=64，写入原始展平槽位号 lane=3；非块首槽填入哨兵 numel = topk = 4！",
+        "bad": "核对三要素：① 仅 12 < 19，故 rank = 1；② sorted_ids[rank * bs] = sorted_ids[64] 存原始槽号 lane = 3（注意不是专家号 19！）；③ 哨兵值为总实槽数 topk = 4，选 A。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SM100 持久化超级专家核（ergoExpertsKernel）的 8-Warp 四角色分工架构中，Warp 0、Warp 1、Warp 2 与 Warp 4..7 分别承担什么硬件职责？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 全部 8 个 Warp 同构执行相同循环，每次迭代用 __syncthreads() 交换权重与累加器"
+          },
+          {
+            "v": "B",
+            "t": "B. Warp 0 负责 TMA 权重异步预拉；Warp 1 单线程选举发射 tcgen05 UMMA；Warp 2 轮询 hFlag 拉取 FC2 中间激活；Warp 4..7 负责 TMEM 读取、Split-K 汇合与 Epilogue 激活量化发布标志"
+          },
+          {
+            "v": "C",
+            "t": "C. Warp 0..3 负责全部 FC1 计算，Warp 4..7 负责全部 FC2 计算，两者通过全局原子锁同步"
+          },
+          {
+            "v": "D",
+            "t": "D. Warp 0 专职执行 8 卡 AllReduce，Warp 1..7 轮流调用 cuBLAS 完成单个专家的矩阵乘"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "四角色 Warp 专业化图谱刻在骨子里了！Producer(W0) + MMA(W1) + H-Loader(W2) + Epilogue(W4..7) 构成零冗余片上硬件级流水线。",
+        "bad": "回顾 ergoExpertsKernel 的角色分化：W0=TMA 权重生产者，W1=tcgen05 UMMA 发射者，W2=FC2 激活加载者，W4..7=Epilogue 消费者，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 ergoExpertsKernel 尾部的融合 8 卡 AllReduce（finalUnit）中，通信缓冲区采用了 3 份循环槽位（按 epoch % 3 轮转），且发射前将恰好等于 0xffffffff 的打包数据改写为 0x7fff7fff。这两项设计分别旨在解决什么隐蔽系统问题？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 3 槽是为了把 8 卡带宽放大 3 倍；改写 0x7fff7fff 是为了把负数截断为正无穷"
+          },
+          {
+            "v": "B",
+            "t": "B. 3 槽使本轮收发槽、历史清零槽与下轮安全隔离槽解耦，免去清零同步并防止快卡覆盖慢卡；改写 0x7fff7fff 避免有效数据撞上空槽哨兵 0xffffffff 导致接收方永久误判为空而死锁"
+          },
+          {
+            "v": "C",
+            "t": "C. 3 槽分别存放 Gate、Up 和 Down 三层权重；改写 0x7fff7fff 是为了触发 FP8 硬件饱和截断"
+          },
+          {
+            "v": "D",
+            "t": "D. 3 槽仅在单卡调试时生效，8 卡环境下会自动退化为单槽加 cudaDeviceSynchronize"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "系统并发与底层比特哨兵防死锁直觉拉满！三槽隔离解耦读写与清理、哨兵转义消除罕见比特碰撞死锁，皆为工业级无锁通信的定海神针。",
+        "bad": "抓住两个核心矛盾：2 槽在无跨轮栅栏时快卡可能把慢卡还在读的槽覆写，因此需 3 槽（当前读写 cp + 清理历史 clr + 安全隔离）；全 1 比特是空槽标志，必须转义防假空死锁，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SM120 低 M NVFP4 MoE（nvfp4_moe_lowm_sm120.cuh）中，1~4 词元（≤32 条路由）的片上即时去重函数 build_routing_warp 使用哪组 Warp 级原语瞬间完成了相同专家的聚类、唯一代表选举与专家内局部行号计算？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. __match_any_sync 聚类同专家位掩码 → __ffs 选定最低通道为代表 → __popc 算总命中数与低位局部行号"
+          },
+          {
+            "v": "B",
+            "t": "B. atomicAdd 统计全局直方图 → Blelloch 共享内存前缀扫描 → 全局原子散射"
+          },
+          {
+            "v": "C",
+            "t": "C. cub::BlockRadixSort 全词表基数排序 → cudaStreamSynchronize 通知主机分配专家块"
+          },
+          {
+            "v": "D",
+            "t": "D. ldmatrix 矩阵转置 → WGMMA 异步乘加 → TMEM 读出排名"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "Warp 位运算组合技掌握得滴水不漏！__match_any_sync + __ffs + __popc 是 Volta 及以后架构处理小集合去重分桶的王者三件套。",
+        "bad": "对照源码 build_routing_warp：same = __match_any_sync(kFull, id) 聚类同专家，first = (__ffs(same)-1)==lane 选代表，pos = __popc(same & ((1u<<lane)-1)) 算局部行号，选 A。"
+      },
+      {
+        "id": "mc5",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了在 Decode 极低延迟 MoE 中保护片上缓存不被庞大的一次性流式专家权重冲刷，并充分利用 PDL 隐藏尾延迟，下列哪些工程措施在 SGLang 真实源码中被明确采用？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. SM120 权重加载使用 PTX 指令 ld.global.nc.L1::no_allocate，阻止一次性权重驱逐 L1 缓存中反复复用的词元激活"
+          },
+          {
+            "v": "B",
+            "t": "B. SM100 权重 TMA 异步加载挂接 createpolicy.fractional.L2::evict_first 缓存提示，让流式权重在 L2 优先被驱逐"
+          },
+          {
+            "v": "C",
+            "t": "C. SM120 down_kernel 在调用 PDLWaitPrimary 阻塞等待中间激活之前，先在等待窗口内建完片上路由表并批量发射 prefetch.global.L2 预取权重与缩放因子"
+          },
+          {
+            "v": "D",
+            "t": "D. 将全部 256 个专家的权重强行常驻在每颗 SM 的 99 KB 共享内存中以彻底省去 HBM 访问"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三项硬核缓存与延迟隐藏铁律全中！D 明显违背物理常识（256 专家权重动辄数十 GB，绝不可能塞进 99 KB 共享内存）。",
+        "bad": "A（L1::no_allocate）、B（L2::evict_first）和 C（PDL 前置 L2 预取）均直接来自源码实战；D 违背片上存储容量常识，选 A、B、C。"
+      },
+      {
+        "id": "mc6",
+        "k": "K1",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 SM100 持久化超级专家核（ergoExpertsKernel）与 SM120 低 M NVFP4 MoE（nvfp4_moe_lowm_sm120.cuh）的架构适配与共性优化，以下说法正确的有：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 两者在 1..8 词元 Decode 场景下都彻底取消了外部独立的 moe_align_block_size 重排核函数，改在计算核内部片上即时完成路由映射"
+          },
+          {
+            "v": "B",
+            "t": "B. SM100 方案依赖片上 512 列 TMEM 与 tcgen05.mma 原生 MXFP4×MXFP8 指令；SM120 方案因无 TMEM 与 tcgen05，转而采用 Marlin 位操作反量化 + BF16 mma.sync.m16n8k16"
+          },
+          {
+            "v": "C",
+            "t": "C. 两者均通过物理层或算法层手段消除小批量下 SM 空转：SM100 用静态物理域 Split-K 细粒度切片铺满全部 SM，SM120 在 gate_up 核内由 8~16 个 Warp 沿 K 维并行切分"
+          },
+          {
+            "v": "D",
+            "t": "D. 两者都必须在每次推理前由 CPU 同步统计活跃专家数，再动态重新编译 CUDA 核函数以匹配实际专家数"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "高屋建瓴的跨架构对比总结！A、B、C 精准概括了两条路线的共同痛点化解之道与底层硬件分叉；D 是严重反模式（两者均为零 CPU 同步静态启动）。",
+        "bad": "A、B、C 准确提炼了 SM100 与 SM120 两大低延迟方案的共性与硬件分叉；D 违背零同步与静态图原则，选 A、B、C。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 M = 1 单 Token 场景下，align_single_token_kernel 仅启动 【空1】 个线程束（32 条线程）即可取代传统双核对齐重排；当需要向专家并行下游汇报负数无效专家前缀个数时，核函数采用束内投票指令 __ballot_sync 配合硬件指令 【空2】 一拍算出无效专家总数。",
+        "blanks": [
+          {
+            "ph": "空1：启动线程束数量",
+            "std": "1",
+            "accept": [
+              "1",
+              "1个",
+              "一",
+              "一个",
+              "单"
+            ]
+          },
+          {
+            "ph": "空2：比特计数硬件指令",
+            "std": "__popc",
+            "accept": [
+              "__popc",
+              "popc",
+              "popcount",
+              "比特计数",
+              "置位计数",
+              "POPC"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 SM100 持久化专家核（ergoExpertsKernel）中，每个 CTA 先读取硬件特殊寄存器 【空1】 查询自己归属的 HBM 物理域（Domain 0 或 1），从而只访问近端权重镜像避免跨片互连掉速；在 Split-K 跨 CTA 归约时，仅由负责某输出瓦片 K 维最后一段的 【空2】 CTA 轮询前驱标志并完成最终汇总与激活写回。",
+        "blanks": [
+          {
+            "ph": "空1：PTX 物理 SM 编号寄存器",
+            "std": "%smid",
+            "accept": [
+              "%smid",
+              "%%smid",
+              "smid",
+              "SMID"
+            ]
+          },
+          {
+            "ph": "空2：负责最终汇合的 CTA 角色名",
+            "std": "finisher（末段终结者）",
+            "accept": [
+              "finisher",
+              "末段",
+              "终结者",
+              "finisher CTA",
+              "末段CTA",
+              "末段终结者",
+              "finisher（末段终结者）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "ergoExpertsKernel 为彻底省去每步 cudaMemset，在核函数入口执行 epoch = ldAcquire(epochPtr) + 1 获取本轮唯一版本号，在核函数退出时仅由原子计数满足 done == G − 1 的 【空1】 执行 stRelease(epochPtr, epoch) 推进全局版本号；而在 8 卡环形多窗口负载均衡中，当 windows = 3 时，每张卡上的热点溢出专家最多可顺时针动态迁移到相邻 【空2】 跳之内的邻居卡上执行。",
+        "blanks": [
+          {
+            "ph": "空1：发布新版本号的 CTA",
+            "std": "最后一个完成的 CTA",
+            "accept": [
+              "最后一个完成的 CTA",
+              "最后一个CTA",
+              "末块",
+              "最后一个线程块",
+              "最后一个退出的CTA",
+              "最后完成的CTA",
+              "最后一个完成的CTA"
+            ]
+          },
+          {
+            "ph": "空2：最大迁移跳数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2跳",
+              "两",
+              "两跳"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SM120 低 M NVFP4 MoE 中，Marlin 预处理后的全局缩放因子放大了 2¹¹⁹ 倍，而 e2m1_pair 与 nvfp4_scale 的无分支位解码技巧令乘积附带 2⁻⁸ 因子，因此 Epilogue 阶段统一乘以编译期常量 kGlobalToOut = 【空1】 即可一步精确抵消；同时，gate_up_kernel 对 ≤4 词元启 16 个 Warp、对 5~8 词元启 【空2】 个 Warp，使片上共享内存归约缓冲 red 恒定控制在 32 KB 以内。",
+        "blanks": [
+          {
+            "ph": "空1：2 的幂次补偿系数",
+            "std": "2^-111",
+            "accept": [
+              "2^-111",
+              "2⁻¹¹¹",
+              "0x1p-111f",
+              "0x1p-111",
+              "2的-111次方"
+            ]
+          },
+          {
+            "ph": "空2：5~8 词元时的 Warp 数",
+            "std": "8",
+            "accept": [
+              "8",
+              "8个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "对于 Decode MoE 中仅流式读取一次的庞大专家权重，SM120 核函数使用 PTX 加载修饰符 【空1】 避免挤占 L1 缓存中的复用词元激活，而 SM100 持久化核在 TMA 加载权重时挂接缓存策略 【空2】 使其在 L2 缓存中优先被驱逐。",
+        "blanks": [
+          {
+            "ph": "空1：L1 绕过修饰符",
+            "std": "L1::no_allocate",
+            "accept": [
+              "L1::no_allocate",
+              "no_allocate",
+              "L1不分配",
+              "ld.global.nc.L1::no_allocate"
+            ]
+          },
+          {
+            "ph": "空2：L2 优先驱逐策略",
+            "std": "L2::evict_first",
+            "accept": [
+              "L2::evict_first",
+              "evict_first",
+              "L2优先驱逐",
+              "policyEvictFirst"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "某 MoE 模型每层激活 Top-8 个专家，每个专家包含 Gate、Up、Down 三个矩阵，隐维 H = 2048、中间维 I = 512。在 M = 1 单 Token Decode 下，若将权重从 BF16（2 字节/参数）压缩为 4-bit NVFP4（约 0.5 字节/参数，忽略少量缩放开销），单层 8 个活跃专家需从 HBM 搬运的权重总量将从 【空1】 MB 锐减至 【空2】 MB（按 1 MB = 1024² B 计算）。",
+        "blanks": [
+          {
+            "ph": "空1：BF16 单层活跃权重搬运量（MB）",
+            "std": "48",
+            "accept": [
+              "48",
+              "48MB",
+              "48 MB"
+            ]
+          },
+          {
+            "ph": "空2：NVFP4 单层活跃权重搬运量（MB）",
+            "std": "12",
+            "accept": [
+              "12",
+              "12MB",
+              "12 MB"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Decode M=1 权重带宽理论下限精算与单 Token 对齐融合核设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "设某 MoE 模型拥有 E=128 专家、Top-8 激活、H=4096、I=1536，部署在 HBM 有效带宽 2500 GB/s 的 GPU 上执行 M=1 单 Token Decode：① 分别估算权重采用 BF16 与 4-bit NVFP4 时，单层 MoE 仅搬运 8 个活跃专家权重的理论物理延迟下限（微秒），并说明为什么此时通用 4.4 μs 对齐核与多核启动间隙变得不可接受？② 阐明 align_single_token_kernel 如何利用单 Token 结构不变性将对齐时间压至 ~1.5 μs，写出单 Warp 内部排名、填槽与 EP 无效前缀统计的完整逻辑。",
+        "svg": null,
+        "demo": "① 权重搬运量与物理延迟下限精算：\n单专家包含 Gate [H, I]、Up [H, I]、Down [I, H] 共 3 个矩阵，单专家参数量 = 3 × 4096 × 1536 = 18,874,368（18 M 参数）。Top-8 激活总参数量 = 8 × 18,874,368 = 150,994,944（144 M 参数）。\n• BF16（2 B/参）：需搬运 150,994,944 × 2 ≈ 301.99 MB，在 2500 GB/s 下理论极限耗时 ≈ 301.99 MB / 2.5 GB/ms ≈ 120.8 μs。\n• 4-bit NVFP4（含微缩放约 0.5625 B/参，按裸权重 0.5 B/参约 75.5 MB）：理论极限耗时仅 ≈ 30.2 μs（含微缩放约 34 μs）！\n当整层核心矩阵乘物理极限已被压缩至 ~30 μs 时，常规 Fused MoE 仅对齐重排双核（4.4 μs）叠加 7~8 次核函数切换间隙（约 15~20 μs）就会占掉 40%~60% 的端到端延迟，彻底反客为主！\n② align_single_token_kernel 极简逻辑：\n利用单词元选出的 8 个专家编号互不相同的不变性（每专家必占恰好 1 块，总对齐槽数恒等于 8 × block_size），仅启 1 个 Warp（32 线程）：\n(a) 入口 PDLWaitPrimary 等待门控写完；前 8 通道读入专家号，其余填 INT32_MAX；\n(b) 8 轮 __shfl_sync 广播全比较，每通道统计比自己小的专家数（平局按 lane 小胜出）得到升序块号 rank，0 共享内存、0 原子操作；\n(c) 前 8 通道直写 expert_ids[rank] = my_id 与块首槽 sorted_ids[rank * bs] = lane；全束 32 线程协同跳过 p % bs == 0 位置填入越界哨兵 8；\n(d) 若启用 EP 无效前缀统计，通过 __ballot_sync(0xffffffff, lane < topk && my_id < 0) 叠加 __popc 一拍得出负数空专家个数打包写回，最后 PDLTriggerSecondary 放行下游。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】精准算出 8 专家参数量（151 M），推出 BF16（~121 μs）与 4-bit（~30–34 μs）延迟下限，说明多核启动开销占比恶化"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】说清单词元 Top-K 专家互异不变性，以及单 Warp 广播排名、块首写原始槽号与非块首填哨兵 topk 的零原子流程"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 2,
+            "label": "【2分】准确补充 __ballot_sync + __popc 无效前缀计数及首尾 PDL 衔接机制"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "SM100 持久化超级专家核的跨阶段解耦与零清零并发架构剖析",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "请系统剖析 SGLang 的 SM100 持久化超级专家核（ergo_persistent_experts.cuh）的四大系统级设计：① 它如何将全卡数百颗 SM 映射到双物理域并消除 FC1 到 FC2 的全卡硬栅栏？② 解释单调递增 64 位 Epoch 状态机如何协同 Split-K 的 partFlag、中间激活 hFlag 和末块推进逻辑，做到永久零 cudaMemset？③ 解释 8 卡环形多窗口负载均衡（windows=3）与三槽循环 AllReduce（含 0xffffffff 转义）各自的防长尾与防死锁机理。",
+        "svg": null,
+        "demo": "① 物理域亲和切分与打破 FC1/FC2 硬栅栏：\n核函数启动后，每 CTA 读取硬件 %smid 查 smDom 表确认自己所属的 HBM 物理域（0 或 1），只访问本地镜像 wimg[dom] 杜绝跨片互连掉速；随后将活跃专家拆为 A/B 两半（各含 FC1 与 FC2 列表共 4 张清单，每专家每域 512 单元）均匀静态切片给本域全部 CTA。核内采用 8-Warp 四角色异步流水：Warp 0 做 TMA 权重预拉（在量化前就先发 nEarly 级加载）、Warp 1 单线程发 tcgen05 UMMA、Warp 4..7 做 Epilogue 汇合与量化并逐块发布 hFlag=epoch、Warp 2 按 8-chunk 组轮询 hFlag 就绪即刻拉入供 FC2 消费，从而让 FC1(B) 与 FC2(A) 并发重叠，彻底告别全卡 grid.sync() 硬栅栏！\n② 单调递增 64 位 Epoch 状态机：\n每次启动入口执行 epoch = ldAcquire(epochPtr) + 1。所有 Split-K 前驱写完部分和 part 后以 release 写 partFlag = epoch，末段 finisher 轮询 partFlag == epoch 汇合；中间激活与输出同样以 hFlag/yFlag == epoch 判别就绪。上一轮残留的 epoch−1 天然被视为未就绪！退出时所有 CTA 原子递增 donePtr，唯独最后一个退出的 CTA（done == G−1）将 donePtr 归零并 stRelease(epochPtr, epoch) 发布新版本，跨轮次彻底免除一切 cudaMemset。\n③ 环形多窗口均衡与三槽 AllReduce：\n• 环形均衡：windows=3 时每卡多缓存前 2 跳邻居的专家权重；全 CTA 基于全局路由存在位图在片上确定性求出最优负载上限 Tm 与各卡顺时针迁移 1 跳/2 跳的溢出专家数，无需跨卡协商即可把热点卡专家平滑分流至空闲邻居卡。\n• 三槽 AllReduce：通信区按 epoch % 3 划 3 槽，本轮在 cp 槽推拉归约，收官顺手将前前槽 clr 清填为空哨兵 0xffffffff，留第 3 槽作快慢卡安全隔离带免竞态；发送前若打包的两个 BF16 比特恰等于 0xffffffff 则强转 0x7fff7fff，彻底杜绝接收方永久误判为空槽的死锁。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】讲透 %smid 物理域本地镜像切分、四角色 Warp 专业化以及按 A/B 分组 + hFlag 细粒度轮询打破 FC1/FC2 硬栅栏"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】完整阐述单调递增 64 位 Epoch 在 partFlag/hFlag 判就绪与末块原子复位推进中的零 cudaMemset 闭环"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】清晰说明环形 3 窗口片上确定性溢出迁移，以及三槽循环缓冲防覆盖与 0xffffffff→0x7fff7fff 防假空死锁机制"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "看图诊断：SM120 NVFP4 MoE 中 PDL 触发时机反转与 L2 预取窗口机制",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K5"
+        ],
+        "prompt": "请结合下方时序诊断图回答 SM120 低 M NVFP4 MoE（nvfp4_moe_lowm_sm120.cuh）的关键工程问题：① 为什么 gate_up_kernel 如果在计算主循环开始时就过早发射 PDLTriggerSecondary，反而会导致服务器实测端到端延迟上升？② down_kernel 在调用 PDLWaitPrimary 之前抢跑做了哪两件与 act 数据无依赖的准备工作，由此带来了什么硬件收益？③ 说明 gate_up_kernel 与 down_kernel 的并行切分粒度（前者 1 CTA 管 64 列配 8/16 Warp，后者 1 Warp 管 64 列）为何截然不同？",
+        "svg": "<svg viewBox=\"0 0 820 198\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"198\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">时序诊断图：SM120 NVFP4 MoE 中 gate_up 与 down 两种 PDL 触发时机实测对比</text>\n\n  <!-- Wrong timing -->\n  <rect x=\"24\" y=\"42\" width=\"772\" height=\"66\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"40\" y=\"62\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 过早触发：gate_up 在主循环刚开始就发 PDLTriggerSecondary</text>\n  <text x=\"40\" y=\"84\" font-size=\"12\" fill=\"var(--foreground)\">后果：down_kernel 的大量 CTA 立即抢占 SM 槽位并阻塞在 PDLWaitPrimary，反把尚未启动的 gate_up 尾波 CTA 挤出 SM 延迟暴涨！</text>\n\n  <!-- Right timing -->\n  <rect x=\"24\" y=\"118\" width=\"772\" height=\"66\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"40\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 精准触发：gate_up 仅在写完 act 后的末尾发射 PDLTriggerSecondary；down 入口先建路由 + prefetch.global.L2 再 PDLWait</text>\n  <text x=\"40\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">收益：绝不抢占 gate_up 计算波次；又在 gate_up 尾波释放 SM 瞬间让 down 提前完成路由与权重 L2 预取，实现零空等无缝衔接！</text>\n</svg>",
+        "demo": "① 过早触发 PDL 导致负优化的根因（SM 资源挤占效应）：\nPDL（Programmatic Dependent Launch）允许下游核函数（down_kernel）在上游（gate_up_kernel）尚未全部退出时就提前被硬件调度器发射上 SM。若 gate_up_kernel 在主循环早期就触发 PDL，down_kernel 的海量 CTA 会瞬间涌入并占满 SM 的驻留块槽位与寄存器文件，随后原地空转卡在 PDLWaitPrimary 等待 act；这反而把 gate_up_kernel 尚未发完的尾波 CTA 挤在调度队列外无法上 SM 执行，形成严重优先级反转与尾延迟暴涨！因此在 gate_up_kernel 写完 act 后的最末尾才调用 PDLTriggerSecondary，确保上游最后一批 CTA 开始退场释放 SM 时才放进下游。\n② down_kernel 在 PDLWaitPrimary 之前的两项无依赖抢跑：\n(a) 读取 topk_ids 调用 build_routing 在片上共享内存中提前建好去重路由表 Routing（因为 topk_ids 在 gate_up 启动前早已就绪，绝不依赖 act！）；\n(b) 依据路由表算出本 Warp 负责专家的权重与缩放指针，提前循环发射 prefetch.global.L2 指令将 W2 权重与缩放因子异步预取进 L2 缓存！\n收益：当 gate_up 写完 act 瞬间放行 PDLWaitPrimary 时，down_kernel 已经完成路由解析且大批权重已在 L2 缓存待命，几乎实现零冷启动停顿无缝衔接。\n③ 并行切分粒度差异的定量根源：\n• gate_up_kernel 的 K 维为 hidden=2048（128 个 K=16 瓦片），而输出仅 8 组 64 列 Gate/Up 瓦片对（kPairs = 512/64 = 8）。若每瓦片只给 1 个 Warp，总共仅 8 × slots 个 Warp，远远喂不饱整卡 SM！故必须每瓦片对分配 1 个大 CTA（8 或 16 Warp）沿 K 维切分并行，并在 32 KB 共享内存 red 中归约。\n• down_kernel 的输出列宽为 hidden=2048，共 32 个 64 列输出瓦片（kDownNTiles=32），而 K 维仅为 intermediate=512（仅 32 个 K=16 瓦片）。此时输出并行度高达 32 × slots 已足够铺满全卡 SM，且 K 维较短，因此只需每 64 列分配 1 个 Warp（每 CTA 打包 4 个 Warp）即可完全省去共享内存归约开销！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】透彻阐明过早触发 PDL 会导致下游阻塞 CTA 抢占 SM 资源挤走上游尾波（Resource Crowding），解释末尾触发的必要性"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】准确答出 down_kernel 在 PDLWait 之前抢跑的两项工作（片上建路由表 + 批量发射 prefetch.global.L2 预取权重与缩放）及其掩盖收益"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】结合 K/N 维度定量对比（Gate/Up K=2048 长而 N 对少需 Split-K 共享归约；Down N=2048 宽而 K=512 短适合 1 Warp/瓦片免归约）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "SM120 低 M NVFP4 免分支位解码与缓存防污染全链路推演",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6",
+          "K3"
+        ],
+        "prompt": "对比 SM100 持久化超级专家核与 SM120 低 M NVFP4 MoE 两套最前沿的 4-bit Decode MoE 算子：① 从位运算与浮点指数角度说明 SM120 如何零分支将打包的 4-bit E2M1 权重与 8-bit 块缩放反量化为 BF16×2，并推导为何需要乘以常量 kGlobalToOut = 2⁻¹¹¹？② 对比两套算子在权重数据流经存储层次时的硬件路径与防缓存污染策略（包括 L1::no_allocate 与 L2::evict_first 各自的物理作用范围）；③ 结合第 12.1 节与本节知识，给出一张覆盖 M=1、M=2..8、M=9..2048 和 M>2048 四个区间的大模型 MoE 算子路由决策树。",
+        "svg": null,
+        "demo": "① SM120 零分支位反量化与 2⁻¹¹¹ 偏移抵消推导：\nMarlin 格式把 8 个 4-bit E2M1 权重紧凑打包在 1 个 32-bit 字中。反量化时，e2m1_pair 仅用移位与两个固定掩码（符号掩码 0x80008000u、幅值掩码 0x01C001C0u）按位或，一次性拼出成对带固定偏移的 BF16 尾指位；同时 nvfp4_scale 用单条硬件字节置换指令 __byte_perm 抽出对应 1 字节 FP8 块缩放，乘 16 并加固定指数偏置 0x6F806F80u 直接变成 BF16×2 缩放因子；两者经 __hmul2 即直接产出合法 BF16 权重片段，全程 0 分支、0 查找表！\n指数偏移精确抵消：Marlin 离线预处理把全局缩放因子放大了 2¹¹⁹ 倍，而上述 e2m1_pair 与 nvfp4_scale 的位编码技巧使得两者乘积天然遗留了 2⁻⁸ 因子。为还原真实数值，Epilogue 必须乘以 2⁻¹¹⁹ × 2⁸ = 2⁻¹¹¹（即 kGlobalToOut = 0x1p-111f）一次性精准抵消！\n② 双代硬件权重流路径与防缓存污染对比：\n• SM120（W4A16 经寄存器）：权重从 HBM → L2（提前由 prefetch.global.L2 预热）→ 经 ld.global.nc.L1::no_allocate 直接进寄存器文件，显式禁用 L1 分配使一次性庞大权重绝不驱逐 L1 中被反复访问的词元激活与路由元数据。\n• SM100（W4A8 经 TMA→SMEM→TMEM）：权重由 Warp 0 经 TMA 异步直传共享内存 8 级环形缓冲，挂接 createpolicy.fractional.L2::evict_first 使一次性权重经过 L2 时标记为最高驱逐优先级，保护 L2 中活跃词元输入、中间激活 h 以及跨 CTA 同步标志不被冲刷。\n③ 全批大小区间 MoE 工业决策树：\n• M = 1：若走通用 Grouped GEMM 后端，接入 align_single_token_kernel（1.5 μs 单 Warp 对齐 + PDL）；若追求极限单卡/多卡延迟，在 SM100 上直切 ergoExpertsKernel 持久化单核、在 SM120 上直切 nvfp4_moe_lowm 三核 PDL 接力。\n• M = 2..8：启用 SM100 持久化单核或 SM120 片上 __match_any_sync 即时去重 + 权重作 A 翻转核，彻底免除独立对齐重排。\n• M = 9..2048（中小批）：启用标准 Fused MoE（小批用单核零原子对齐重排，常规用双块分工对齐），Grouped GEMM 强制开启 Swap A/B 转置（128×32×128 Ping-Pong）把有效利用率提效 4 倍。\n• M > 2048（大批量 Prefill）：关闭转置，按芯片切回高算术强度满血配置（H100/H200 用 128×128×128 Cooperative + Cluster 多播；H20 大 K 用 64×128×128 Ping-Pong），尾部走无原子向量化归并汇总。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】讲清 e2m1_pair 位移掩码 + __byte_perm 缩放偏置零分支解码原理，并严格推导 2⁻¹¹⁹ × 2⁸ = 2⁻¹¹¹ 偏移抵消"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准对比 SM120（L1::no_allocate 护 L1 激活）与 SM100（TMA + L2::evict_first 护 L2 激活与同步标志）的防污染路径"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】给出覆盖 M=1、M=2..8、M=9..2048、M>2048 四个区间的完整工业选型决策树，条理清晰、硬件依据充分"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Decode 瓶颈转移、单 Token 单束对齐与片上即时去重（对应 Q1, Q2, Q7, Q10, Q13, Q18, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 238\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"238\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：单 Token 单 Warp 排名对齐（左 · 对应 Q7）与少 Token __match_any_sync 去重（右）</text>\n\n  <rect x=\"22\" y=\"42\" width=\"390\" height=\"178\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"217\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">align_single_token_kernel (M=1, K=4, bs=64)</text>\n  <text x=\"36\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">输入：[lane0:45, lane1:12, lane2:88, lane3:19]</text>\n  <text x=\"36\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">升序比大小 → rank: [2, 0, 3, 1]</text>\n  <text x=\"36\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• lane 3 (id=19) 仅大于 12 → rank = 1</text>\n  <text x=\"36\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• expert_ids[1]=19，sorted_ids[1×64]=3</text>\n  <text x=\"36\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 其余 p mod 64 ≠ 0 槽位全填哨兵 topk = 4</text>\n  <text x=\"36\" y=\"206\" font-size=\"12\" fill=\"var(--muted-foreground)\">总对齐槽数恒为 topk × bs = 4 × 64 = 256</text>\n\n  <rect x=\"428\" y=\"42\" width=\"390\" height=\"178\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SM120 片上即时去重路由（1..4 Token ≤ 32 路由）</text>\n  <text x=\"444\" y=\"90\" font-size=\"12\" fill=\"var(--foreground)\">1. same = __match_any_sync(0xffffffff, id)</text>\n  <text x=\"444\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">   → 一条硬件指令聚齐所有同专家通道掩码！</text>\n  <text x=\"444\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">2. first = valid &amp;&amp; (__ffs(same) − 1 == lane)</text>\n  <text x=\"444\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">   → 选最低通道号作唯一代表，popc(same) 即命中数</text>\n  <text x=\"444\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">3. pos = __popc(same &amp; ((1u &lt;&lt; lane) − 1))</text>\n  <text x=\"444\" y=\"206\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">   → 零原子精准算出自己在专家内的局部行号！</text>\n</svg>",
+      "svg_caption": "图解 1：单 Token 单 Warp 排名对齐（Q7 精算）与 SM120 硬件匹配指令即时去重机制",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q1（判断 · T）&amp; Q18（填空）：</strong>单专家参数量 = 3 × 2048 × 512 = 3,145,728（3 M），Top-8 共 24 M 参数。BF16（2B）需搬运 24 M × 2 = <code>48</code> MB；NVFP4（0.5B）锐减 4 倍至 <code>12</code> MB。</li>\n  <li><strong>Q2（判断 · T）&amp; Q7（看图单选 · A）&amp; Q13（填空）：</strong>单 Token 下仅启动 <code>1</code> 个 Warp（32 线程），借助 <code>__shfl_sync</code> 对比得升序 [12, 19, 45, 88]，lane=3（id=19）的 rank=1，块首下标 1×64=64 写入原始槽号 <code>3</code>，非块首填哨兵 <code>4</code>；EP 统计负数前缀用 <code>__ballot_sync</code> + <code>__popc</code>。</li>\n  <li><strong>Q10（单选 · A）：</strong>SM120 少 Token 片上即时去重依赖 Warp 三件套 <code>__match_any_sync</code>（聚类同专家）→ <code>__ffs</code>（选唯一代表）→ <code>__popc</code>（算计数与局部行号），彻底消除独立对齐重排核。</li>\n</ul>\n<p><strong>解答题 Q19 采分要点：</strong>先精确算出 H=4096, I=1536, Top-8 共 151 M 参数，推出 BF16（~121 μs）与 4-bit（~30–34 μs）延迟下限并点明多核间隙占比恶化；随后完整写出单 Warp 广播排名、块首写原始槽号、填哨兵 topk、投票计无效前缀与首尾 PDL 逻辑。</p>"
+    },
+    {
+      "title": "专题二：SM100 持久化专家核、无清零 Epoch、环形均衡与三槽 AR（对应 Q3, Q4, Q8, Q9, Q14, Q15, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 242\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"242\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：Ergo 持久化专家核跨轮次免清零 Epoch 状态机与环形 3 窗口负载均衡迁移</text>\n\n  <rect x=\"22\" y=\"42\" width=\"388\" height=\"182\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">环形多窗口动态专家迁移（windows = 3）</text>\n  <text x=\"38\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 8 张卡组成逻辑环，每卡基础持有 32 专家 (256/8)</text>\n  <text x=\"38\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• windows=3 时额外备份前 2 跳邻居的专家权重</text>\n  <text x=\"38\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 本轮热点卡 b 活跃专家数超目标上限 Tm 时：</text>\n  <text x=\"38\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  - 前 mv2 个溢出专家迁至 (b+2) mod 8 执行</text>\n  <text x=\"38\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  - 次 mv1 个溢出专家迁至 (b+1) mod 8 执行</text>\n  <text x=\"38\" y=\"208\" font-size=\"12\" fill=\"var(--success)\">纯片上确定性计算，8 卡共识一致、无需通信协商！</text>\n\n  <rect x=\"426\" y=\"42\" width=\"392\" height=\"182\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"622\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">三槽循环融合 AllReduce 与哨兵转义防死锁</text>\n  <text x=\"442\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 当前收发槽 cp = epoch mod 3</text>\n  <text x=\"442\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 本轮末尾顺手清空前前槽 clr = (cp + 2) mod 3</text>\n  <text x=\"442\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 空槽标志 kEmpty = 0xffffffff（全 1 比特）</text>\n  <text x=\"442\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 防假死锁关键：若两个 BF16 打包恰为 0xffffffff</text>\n  <text x=\"442\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  发射前强转 0x7fff7fff，避免接收方永远误判为空！</text>\n  <text x=\"442\" y=\"208\" font-size=\"12\" fill=\"var(--muted-foreground)\">3 槽隔离保证快卡写下轮槽时绝不覆盖慢卡本轮槽</text>\n</svg>",
+      "svg_caption": "图解 2：环形 3 窗口确定性专家溢出迁移与三槽循环融合 AllReduce（含哨兵转义防死锁）",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q3（判断 · F）&amp; Q8（单选 · B）&amp; Q14（填空）：</strong>Ergo 超级核读取硬件 <code>%smid</code> 绑定 HBM 物理域本地权重镜像，以四角色 Warp 专业化（W0 权重生产、W1 tcgen05 UMMA、W2 激活加载、W4..7 Epilogue）配合 <code>finisher</code> 末段汇合与块级 <code>hFlag == epoch</code> 轮询，彻底取消全卡硬栅栏。</li>\n  <li><strong>Q4（判断 · F）&amp; Q9（单选 · B）&amp; Q15（填空）：</strong>单调递增 64 位 Epoch 由<code>最后一个完成的 CTA</code> 原子复位并 <code>stRelease</code> 推进，彻底免除每步 <code>cudaMemset</code>；windows=3 时热点专家最多顺时针迁移 <code>2</code> 跳；三槽循环缓冲（epoch % 3）隔离读写与清零且把撞上空哨兵的 <code>0xffffffff</code> 转义为 <code>0x7fff7fff</code> 防止假空死锁。</li>\n</ul>\n<p><strong>解答题 Q20 采分要点：</strong>三大板块缺一不可：① %smid 物理域切分 + 四角色专业化 + A/B 专家组与 hFlag 重叠打破硬栅栏；② 单调 Epoch 贯通 partFlag/hFlag 与末块推进免清零闭环；③ 环形 3 窗口无通信协商均衡 + 三槽隔离与 0xffffffff 哨兵转义。</p>"
+    },
+    {
+      "title": "专题三：SM120 NVFP4 几何翻转、位解码抵消与 PDL 预取工程法则（对应 Q5, Q6, Q11, Q12, Q16, Q17, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 242\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"242\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：SM120 低 M NVFP4 免分支位反量化指数偏移抵消链路与缓存绕过策略</text>\n\n  <rect x=\"22\" y=\"46\" width=\"246\" height=\"176\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"145\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① E2M1 位解码 (e2m1_pair)</text>\n  <text x=\"36\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">输入：32 位打包 8 个 4-bit 数</text>\n  <text x=\"36\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">符号位掩码：0x80008000u</text>\n  <text x=\"36\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">幅值位掩码：0x01C001C0u</text>\n  <text x=\"36\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">纯移位+按位或拼出 BF16×2</text>\n  <text x=\"36\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需 16 项查找表、无分支</text>\n\n  <line x1=\"272\" y1=\"134\" x2=\"296\" y2=\"134\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"300\" y=\"46\" width=\"256\" height=\"176\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"428\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 块缩放位映射与指数合并</text>\n  <text x=\"314\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">nvfp4_scale：__byte_perm 取 1B</text>\n  <text x=\"314\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">乘 16 + 0x6F806F80 转 BF16×2</text>\n  <text x=\"314\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">两项位技巧使乘积带 2⁻⁸ 因子</text>\n  <text x=\"314\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">Marlin 预处理全局缩放带 2¹¹⁹</text>\n  <text x=\"314\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合并补偿：2⁻¹¹⁹ × 2⁸ = 2⁻¹¹¹!</text>\n\n  <line x1=\"560\" y1=\"134\" x2=\"584\" y2=\"134\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"588\" y=\"46\" width=\"230\" height=\"176\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"703\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 双级缓存防污染纪律</text>\n  <text x=\"602\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 权重仅用一次、体积庞大</text>\n  <text x=\"602\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• SM120 权重加载用</text>\n  <text x=\"602\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  L1::no_allocate 保护激活</text>\n  <text x=\"602\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• SM100 权重 TMA 加载用</text>\n  <text x=\"602\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  L2::evict_first 优先驱逐</text>\n  <text x=\"602\" y=\"208\" font-size=\"12\" fill=\"var(--muted-foreground)\">把宝贵片上缓存留给复用的激活</text>\n</svg>",
+      "svg_caption": "图解 3：SM120 免分支 E2M1 位反量化指数补偿链路（2⁻¹¹¹）与 L1/L2 双级防污染策略",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q5（判断 · T）&amp; Q16（填空）：</strong>权重作 A（切满 m=16）、1..8 词元作 B（落入 n=8）零空行浪费；全局缩放补偿 <code>2^-111</code>（<code>0x1p-111f</code>）一步抵消 Marlin 2¹¹⁹ 与位技巧 2⁻⁸；5~8 词元时 <code>gate_up</code> 启 <code>8</code> 个 Warp 以维持共享内存 <code>red</code> 恒为 32 KB。</li>\n  <li><strong>Q6（判断 · F）&amp; Q11（多选 · A, B, C）&amp; Q12（多选 · A, B, C）&amp; Q17（填空）：</strong>流式权重在 SM120 上挂 <code>L1::no_allocate</code> 护 L1，在 SM100 上挂 <code>L2::evict_first</code> 护 L2；<code>gate_up</code> 必须在最末尾触发 PDL 防止 <code>down</code> 阻塞 CTA 抢占 SM 挤走上游尾波，而 <code>down</code> 趁 <code>PDLWaitPrimary</code> 前的窗口抢跑建路由并批量发射 <code>prefetch.global.L2</code> 预取权重！</li>\n</ul>\n<p><strong>解答题 Q21 &amp; Q22 采分要点：</strong>Q21 需答透资源挤占反转根因、两项无依赖抢跑（建路由 + L2 预取）以及 Gate/Up 与 Down 维度比例决定的切分粒度差异；Q22 需给出 2⁻¹¹¹ 严格指数推导、SM120 vs SM100 双级缓存防污染路径，以及覆盖 M=1 / 2..8 / 9..2048 / &gt;2048 四档的完整 MoE 算子选型树。</p>"
+    }
+  ]
+}

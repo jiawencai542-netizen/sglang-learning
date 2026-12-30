@@ -1,0 +1,912 @@
+{
+  "id": "ch04_03",
+  "chapter": 4,
+  "section": "4.3",
+  "title": "并行规约（Parallel Reduction）七级性能优化与网格跨步循环",
+  "subtitle": "从算术强度 0.25 FLOP/B 的访存极限出发，完整推演 V1 至 V7 七级经典优化如何逐层斩除分支发散、Bank 冲突与线程空转，迈向两级洗牌 CTA 规约与网格跨步循环。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.3 Roofline 屋顶线模型：算术强度、计算受限与访存受限",
+    "2.3 128-bit 向量化读写（float4）与合并访存",
+    "3.2 Bank 冲突精算与消除策略",
+    "4.1 Warp 洗牌指令（Shuffle）与零共享内存蝶形寄存器通信"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "并行规约的 Roofline 访存受限本质与复杂度模型",
+      "summary": "掌握树形并行规约 O(N) 总工作量与 O(log N) 并行步深度的复杂度特征，定量证明 FP32 规约算术强度仅 0.25 FLOP/Byte，优化唯一最高目标是吃满片外显存带宽。"
+    },
+    {
+      "id": "K2",
+      "name": "共享内存规约前三级演进（V1→V2→V3）排雷",
+      "summary": "吃透 V1 交错取模引发的分支发散、V2 连续索引反遭 2/4/8/16-Way Bank 冲突反噬、以及 V3 顺序逆向折半如何同时达成零发散与零 Bank 冲突。"
+    },
+    {
+      "id": "K3",
+      "name": "首轮加载即累加（V4）与末级洗牌替代（V5/V6）",
+      "summary": "理解加载时即合并两个元素消灭 50% 闲置线程的翻倍收益，彻底厘清旧式 volatile 省同步在 Volta+ 独立线程调度下为何失效、以及现代洗牌蝶形终结末级共享内存规约的必然性。"
+    },
+    {
+      "id": "K4",
+      "name": "V7 网格跨步循环（Grid-Stride Loop）与 128-bit 向量化加载",
+      "summary": "掌握每线程先借网格跨步循环与 128-bit 宽向量指令在寄存器内连续吞吐并累加大量元素的机制，实现硬件并发规模与输入长度解耦、延迟隐藏拉满与带宽触顶。"
+    },
+    {
+      "id": "K5",
+      "name": "现代工业级两级 CTA 规约架构与同步契约辨析",
+      "summary": "精通“束内零 SMEM 蝶形规约 → 每束写 1 格极小 SMEM（≤128B）→ 唯一 1 次块同步 → 束间洗牌收尾”的现代标准架构，并分辨全员免二次同步返回与单槽写回契约。"
+    },
+    {
+      "id": "K6",
+      "name": "跨线程块全局规约策略与工程权衡",
+      "summary": "对比两遍多核归约（Two-Pass）、单遍末尾原子聚合（Single-Pass Atomic）与原子计数末块接力方案在确定性精度（批量不变性）、启动延迟与 CUDA Graph 兼容性上的取舍。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、性能第一性原理",
+      "title": "并行规约的 Roofline 诊断：为什么 0.25 FLOP/Byte 注定这是一场显存带宽攻坚战？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p><strong>并行规约（Parallel Reduction）</strong>是将一个包含 <code>N</code> 个元素的向量，按照满足结合律（且通常满足交换律）的二元运算符（如求和、求最大值、求最小值、按位与/或），折叠为单一标量结果的基石算子。从大模型的 Softmax 归一化、RMSNorm 方差统计、损失函数汇总，到注意力分块归并，几乎每一个核心算子内部都跳动着并行规约的心脏。</p><p>在串行 CPU 上，对 <code>N</code> 个数求和必须执行 <code>N − 1</code> 步串行依赖加法，时间复杂度为 <strong>O(N)</strong>。而在 GPU 上，利用<strong>二叉树对折归约（Tree-Based Reduction）</strong>，每一步都将两两元素并行相加，使剩余元素减半，从而在仅需 <strong>log₂(N)</strong> 步并行深度内完成全部求和，且总加法次数依然严格保持为 <code>N/2 + N/4 + ... + 1 = N − 1 = O(N)</code>，是一类<strong>工作量最优（Work-Efficient）</strong>的并行算法。</p><p>然而，如果直接套用第 0 章 0.3 节建立的 <strong>Roofline 屋顶线模型</strong>核算 FP32 规约的算术强度（Arithmetic Intensity），你会立刻看清性能瓶颈的真相：为了将 <code>N</code> 个 4 字节单精度浮点数加成一个 4 字节标量，GPU 至少需要从片外高带宽显存（HBM）读入 <code>4N</code> 字节数据（最终只写出 4 字节，可忽略），而总共只做了 <code>N − 1 ≈ N</code> 次浮点加法，因此其理论最高算术强度仅为：</p><div class='tb-callout tint-warning'><strong>FP32 并行规约算术强度铁律：</strong><br/>AI = 总浮点运算量 / 最小片外访存量 ≈ N FLOP / (4N Byte) = <strong>0.25 FLOP/Byte</strong>！<br/>对比现代数据中心 GPU（如 H100 FP32 算力与 HBM 带宽之比约 20 FLOP/Byte），0.25 远低于硬件拐点近 <strong>80 倍</strong>！</div><p>这一铁律一锤定音：并行规约是<strong>极端访存受限（Severely Memory-Bound）</strong>的算子！GPU 庞大的浮点算力单元 98% 以上时间都在闲等数据。衡量一个并行规约核函数优劣的<strong>唯一金标准</strong>，就是它的<strong>有效显存带宽（Effective Bandwidth = 读取字节数 / 核函数耗时）能否逼近硬件 HBM 实测峰值（90%+）</strong>。所有指令开销、分支发散、共享内存 Bank 冲突、同步等待和线程空闲，本质上都是在阻挠 GPU 全速发射片外读请求！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、经典前三阶排雷",
+      "title": "七级演进上半场（V1 → V2 → V3）：逐层斩除分支发散与共享内存 Bank 冲突",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>NVIDIA 经典教材总结了共享内存树形规约的<strong>七级性能优化演进路线（V1 至 V7）</strong>，堪称 GPU 微架构直觉训练的巅峰教科书。我们首先剖析把有效带宽从区区 6% 拉升到 34% 的前三阶蜕变（假设单个线程块含 256 条线程，先把 256 个 FP32 载入共享内存数组）：</p><ul><li><strong>V1 交错取模寻址（Interleaved Addressing · 取模判定）：</strong>第 1 轮步长 <code>s = 1</code>，让所有偶号线程 <code>0, 2, 4, ...</code> 把相邻奇数位加到自己头上；第 2 轮 <code>s = 2</code>，让 4 的倍数号线程 <code>0, 4, 8, ...</code> 累加；每轮通过取模条件「线程号对 2s 取余等于 0」筛选干活线程。这触发了<strong>双杀灾难</strong>：① 同一线程束 32 条线程中一半为真一半为假，产生剧烈的 <strong>SIMT 分支发散</strong>，每束永远只有少部分道干活却消耗完整发射周期；② 32 位整数取模指令极其昂贵（在 GPU 上编译为数十条模拟指令）。有效带宽不足峰值的 <strong>6%</strong>！</li><li><strong>V2 连续线程交错索引（消除发散却误踩 Bank 冲突雷区）：</strong>既然不能让奇偶线程发散，那就让<strong>编号连续的前半部分线程</strong>干活，把它们的逻辑索引重新映射成偶下标：<code>idx = 2 · s · tid</code>，让前 128 条线程（0..127）紧致执行 <code>s[idx] += s[idx + s]</code>！分支发散瞬间消失了（前 4 个线程束全员干活、后 4 个线程束整束跳过）。然而性能测试却大跌眼镜——为什么仅提升了不到 3 倍？套用第 3 章 3.2 节的 <strong>Bank 冲突数论定理</strong>一算便毛骨悚然：首轮 <code>s = 1</code> 时，相邻线程以步长 <strong>2</strong> 读取 <code>s[0], s[2], s[4], ...</code>，触发 <code>gcd(2, 32) = 2-Way</code> Bank 冲突；第 2 轮 <code>s = 2</code> 步长变为 <strong>4</strong>，爆发 <strong>4-Way 冲突</strong>；第 3 轮 <strong>8-Way</strong>，第 4 轮高达 <strong>16-Way 冲突</strong>！刚刚赶跑分支发散，一头栽进了共享内存 Bank 冲突的深渊！</li><li><strong>V3 顺序逆向折半寻址（Sequential Addressing · 双零达标）：</strong>破解之道惊人地简洁——把步长 <code>s</code> 的演化方向<strong>彻底反过来</strong>！不再从 1 翻倍往上走，而是从<strong>块宽的一半（128）逐轮折半减至 1（128 → 64 → 32 → 16 → 8 → 4 → 2 → 1）</strong>。每轮活跃的前 <code>s</code> 条连续线程，各自执行 <code>s[tid] += s[tid + s]</code>。此时看看 Bank 映射：同一线程束内相邻的 32 条线程（例如 T0..T31），第一操作数按步长 1 连续访问 <code>s[0..31]</code>（横跨全部 32 个互异 Bank），第二操作数按步长 1 连续访问 <code>s[128..159]</code>（同样横跨全部 32 个互异 Bank）——<strong>0 路 Bank 冲突、0 束内分支发散、0 次取模指令</strong>，有效带宽立刻跃升至 V1 的近 6 倍！</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">共享内存并行规约前三级演进（V1 → V2 → V3）：分支发散与 Bank 冲突的逐级扫雷</text>\n\n  <!-- V1 -->\n  <rect x=\"20\" y=\"40\" width=\"800\" height=\"80\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"60\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">V1 交错取模寻址（判断：tid % (2s) == 0）· 首轮 s = 1</text>\n  <text x=\"806\" y=\"60\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">致命伤：50% 束内分支发散 + 慢速整数取模</text>\n  <rect x=\"34\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"75\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T0: s0+s1</text>\n  <rect x=\"124\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/><text x=\"165\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">T1: 屏蔽空等</text>\n  <rect x=\"214\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"255\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T2: s2+s3</text>\n  <rect x=\"304\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/><text x=\"345\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">T3: 屏蔽空等</text>\n  <rect x=\"394\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/><text x=\"435\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T4: s4+s5</text>\n  <rect x=\"484\" y=\"70\" width=\"82\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/><text x=\"525\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">T5: 屏蔽空等</text>\n  <rect x=\"574\" y=\"70\" width=\"232\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/><text x=\"690\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">偶道干活、奇道发散，每束仅半数有效</text>\n\n  <!-- V2 -->\n  <rect x=\"20\" y=\"130\" width=\"800\" height=\"80\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"34\" y=\"150\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">V2 连续线程交错索引（idx = 2 · s · tid）· 首轮 s = 1</text>\n  <text x=\"806\" y=\"150\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">新隐患：消除分支发散，却撞上 2/4/8/16-Way Bank 冲突！</text>\n  <rect x=\"34\" y=\"160\" width=\"110\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"89\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T0 → s[0]</text><text x=\"89\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Bank 0</text>\n  <rect x=\"152\" y=\"160\" width=\"110\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"207\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T1 → s[2]</text><text x=\"207\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Bank 2</text>\n  <rect x=\"270\" y=\"160\" width=\"110\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/><text x=\"325\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T16 → s[32]</text><text x=\"325\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">撞 Bank 0!</text>\n  <rect x=\"388\" y=\"160\" width=\"110\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/><text x=\"443\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T17 → s[34]</text><text x=\"443\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">撞 Bank 2!</text>\n  <rect x=\"506\" y=\"160\" width=\"300\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/><text x=\"656\" y=\"183\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">步长 = 2s → 冲突路数 gcd(2s, 32) 逐轮暴涨！</text>\n\n  <!-- V3 -->\n  <rect x=\"20\" y=\"220\" width=\"800\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"34\" y=\"240\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">V3 顺序逆向折半寻址（s 从 块宽/2 折半至 1：s[tid] += s[tid + s]）</text>\n  <text x=\"806\" y=\"240\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">完胜：0 束内分支发散 + 0 Bank 冲突！</text>\n  <rect x=\"34\" y=\"250\" width=\"122\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"95\" y=\"267\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T0: s[0]+s[128]</text><text x=\"95\" y=\"284\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Bank 0（独享）</text>\n  <rect x=\"164\" y=\"250\" width=\"122\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"225\" y=\"267\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T1: s[1]+s[129]</text><text x=\"225\" y=\"284\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Bank 1（独享）</text>\n  <rect x=\"294\" y=\"250\" width=\"144\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"366\" y=\"267\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T31: s[31]+s[159]</text><text x=\"366\" y=\"284\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Bank 31（独享）</text>\n  <rect x=\"446\" y=\"250\" width=\"360\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/><text x=\"626\" y=\"267\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">相邻 32 线程恒以步长 1 连续访问 32 个互异 Bank</text><text x=\"626\" y=\"284\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">整束要么全部干活要么整束退出，绝无半束发散</text>\n</svg>",
+      "svg_caption": "图 1：共享内存规约前三阶演进（V1 分支发散 → V2 2/4/8/16-Way Bank 冲突 → V3 顺序逆向折半双零达标）"
+    },
+    {
+      "badge": "三、吞吐翻倍与跨步跃迁",
+      "title": "七级演进下半场（V4 → V5/V6 → V7）：首轮减半、现代洗牌替代 volatile 与网格跨步循环",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>来到 V3 之后，如果打开 Nsight Compute 仔细审视每个线程块的时间线，你会发现一个触目惊心的浪费：启动了 256 条线程，把 256 个数搬进共享内存后，<strong>整整一半（后 128 条线程）在第一轮折半刚一开始就直接下班摸鱼了</strong>，它们唯一的贡献竟然只是帮别人做了一次全球读入！由此引出彻底榨干硬件的后四阶飞跃：</p><ul><li><strong>V4 加载时首次累加（First Add During Load）：</strong>将启动的线程块总数直接<strong>砍半</strong>！每条线程不再只加载 1 个全局元素，而是一起合并读取两个相距一个块宽的全局元素，直接在寄存器里相加后再写入共享内存：<code>s[tid] = g[i] + g[i + 块宽]</code>。这一改动瞬间消灭了首轮 50% 的纯搬运闲置线程，并砍掉一整轮共享内存同步，吞吐直接暴涨近 <strong>2 倍</strong>！</li><li><strong>V5 末级线程束规约优化与 Volta+ 时代警示：</strong>当步长 <code>s</code> 折半降到 32 及以下时，全块仅剩 0 号线程束这 32 条线程还在干活。旧时代教材（Volta 以前）的做法是给共享内存指针加上 <code>volatile</code> 关键字，并在最后 6 轮直接删掉块级同步栅栏，赌老硬件 32 道强锁步。<strong>务必牢记现代架构铁律：自 Volta（SM70）独立线程调度（ITS）诞生起，无同步的 <code>volatile</code> 共享内存末级展开属于严格未定义数据竞争，必然偶发算错！</strong>在现代 GPU 上，V5 的唯一正确形态是<strong>当步长降至 32 时，直接退出共享内存，改用 4.1 节的带掩码线程束异或洗牌蝶形完成最后 5 轮</strong>——既绝对安全无竞态，又免除了 5 轮共享内存读写的全部延迟！</li><li><strong>V6 模板编译期完全展开（Complete Unrolling）：</strong>将线程块大小设为编译期常量（如 128/256/512），用编译期条件分支完全展开所有 <code>s = 256, 128, 64</code> 对折步骤，彻底消除循环计数加法、跳转比较与寄存器地址算术指令开销。</li><li><strong>V7 网格跨步循环（Grid-Stride Loop）+ 128-bit 宽向量化加载：</strong>与其让每条线程只读 2 个元素（V4），不如把总启动线程数固定在与 GPU 物理 SM 数量相匹配的黄金甜点规模（例如每个 SM 驻留 2~4 个满占用线程块），让每条线程在一个<strong>网格跨步循环</strong>中，每次跨过 <code>总网格线程数 = 块数 × 块宽</code> 的固定步幅，在私有寄存器累加器里连续吞吐并累加数十乃至上百个元素！并且配合第 2 章 2.3 节的 <strong>128-bit 宽向量加载（单条指令连吞 4 个 FP32 或 8 个 BF16）</strong>，把访存指令发射压力压缩 4 倍，同时极大拉长每条线程的独立工作寿命，使规约前的总有效带宽一举突破 HBM 峰值的 <strong>90%~95%</strong>！</li></ul><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>演进阶段</th><th>核心改造动作</th><th>解决的硬件瓶颈</th><th>相对 V1 加速比（典型量级）</th></tr></thead><tbody><tr><td>V1 朴素版</td><td>共享内存交错取模寻址</td><td>基线版本（严重发散 + 慢速取模）</td><td>1.0×（~6% HBM 带宽）</td></tr><tr><td>V2 去发散</td><td>连续线程映射 2s 交错下标</td><td>消除分支发散与取模，但暴露多路 Bank 冲突</td><td>~2.6×（~16% 带宽）</td></tr><tr><td>V3 顺序折半</td><td>步长逆向折半 s = 块宽/2 → 1</td><td>彻底清零 Bank 冲突与束内发散</td><td>~5.6×（~34% 带宽）</td></tr><tr><td>V4 载入即加</td><td>网格减半，每线程读两数相加入 SMEM</td><td>消除首轮 50% 空转线程 + 省 1 次同步</td><td>~9.5×（~58% 带宽）</td></tr><tr><td>V5+V6 末级洗牌展开</td><td>末级 32 道换带掩码洗牌 + 模板全展开</td><td>消灭末级 SMEM 同步、循环开销与 ITS 竞态</td><td>~12.0×（~72% 带宽）</td></tr><tr><td>V7 跨步+向量+两级</td><td>网格跨步循环 + 128-bit 读 + 两级洗牌 CTA</td><td>满额合并读 + 极小 32B SMEM + 解耦规模</td><td><strong>~15.5×（~94% 带宽触顶！）</strong></td></tr></tbody></table></div>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、现代工业级范式",
+      "title": "彻底告别大共享内存对折：两级洗牌 CTA 规约（≤ 128 字节 SMEM + 唯一 1 次同步）",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>站在 4.1 节线程束洗牌的肩膀上回头审视传统 V3~V6：既然每个线程束内部的 32 条线程本来就能用<strong>0 字节共享内存、0 次块级同步</strong>在 5 轮（或 1 条硬件规约指令）内完成局部规约，我们又何必先费力把 256 个甚至 1024 个元素全部塞进共享内存再逐层折半呢？</p><p>把“洗牌优先”贯彻到底，就得到了当今 SGLang、CUTLASS 与 CUB 统一采用的<strong>现代工业级两级线程块规约架构（Two-Level Warp-Shuffle CTA Reduction）</strong>：</p><ol><li><strong>第一级（束内零共享内存规约）：</strong>线程块内全部 <code>W = 块宽 / 32</code> 个线程束（即便最大 1024 线程块也仅有 <code>W = 32</code> 个束）各自在寄存器内执行一次全束异或蝶形规约，瞬间把 1024 个数压缩为区区 <code>W</code> 个束级局部结果。特例：若整个线程块只有 1 个线程束（32 线程），直接返回结果，<strong>全程 0 字节共享内存、0 次块级同步</strong>！</li><li><strong>跨束汇合（极小共享内存 + 唯一同步）：</strong>每个线程束仅由 0 号道（<code>lane == 0</code>）把本束结果写入极小的共享内存数组 <code>smem[warp_id]</code>——对于 256 线程块只需 <strong>8 × 4 = 32 字节</strong>，即使最大 1024 线程块也只需 <strong>32 × 4 = 128 字节</strong>！紧接着插入整个块级规约中<strong>唯一必须的 1 次块级同步栅栏</strong>。</li><li><strong>第二级（束间终级洗牌）与两种返回契约的精妙权衡：</strong>同步之后，共享内存里只有 <code>W ≤ 32</code> 个元素，正好放进 1 个线程束的 32 条道中（道号 <code>&lt; W</code> 读 <code>smem[lane]</code>，其余道填数学幺元如 0 或 −∞）做最后一次异或蝶形规约。这里存在两种截然不同的工业接口契约（详见下方图 2 与源码卡片）：<ul><li><strong>范式 A（全员齐算免二次同步）：</strong>让块内<strong>每一个线程束</strong>都同时读取这 <code>W</code> 个共享槽位（跨束同地址读由硬件免费广播，0 Bank 冲突）并各自做一次束内蝶形规约直接返回标量！妙处在于：<strong>全体线程立即同步拿到最终块总和，彻底省去写回 <code>smem[0]</code> 与第 2 次块级同步栅栏！</strong></li><li><strong>范式 B（仅 0 号束算完写 <code>smem[0]</code>）：</strong>仅让 0 号线程束执行第二级洗牌并把最终值写进 <code>smem[0]</code>，省下其他线程束的 5 轮洗牌算力；但<strong>必须格外小心</strong>——该函数内部不附带尾部块级同步，如果块内其他线程束随后要读 <code>smem[0]</code>（如 Softmax 减全局最大值），<strong>调用方必须在读取前手动补加第 2 次块级同步</strong>，否则将酿成严重的数据竞争！</li></ul></li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"280\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">现代工业级两级 CTA 规约（以 256 线程 / 8 Warp 为例）：零冲突 32 字节 SMEM + 唯一 1 次同步</text>\n\n  <!-- Stage 1: 8 Warps -->\n  <text x=\"24\" y=\"54\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 1 级：8 个线程束各自独立执行寄存器蝶形规约（0 字节共享内存、0 同步）</text>\n  <rect x=\"24\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"69\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 0</text><text x=\"69\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w0)</text>\n  <rect x=\"122\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"167\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 1</text><text x=\"167\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w1)</text>\n  <rect x=\"220\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"265\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 2</text><text x=\"265\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w2)</text>\n  <rect x=\"318\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"363\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 3</text><text x=\"363\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w3)</text>\n  <rect x=\"416\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"461\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 4</text><text x=\"461\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w4)</text>\n  <rect x=\"514\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"559\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 5</text><text x=\"559\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w5)</text>\n  <rect x=\"612\" y=\"64\" width=\"90\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"657\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 6</text><text x=\"657\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w6)</text>\n  <rect x=\"710\" y=\"64\" width=\"106\" height=\"44\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"763\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Warp 7</text><text x=\"763\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32→1 (w7)</text>\n\n  <!-- Arrows into SMEM -->\n  <line x1=\"69\" y1=\"108\" x2=\"210\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"265\" y1=\"108\" x2=\"330\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"559\" y1=\"108\" x2=\"490\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"763\" y1=\"108\" x2=\"610\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.4\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Tiny SMEM + 1 sync -->\n  <rect x=\"130\" y=\"134\" width=\"580\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">每束仅 L0 写入 1 格极小共享内存 smem[0..7]（仅 32 字节！） → 全块唯一 1 次同步栅栏</text>\n\n  <!-- Two Paths of Stage 2 -->\n  <line x1=\"280\" y1=\"170\" x2=\"220\" y2=\"194\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"560\" y1=\"170\" x2=\"620\" y2=\"194\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Path A: Broadcast Return (reduce_sum) -->\n  <rect x=\"24\" y=\"198\" width=\"386\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"217\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">范式 A：全员读 smem 并各做洗牌（cta::reduce_sum）</text>\n  <text x=\"217\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全部 8 束各自读 smem[0..7]（跨束多播 0 冲突）再蝶形求和</text>\n  <text x=\"217\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全体 256 线程直接返回值，彻底省掉末尾第 2 次块级同步！</text>\n\n  <!-- Path B: Warp 0 Writeback (reduce_max) -->\n  <rect x=\"430\" y=\"198\" width=\"386\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"623\" y=\"218\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">范式 B：仅 Warp 0 规约写 smem[0]（cta::reduce_max）</text>\n  <text x=\"623\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅 0 号束读取 smem[0..7] 并蝶形求最大，最终写入 smem[0]</text>\n  <text x=\"623\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">若其余线程束后续需读取 smem[0]，调用方必须补第 2 次同步！</text>\n</svg>",
+      "svg_caption": "图 2：现代工业级两级 CTA 规约（8 束共仅需 32 字节 SMEM 与 1 次块同步）及两种末尾返回同步契约对比"
+    },
+    {
+      "badge": "五、跨越线程块边界",
+      "title": "跨 CTA 全局归并三策：两遍多核归约、单遍原子聚合与末块接力权衡",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>通过 V7 网格跨步循环 + 两级 CTA 规约，GPU 上并发执行的 <code>G</code> 个线程块（例如在 H100 上启动 264~528 个线程块即可打满全部 132 个 SM）各自产出了 1 个块级局部和。由于 CUDA 编程模型不提供免费的跨普通线程块全局同步（除非使用昂贵的 Cooperative Grid Sync），要把这 <code>G</code> 个块级局部和合并成最终的单一标量，工程上有三大经典归并范式：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>跨块归并范式</th><th>核心执行机制</th><th>数值确定性（批量不变性）</th><th>工程优势与适用场景</th></tr></thead><tbody><tr><td><strong>策略 1：两遍多核规约（Two-Pass Reduction）</strong></td><td>核 1 启动 G 个块写出 G 个局部和至临时缓冲；核 2 仅启动 <strong>1 个线程块</strong>规约这 G 个数</td><td><strong>100% 严格确定性</strong>（每次累加顺序完全固定）</td><td>彻底零全局原子竞争，适配任意复杂自定义归约（如 Welford 方差对 / (max, sum) 对）；代价是多 1 次约 2~3 μs 核启动及极小临时缓冲</td></tr><tr><td><strong>策略 2：单遍末尾原子聚合（Single-Pass Atomic）</strong></td><td>每个线程块规约完毕后，仅由块内 0 号线程发起 <strong>1 次全局原子加</strong>汇入唯一输出标量（需预先清零）</td><td><strong>非确定性</strong>（块完成顺序随机，FP32 舍入末位微小漂移）</td><td>无需额外临时缓冲与第二次核启动，在 G ≤ 512 时全局仅数百次原子加，L2 延迟微乎其微；适合仅支持硬件原子的简单求和/最值</td></tr><tr><td><strong>策略 3：单遍原子计数末块接力（Threadfence Last-Block）</strong></td><td>各块写局部和 → 设备级内存栅栏 → 原子递增完成计数器；抢到 <code>G − 1</code> 的<strong>最后一个块</strong>负责归并全部 G 个局部和</td><td><strong>100% 严格确定性</strong>（由唯一末块按固定下标汇总）</td><td>兼顾“单次核启动”与“严格确定性顺序”，亦支持任意自定义复合结构体规约；但实现需严控内存序与计数器清零（尤其 CUDA Graph 复用时）</td></tr></tbody></table></div><p>在现代大模型推理框架（如 SGLang）中，对于每一行独立归约的算子（如隐藏维度 H = 4096/8192 的 RMSNorm、Softmax），通常直接把<strong>一整行交给 1 个线程块（或 1 个线程束）独立承包</strong>，从而根本不需要跨块规约！而对于超长序列 Split-KV 注意力归并或全局损失函数汇总，则视“是否要求严格批量不变性（Batch Invariance）”在策略 1（两遍确定性归并）与策略 2（单遍极速原子聚合）之间精准择优。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "并行规约七级性能优化演进：从 6% 到 94% HBM 带宽的逐层破壁沙盘",
+    "subtitle": "5 步定量追踪 32M 个 FP32（128 MB）全局求和在 3000 GB/s HBM 峰值卡上的有效带宽跃迁，亲历每一个硬件瓶颈的诊断与消灭。",
+    "steps": [
+      {
+        "badge": "第 1 步（V1）",
+        "title": "交错取模寻址：SIMT 分支发散与昂贵取模双重锁死",
+        "desc": "每个线程块加载 256 个 FP32 入共享内存，用 `tid % (2*s) == 0` 挑选偶数道累加。每束内奇偶道严重发散，叠加 32 位整数取模的多指令软件模拟，计算流水线彻底堵塞，HBM 读取远未吃满。",
+        "metrics": [
+          {
+            "label": "有效 HBM 带宽",
+            "value": "180 GB/s (6%)",
+            "tone": "warning"
+          },
+          {
+            "label": "束内分支发散",
+            "value": "50%~97% 严重发散",
+            "tone": "warning"
+          },
+          {
+            "label": "共享内存用量/块",
+            "value": "1024 字节",
+            "tone": "primary"
+          },
+          {
+            "label": "相对 V1 加速比",
+            "value": "1.0× 基线",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "诊断结论：极端访存受限算子却被糟糕的指令发散与取模延迟拖成“指令发射受限”！",
+        "points": [
+          "FP32 求和算术强度仅 0.25 FLOP/B，性能目标应紧盯 3000 GB/s 显存带宽。",
+          "V1 首轮 s=1 时，每个 32 线程束里 16 条奇道空等；到 s=16 时每束仅 1 条道工作、31 道陪跑。",
+          "32 位整数取模无原生单周期硬件指令，会被编译器展开为冗长的乘法移位序列。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">并行规约七级演进有效显存带宽阶梯图（基准：HBM 峰值 3000 GB/s · 32M FP32 求和）</text>\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">V1 交错取模</text><rect x=\"176\" y=\"48\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"2\"/><rect x=\"178\" y=\"50\" width=\"26\" height=\"18\" rx=\"3\" fill=\"var(--error)\" opacity=\"1.0\"/><text x=\"634\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">180 GB/s (6%)</text><text x=\"28\" y=\"96\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V2 连续索引</text><rect x=\"176\" y=\"80\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"96\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"128\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V3 顺序折半</text><rect x=\"176\" y=\"112\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"160\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V4~6 载加+洗牌</text><rect x=\"176\" y=\"144\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"192\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V7 跨步+128b+两级</text><rect x=\"176\" y=\"176\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text>\n  <rect x=\"28\" y=\"206\" width=\"784\" height=\"28\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前瓶颈：每束半数线程分支发散 + 慢速取模指令，SM 算力与 HBM 带宽双重沉睡</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步（V2）",
+        "title": "连续线程交错索引：赶走分支发散，却撞上多路 Bank 冲突",
+        "desc": "改写为连续前部线程干活并按 `idx = 2 * s * tid` 访问共享内存，成功消除取模与束内发散。但相邻线程的共享内存步长变成了 2、4、8、16，触发愈演愈烈的 2-Way 至 16-Way Bank 冲突！",
+        "metrics": [
+          {
+            "label": "有效 HBM 带宽",
+            "value": "480 GB/s (16%)",
+            "tone": "warning"
+          },
+          {
+            "label": "束内分支发散",
+            "value": "大幅消除（整束退出）",
+            "tone": "success"
+          },
+          {
+            "label": "最大 Bank 冲突",
+            "value": "高达 16-Way 冲突！",
+            "tone": "warning"
+          },
+          {
+            "label": "相对 V1 加速比",
+            "value": "2.6×",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "诊断结论：第 3 章定理 `gcd(步长, 32)` 精准应验——步长 2s 令片上 SRAM 带宽惨遭腰斩再腰斩！",
+        "points": [
+          "s=1 时 T0 访 Bank 0、T16 访 s[32] 同撞 Bank 0（2-Way 冲突）。",
+          "s=4 时步长为 8，T0/T4/T8/T12/T16/T20/T24/T28 八道齐撞 Bank 0（8-Way 冲突，耗时 8 拍）！",
+          "想要彻底消除共享内存 Bank 冲突，相邻线程的访问步长必须保持为 1（奇数）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">并行规约七级演进有效显存带宽阶梯图（基准：HBM 峰值 3000 GB/s · 32M FP32 求和）</text>\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V1 交错取模</text><rect x=\"176\" y=\"48\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"50\" width=\"26\" height=\"18\" rx=\"3\" fill=\"var(--error)\" opacity=\"0.55\"/><text x=\"634\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">180 GB/s (6%)</text><text x=\"28\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">V2 连续索引</text><rect x=\"176\" y=\"80\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"2\"/><rect x=\"178\" y=\"82\" width=\"70\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"1.0\"/><text x=\"634\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">480 GB/s (16%)</text><text x=\"28\" y=\"128\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V3 顺序折半</text><rect x=\"176\" y=\"112\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"128\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"160\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V4~6 载加+洗牌</text><rect x=\"176\" y=\"144\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"192\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V7 跨步+128b+两级</text><rect x=\"176\" y=\"176\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text>\n  <rect x=\"28\" y=\"206\" width=\"784\" height=\"28\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前瓶颈：分支发散消失，但 2·s 步长制造剧烈 2/4/8/16-Way Bank 冲突，片上延迟飙升</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步（V3）",
+        "title": "顺序逆向折半寻址：零发散 + 零 Bank 冲突双双达标",
+        "desc": "将折叠步长反转，从 `块宽/2 = 128` 逐轮折半至 1，每条活跃线程执行 `s[tid] += s[tid + s]`。同一线程束相邻 32 条道恒定以步长 1 连续读取 32 个互异 Bank，Bank 冲突彻底清零！",
+        "metrics": [
+          {
+            "label": "有效 HBM 带宽",
+            "value": "1020 GB/s (34%)",
+            "tone": "primary"
+          },
+          {
+            "label": "共享内存 Bank 冲突",
+            "value": "0 路（100% 满速）",
+            "tone": "success"
+          },
+          {
+            "label": "首轮空转线程比例",
+            "value": "仍高达 50%！",
+            "tone": "warning"
+          },
+          {
+            "label": "相对 V1 加速比",
+            "value": "5.6×",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "诊断结论：片上冲突已清零，新瓶颈浮出水面——全块一半线程读完 1 个数就原地退休！",
+        "points": [
+          "s = 128, 64, 32 时，前 128/64/32 条线程全部以整束形态连续无冲突工作。",
+          "但全局启动了 N 条线程，其中 N/2 条线程从未做过哪怕一次加法，白耗一半块调度与同步成本。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">并行规约七级演进有效显存带宽阶梯图（基准：HBM 峰值 3000 GB/s · 32M FP32 求和）</text>\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V1 交错取模</text><rect x=\"176\" y=\"48\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"50\" width=\"26\" height=\"18\" rx=\"3\" fill=\"var(--error)\" opacity=\"0.55\"/><text x=\"634\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">180 GB/s (6%)</text><text x=\"28\" y=\"96\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V2 连续索引</text><rect x=\"176\" y=\"80\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"82\" width=\"70\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"0.55\"/><text x=\"634\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">480 GB/s (16%)</text><text x=\"28\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">V3 顺序折半</text><rect x=\"176\" y=\"112\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"2\"/><rect x=\"178\" y=\"114\" width=\"149\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"1.0\"/><text x=\"634\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1020 GB/s (34%)</text><text x=\"28\" y=\"160\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V4~6 载加+洗牌</text><rect x=\"176\" y=\"144\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text><text x=\"28\" y=\"192\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V7 跨步+128b+两级</text><rect x=\"176\" y=\"176\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text>\n  <rect x=\"28\" y=\"206\" width=\"784\" height=\"28\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前瓶颈：Bank 冲突彻底清零！但首轮读入后整整一半线程立即闲置，吞吐仍被腰斩</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步（V4~V6）",
+        "title": "载入即累加 + 末级洗牌蝶形替代同步 + 模板完全展开",
+        "desc": "网格块数直接砍半，每线程从全局内存读取 2 个数在寄存器相加后再入共享内存（V4）；末级 32 线程摒弃过时且在 Volta+ 竞态崩溃的 volatile，全面换用 5 轮带掩码洗牌蝶形（V5）并编译期展开（V6）！",
+        "metrics": [
+          {
+            "label": "有效 HBM 带宽",
+            "value": "2160 GB/s (72%)",
+            "tone": "primary"
+          },
+          {
+            "label": "线程块启动总量",
+            "value": "直接砍半（−50%）",
+            "tone": "success"
+          },
+          {
+            "label": "末级 32 道同步",
+            "value": "全走洗牌（安全免同步）",
+            "tone": "success"
+          },
+          {
+            "label": "相对 V1 加速比",
+            "value": "12.0×",
+            "tone": "success"
+          }
+        ],
+        "status_line": "诊断结论：带宽跨过 70% 大关！进一步压榨需减少每线程只做 2 次访存导致的循环与块切换尾耗。",
+        "points": [
+          "加载即累加直接消除了 50% 仅做数据搬运的闲置线程与 1 轮块级同步。",
+          "Volta+ 独立线程调度下严禁靠 volatile 省同步，必须用带掩码洗牌原语保证束内安全汇聚。",
+          "模板全展开消除循环变量递增与条件跳转，释放指令发射槽给全局加载指令。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">并行规约七级演进有效显存带宽阶梯图（基准：HBM 峰值 3000 GB/s · 32M FP32 求和）</text>\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V1 交错取模</text><rect x=\"176\" y=\"48\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"50\" width=\"26\" height=\"18\" rx=\"3\" fill=\"var(--error)\" opacity=\"0.55\"/><text x=\"634\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">180 GB/s (6%)</text><text x=\"28\" y=\"96\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V2 连续索引</text><rect x=\"176\" y=\"80\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"82\" width=\"70\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"0.55\"/><text x=\"634\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">480 GB/s (16%)</text><text x=\"28\" y=\"128\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V3 顺序折半</text><rect x=\"176\" y=\"112\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"114\" width=\"149\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"0.55\"/><text x=\"634\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1020 GB/s (34%)</text><text x=\"28\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">V4~6 载加+洗牌</text><rect x=\"176\" y=\"144\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"2\"/><rect x=\"178\" y=\"146\" width=\"316\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" opacity=\"1.0\"/><text x=\"634\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2160 GB/s (72%)</text><text x=\"28\" y=\"192\" font-size=\"12\" font-weight=\"400\" fill=\"var(--muted-foreground)\">V7 跨步+128b+两级</text><rect x=\"176\" y=\"176\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><text x=\"634\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">待优化解锁...</text>\n  <rect x=\"28\" y=\"206\" width=\"784\" height=\"28\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">当前瓶颈：载入即累加令线程数减半、末级 32 道换洗牌消灭多余同步，逼近显存发射极限</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步（V7 + 两级 CTA）",
+        "title": "网格跨步循环 + 128-bit 宽向量化 + 32 字节两级洗牌 CTA 终极形态",
+        "desc": "启动刚好填满全卡 SM 的固定网格（如 512 块 × 256 线程），每条线程先以 128-bit float4 宽向量跨步循环把成百上千元素压入私有寄存器累加器；最后仅凭 32 字节共享内存与 1 次块同步完成两级洗牌规约！",
+        "metrics": [
+          {
+            "label": "有效 HBM 带宽",
+            "value": "2820 GB/s (94%!)",
+            "tone": "success"
+          },
+          {
+            "label": "共享内存用量/块",
+            "value": "仅 32 字节（降 32×）",
+            "tone": "success"
+          },
+          {
+            "label": "块级同步次数",
+            "value": "全块仅 1 次！",
+            "tone": "success"
+          },
+          {
+            "label": "相对 V1 加速比",
+            "value": "15.6×（触及硬件极限）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "终极稳态：有效带宽直逼 HBM 物理天花板，且共享内存消耗降至微不足道的 32 字节！",
+        "points": [
+          "网格跨步循环让线程数彻底解耦数据规模，每个线程在寄存器内吞吐大量数据，大幅稀释尾部归约成本。",
+          "128-bit 宽向量读入将单条读指令数据量放大 4 倍，显著降低 Warp 调度器发射压力。",
+          "先束内蝶形再跨束汇合的两级架构将 SMEM 从 1024B 压缩至 32B，极大释放 Occupancy。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">并行规约七级演进有效显存带宽阶梯图（基准：HBM 峰值 3000 GB/s · 32M FP32 求和）</text>\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V1 交错取模</text><rect x=\"176\" y=\"48\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"50\" width=\"26\" height=\"18\" rx=\"3\" fill=\"var(--error)\" opacity=\"0.55\"/><text x=\"634\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">180 GB/s (6%)</text><text x=\"28\" y=\"96\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V2 连续索引</text><rect x=\"176\" y=\"80\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"82\" width=\"70\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"0.55\"/><text x=\"634\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">480 GB/s (16%)</text><text x=\"28\" y=\"128\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V3 顺序折半</text><rect x=\"176\" y=\"112\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"114\" width=\"149\" height=\"18\" rx=\"3\" fill=\"var(--warning)\" opacity=\"0.55\"/><text x=\"634\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">1020 GB/s (34%)</text><text x=\"28\" y=\"160\" font-size=\"12\" font-weight=\"400\" fill=\"var(--foreground)\">V4~6 载加+洗牌</text><rect x=\"176\" y=\"144\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1\"/><rect x=\"178\" y=\"146\" width=\"316\" height=\"18\" rx=\"3\" fill=\"var(--primary)\" opacity=\"0.55\"/><text x=\"634\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2160 GB/s (72%)</text><text x=\"28\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">V7 跨步+128b+两级</text><rect x=\"176\" y=\"176\" width=\"445\" height=\"22\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"2\"/><rect x=\"178\" y=\"178\" width=\"413\" height=\"18\" rx=\"3\" fill=\"var(--success)\" opacity=\"1.0\"/><text x=\"634\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2820 GB/s (94%)</text>\n  <rect x=\"28\" y=\"206\" width=\"784\" height=\"28\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">终极稳态：网格跨步循环 + 128-bit 宽向量读入 + 两级 32B 极小共享内存规约，逼近 HBM 极限 94%！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "你已从原理层面贯通了并行规约的 Roofline 瓶颈、七级经典演进及现代两级洗牌 CTA 架构。现在我们来精读 SGLang 真实核函数库中 `cta.cuh`、`moe_align_kernel.cu` 与 `warp.cuh` 的工业级落地代码，重点品味每一处同步栅栏的精打细算！",
+    "dictionary": [
+      {
+        "concept": "编译期定长 CTA 两级求和（全员免二次同步返回）",
+        "symbol": "device::cta::reduce_sum<kNumThreads>",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "note": "单束时 0 字节 SMEM 直返；多束时仅需 kNumWarps 槽位与 1 次 __syncthreads()，全员洗牌免尾部同步"
+      },
+      {
+        "concept": "动态块宽 CTA 两级求最大（单槽写回契约）",
+        "symbol": "device::cta::reduce_max",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "note": "支持运行时任意 blockDim.x；仅 Warp 0 汇总并写 smem[0]，调用方读取 smem[0] 前须自补同步"
+      },
+      {
+        "concept": "网格跨步循环（Grid-Stride Loop）标准范式",
+        "symbol": "stride = blockDim.x * gridDim.x",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_align_kernel.cu",
+        "note": "每线程从全局 tid 出发按全网格总线程数跨步遍历，自然兼容任意输入长度并保持每轮合并访存"
+      },
+      {
+        "concept": "束级自动最大合并向量宽度推算",
+        "symbol": "LoadStorePattern::get_vec_bytes / warp::load_bytes",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "note": "编译期通过 std::gcd 自动推导最优 4B/8B/16B 宽向量加载宽度，确保 128B 合并事务满速发射"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：cta::reduce_sum（全员免二次同步）",
+        "title": "SGLang cta.cuh：工业级两级洗牌 CTA 求和与“单次同步全员返回”神技",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "lines": "L27-L40",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在 RMSNorm 或 Softmax 的块级求和中，传统两级规约在 0 号束算完写回 <code>smem[0]</code> 后，必须插入<strong>第 2 次 <code>__syncthreads()</code></strong> 才能让其余线程束安全读取总和，平添一整拍块级阻塞延迟。</p><p><strong>核心设计逻辑：</strong><code>cta::reduce_sum&lt;kNumThreads&gt;</code> 首先用 <code>if constexpr (kNumWarps == 1)</code> 为单线程束提供零共享内存、零同步直通捷径；在多束场景下，各束先完成束内 <code>warp::reduce_sum</code>，仅每束 0 号道写入极小缓冲 <code>smem[warp_id]</code>（仅需 <code>kNumThreads / 32</code> 格），然后执行全函数<strong>唯一 1 次</strong> <code>__syncthreads()</code>。紧接着最惊艳的一笔来了：<strong>所有线程束同时读取 <code>smem[lane]</code>（越界道填 0）并各自执行一次束内 <code>warp::reduce_sum</code></strong>！因为同地址跨束读由硬件免费广播且无写回依赖，全体线程在寄存器里直接拿到完全一致的块级总和，彻底省去了第 2 次块级同步栅栏！</p>",
+        "code": "// 定长线程块（CTA）级两级求和：仅消耗 kNumThreads/32 格共享内存，全员返回且免末尾二次同步！\ntemplate <int kNumThreads, typename T>\nSGL_DEVICE T reduce_sum(T value, T* smem) {\n  static_assert(kNumThreads % kWarpThreads == 0);             // 编译期硬性约束：块宽必为 32 的整数倍\n  constexpr auto kNumWarps = kNumThreads / kWarpThreads;      // 编译期算出线程束总数（如 256 线程 → 8 束）\n\n  // 第 1 级：每个线程束内部零共享内存异或蝶形全规约\n  value = warp::reduce_sum(value);\n\n  // 编译期单束特化：整个 CTA 仅 1 个 Warp 时直接返回，0 字节 SMEM、0 次同步！\n  if constexpr (kNumWarps == 1) {\n    return value;\n  } else {\n    const auto lane = threadIdx.x % kWarpThreads;\n    // 每束仅 0 号道写出 1 个束级局部和（8 束仅写 8 格 = 32 字节，无冲突）\n    if (lane == 0) smem[threadIdx.x / kWarpThreads] = value;\n    __syncthreads();                                          // 全函数唯一 1 次块级同步栅栏\n\n    // 神技：全部线程束并行读取 smem[0..kNumWarps-1]（多束同址读触发硬件免费广播），\n    // 越界道填充求和幺元 T{0}，各自执行 1 次束内洗牌求和后直接返回，省去写 smem[0] 与第 2 次同步！\n    return warp::reduce_sum(lane < kNumWarps ? smem[lane] : T{0});\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2：cta::reduce_max（单槽写回与同步契约）",
+        "title": "SGLang cta.cuh：动态块宽两级求最大与调用方同步契约深度对照",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/cta.cuh",
+        "lines": "L57-L69",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>当线程块尺寸在运行时才确定（非模板常量）时，需要支持动态 <code>blockDim.x</code> 的通用块级求最大值原语，同时尽量减少冗余的块级同步。</p><p><strong>核心设计逻辑：</strong>与卡片 1 形成极佳对照——<code>cta::reduce_max</code> 第 1 级同样先做 <code>warp::reduce_max</code>，并将结果写入 <code>smem[warp_id]</code>（注意此处束内 32 道同写同一位置，虽合法但比 <code>if (lane == 0)</code> 略增写事务）。同步之后，本函数仅令 <code>warp_id == 0</code> 读取各束局部最大值（越界道填数学幺元 <code>min_value = -INFINITY</code>）完成第 2 级规约并写入 <code>smem[0]</code>，随后直接返回、<strong>不内置第 2 次 <code>__syncthreads()</code></strong>。源码特别用注释警示：若后续仅 0 号线程读取 <code>smem[0]</code> 写全局，省下 1 次同步；但若其他线程束也要读 <code>smem[0]</code>（如 Softmax），调用方必须自行补加 <code>__syncthreads()</code>！</p>",
+        "code": "// 动态块宽 CTA 级求最大：仅由 Warp 0 汇总写入 smem[0]，末尾不内置二次同步\ntemplate <typename T>\nSGL_DEVICE void reduce_max(T value, float* smem, float min_value = -INFINITY) {\n  const uint32_t warp_id = threadIdx.x / kWarpThreads;\n  // 第 1 级：束内蝶形求最大，各束结果落地共享内存 smem[warp_id]\n  smem[warp_id] = warp::reduce_max(value);\n  __syncthreads();                                            // 第 1 次块同步：保证所有束的局部最大值对 Warp 0 可见\n\n  // 第 2 级：仅 0 号线程束接管，将最多 32 个束级最大值规约为最终块级最大值\n  if (warp_id == 0) {\n    const auto tx = threadIdx.x;\n    // 动态边界检查：tx * 32 < blockDim.x 等价于 tx < 实际束数；越界道填求最大幺元 -INFINITY\n    const auto local_value = tx * kWarpThreads < blockDim.x ? smem[tx] : min_value;\n    const auto max_value = warp::reduce_max(local_value);\n    smem[0] = max_value;                                      // 唯一终值存回共享内存首槽 smem[0]\n  }\n  // 关键接口契约：此处不额外执行 __syncthreads()！\n  // 若仅需 Warp 0 后续使用可省去一次栅栏；若 Warp 1..N 需读取 smem[0]，调用方必须手动补同步！\n}"
+      },
+      {
+        "tab_label": "卡片 3：网格跨步循环与自动向量宽加载",
+        "title": "工业实战：网格跨步循环解耦规模与编译期最大合并向量粒度推导",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/warp.cuh",
+        "lines": "L272-L304",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在 V7 规约中，要想把 HBM 读带宽压榨到 94%+，每条线程必须既能靠网格跨步循环吞吐任意长度输入，又必须自动选用尽量宽的对齐向量加载粒度（16B/8B/4B）以保证每拍 128B 满额合并访问并压低指令发射比。</p><p><strong>核心设计逻辑：</strong><code>LoadStorePattern::get_vec_bytes</code> 在编译期通过 <code>std::gcd</code> 自动推导最宽的合法无越界合并向量宽度：当单次待拷贝字节数 <code>kBytes</code> 恰好能被 <code>4 * 32 = 128B</code> 整除时，将每道负责字节 <code>kBytes / 32</code> 与硬件最大单道宽度（如 16B）取最大公约数，直接触发 128-bit 满载合并读写；否则至少保底 128B 合并对齐（最大 4B），完美衔接 V7 规约的向量化读入与尾部安全回退。</p>",
+        "code": "// SGLang 线程束级协作宽向量读写模式：编译期自动推导最优合并向量字节宽度\nstruct LoadStorePattern {\n  using enum LoadStoreBytes::type;\n  enum type : int64_t {\n    WARP_UNIFORM_GMEM = -MAX_GMEM, // 优先保证整束 32 道均匀满载合并访问全局显存（16B 优先）\n    WARP_UNIFORM_SMEM = -MAX_SMEM, // 优先保证共享内存均匀宽访问\n    WARP_UNIFORM_4B = -4,\n    WARP_UNIFORM_8B = -8,\n    WARP_UNIFORM_16B = -16,        // 128-bit 宽向量（如 float4 / 8x BF16）\n  };\n\n  // 编译期计算最优向量字节数 kVecBytes：兼顾 128B 合并扇区满载与严格对齐安全\n  template <int64_t kBytes, int64_t kMaxVecBytes>\n  SGL_DEVICE_HOST static constexpr int64_t get_vec_bytes() {\n    if constexpr (kMaxVecBytes < 0) {                              // 均匀整束加载模式\n      if constexpr (kBytes % (4 * device::kWarpThreads) != 0) {\n        // 总字节非 128B 整数倍时，保底用 4B 对齐粒度维护 128B 合并访存\n        return std::gcd(kBytes, 4);\n      } else {\n        // 总字节是 128B 整数倍：每道分摊 kBytes/32，与硬件上限（如 16B）取最大公约数直通 128-bit 读！\n        return std::gcd(kBytes / device::kWarpThreads, -kMaxVecBytes);\n      }\n    } else {\n      return std::gcd(kBytes, kMaxVecBytes);\n    }\n  }\n};\n\n// 零开销统一入口：根据自动推导出的最优 kVecBytes，驱动 32 条道循环连续宽向量加载至寄存器数组\ntemplate <int64_t kBytes, int64_t kMaxVecBytes = LoadStorePattern::MAX_GMEM,\n          int64_t kVecBytes = LoadStorePattern::get_vec_bytes<kBytes, kMaxVecBytes>()>\nSGL_DEVICE auto load_bytes(const void* src) {\n  return CopyTrait<kBytes, kVecBytes>::load(src);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "对长度为 N 的单精度浮点（FP32）数组执行全局求和规约，其理论算术强度约为 0.25 FLOP/Byte，属于极端访存受限（Memory-Bound）算子，因此衡量核函数好坏的核心指标是有效显存带宽而非峰值算力利用率。",
+        "ans": "T",
+        "ok": "完全正确！读入 4N 字节仅做约 N 次 FP32 加法，AI ≈ 0.25 FLOP/B，远低于现代 GPU 约 20 FLOP/B 的屋顶线拐点，有效 HBM 带宽是唯一最高准则。",
+        "bad": "完全正确！N FLOP / 4N Byte = 0.25 FLOP/Byte，是教科书级的极端访存受限算子，必须一切围绕吃满 HBM 带宽展开优化。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在并行规约的 V2 版本中，通过将连续线程号映射为交错索引 `idx = 2 * s * tid` 成功消除了 SIMT 分支发散，同时也顺带彻底消除了共享内存的 Bank 冲突。",
+        "ans": "F",
+        "ok": "精准排雷！V2 恰恰是“消除了分支发散却一头撞进 Bank 冲突深渊”的反面教材：随着步长 2s 增大，它依次引爆 2-Way、4-Way、8-Way 乃至 16-Way Bank 冲突；直到 V3 顺序逆向折半才真正消灭冲突！",
+        "bad": "大错特错！V2 相邻线程以步长 2s 访问共享内存，套用 `gcd(2s, 32)` 必爆严重多路 Bank 冲突；V3 顺序逆向折半才实现双零达标。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 Volta（SM70）及更新的 Hopper/Blackwell GPU 上，当共享内存规约步长缩小至 32 及以下只剩单个线程束工作时，只需把共享内存数组声明为 `volatile` 即可安全删去块级同步栅栏，无需借助洗牌指令。",
+        "ans": "F",
+        "ok": "排雷满分！Volta 引入独立线程调度（ITS）后，同一线程束内线程不再隐式锁步执行，`volatile` 只阻止编译器寄存器缓存而不具备任何跨线程执行同步效力，在现代 GPU 上会引发随机数据竞争错误！必须改用带掩码的洗牌原语或显式同步。",
+        "bad": "严重过时的危险认知！SM70+ 独立线程调度已彻底废除了“无同步 volatile 末级展开”的合法性，现代核函数必须全面改用带掩码洗牌蝶形。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "采用 V7 网格跨步循环（Grid-Stride Loop）时，即使输入向量总长度 N 扩大到 10 亿元素，也不需要随之线性启动数百万个线程块，而只需启动刚好足以打满全卡 SM 占用率的固定网格，每条线程在寄存器内循环跨步累加即可。",
+        "ans": "T",
+        "ok": "完全正确！网格跨步循环的核心红利之一正是“硬件网格并发规模与输入数据规模完全解耦”，极大压低了块切换开销与跨块归并基数，且保持每轮完美合并访存。",
+        "bad": "完全正确！固定满占网格 + 寄存器跨步累加不仅支持任意超大输入，还能减少末尾块级局部和的数量，让跨块归并代价几乎归零。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 SGLang 的两级 CTA 规约 `cta::reduce_sum<256>` 中，因为块内 8 个线程束在唯一一次块级同步之后都各自读取 8 格共享内存并执行了一次束内洗牌求和，所以全部 256 条线程都能直接拿到准确块总和，无需再执行第 2 次块级同步栅栏。",
+        "ans": "T",
+        "ok": "精准读懂源码神技！多束同址读触发硬件多播 0 冲突，每束直接在寄存器算出相同总和返回，完美省掉写回 `smem[0]` 与第 2 次 `__syncthreads()`！",
+        "bad": "完全正确！这正是 `cta::reduce_sum` 相比仅由 Warp 0 写 `smem[0]` 方案省去一次块级同步的精妙架构设计。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在跨线程块执行 FP32 全局求和时，采用“每个块末尾由 0 号线程发起一次全局浮点原子加（Single-Pass Atomic）”一定能保证每次运行得到逐比特完全一致的结果（严格批量/调度不变性）。",
+        "ans": "F",
+        "ok": "判断准确！GPU 上各线程块执行完成的物理先后顺序受硬件调度波动是随机的，而 IEEE-754 浮点加法不满足严格结合律 `(a+b)+c ≠ a+(b+c)`，因此单遍原子加存在末位微小非确定性漂移；若需逐比特确定性，必须用两遍确定性规约或末块按固定下标接力。",
+        "bad": "经典数值陷阱！浮点加法非严格结合 + 线程块调度顺序随机，注定单遍原子加无法保证逐比特确定性结果。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "若将并行规约的数据类型从 FP32（4 字节）切换为 BF16（2 字节输入、片上转为 FP32 累加，写回 4 字节标量），在读取同样元素个数 N 的条件下，其理论算术强度与在 3000 GB/s HBM 带宽下的最短理论执行耗时（设 N = 64M 个元素）大约各是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 算术强度 ≈ 0.5 FLOP/Byte；理论最短耗时 ≈ 42.7 μs"
+          },
+          {
+            "v": "B",
+            "t": "B. 算术强度 ≈ 0.25 FLOP/Byte；理论最短耗时 ≈ 85.3 μs"
+          },
+          {
+            "v": "C",
+            "t": "C. 算术强度 ≈ 2.0 FLOP/Byte；理论最短耗时 ≈ 10.7 μs"
+          },
+          {
+            "v": "D",
+            "t": "D. 算术强度 ≈ 0.5 FLOP/Byte；理论最短耗时 ≈ 4.27 ms"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "定量精算满分！N = 64M 个 BF16（每元素 2B）总读取字节 = 128 MB（约 1.342×10⁸ B），总加法 ≈ N FLOP → AI = N / (2N) = 0.5 FLOP/B；最短理论耗时 = 128 MB / 3000 GB/s ≈ 42.7 μs（若按 2²⁶×2 算为 44.7 μs，均在 ~43 μs 量级）！",
+        "bad": "请选 A！BF16 每元素 2 字节，故 AI = N / (2N) = 0.5 FLOP/B；64M × 2B = 128 MB，除以 3000 GB/s 约为 42.7 微秒（注意单位不是毫秒）。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图 V2 交错索引规约在第 2 轮（`s = 2`，每条线程访问 `idx = 2 · s · tid = 4 · tid`）的共享内存映射。请问 Warp 0（T0..T31）在读取 `s[idx]` 时发生的 Bank 冲突路数，以及若改用 V3 顺序逆向折半寻址后的 Bank 冲突路数依次为多少？",
+        "svg": "<svg viewBox=\"0 0 840 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"165\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图诊断：某 256 线程块共享内存规约第 2 轮（步长 s = 2）的 V2 交错索引访存映射</text>\n  <rect x=\"28\" y=\"44\" width=\"184\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"120\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T0 → 读 s[0], s[2]</text>\n  <text x=\"120\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">落入 Bank 0, Bank 2</text>\n\n  <rect x=\"228\" y=\"44\" width=\"184\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T8 → 读 s[32], s[34]</text>\n  <text x=\"320\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">落入 Bank 0, Bank 2</text>\n\n  <rect x=\"428\" y=\"44\" width=\"184\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"520\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T16 → 读 s[64], s[66]</text>\n  <text x=\"520\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">落入 Bank 0, Bank 2</text>\n\n  <rect x=\"628\" y=\"44\" width=\"184\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"720\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">T24 → 读 s[96], s[98]</text>\n  <text x=\"720\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">落入 Bank 0, Bank 2</text>\n\n  <text x=\"420\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">问：在该轮（idx = 4 · tid）读取 s[idx] 时，Warp 0 产生的 Bank 冲突路数以及改用 V3 后的冲突路数分别是多少？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. V2 为 2-Way 冲突；V3 为 2-Way 冲突"
+          },
+          {
+            "v": "B",
+            "t": "B. V2 为 4-Way 冲突；V3 为 0 冲突（无冲突）"
+          },
+          {
+            "v": "C",
+            "t": "C. V2 为 8-Way 冲突；V3 为 1-Way（无冲突）"
+          },
+          {
+            "v": "D",
+            "t": "D. V2 为 4-Way 冲突；V3 为 4-Way 冲突"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图算 Bank 满分！V2 中 `s[4 * tid]` 的访问步长为 4，由定理 `gcd(4, 32) = 4`，T0/T8/T16/T24 四道同撞 Bank 0，构成 4-Way Bank 冲突；而 V3 相邻线程恒以步长 1 连续读，彻底 0 冲突！",
+        "bad": "应选 B！图中明确画出了 T0、T8、T16、T24 四条线程同时撞进 Bank 0（`gcd(4, 32) = 4` → 4-Way 冲突）；V3 顺序逆向折半步长恒为 1，0 冲突。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在并行规约从 V3 向 V4、V5、V6 演进的过程中，以下哪些说法精准揭示了性能暴涨与正确性演化的底层机理？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. V4 将线程块启动总数砍半、让每线程加载两个全局元素相加后再写共享内存，直接消灭了 V3 首轮 50% 仅做搬运不计算的空转线程"
+          },
+          {
+            "v": "B",
+            "t": "B. 在现代 GPU（SM70+）上，将末级 32 线程从共享内存折叠切换为带掩码的线程束洗牌蝶形，不仅大幅降低片上延迟，还彻底规避了旧式 `volatile` 无同步写法的 ITS 竞态崩溃"
+          },
+          {
+            "v": "C",
+            "t": "C. V6 通过模板参数在编译期完全展开归约循环，消除了循环计数器维护与条件跳转分支，腾出指令发射带宽"
+          },
+          {
+            "v": "D",
+            "t": "D. V4 之所以提速近 2 倍，是因为它把全局显存的总读取字节数减少了一半"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "滴水不漏！D 是经典概念误区：无论 V1 还是 V7，规约全部 N 个元素都必须把全部 4N 字节从 HBM 读进来（总读取量绝不会减半）；V4 砍半的是线程数量、块调度与共享内存写入/同步开销！",
+        "bad": "正确答案为 A、B、C！全局数组每个元素都必须参与求和，总读取字节数恒为 4N 不可能减半，D 错误。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 V7 网格跨步循环（Grid-Stride Loop）中，为什么推荐让每条线程先用 128-bit 宽向量加载（例如 `float4`，每次吞吐 4 个 FP32）在私有寄存器内连续跨步累加，而不是按常规 32-bit 标量 `float` 逐个跨步读取？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 `float4` 加载会自动跳过 L2 缓存，把总读取字节数压缩为原来的 1/4"
+          },
+          {
+            "v": "B",
+            "t": "B. 单条 128-bit 宽加载指令可一次驱动 4 倍数据吞吐，把访存指令发射数与地址算术指令骤降 4 倍，缓解指令发射与记分牌瓶颈，更快打满 HBM 带宽"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 GPU 硬件的 L1/L2 全局内存合并访存不支持 32-bit 标量合并，只能合并 128-bit 向量"
+          },
+          {
+            "v": "D",
+            "t": "D. 使用 `float4` 后，每条线程只需要 1 个 32 位寄存器就能同时装下 4 个 FP32 数值"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全切中硬件微架构要害！`float4` 不减少读取字节数（A 错）、不压缩寄存器数（仍占 4 个 32 位寄存器，D 错），且 32-bit 标量本就能合并（C 错）；它的真正威力是 4 倍提升单条加载指令的字节吞吐，大幅削减 Warp 调度器指令发射压力并提升在途内存请求并行度！",
+        "bad": "应选 B！128-bit 向量化加载的核心收益是“1 条指令顶 4 条指令”大幅削减访存发射与地址计算开销，让 HBM 流水线迅速打满。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "对于一个包含 1024 条线程（CUDA 单块最大线程数，共 32 个线程束）的线程块，若采用现代工业级两级洗牌 CTA 规约（类似 SGLang `cta::reduce_sum<1024>`）来求全块 FP32 总和，该线程块最少需要申请多少字节的共享内存，以及最少需要执行多少次线程块级同步栅栏？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4096 字节共享内存；10 次块级同步"
+          },
+          {
+            "v": "B",
+            "t": "B. 1024 字节共享内存；5 次块级同步"
+          },
+          {
+            "v": "C",
+            "t": "C. 128 字节共享内存；1 次块级同步"
+          },
+          {
+            "v": "D",
+            "t": "D. 0 字节共享内存；0 次块级同步"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准无误！1024 线程 = 32 个线程束：第 1 级各束在寄存器内洗牌规约成 32 个 FP32 → 仅占 32 × 4 = 128 字节共享内存 → 仅 1 次块同步 → 全员读这 32 格再做 1 次束内洗牌直接返回（连第 2 次块同步都省了）！",
+        "bad": "请选 C！32 个线程束各存 1 个 FP32 仅需 32 × 4B = 128 字节；由于全员同步后各自洗牌返回，全块只需 1 次块级同步栅栏！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在需要跨越 256 个线程块执行最终全局规约（如大模型训练全局梯度范数统计或确定性验证汇总）时，以下关于三种跨块归并策略的工程判断正确的有哪些？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 两遍多核规约（核 1 产出 256 个局部和，核 2 启动 1 个块汇总）可严格保证 100% 逐比特确定的浮点累加顺序，适合开启批量不变性（Batch Invariance）的场景"
+          },
+          {
+            "v": "B",
+            "t": "B. 单遍末尾原子聚合（每个块最后由 0 号线程发 1 次原子加）避免了临时缓冲区与第二次核启动，在仅需近似求和且仅 256 个块时 L2 原子开销极低"
+          },
+          {
+            "v": "C",
+            "t": "C. 若需归并的不是单一标量，而是包含 `(max_val, exp_sum)` 的 Online Softmax 复合二元组，单遍普通硬件 `atomicAdd` 无法直接一步原子合并该二元组，通常改用两遍归约或末块接力"
+          },
+          {
+            "v": "D",
+            "t": "D. 单遍末块接力（利用原子计数器挑出最后一个完成的块来汇总）不需要任何设备级内存栅栏（Threadfence），因为原子加天然附带跨 SM 全局缓存刷新"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "工程功底扎实！回顾第 3 章 3.3 节：普通的全局写入在跨线程块间无序可见，末块接力必须在“写完局部和”与“原子递增完成计数”之间严格插入设备级内存栅栏（Release/Acquire 序），否则末块可能读到前序块尚未刷出 L1/写缓冲的旧值！故 D 错误，A、B、C 全对。",
+        "bad": "正确答案为 A、B、C！单遍末块接力必须借助设备级内存栅栏（或 Release-Acquire 原子序）确保前序块的局部和已刷入 L2 对末块可见，D 错误。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "二叉树并行规约将 N 个元素折叠为 1 个标量，其总二元运算次数（工作量）精确为【空1】，并行计算步深度（Span）为【空2】，因此属于工作量最优（Work-Efficient）的并行算法。",
+        "blanks": [
+          {
+            "ph": "空1：总运算次数表达式",
+            "std": "N - 1",
+            "accept": [
+              "N - 1",
+              "N-1",
+              "n-1",
+              "n - 1",
+              "O(N)"
+            ]
+          },
+          {
+            "ph": "空2：并行深度（如 log2(N)）",
+            "std": "log2(N)",
+            "accept": [
+              "log2(N)",
+              "log₂(N)",
+              "log2N",
+              "log₂N",
+              "O(log N)",
+              "O(log2 N)",
+              "log(N)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 256 线程块的 V2 交错索引规约中，第 3 轮（s = 4，索引 `idx = 8 * tid`）读取 `s[idx]` 时会触发【空1】-Way 共享内存 Bank 冲突；而改用 V3 顺序逆向折半寻址（首轮 s = 128）后，所有轮次（s ≥ 32）的共享内存 Bank 冲突路数恒为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：V2 第 3 轮冲突路数（填数字）",
+            "std": "8",
+            "accept": [
+              "8",
+              "八",
+              "8-Way",
+              "8路"
+            ]
+          },
+          {
+            "ph": "空2：V3 冲突路数（填数字）",
+            "std": "0",
+            "accept": [
+              "0",
+              "零",
+              "0路",
+              "无冲突"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 V4「加载时首次累加」优化中，把线程块启动总数直接缩减为原来的【空1】（填分数或百分比），每条线程先将两个全局元素相加后再存入共享内存；进入 V5 末级 32 线程规约时，为兼容 Volta 及更新架构的【空2】特性，必须用带掩码的线程束洗牌取代过时的 `volatile` 无同步展开。",
+        "blanks": [
+          {
+            "ph": "空1：线程块数缩减比例",
+            "std": "1/2",
+            "accept": [
+              "1/2",
+              "50%",
+              "一半",
+              "0.5"
+            ]
+          },
+          {
+            "ph": "空2：Volta 引入的调度机制名称",
+            "std": "独立线程调度",
+            "accept": [
+              "独立线程调度",
+              "ITS",
+              "Independent Thread Scheduling",
+              "独立线程调度（ITS）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 V7 网格跨步循环中，若启动了 256 个线程块、每块 256 条线程，则每次迭代跨过的全局步幅 `stride` 等于【空1】；若循环内每条线程采用 128-bit 宽向量（`float4`）加载单精度浮点，则单次向量读指令可同时载入【空2】个 FP32 元素进入寄存器累加。",
+        "blanks": [
+          {
+            "ph": "空1：全网格总步幅数字",
+            "std": "65536",
+            "accept": [
+              "65536",
+              "256*256",
+              "256×256",
+              "64K",
+              "2^16"
+            ]
+          },
+          {
+            "ph": "空2：float4 单次载入 FP32 个数",
+            "std": "4",
+            "accept": [
+              "4",
+              "四",
+              "4个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "使用 SGLang 两级洗牌 CTA 规约处理 512 线程的块级求最大值时：第一级先将 512 线程压为【空1】个线程束局部最大值写入共享内存（仅占 64 字节）；若使用 `cta::reduce_max`（仅 0 号束将终值写入 `smem[0]`）且块内其余 15 个线程束紧接着要读取 `smem[0]`，则调用方在读取前必须额外补充【空2】次线程块级同步栅栏。",
+        "blanks": [
+          {
+            "ph": "空1：512 线程对应的线程束个数",
+            "std": "16",
+            "accept": [
+              "16",
+              "十六",
+              "16个"
+            ]
+          },
+          {
+            "ph": "空2：调用方需补加的同步次数",
+            "std": "1",
+            "accept": [
+              "1",
+              "一",
+              "1次",
+              "一次"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "面对 512 个线程块的跨块汇总，若追求 100% 逐比特确定的浮点累加顺序（批量不变性），应优先选用【空1】规约（或多块写缓冲 + 单块二遍汇总）；若采用单遍原子计数末块接力方案，每个线程块在写完局部和后、原子递增完成计数器前，必须插入【空2】级内存栅栏（Device Memory Fence）以确保写入刷入 L2 对末块可见。",
+        "blanks": [
+          {
+            "ph": "空1：确定性多核归约范式名",
+            "std": "两遍多核",
+            "accept": [
+              "两遍多核",
+              "两遍",
+              "两遍规约",
+              "Two-Pass",
+              "two-pass",
+              "双遍",
+              "二遍"
+            ]
+          },
+          {
+            "ph": "空2：跨 SM 刷入 L2 所需内存栅栏级别",
+            "std": "设备",
+            "accept": [
+              "设备",
+              "Device",
+              "device",
+              "设备级",
+              "GPU",
+              "全局"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "并行规约 V1→V2→V3 性能缺陷定量诊断书",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某实习生在一个 256 线程的块中实现共享内存 FP32 规约，第一版（V1）用 `tid % (2*s) == 0` 筛选线程；优化为第二版（V2）后改为前部连续线程按 `idx = 2*s*tid` 累加 `s[idx] += s[idx+s]`，但在 Nsight Compute 中发现有效显存带宽仍只有峰值的 16%，且 `l1tex__data_bank_conflicts_pipe_lsu_mem_shared` 计数器暴增。（1）请用 Roofline 模型先给出 FP32 规约的算术强度并指明优化核心靶标；（2）定量核算 V2 在第 1、2、3、4 轮（s = 1, 2, 4, 8）读取 `s[idx]` 时 Warp 0 各自的 Bank 冲突路数；（3）写出 V3 顺序逆向折半的步长序列与访问表达式，并证明其在全过程为何既无分支发散又彻底零 Bank 冲突。",
+        "svg": null,
+        "demo": "（1）Roofline 诊断：读入 N 个 4B FP32 做 N−1 次加法，算术强度 AI = N / (4N) = 0.25 FLOP/Byte，远低于现代 GPU 屋顶线拐点（~20 FLOP/B），属极端访存受限算子，唯一核心靶标是吃满有效 HBM 带宽。\n（2）V2 各轮 Bank 冲突定量核算（公式：冲突路数 = gcd(步长, 32)）：\n- 第 1 轮 s = 1：访问 `s[2 * tid]`，步长 = 2 → `gcd(2, 32) = 2-Way` 冲突；\n- 第 2 轮 s = 2：访问 `s[4 * tid]`，步长 = 4 → `gcd(4, 32) = 4-Way` 冲突；\n- 第 3 轮 s = 4：访问 `s[8 * tid]`，步长 = 8 → `gcd(8, 32) = 8-Way` 冲突；\n- 第 4 轮 s = 8：访问 `s[16 * tid]`，步长 = 16 → `gcd(16, 32) = 16-Way` 冲突！（s[0] 与 s[16] 仅占 2 个 Bank，16 条道死撞同一 Bank）。\n（3）V3 顺序逆向折半证明：\n步长 `s` 从 128 逆向折半：`128 → 64 → 32 → 16 → 8 → 4 → 2 → 1`，活跃条件 `tid < s`，访问表达式 `s[tid] += s[tid + s]`。\n- 零束内发散（s ≥ 32 阶段）：活跃线程是连续的前 s 个完整线程束，每个线程束要么 32 道全执行要么 32 道全跳过；\n- 零 Bank 冲突：同一线程束相邻 32 道读取 `s[tid]` 步长恒为 1（`gcd(1, 32) = 1`），读取 `s[tid + s]` 步长同样恒为 1（只是整体循环平移 `s mod 32` 个 Bank，依然 1:1 覆满 32 个互异 Bank），严格 0 冲突！",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确算得 AI = 0.25 FLOP/Byte，界定极端访存受限属性与 HBM 带宽核心目标"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准核算 V2 前 4 轮的 Bank 冲突路数依次为 2-Way、4-Way、8-Way、16-Way"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】写出 V3 步长 128→1 与 `s[tid] += s[tid+s]`，证明连续整束零发散与步长恒为 1 零冲突"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "旧式 volatile 末级展开失效复盘与 V4~V7 完整提速方案",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "现需对长度为 N = 134,217,728（128M）的连续对齐 FP32 数组在 H100（132 SM，HBM 实测峰值 3000 GB/s）上求全局和。（1）某老代码在共享内存规约的最后 32 线程处使用了 `volatile float* sdata` 并省略了 `__syncthreads()`，请说明该代码迁移到 H100 为何会出现偶发算错，并说明应如何用现代原语彻底替换；（2）请设计基于 V7 网格跨步循环 + 128-bit `float4` 向量化加载的线程网格配置（说明网格块数、块宽与每线程大约吞吐多少个 FP32），并核算此核函数的理论最短耗时与单条加载指令的吞吐优势。",
+        "svg": null,
+        "demo": "（1）旧式 volatile 在 H100 崩溃根因与替换：\nH100 继承自 Volta（SM70+）的独立线程调度（ITS）微架构，同一线程束内各线程拥有独立 PC，硬件不再保证无同步屏障下的锁步读写顺序；而 C++ `volatile` 仅告知编译器不要将内存值缓存于寄存器，完全不提供跨线程执行顺序同步！因此在执行 `sdata[tid] += sdata[tid+16]` 后紧接着 `sdata[tid] += sdata[tid+8]` 时，道 0 极可能在道 8 尚未完成写回前就读到了过时旧值，造成偶发数据竞争错算。\n现代替换方案：完全放弃末级共享内存读写，改用带成员掩码 `0xFFFFFFFF` 的 5 轮线程束异或洗牌蝶形（或直接将整块重构为两级洗牌 CTA 规约），内建硬件同步汇聚，零竞态、零 SMEM 延迟。\n（2）V7 网格跨步 + 128-bit `float4` 工程配置与定量核算：\n- 网格配置：H100 有 132 个 SM，为隐藏 HBM 延迟且避免多余块数，可设每 SM 并发 4 个块 → 总块数 `G = 132 × 4 = 528` 块，每块 `256` 线程（8 Warp），全网格总线程数 `T = 528 × 256 = 135,168` 条。\n- 向量化跨步负载：128M 个 FP32 = 33,554,432 个 `float4` 向量；每条线程通过 `stride = 135,168` 循环，仅需执行约 `33,554,432 / 135,168 ≈ 248` 次 `float4` 加载（约吞吐 `993` 个 FP32），全部在私有寄存器内无同步累加（需处理尾部非 4 倍数余数回退）。\n- 理论最短耗时与优势：总读取字节 = `128M × 4B = 512 MB ≈ 0.537 GB`；理论最短耗时 = `0.537 GB / 3000 GB/s ≈ 179 μs`。相比 32-bit 标量读，`float4` 将每线程访存指令数从 993 条锐减至 248 条（压缩 4 倍），显著压低发射开销并迅速打满 HBM 带宽。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准阐述 H100 ITS 非锁步 + volatile 无跨线程同步效力导致数据竞争，并提出带掩码洗牌蝶形替换方案"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】合理给出匹配 132 SM 的固定满占网格配置（如 264/528 块 × 256 线程）及每线程跨步 float4 累加逻辑与尾部回退"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确核算总流量 512 MB（~0.537 GB）、理论最短耗时 ~171~179 μs，并说明 float4 压缩 4 倍访存发射指令的优势"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "两级 CTA 规约接口契约深潜：全员返回 vs 单槽写回排雷",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "对比 SGLang `cta.cuh` 中两种两级 CTA 规约设计：范式 A（`cta::reduce_sum<256>`：唯一 1 次同步后全块 8 个线程束各自洗牌直接返回值）与范式 B（`cta::reduce_max`：唯一 1 次同步后仅 0 号线程束洗牌并将终值写入 `smem[0]`，函数末尾不附带同步）。请回答：（1）在 256 线程块的 Softmax 核函数中，所有 256 条线程都需要先拿到全局最大值 `row_max` 才能继续算 `exp(x - row_max)`。若直接调用范式 B 后忘记补加同步栅栏，哪些线程会读到错误数据？为什么？（2）为什么范式 A 无需第 2 次块级同步就能安全让全部 256 线程同时拿到准确总和，且全部 8 个束同时读 `smem[0..7]` 会不会产生共享内存 Bank 冲突？（3）若线程块仅有 32 条线程（1 个 Warp），编译期特化能带来什么零开销收益？",
+        "svg": null,
+        "demo": "（1）范式 B 漏同步的数据竞争剖析：\n范式 B 内部只在“各束写 `smem[warp_id]` 之后、Warp 0 读之前”有 1 次 `__syncthreads()`。接着仅 Warp 0 去归约并覆写 `smem[0]`，而 **Warp 1 至 Warp 7（即线程 32 至 255）直接跳过该分支往下冲**！如果调用方未补加第 2 次 `__syncthreads()`，Warp 1..7 会立即读取 `smem[0]`——此刻 Warp 0 尚未完成第二级洗牌写回，Warp 1..7 读到的只是第 1 级残留的 **Warp 0 局部最大值**（而非全块最大值），导致 Softmax 数值溢出为 NaN！\n（2）范式 A 免二次同步原理与 Bank 冲突判定：\n范式 A 在唯一 1 次 `__syncthreads()` 后，共享内存 `smem[0..7]` 变为<strong>纯只读快照</strong>，绝不再写 `smem[0]`！全部 8 个线程束同时读取 `smem[0..7]`：同一线程束内道 0..7 分别读 Bank 0..7（互不冲突），不同线程束虽读相同地址但在 SM 上分拍独立发射或触发同字硬件广播，<strong>严格 0 路 Bank 冲突</strong>！紧接着每个束独立在寄存器里做 5 轮蝶形求和，天然使全部 256 线程同步拿到精确总和，彻底省掉 1 次块级同步栅栏！\n（3）单 Warp（32 线程）编译期特化收益：\n当 `kNumWarps == 1` 时，`if constexpr` 在编译期彻底裁掉共享内存写、同步栅栏与第二级规约分支，整块退化为 1 次零共享内存、零块级同步的纯束内洗牌规约，极致压缩延迟与资源占用。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准定位 Warp 1..7（线程 32..255）漏同步后会越过分支读到 Warp 0 的局部残留最大值而非全局最大值"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 5,
+            "label": "【5分】阐明范式 A 将 smem[0..7] 保持纯只读、各束独立读（0 Bank 冲突）并寄存器洗牌返回，从而彻底省去第 2 次块同步"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】准确说明 kNumWarps==1 的编译期特化可实现 0 字节 SMEM 与 0 次块级同步直返"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "大模型推理与训练场景下的跨块归并架构选型",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "在大模型算子工程中，面对以下三个具体规约需求，请分别为它们选择最合适的归约层级（单束 / 单块两级 CTA / 跨块两遍 / 跨块单遍原子 / 末块接力）并详细说明底层硬件与数值理由：（1）Llama-3 70B 的 RMSNorm（隐藏维 H = 8192，批次 512 个 Token，每行独立求平方和）；（2）超长上下文（128K Token）单请求 Decode 阶段 Split-KV 注意力计算完毕后，需要合并 64 个 KV 分块产出的 `(lse_max, exp_sum, out_vec)` 复合状态；（3）强化学习对齐（RLHF）中需要把 10 亿个 FP32 标量加成一个总 Loss，同时客户要求无论何种 GPU 调度波动，输出必须满足逐比特确定性可复现（Batch/Run Invariance）。",
+        "svg": null,
+        "demo": "（1）Llama-3 70B RMSNorm（512 行 × H=8192）：\n- 选型：<strong>单块两级洗牌 CTA 规约（1 行 = 1 线程块，零跨块规约）</strong>。\n- 理由：512 行已有 512 个独立线程块，足够打满全卡所有 SM；每块设 256 线程（8 Warp），每条线程以 `float4` 向量化循环读取 `8192 / (256 × 4) = 8` 个向量并在寄存器内累加平方和，再用仅 32 字节 SMEM + 1 次同步的 `cta::reduce_sum<256>` 全员拿到整行总和直接乘 `rsqrt` 写回，彻底避免跨块通信与二次核启动。\n（2）128K Split-KV 合并 64 块 `(lse_max, exp_sum, out_vec)`：\n- 选型：<strong>两遍多核规约（阶段 1 各块独立算 Split-KV 写出 64 份中间状态；阶段 2 专用 Combine 核按 1 块合并这 64 份复合状态）</strong>。\n- 理由：Online Softmax 归并涉及最大值重缩放与高维输出向量加权融合，属于非线性复合状态更新，普通单条硬件 `atomicAdd` 无法原子化完成整个结构体与向量的协同缩放；两遍 Combine 核（仅合并 64 份，数据量极小）既清晰安全又严格确定。\n（3）10 亿 FP32 严格逐比特确定性求和：\n- 选型：<strong>V7 网格跨步循环 + 两遍多核规约（或带设备级内存栅栏的确定性末块接力）</strong>，严禁使用单遍普通 `atomicAdd`！\n- 理由：单遍原子加受各线程块完成时序随机影响，因 FP32 加法非严格结合会导致末位比特漂移、破坏可复现性；两遍规约中核 1 按固定 528 个块产出 `partial[0..527]`，核 2 单块按严格固定下标顺序合并 528 个数，兼得 94% 带宽吞吐与 100% 逐比特确定性（若接入 CUDA Graph 还可避免末块接力对原子计数器的额外重置复杂度）。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】场景（1）准确选择 1 行 1 CTA 两级洗牌规约，定量说明 512 块满载 SM + float4 寄存器累加 + 32B SMEM 免跨块"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】场景（2）准确选择两遍 Combine 规约，点明复合 `(max, sum, vec)` 非线性缩放无法用单条普通硬件原子加完成"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】场景（3）明确排斥单遍原子加（FP32 非结合 + 调度随机），选用两遍确定性规约（或确定性末块接力）保障逐比特复现"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：Roofline 带宽天花板与 V1→V2→V3 Bank 冲突定量精解（Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"230\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：FP32 并行规约的 Roofline 极端访存受限定位与带宽天花板精算</text>\n\n  <!-- Axes -->\n  <line x1=\"80\" y1=\"186\" x2=\"500\" y2=\"186\" stroke=\"var(--foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"80\" y1=\"186\" x2=\"80\" y2=\"48\" stroke=\"var(--foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"492\" y=\"206\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">算术强度 AI (FLOP/Byte · 对数)</text>\n  <text x=\"88\" y=\"56\" font-size=\"12\" fill=\"var(--muted-foreground)\">实际算力 (GFLOP/s)</text>\n\n  <!-- Roofline curve -->\n  <line x1=\"80\" y1=\"186\" x2=\"290\" y2=\"76\" stroke=\"var(--primary)\" stroke-width=\"2.5\"/>\n  <line x1=\"290\" y1=\"76\" x2=\"480\" y2=\"76\" stroke=\"var(--success)\" stroke-width=\"2.5\"/>\n  <line x1=\"290\" y1=\"76\" x2=\"290\" y2=\"186\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"290\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">拐点 ~20 FLOP/B</text>\n  <text x=\"386\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">FP32 算力屋顶（~67 TFLOP/s）</text>\n\n  <!-- Reduction point -->\n  <circle cx=\"135\" cy=\"157\" r=\"6\" fill=\"var(--error)\"/>\n  <line x1=\"135\" y1=\"157\" x2=\"135\" y2=\"186\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"3 2\"/>\n  <text x=\"150\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">并行规约 AI = 0.25</text>\n  <text x=\"150\" y=\"166\" font-size=\"12\" fill=\"var(--error)\">深度落入访存受限斜坡！</text>\n\n  <!-- Right formula panel -->\n  <rect x=\"524\" y=\"48\" width=\"292\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"670\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">FP32 求和定量账本</text>\n  <text x=\"670\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">计算量：N−1 ≈ N 次 FP32 加法</text>\n  <text x=\"670\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最小 HBM 读写量：4N 字节读 + 4B 写</text>\n  <text x=\"670\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">算术强度 = N / (4N) = 0.25 FLOP/B</text>\n  <text x=\"670\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">优化唯一准绳：用 128-bit 向量合并读</text>\n  <text x=\"670\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">+ 跨步循环吃满 100% HBM 带宽！</text>\n</svg>",
+      "svg_caption": "图解 1：FP32 并行规约在 Roofline 模型中的极端访存受限定位（AI = 0.25 FLOP/Byte）",
+      "body_html": "<p><strong>客观题速查：</strong>Q1(T)、Q2(F)、Q7(A)、Q8(B)、Q13(N-1 / log2(N))、Q14(8 / 0)。</p><ul><li><strong>Roofline 速算（Q1, Q7, Q19）：</strong>如图解 1 所示，FP32 每元素 4 字节对应 AI = 0.25 FLOP/B；BF16 每元素 2 字节对应 AI = 0.5 FLOP/B（64M×2B = 128 MB，3000 GB/s 下理论最短仅 42.7 μs）。一切优化都必须服务于压榨 HBM 有效带宽！</li><li><strong>Bank 冲突逐轮速查（Q2, Q8, Q14, Q19）：</strong>V2 的 `idx = 2·s·tid` 使得步长等于 `2s`，冲突路数为 `gcd(2s, 32)`：s=1→2路、s=2→4路、s=4→8路、s=8→16路。V3 逆向折半把步长恒定锁死在 1，冲突路数瞬间清零为 0。</li></ul>"
+    },
+    {
+      "title": "专题二：V4 载入即累加、Volta+ 废弃 volatile 警示与现代洗牌替代（Q3, Q9, Q15, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"230\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：为何旧教材 V5「volatile 末级免同步」在 Volta+ 已崩溃？vs 现代洗牌替代正解</text>\n\n  <!-- Broken legacy V5 -->\n  <rect x=\"24\" y=\"44\" width=\"386\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"217\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 过时禁区：旧式 volatile 共享内存末级展开</text>\n  <text x=\"217\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">步骤：s[tid] += s[tid+16]; s[tid] += s[tid+8]; ...</text>\n  <text x=\"217\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">1. Volta+ 独立线程调度（ITS）不再隐式锁步！</text>\n  <text x=\"217\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">→ L0 可能在 L16 写完前就读旧值（数据竞争）</text>\n  <text x=\"217\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">2. C++ volatile 仅防编译器缓存，绝不保证线程同步</text>\n  <text x=\"217\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">结论：SM70+ 架构上属于严格未定义错误！</text>\n\n  <!-- Modern Warp Shuffle -->\n  <rect x=\"430\" y=\"44\" width=\"386\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"623\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 现代铁律：末级 32 线程全面换用洗牌蝶形</text>\n  <text x=\"623\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">步骤：5 轮带掩码异或洗牌（m=16,8,4,2,1）</text>\n  <text x=\"623\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">1. 内建硬件同步汇聚语义，完全免疫 ITS 竞态</text>\n  <text x=\"623\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. 彻底告别共享内存读写延迟与 Bank 冲突</text>\n  <text x=\"623\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">3. 还可被两级规约提前用于第一级，把 SMEM 压至 32B</text>\n  <text x=\"623\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结论：零风险、更快、更省片上 SRAM！</text>\n</svg>",
+      "svg_caption": "图解 2：旧式 volatile 末级免同步在 SM70+ 独立线程调度下的竞态隐患 vs 现代带掩码洗牌正解",
+      "body_html": "<p><strong>客观题速查：</strong>Q3(F)、Q9(A,B,C)、Q15(1/2 / 独立线程调度)。</p><ul><li><strong>V4 常见误区扫雷（Q9）：</strong>V4 把线程块数砍半（1/2）消除了一半“只搬运不计算”的闲置线程，但全球 N 个元素一个不少地全部读入了片上，总读取字节数严格保持 4N 不变（绝非减半）。</li><li><strong>淘汰 volatile 铁律（Q3, Q15, Q20）：</strong>如图解 2 所示，老架构的隐式 32 道锁步在 Volta（SM70）独立线程调度时代已一去不复返。任何在末级 32 线程妄图靠 `volatile` 省同步的共享内存代码在 H100/B200 上都暗藏随机错算炸弹，必须全面切换为带掩码洗牌蝶形！</li></ul>"
+    },
+    {
+      "title": "专题三：V7 网格跨步 + 128-bit 向量化、两级 CTA 规约与跨块归并（Q4, Q5, Q6, Q10, Q11, Q12, Q16, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"235\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：V7 网格跨步循环（Grid-Stride Loop）+ 128-bit 向量化合并加载与三级归约全景</text>\n\n  <!-- Memory strip -->\n  <text x=\"26\" y=\"54\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">HBM 全局连续数组（每格为 1 个 128-bit float4 向量 = 4 个 FP32）：</text>\n  <rect x=\"26\" y=\"64\" width=\"120\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/><text x=\"86\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">T0 第1轮读</text>\n  <rect x=\"150\" y=\"64\" width=\"120\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\"/><text x=\"210\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T1 第1轮读</text>\n  <rect x=\"274\" y=\"64\" width=\"120\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/><text x=\"334\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">· · · T(G-1) · · ·</text>\n  <rect x=\"406\" y=\"64\" width=\"120\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/><text x=\"466\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">T0 第2轮(+G)</text>\n  <rect x=\"530\" y=\"64\" width=\"120\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\"/><text x=\"590\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">T1 第2轮(+G)</text>\n  <rect x=\"654\" y=\"64\" width=\"160\" height=\"34\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\"/><text x=\"734\" y=\"85\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">步幅 G = 块数×块宽</text>\n\n  <!-- Arrows down into 3-tier funnel -->\n  <line x1=\"86\" y1=\"98\" x2=\"170\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"466\" y1=\"98\" x2=\"190\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- 3-Tier Funnel -->\n  <rect x=\"26\" y=\"132\" width=\"246\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"149\" y=\"153\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 线程私有寄存器累加（0 同步）</text>\n  <text x=\"149\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跨步吞吐成百上千元素至 reg_sum</text>\n  <text x=\"149\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">每拍 128-bit 满额合并读！</text>\n\n  <line x1=\"272\" y1=\"173\" x2=\"296\" y2=\"173\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"300\" y=\"132\" width=\"244\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"422\" y=\"153\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 块内两级洗牌规约（32B SMEM）</text>\n  <text x=\"422\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">束内 5 轮蝶形 → 1 次同步 → 束间洗牌</text>\n  <text x=\"422\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">每块压出唯一 1 个块级局部和</text>\n\n  <line x1=\"544\" y1=\"173\" x2=\"568\" y2=\"173\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"572\" y=\"132\" width=\"242\" height=\"82\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"693\" y=\"153\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 跨块终级汇合（极低开销）</text>\n  <text x=\"693\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅需极少块数（如 2~4×SM 数）</text>\n  <text x=\"693\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">两遍规约（确定性）或单遍原子加</text>\n</svg>",
+      "svg_caption": "图解 3：V7 网格跨步循环 + 128-bit 向量化加载 → 两级极小 SMEM CTA 规约 → 跨块归并全链路漏斗",
+      "body_html": "<p><strong>客观题速查：</strong>Q4(T)、Q5(T)、Q6(F)、Q10(B)、Q11(C)、Q12(A,B,C)、Q16(65536 / 4)、Q17(16 / 1)、Q18(两遍多核 / 设备)。</p><ul><li><strong>三层漏斗极速归约（Q4, Q10, Q11, Q16）：</strong>如图解 3 所示，第一层靠跨步循环 + `float4` 在私有寄存器里把成百上千元素合并为 1 个标量（发射指令压减 4 倍）；第二层用两级洗牌 CTA 规约，1024 线程（32 束）也仅需 128 字节共享内存与 1 次同步（`cta::reduce_sum` 全员免二次同步神技，见 Q5、Q21）；第三层极少块级局部和按“是否要求逐比特确定性 / 是否复合状态”选择两遍规约或单遍原子。</li><li><strong>同步与内存序红线（Q6, Q12, Q17, Q18, Q21）：</strong>调用 `cta::reduce_max` 后若 Warp 1..N 需读 `smem[0]`，必须补 1 次块同步；采用单遍末块接力方案，写完局部和后必须先执行<strong>设备级内存栅栏</strong>再递增原子完成计数器！</li></ul>"
+    },
+    {
+      "title": "专题四：全卷解答题采分核对总览（Q19~Q22 满分 46 分）",
+      "svg": null,
+      "svg_caption": "",
+      "body_html": "<p>请对照下方采分点逐条完成第四大题核分自评：</p><ul><li><strong>Q19（10 分）：</strong>Roofline AI=0.25 访存受限定位得 3 分；V2 前 4 轮 2/4/8/16-Way 冲突精算得 4 分；V3 步长 128→1 零发散零冲突证明得 3 分。</li><li><strong>Q20（12 分）：</strong>H100 ITS + volatile 竞态剖析及洗牌替代得 4 分；132 SM 满占网格配置 + float4 跨步累加及尾部处理得 4 分；512 MB / ~179 μs 核算与 4 倍发射压减分析得 4 分。</li><li><strong>Q21（12 分）：</strong>指出范式 B 漏同步致 Warp 1..7 读残留局部最大值错算得 4 分；阐明范式 A 纯只读多播 0 冲突免二次同步得 5 分；说明单 Warp 编译期零 SMEM 零同步特化得 3 分。</li><li><strong>Q22（12 分）：</strong>RMSNorm 选单块两级 CTA 得 4 分；Split-KV 复合状态选两遍 Combine 得 4 分；10 亿 FP32 逐比特确定性排斥单遍原子加选两遍/末块确定性规约得 4 分。</li></ul>"
+    }
+  ]
+}

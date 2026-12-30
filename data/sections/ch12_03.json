@@ -1,0 +1,917 @@
+{
+  "id": "ch12_03",
+  "chapter": 12,
+  "section": "12.3",
+  "title": "采样与投机解码算子：并行 Top-K/Top-P 基数选择与多候选树验证",
+  "subtitle": "围绕大词表（128K~256K）后处理与投机解码两大核心瓶颈，深入剖析 IEEE-754 浮点保序映射与由粗到细 256 桶并行基数选择、基于无状态 Philox4x32-10 与 MUFU 指令的 Gumbel-Max/指数竞赛单遍融合采样，以及基于左孩子-右兄弟扁平表的无损多候选树投机验证与残差重采样核函数。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "第 4 章 4.3 节并行规约与 4.4 节并行前缀扫描",
+    "第 5 章 5.3 节安全 Softmax 与 Online Softmax",
+    "第 10 章 10.3 节 PagedAttention 页表与稀疏注意力"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "浮点保序双射与并行基数选择原理",
+      "summary": "理解大词表/长序列场景为何要以 O(V) 并行基数选择取代 O(V log V) 全排序，掌握 IEEE-754 浮点数保序映射到无符号整数的比特变换规则。"
+    },
+    {
+      "id": "K2",
+      "name": "粗细双阶段 256 桶直方图、32 KB 双暂存与溢出兜底",
+      "summary": "掌握 FP16 高字节粗筛后缀和定位阈值桶、32 KB 片上双暂存乒乓细筛优化占用率、极端扎堆溢出重扫自愈以及片上页表转换融合。"
+    },
+    {
+      "id": "K3",
+      "name": "无状态 Philox4x32-10 并行伪随机与 CUDA Graph 兼容",
+      "summary": "理解计数器型无状态随机数消除线程间状态依赖与支持访存延迟掩盖的原理，掌握基于设备侧 seed/offset 指针兼容静态图重放的工程设计。"
+    },
+    {
+      "id": "K4",
+      "name": "Gumbel-Max / 指数竞赛单遍采样与 MUFU 数值安全",
+      "summary": "掌握用指数竞赛与以 2 为底 Gumbel 变换将采样转化为单遍规约的数学机理，精通折叠均匀数防 1−v 舍入除零、无除法交叉比较与 23 位均匀数防零概率误抽。"
+    },
+    {
+      "id": "K5",
+      "name": "多候选树投机解码的扁平编码与验证状态机",
+      "summary": "掌握左孩子-右兄弟扁平四表结构如何在 GPU 单块内零指针递归遍历草稿树，以及兄弟概率累加接受判据与原地写回已拒质量的机理。"
+    },
+    {
+      "id": "K6",
+      "name": "无损残差重采样 ReLU(q − p) 与边界完备性",
+      "summary": "掌握从归一化残差分布重采样保证无损等价的全概率证明，理解必须使用独立终采随机数、全接受时跳过草稿分布采 Bonus 词以及末有效词元兜底逻辑。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、大词表与长序列筛选破局：并行基数选择（Radix Select）",
+      "title": "告别 O(V log V) 全排序：IEEE-754 保序双射与 256 桶粗细精筛",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在大模型推理的词表后处理（如对 128K~256K 词表做 Top-K / Top-P 核采样截断）以及稀疏注意力索引筛选（如 DeepSeek 稀疏注意力从数十万历史上下文块中挑出 Top-2048 重要词元）中，一个经典的性能陷阱是直接调用通用全排序算法。全排序的时间复杂度高达 O(V log V)，需要多轮跨越片外高带宽显存的全局归并或基数重排；然而无论是 Top-K 采样还是稀疏注意力选块，我们根本不需要排好前 K 个元素内部的先后顺序——<strong>只需要找到精确的第 K 大阈值，并把所有严格大于阈值的元素及补齐配额的临界元素一次性收集出来！</strong></p>\n<p><strong>并行基数选择（Parallel Radix Select）</strong>将这一问题的复杂度骤降至接近线性的 O(V)。在 GPU 上实现精确浮点基数选择，必须先后攻克三道硬核关卡：</p>\n<ul>\n  <li><strong>第一关：IEEE-754 浮点保序比特双射（Order-Preserving Mapping）。</strong>IEEE-754 浮点数采用“符号位 + 阶码 + 尾数”的原码表示：正数（符号位为 0）按无符号整数解读时天然满足单调递增，但负数（符号位为 1）的比特值反而随着数值变小而增大，且排在全部正数之后！因此直接拿浮点原始比特做基数分桶必错无疑。保序变换规则极其简洁：<strong>若最高符号位为 0（正数或 +0），仅将符号位置 1（映射到无符号上半区）；若最高符号位为 1（负数或 -0），将全部比特按位取反（翻转单调序并映射到无符号下半区）</strong>。经此双射，全实数域的浮点大小关系与无符号整数大小关系实现 100% 严格一一对应！</li>\n  <li><strong>第二关：由粗到细 256 桶直方图与后缀累加定位。</strong>针对每条请求分配 1 个 1024 线程的线程块。粗筛阶段先将 FP32 分数转为 FP16 保序键并抽取其<strong>高 8 位</strong>（共 256 个桶），并发原子累加 256 项直方图，随即在共享内存中执行 8 轮双缓冲<strong>后缀累加和（Suffix Sum）</strong>——使第 b 项精确记录桶号大于等于 b 的元素总数。由此仅需一条并行比较就能锁定唯一的<strong>阈值桶 t</strong>：满足后缀和第 t 项严格大于 K 且第 t + 1 项小于等于 K！所有落入高于 t 号桶的元素无条件收编进输出，低于 t 号桶的 98% 以上元素被一刀淘汰，若剩余配额恰好归零则当场提前收官。</li>\n  <li><strong>第三关：32 KB 片上双暂存乒乓细筛与极端溢出自愈。</strong>为了避免单块吃掉 128 KB 共享内存导致每颗 SM 只能驻留 1 个线程块（严重压低占用率 Occupancy），工业算子将动态共享内存精妙地压至 <strong>32 KB（恰好容纳两组各 4096 项的 32 位下标暂存区）</strong>。在 99.9% 的常态分布下，阈值桶内候选数远少于 4096，算法仅需把阈值桶元素收拢进暂存区 A，随后沿 FP32 完整保序键的 4 个字节（每轮 8 位）在片上暂存区 A/B 之间乒乓过滤收缩，彻底告别对片外 HBM 十万元素的反复重扫！而万一遇到极端病理分布（例如数万个元素分数完全相同导致单个阈值桶涌入超过 4096 项），算子不会越界崩溃或随机丢数，而是自动无缝切换至<strong>逐字节前缀掩码重扫兜底路径</strong>，在守住 32 KB 高占用率的同时达成 100% 精确无损！更进一步，针对稀疏注意力场景，算子还把选出的局部下标留在片上共享内存，顺手直接查表翻译为 KV Cache 物理页号或加上变长序列偏移一次性写出，省去一轮额外的显存往返搬运。</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 288\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图 1：并行 Top-K 由粗到细 256 桶基数选择（避免 128K 词表 O(V log V) 全排序）</text>\n\n  <!-- Step 1: Order-preserving bit flip -->\n  <rect x=\"18\" y=\"44\" width=\"246\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <rect x=\"18\" y=\"44\" width=\"246\" height=\"28\" rx=\"8\" fill=\"var(--primary)\"/>\n  <text x=\"141\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">① 浮点保序比特双射</text>\n  <text x=\"32\" y=\"92\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">为何不能直接按原比特分桶？</text>\n  <text x=\"32\" y=\"114\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 负数符号位=1，绝对值越大</text>\n  <text x=\"32\" y=\"132\" font-size=\"12\" fill=\"var(--muted-foreground)\">  无符号值反而更大（逆序）</text>\n  <rect x=\"30\" y=\"144\" width=\"222\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"141\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">正数：符号位翻 1 → 上半区</text>\n  <text x=\"141\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">负数：全位按位取反 → 下半区</text>\n  <text x=\"141\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">严格单调递增映射到无符号整数</text>\n\n  <line x1=\"266\" y1=\"133\" x2=\"292\" y2=\"133\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Coarse 256-bin pass -->\n  <rect x=\"296\" y=\"44\" width=\"268\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <rect x=\"296\" y=\"44\" width=\"268\" height=\"28\" rx=\"8\" fill=\"var(--warning)\"/>\n  <text x=\"430\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">② 粗筛 Pass：FP16 高字节 256 桶</text>\n  <text x=\"310\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 1024 线程并发统计 256 桶直方图</text>\n  <text x=\"310\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 8 轮双缓冲后缀累加和 Suffix[b]</text>\n  <text x=\"310\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 锁定唯一阈值桶 t：</text>\n  <text x=\"310\" y=\"156\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">  Suffix[t] &gt; K 且 Suffix[t+1] ≤ K</text>\n  <rect x=\"308\" y=\"168\" width=\"244\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"187\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">桶号 &gt; t：直接收编入 Top-K！</text>\n  <text x=\"430\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">桶号 &lt; t：整片丢弃（淘汰 &gt;98%）</text>\n\n  <line x1=\"566\" y1=\"133\" x2=\"592\" y2=\"133\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3: Dual-path refinement -->\n  <rect x=\"596\" y=\"44\" width=\"266\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <rect x=\"596\" y=\"44\" width=\"266\" height=\"28\" rx=\"8\" fill=\"var(--success)\"/>\n  <text x=\"729\" y=\"63\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">③ 细筛双路径：精确拆解阈值桶</text>\n  <rect x=\"608\" y=\"82\" width=\"242\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"729\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">常态路径（桶内 &lt; 4096 项）</text>\n  <text x=\"729\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32 KB 片上双暂存区乒乓收缩 4 字节</text>\n  <text x=\"729\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">免重扫片外 HBM · SM 占用率高</text>\n\n  <rect x=\"608\" y=\"152\" width=\"242\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"729\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">溢出兜底（桶内 ≥ 4096 项）</text>\n  <text x=\"729\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 FP32 逐字节掩码重扫，100% 精确</text>\n\n  <rect x=\"18\" y=\"236\" width=\"844\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">复杂度与带宽收益：仅需 O(V) 线性直方图扫描 + 极小片上精筛，顺手在片上直接融合页表映射，彻底摆脱排序壁垒！</text>\n</svg>",
+      "svg_caption": "图 1：由粗到细 256 桶并行基数选择（含保序映射、后缀和定位、32 KB 双暂存乒乓与溢出重扫兜底）"
+    },
+    {
+      "badge": "二、无状态并行伪随机与单遍融合 Gumbel-Max 采样",
+      "title": "Philox4x32-10 与指数竞赛：把多遍 128K 词表采样压缩为单遍流式规约",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>传统的随机多项式采样（Multinomial Sampling）需要历经三个极耗显存带宽的分离阶段：先扫两遍词表算 Softmax 概率落盘，再对 128K 概率做全局前缀扫描构建累积分布函数（CDF），最后生成随机数做二分或线性查找反演采样。对于大词表、小批量的自回归 Decode，这套流程的片外显存读写开销甚至直逼一层小矩阵乘！</p>\n<p>现代 GPU 采样算子凭借<strong>“无状态计数器伪随机数 + Gumbel-Max / 指数竞赛单遍规约”</strong>两项核心技术，彻底颠覆了这一范式：</p>\n<p><strong>第一，为什么 GPU 并行采样必须选择 Philox4x32-10 计数器随机数？</strong>传统的梅森旋转算法（Mersenne Twister）或线性同余发生器维护着庞大的可变内部状态，每次取随机数都严格依赖上一次的状态更新，极难让 128K 词表的数千条线程自由跳步独立生成，更难以在 CUDA 图静态捕获后做到每次重放自动推进随机种子。而 <strong>Philox4x32-10</strong> 是一种纯无状态、基于计数器的并行随机算法：输入 64 位种子（Key）与 128 位全局坐标计数器（由流偏移与词元索引组成），仅经 10 轮纯寄存器内的 32×32→64 位宽整数乘法、异或置换与黄金比例常量递增，即可一步独立产出 4 个高质量 32 位随机整数。它不仅零共享内存、零线程同步、支持设备侧种子与偏移指针间接寻址（原生兼容 CUDA Graph 重放），更拥有一项隐藏红利——<strong>算术掩盖访存延迟</strong>：核函数在入口先把整行 Logits 的片外全局加载指令全部发射出去，趁数据从 HBM 穿越芯片“在途”的数百个周期空档，立即并行执行前若干组 Philox 随机运算，把随机数生成延迟几乎 100% 免费隐藏掉！</p>\n<p><strong>第二，Gumbel-Max 恒等式与无除法指数竞赛。</strong>概率论中著名的 Gumbel-Max 技巧指出：设词元原始打分为 z_i、温度为 T，欲按 Softmax 概率 p_i ∝ exp(z_i / T) 随机抽样，只需为每个词元独立加上标准 Gumbel 随机噪声 G_i = −ln(−ln U_i) 并取最大值索引 argmax(z_i / T + G_i)；两边取指数亦严格等价于<strong>指数竞赛（Exponential Race）</strong>：令 E_i = −ln U_i 服从标准指数分布，直接寻找比值 e_i / E_i 的全局最大者（其中 e_i = exp((z_i − m) / T) 是未归一化指数项）！</p>\n<p>这一变换的威力惊人：<strong>采样彻底退化为一次与 Softmax 同程并行的归约最大值操作！</strong>线程在片上遍历自己分管的词元时，顺手算出 Softmax 指数项累加和与指数竞赛局部胜者，更巧妙的是比较两个候选分式 e_1 / E_1 与 e_2 / E_2 的大小时，改用完全等价且零除法的交叉乘法 <strong>e_1 × E_2 &gt; e_2 × E_1</strong>，在整个内层循环中彻底消灭昂贵的浮点除法指令，仅在循环结束做跨束或 Hopper 块簇（Cluster）归约前一次性转回对数域键即可！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、采样底层数值安全：MUFU 换底、折叠防除零与 23 位防零概率",
+      "title": "魔鬼藏在尾数里：单精度采样中三个极易引爆 NaN 与偏斜的数值陷阱",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>数学公式写出来只有一行，但要在 GPU 的单精度浮点（FP32）与特殊函数单元（MUFU）上做到既极速又绝不出 NaN、绝不抽中零概率词元，必须解决三个极为隐蔽的底层数值陷阱：</p>\n<table class=\"tb-table\">\n  <thead>\n    <tr><th>底层数值陷阱</th><th>朴素写法的灾难后果</th><th>工业级 GPU 算子精确破解方案</th></tr>\n  </thead>\n  <tbody>\n    <tr>\n      <td><strong>自然对数底数冗余</strong></td>\n      <td>GPU 特殊函数硬件单元（MUFU）只原生支持以 2 为底的指数与对数指令，直接调用标准自然对数会引入多条换底乘法与非规格化数分支修复指令。</td>\n      <td>全程换用以 2 为底的 Gumbel 变换：−log₂(−log₂(1 − v)) = G / ln 2 + log₂(ln 2)。全局正缩放与常数平移<strong>绝对不改变 ArgMax 胜者</strong>，直通硬件单条快速对数指令（关闭非规格化数修复，全区间保证输入为正规数）！</td>\n    </tr>\n    <tr>\n      <td><strong>1 − v 尾数截断引发除零爆炸</strong></td>\n      <td>当 32 位随机整数极小时，v ≈ 2⁻²⁶。在仅有 23 位尾数的 FP32 中直接计算 1.0 − v 会被舍入为精确的 1.0，导致 −log₂(1.0) = 0，外层再取对数瞬间爆炸为 +∞ / NaN，毁掉尾部高分采样！</td>\n      <td>采用<strong>折叠均匀数技巧</strong>：依据随机字最高比特判断落于左半还是右半区间，对右半区间直接用<strong>整数按位取反（~x）</strong>生成 1 − v 的精确对称值 t ∈ [2⁻³³, 0.5]；且当 t &lt; 2⁻⁷ 时改用 4 阶泰勒多项式精确计算 −log₂(1 − t)，保证全域无除零、全线程束无双路发散、最大误差仅 1.3×10⁻⁵！</td>\n    </tr>\n    <tr>\n      <td><strong>反演 CDF 抽中零概率词元</strong></td>\n      <td>若均匀随机数 u ∈ [0, 1] 取到边界 0 或因浮点舍入导致 u × 总和 c == c，在前缀和扫描查找时可能误落到概率严格为 0（已被 Top-K/Top-P 或语法掩码屏蔽）的非法词元上！</td>\n      <td>使用<strong>23 位半步居中均匀映射</strong>：取随机字高 23 位加 0.5 再乘 2⁻²³，使每个可取值都严格落在闭区间 [2⁻²⁴, 1 − 2⁻²⁴] 且精确可表示！由此对任意正规 FP32 总和 c 恒有 0 &lt; u × c &lt; c，零概率区间永无可能被抽中！</td>\n    </tr>\n  </tbody>\n</table>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、多候选树投机解码验证核的扁平架构与状态机",
+      "title": "一次前向验整棵草稿树：左孩子-右兄弟四表结构与累积拒绝-接受逻辑",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>回到第 12.2 节揭示的核心矛盾：自回归 Decode 受困于每次仅生成 1 个词元却要搬运数十 GB 权重，算术强度极低。<strong>投机解码（Speculative Decoding）</strong>——尤其是以 EAGLE / Medusa 为代表的<strong>多候选树状投机验证（Tree Speculative Verification）</strong>——正是破局利器：轻量草稿模型提前低成本推演出一棵包含 N_d 个候选词元（典型值 16~64 个节点）的草稿树，再把整棵树打包送给目标大模型执行<strong>单次并行前向推理</strong>（仅需搬运 1 遍权重，用几乎相同的耗时算出全部 N_d 个节点的真实目标词表分布！）。</p>\n<p>紧随目标模型前向之后的，就是决定最终能无损接受多少个词元的<strong>树验证与重采样核函数</strong>。GPU 上绝不适合构造带动态指针的链表树，工业实现将整棵草稿树压缩为四张连续对齐的设备端扁平索引表：</p>\n<ul>\n  <li><strong>候选词元表（candidates）：</strong>记录树中每个草稿节点的词元编号。</li>\n  <li><strong>物理槽位表（retrive_index）：</strong>记录每个草稿节点在当前验证批次和 KV 缓存中的线性下标，供接受后回写预测与裁剪无效分支缓存。</li>\n  <li><strong>左孩子表（retrive_next_token）：</strong>指向当前节点的第一个子候选节点编号，若为 −1 表示已触及树叶。</li>\n  <li><strong>右兄弟表（retrive_next_sibling）：</strong>指向当前节点在同一父节点下的下一个兄弟候选节点编号，若为 −1 表示当前层的全部兄弟已检验完毕。</li>\n</ul>\n<p>验证核为每条请求分配 1 个 1024 线程的线程块。状态机从根节点（编号 0）出发，沿树深度最多推进 num_speculative_tokens − 1 步。在每一深度层，先跳到当前父节点的左孩子，然后顺着右兄弟链表逐一查表取出目标模型对该兄弟词元给出的概率 q_single，并将其持续累加到本层累计概率 prob_acc 中：</p>\n<ul>\n  <li><strong>接受分支：</strong>当且仅当该候选目标概率严格大于 0，且满足“当前层均匀随机硬币严格小于累计概率除以累计阈值”或“单点目标概率不小于单点阈值”（在严格无损投机模式下两个阈值均设为 1.0，即验证 coin &lt; prob_acc）时，立刻<strong>接受该兄弟节点</strong>！此时核函数将本层累计概率清零，把目标概率指针跳转到该被接受节点对应的下一层分布首地址，更换为该节点专属的随机硬币，将该词元记入预测输出和接受索引序列，并立刻跳出兄弟循环进入下一层子树。</li>\n  <li><strong>拒绝分支与原地记拒：</strong>若当前兄弟未能跨过接受判据，则它被拒绝；核函数将它的目标概率原地记录到草稿概率缓冲的对应词元槽位中（标记这部分概率质量已经在兄弟测试中被检验并剔除），随即顺着右兄弟指针走向下一个兄弟继续累积检验，直至命中某个兄弟接受或耗尽全部兄弟（指针为 −1）终止验树！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 296\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"296\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图 2：多候选树投机解码验证（左孩子-右兄弟扁平表示）与无损残差重采样闭环</text>\n\n  <!-- Left: Tree diagram -->\n  <rect x=\"18\" y=\"42\" width=\"414\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"225\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">左侧：草稿树验证路径（实线=左孩子，虚线=右兄弟）</text>\n\n  <!-- Root node 0 -->\n  <rect x=\"165\" y=\"76\" width=\"120\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"2\"/>\n  <text x=\"225\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">根 #0 (已确认)</text>\n\n  <!-- Level 1: node 1 (rejected) -> sibling node 2 (accepted) -->\n  <line x1=\"190\" y1=\"108\" x2=\"112\" y2=\"140\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"38\" y=\"142\" width=\"144\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"110\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">节点 #1：被拒 ✗</text>\n  <text x=\"110\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">q=0.15 &lt; coin=0.32</text>\n\n  <line x1=\"184\" y1=\"160\" x2=\"236\" y2=\"160\" stroke=\"var(--warning)\" stroke-width=\"1.8\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"240\" y=\"142\" width=\"174\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"2\"/>\n  <text x=\"327\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">节点 #2 (右兄弟)：接受 ✓</text>\n  <text x=\"327\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">累计 0.15+0.45=0.60 &gt; 0.32</text>\n\n  <!-- Level 2 under node 2: node 4 (rejected), no more sibling -->\n  <line x1=\"327\" y1=\"178\" x2=\"327\" y2=\"206\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"194\" y=\"210\" width=\"222\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"305\" y=\"230\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">节点 #4：被拒且无更多兄弟 (-1)</text>\n  <text x=\"305\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">记入 draft_probs，跳出验树进残差采样！</text>\n\n  <text x=\"36\" y=\"266\" font-size=\"12\" fill=\"var(--muted-foreground)\">左孩子表 retrive_next_token；右兄弟表 retrive_next_sibling</text>\n\n  <!-- Right: Residual resampling -->\n  <rect x=\"448\" y=\"42\" width=\"414\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"655\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">右侧：节点 #2 处的无损残差重采样 ReLU(q − p)</text>\n\n  <rect x=\"466\" y=\"80\" width=\"378\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"480\" y=\"100\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 原地扣除已拒兄弟的概率质量 p(x)</text>\n  <text x=\"480\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">节点 #4 被拒时已写 draft_probs[tok4] = target_probs[tok4]</text>\n\n  <rect x=\"466\" y=\"148\" width=\"378\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"480\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 1024 线程向量化两遍扫描 128K 词表</text>\n  <text x=\"480\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">Pass1 归约总和 Z = Σ max(q−p, 0)；Pass2 前缀和定位 u = coin₂·Z</text>\n\n  <rect x=\"466\" y=\"216\" width=\"378\" height=\"50\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"480\" y=\"236\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 独立终采随机数 + 末有效词元兜底（Bonus 时 p ≡ 0）</text>\n  <text x=\"480\" y=\"256\" font-size=\"12\" fill=\"var(--foreground)\">数学严格保真：最终采样分布与纯目标模型逐词完全等价！</text>\n</svg>",
+      "svg_caption": "图 2：左孩子-右兄弟草稿树验证状态机（左）与首个拒绝节点处的无损残差重采样（右）"
+    },
+    {
+      "badge": "五、无损残差重采样 ReLU(q − p) 的数学保真与边界完备性",
+      "title": "为何必须换用独立终采随机数？残差重采样、Bonus Token 与末有效词元兜底",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>当树验证循环在某个节点停下时（要么是在某层拒绝了全部兄弟候选，要么是一路过关斩将接受了整条最长路径），核函数并不会空手而归，而是立即在<strong>最后一个被接受的节点</strong>处额外采出一个全新的合法词元。正是这一步操作，确保了投机解码在最坏情况下也至少推进 1 个词元，并在数学上实现<strong>100% 无损分布等价（Lossless Verification）</strong>。</p>\n<p>以单个父节点下的兄弟集合 S 为例，直观证明为什么必须从残差分布 <strong>r(v) ∝ max(q(v) − p(v), 0)</strong> 重采样，且<strong>绝对不能复用前面验树用过的随机硬币</strong>：</p>\n<ul>\n  <li><strong>兄弟集合的概率守恒：</strong>在无损阈值 1.0 下，依次检验兄弟 s_1, s_2, …, s_m 时，第 k 个兄弟被接受的事件恰好是均匀硬币 coin 落入区间 [Σ_{j&lt;k} q(s_j), Σ_{j≤k} q(s_j))，其长度严格等于 q(s_k)！换言之，每个候选兄弟 s_k 被直接接受的概率已经精确等于目标模型概率 q(s_k)。</li>\n  <li><strong>全拒后的残差补偿：</strong>全部兄弟均被拒绝的事件恰好是 coin ≥ P_acc = Σ_{s∈S} q(s)，该事件发生的概率为 1 − P_acc。在全拒后，所有已尝试过的兄弟都被原地记入了 p(s) = q(s)，因此残差 max(q(v) − p(v), 0) 会把全部已拒兄弟精准清零，仅保留剩余未试词元的真实质量 q(v)，其总和恰好等于 Z = 1 − P_acc！</li>\n  <li><strong>独立终采随机数的必要性：</strong>此时若使用一枚<strong>与验树硬币完全独立的终采随机数 coin_final ~ Uniform(0, 1)</strong> 在归一化残差分布 q(v) / (1 − P_acc) 上采样，则任意非候选词元 v 最终被选中的全概率为 P(全拒) × P(残差选中 v) = (1 − P_acc) × [q(v) / (1 − P_acc)] = <strong>q(v)</strong>——与纯目标大模型逐词完全一致！反之，如果错误地复用前面已经满足 coin ≥ P_acc 的旧硬币，就会丢失 [0, P_acc) 的采样区间，彻底破坏无损等价性！</li>\n</ul>\n<p>在 GPU 工程落地上，残差采样由同一线程块的 1024 条线程以 128 位宽向量（每拍 4 个 FP32）协同两遍扫过 128K 词表：第一遍用块级规约求出残差总和 Z，第二遍以阈值 u = coin_final × Z 执行块级前缀和扫描，一旦局部累加和越过 u 立即提前跳出循环！同时核函数周密处理了两大边界情形：① <strong>全接受 Bonus Token 特判</strong>——当接受的草稿数达到最大投机步数上限时，最后一个被接受的叶节点下方根本没有被拒绝的草稿兄弟，核函数直接跳过读取草稿概率数组（令 p ≡ 0），自动退化为直接从纯目标分布 q 中免费白嫖 1 个 Bonus 词元；② <strong>浮点舍入末位兜底</strong>——当 coin_final 极接近 1.0 且浮点累加舍入导致总和略微小于 u 而未触发命中时，核函数绝不返回越界词表大小 d，而是安全回退至扫描过程中记录的最后一个正概率有效词元下标（last_valid_id），筑牢生产系统的最后一道稳定性防线。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "大词表并行基数选择、单遍指数竞赛与多候选树验证联合沙盘",
+    "subtitle": "从 128K 词表 Top-2048 基数筛选出发，历经 32 KB 双暂存精筛与无除法 Philox 指数竞赛采样，最终完整演练 6 节点草稿树验证与无损残差重采样闭环。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 浮点保序与 256 桶粗筛",
+        "title": "IEEE-754 比特保序双射与 FP16 高字节粗筛淘汰 98% 候选",
+        "desc": "面对 V=131,072 词元筛选 Top-2048，先将正数符号位置 1、负数全位取反完成保序映射。1024 线程对 FP16 高 8 位统计 256 桶直方图并算 8 轮后缀和，瞬间定位阈值桶 t=215：高桶 1,810 项全收，低桶 128,642 项一刀淘汰，仅余 620 候选争夺最后 238 席！",
+        "metrics": [
+          {
+            "label": "总规模 / 目标 Top-K",
+            "value": "131,072 → 2,048",
+            "tone": "primary"
+          },
+          {
+            "label": "粗筛淘汰比例",
+            "value": "98.1% (一轮)",
+            "tone": "success"
+          },
+          {
+            "label": "阈值桶候选数",
+            "value": "620 项 (< 4096)",
+            "tone": "primary"
+          },
+          {
+            "label": "动态 SMEM 预算",
+            "value": "仅 32 KB",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：粗筛锁定阈值桶 t=215，剩余配额 remaining=238，因 620 < 4096 命中片上双暂存快速路径。",
+        "points": [
+          "负浮点数按位取反既把负数移到无符号下半区，又翻转了其逆序绝对值，使无符号整比大小等价于浮点比大小。",
+          "8 轮双缓冲后缀和让每个桶直接包含“桶号 ≥ 本桶”的总元素数，一条并列判断即锁定唯一阈值桶。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：128K 词表/长序列并行基数选择——浮点保序位翻转与 256 桶粗筛</text>\n\n  <rect x=\"24\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">IEEE-754 保序映射示例（负→下区，正→上区）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">-4.0 (0xC0800000) → 取反 → 0x3F7FFFFF (小)</text>\n  <text x=\"40\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">-0.5 (0xBF000000) → 取反 → 0x40FFFFFF (中下)</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">+0.5 (0x3F000000) → 翻符 → 0xBF000000 (中上)</text>\n  <text x=\"40\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">+4.0 (0x40800000) → 翻符 → 0xC0800000 (大)</text>\n  <rect x=\"38\" y=\"184\" width=\"352\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"214\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">严格保序：-4.0 &lt; -0.5 &lt; +0.5 &lt; +4.0</text>\n  <text x=\"214\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">粗筛直接取 FP16 保序键高 8 位落入 0..255 号桶</text>\n\n  <line x1=\"408\" y1=\"143\" x2=\"432\" y2=\"143\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"436\" y=\"46\" width=\"360\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"616\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">256 桶后缀和定位阈值桶（V=131072, Top-K=2048）</text>\n  <text x=\"452\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 桶 216..255 后缀累计 = 1,810 (≤ 2048) → 全收！</text>\n  <text x=\"452\" y=\"120\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 阈值桶 t = 215：本桶含 620 项</text>\n  <text x=\"452\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">  Suffix[215] = 2,430 &gt; 2048 ≥ Suffix[216] = 1,810</text>\n  <text x=\"452\" y=\"168\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 桶 0..214 共 128,642 项（98.1%）一刀全部淘汰！</text>\n  <rect x=\"450\" y=\"184\" width=\"332\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"616\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">剩余配额 remaining = 2048 − 1810 = 238</text>\n  <text x=\"616\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">桶内 620 &lt; 4096 → 进 32 KB 片上双暂存精筛！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步 · 32 KB 双暂存乒乓精筛",
+        "title": "片上双缓冲 4 字节收缩精筛与零落地页表融合",
+        "desc": "将阈值桶 620 个候选下标收入 16 KB 暂存区 A，在片上共享内存按完整 FP32 保序键的 4 个字节在 A/B 暂存区间逐轮乒乓收缩，精准补齐剩余 238 席且全程不再重扫 131K 片外 HBM；选出结果留在片上直接查表映射为物理 KV 页号写回。",
+        "metrics": [
+          {
+            "label": "HBM 重扫次数",
+            "value": "0 次（全驻片上）",
+            "tone": "success"
+          },
+          {
+            "label": "溢出重扫兜底",
+            "value": "≥4096 自动触发",
+            "tone": "warning"
+          },
+          {
+            "label": "SM 占用率收益",
+            "value": "较 128KB 翻倍",
+            "tone": "success"
+          },
+          {
+            "label": "融合页表查表",
+            "value": "省 1 次显存落盘",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：2,048 个精确 Top-K 物理页号已一步生成完毕，全程 O(V) 线性访存复杂度。",
+        "points": [
+          "将动态共享内存从 128 KB 砍至 32 KB 极大提升了 SM 并行常驻 CTA 数，而极端溢出时的逐字节掩码重扫保证了 100% 无损安全。",
+          "若输入长度本就 ≤ TopK，核函数直接走 naive_topk_cuda 短路填 0..length-1 与 -1 哨兵，跳过全部直方图。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：32 KB 片上双暂存乒乓精筛（620 候选 → 精确收官 238 席）与页表融合</text>\n\n  <rect x=\"24\" y=\"48\" width=\"236\" height=\"146\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">暂存区 A (16 KB)</text>\n  <text x=\"142\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">装入阈值桶 620 个下标</text>\n  <text x=\"142\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 FP32 字节 3 分桶统计</text>\n  <text x=\"142\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">高桶 190 项直接写输出!</text>\n  <text x=\"142\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">剩 48 席从 112 候选中选</text>\n\n  <line x1=\"264\" y1=\"121\" x2=\"290\" y2=\"121\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"294\" y=\"48\" width=\"236\" height=\"146\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"412\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">暂存区 B (16 KB)</text>\n  <text x=\"412\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅收拢 112 个细筛下标</text>\n  <text x=\"412\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐字节（字节 2→1→0）收缩</text>\n  <text x=\"412\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">48 席精准补齐，remaining=0</text>\n  <text x=\"412\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全程留在片上 SMEM 零重扫!</text>\n\n  <line x1=\"534\" y1=\"121\" x2=\"560\" y2=\"121\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"564\" y=\"48\" width=\"232\" height=\"146\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"680\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">片上融合页表映射</text>\n  <text x=\"680\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">结果直落 s_indices[2048]</text>\n  <text x=\"680\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1024 线程各取 2 项查表</text>\n  <text x=\"680\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">dst[i] = src_page[pos]</text>\n  <text x=\"680\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">省去一次 8 MB 显存落地读写</text>\n\n  <rect x=\"24\" y=\"208\" width=\"772\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"231\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">极端防护：若某分布令粗筛阈值桶 ≥ 4096 项，自动切换 4 字节掩码重扫兜底，守住 32 KB 低 SMEM 占用率与 100% 精确度！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步 · Philox 与无除法指数竞赛",
+        "title": "访存延迟掩盖预抽样、折叠 Gumbel2 防除零与交叉乘比大小",
+        "desc": "采样核先批量发射 Logits 加载，趁 HBM 在途间隙并发算出无状态 Philox4x32-10 随机字；用折叠均匀数与以 2 为底 MUFU.LG2 安全算出指数变量 E，内层循环以零除法交叉乘 e_h·best_den > best_e·den_h 随 Softmax 单遍扫完即锁定胜出词元。",
+        "metrics": [
+          {
+            "label": "词表扫盘遍数",
+            "value": "单遍融合",
+            "tone": "success"
+          },
+          {
+            "label": "内层浮点除法",
+            "value": "0 次 (交叉乘)",
+            "tone": "success"
+          },
+          {
+            "label": "Gumbel2 误差上限",
+            "value": "≤ 1.3 × 10⁻⁵",
+            "tone": "primary"
+          },
+          {
+            "label": "CUDA Graph 兼容",
+            "value": "设备侧指针偏移",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：Softmax 概率写回与精确随机采样在同一次寄存器遍历中双收官！",
+        "points": [
+          "folded_uniform 利用 ~w 整数按位取反避免 1.0f − v 尾数舍入为 1.0 导致的 log(1)=0 除零灾难。",
+          "反演 CDF 时使用 uniform_23bit 严格锁定 u ∈ [2⁻²⁴, 1−2⁻²⁴]，保证零概率屏蔽词元永不被抽中。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：无状态 Philox4x32-10 预抽样 + 无除法指数竞赛（单遍融合采样）</text>\n\n  <rect x=\"22\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Philox4x32-10 + MUFU.LG2 数值绝技</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. 发射 Logits 全局加载后，趁访存在途即算 Philox</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">   → 纯整数乘加掩盖 HBM 延迟，CUDA Graph 友好！</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">2. 折叠均匀数 folded_uniform 用 ~w 防 1−v 截断 0</text>\n  <text x=\"38\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">3. 以 2 为底 lg2.approx.ftz 算指数变量 E / ln2</text>\n  <text x=\"38\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. 极小端 (v &lt; 2⁻⁷) 切 4 阶泰勒级数，精度达 1.3e-5</text>\n  <text x=\"38\" y=\"216\" font-size=\"12\" fill=\"var(--muted-foreground)\">反演 CDF 专用 uniform_23bit 保证 u·c &lt; c 绝不抽中零概率</text>\n\n  <line x1=\"406\" y1=\"143\" x2=\"430\" y2=\"143\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"434\" y=\"46\" width=\"362\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单遍流式指数竞赛：argmax(e_i / E_i)</text>\n  <text x=\"450\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">词元 A：e=0.40, E=0.50 → 比值 0.80</text>\n  <text x=\"450\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">词元 B：e=0.35, E=0.25 → 比值 1.40 (胜!)</text>\n  <text x=\"450\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">无除法比较：0.35 × 0.50 &gt; 0.40 × 0.25 !</text>\n  <text x=\"450\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">全循环 0 次浮点除法，仅末步转 lg2(e)−lg2(E) 跨束归约</text>\n  <rect x=\"448\" y=\"184\" width=\"334\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同一次访存同时完成 Softmax 归一化 + 精确采样!</text>\n  <text x=\"615\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨多 CTA Cluster 用 st.async.v4 + DSMEM mbarrier 汇聚</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步 · 多候选草稿树验证",
+        "title": "沿左孩子-右兄弟表逐层累加验收与原地标记被拒质量",
+        "desc": "进入 6 节点草稿树验证：根 #0 的硬币 coin₀=0.32，先验左孩子 #1 (q=0.15 < 0.32) 被拒，原地写 draft_probs[#0, 18]=0.15 并转向右兄弟 #2 (q=0.45)，累计 prob_acc=0.60 ≥ 0.32 立即接受 #2！随后切至 #2 子树验唯一孩子 #4 (q=0.12 < coin₂=0.40) 被拒且无更多兄弟，退出验树。",
+        "metrics": [
+          {
+            "label": "树表数据结构",
+            "value": "左孩子+右兄弟",
+            "tone": "primary"
+          },
+          {
+            "label": "本轮接受草稿数",
+            "value": "1 个 (节点 #2)",
+            "tone": "success"
+          },
+          {
+            "label": "被拒质量登记",
+            "value": "draft_probs 原地写",
+            "tone": "warning"
+          },
+          {
+            "label": "目标前向次数",
+            "value": "仅 1 次算全树",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：接受路径定格为 [#0 → #2]，#2 下被拒节点 #4 (tok=77, q=0.12) 已登记入 draft_probs。",
+        "points": [
+          "每接受一个兄弟，立刻将 prob_acc 清零并切换 cur_prob_offset 与对应节点的独立 coin，进入下一层深度验证。",
+          "通过扁平整型数组索引代替动态树指针，实现了设备端单块极速遍历与零动态内存分配。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：多候选树投机验证——沿左孩子-右兄弟扁平表逐层验收与原地记拒</text>\n\n  <rect x=\"22\" y=\"46\" width=\"376\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"210\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">扁平草稿树表（6 节点，无损阈值 = 1.0）</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">#0 根：next_tok=1, next_sib=-1, coin₀=0.32</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">#1 候(tok=18)：next_tok=3, next_sib=2, q=0.15</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--success)\">#2 候(tok=42)：next_tok=4, next_sib=-1, q=0.45</text>\n  <text x=\"38\" y=\"162\" font-size=\"12\" fill=\"var(--error)\">#4 候(tok=77)：next_tok=-1, next_sib=-1, q=0.12</text>\n  <text x=\"38\" y=\"186\" font-size=\"12\" fill=\"var(--foreground)\">节点 #2 对应新硬币 coin₂ = 0.40</text>\n  <text x=\"38\" y=\"218\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">目标模型单次前向已一次性算出 6 个节点全部 q 分布！</text>\n\n  <line x1=\"402\" y1=\"144\" x2=\"426\" y2=\"144\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"430\" y=\"46\" width=\"366\" height=\"196\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"613\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">状态机逐步轨迹（num_accepted = 0 → 1）</text>\n  <text x=\"446\" y=\"96\" font-size=\"12\" fill=\"var(--error)\">1. 验 #1：prob_acc=0.15 &lt; 0.32 → 拒绝！</text>\n  <text x=\"446\" y=\"116\" font-size=\"12\" fill=\"var(--muted-foreground)\">   写 draft_probs[#0, 18] = 0.15，转兄弟 #2</text>\n  <text x=\"446\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2. 验 #2：prob_acc=0.15+0.45=0.60 ≥ 0.32 → 接受!</text>\n  <text x=\"446\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">   predicts[#0]=42，清零 prob_acc，切分布至 #2</text>\n  <text x=\"446\" y=\"188\" font-size=\"12\" fill=\"var(--error)\">3. 验 #4：prob_acc=0.12 &lt; coin₂(0.40) → 拒绝！</text>\n  <text x=\"446\" y=\"210\" font-size=\"12\" fill=\"var(--foreground)\">   写 draft_probs[#2, 77] = 0.12，无兄弟 (-1) 退出</text>\n  <text x=\"446\" y=\"232\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">→ 本步接受 1 个草稿，须在 #2 处残差重采样！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步 · 无损残差重采样收官",
+        "title": "换用独立终采随机数，向量化两遍扫描 ReLU(q − p) 精确落位",
+        "desc": "1024 线程在节点 #2 处向量化计算残差 max(q − p, 0)：已拒词元 tok=77 被精准扣零，剩余总质量 Z=0.88。取出独立终采随机数 coin_final=0.50 得目标阈值 u=0.44，第二遍前缀扫描越过 u 即提前跳出写出修正词元；若全部草稿均被接受则令 p≡0 免费采 1 个 Bonus 词元！",
+        "metrics": [
+          {
+            "label": "残差总质量 Z",
+            "value": "1.00 − 0.12 = 0.88",
+            "tone": "primary"
+          },
+          {
+            "label": "终采随机数",
+            "value": "独立 coin_final",
+            "tone": "success"
+          },
+          {
+            "label": "分布保真度",
+            "value": "100% 数学无损",
+            "tone": "success"
+          },
+          {
+            "label": "舍入安全兜底",
+            "value": "last_valid_id",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：单次目标模型前向推理产出 2 个严格无损词元（草稿 #2 + 残差修正词），验证核闭环结束！",
+        "points": [
+          "严格禁止复用验树阶段用过的 coin₂，因为条件事件 {coin₂ ≥ P_acc} 已改变其分布，必须换用独立 coin_final。",
+          "扫描时若因浮点舍入总和略小于 u 而未命中，回退到 last_valid_id 彻底杜绝输出越界词表 ID。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：节点 #2 处向量化无损残差重采样 ReLU(q − p) 与 Bonus Token 统一收官</text>\n\n  <rect x=\"24\" y=\"46\" width=\"378\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"213\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1024 线程向量化残差计算（已拒 tok=77 被精准扣零）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 对 tok=77：max(0.12 − 0.12, 0) = 0.00 (彻底排除)</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 对其余所有词元：p = 0 → 保留完整 q(v)</text>\n  <text x=\"40\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• Pass 1 块级规约总质量 Z = 1.00 − 0.12 = 0.88</text>\n  <text x=\"40\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• 取出独立终采随机硬币 coin_final = 0.50</text>\n  <text x=\"40\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 目标截断阈值 u = 0.50 × 0.88 = 0.44</text>\n  <text x=\"40\" y=\"216\" font-size=\"12\" fill=\"var(--muted-foreground)\">严禁复用 coin₂=0.40，否则条件相关性破坏无损分布！</text>\n\n  <line x1=\"406\" y1=\"143\" x2=\"430\" y2=\"143\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"434\" y=\"46\" width=\"362\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Pass 2 前缀扫描落位与两类边界兜底</text>\n  <text x=\"450\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 1024 线程向量化前缀扫描残差分布，</text>\n  <text x=\"450\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">  当累积质量越过 u=0.44 立即提前 break！</text>\n  <text x=\"450\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 情况 A（中途被拒）：predicts[#2] = 残差修正词</text>\n  <text x=\"450\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 情况 B（全步接受）：跳过读 p，直采 Bonus 词!</text>\n  <text x=\"450\" y=\"192\" font-size=\"12\" fill=\"var(--warning)\">• 情况 C（舍入致总和略 &lt; u）：回退 last_valid_id</text>\n  <text x=\"450\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">最终单次前向产 2 个 100% 无损保真词元（#2 + 修正词）!</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "结合 SGLang 真实核函数源码，深入精读由粗到细 256 桶基数 Top-K 选择器、基于 Philox4x32-10 与 MUFU 的底层采样数学原语库，以及多候选树投机解码验证与残差重采样核函数。",
+    "dictionary": [
+      {
+        "concept": "并行基数 Top-K 核函数与页表融合接口",
+        "symbol": "topk_kernel / topk_transform_decode_kernel (kSmem=32KB)",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/topk.cu",
+        "note": "控制动态共享内存为 32 KB 以换取高 SM 占用率，短序列短路走 naive_topk_cuda，长序列片上融合页表映射。"
+      },
+      {
+        "concept": "粗细双阶段 256 桶精确基数选择器",
+        "symbol": "legacy_radix_topk::select / coarse_key / exact_key",
+        "file": "python/sglang/kernels/aot/include/sgl_kernel/dsa/legacy_radix_topk.cuh",
+        "note": "IEEE-754 保序位翻转 + FP16 高字节粗筛 + 32 KB 双暂存乒乓细筛 + 阈值桶 ≥ StashEntries 溢出掩码重扫兜底。"
+      },
+      {
+        "concept": "无状态计数器伪随机与快速折叠 Gumbel2",
+        "symbol": "philox / curand_philox4 / gumbel2_fast / uniform_23bit",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/sampling.cuh",
+        "note": "10 轮 Philox4x32-10 并行生成、~x 折叠防 1−v 除零 + 泰勒级数以 2 为底 Gumbel，以及 23-bit 防零概率均匀数。"
+      },
+      {
+        "concept": "单遍融合 Softmax 与无除法指数竞赛采样核",
+        "symbol": "softmax_sample_kernel / exponential2",
+        "file": "python/sglang/kernels/jit/csrc/sampling/softmax_sample.cuh",
+        "note": "趁 Logits 加载在途预抽 Philox、以交叉乘免除法求 argmax(e/E)，支持 Hopper Cluster st.async.v4 跨块规约。"
+      },
+      {
+        "concept": "多候选树投机验证 PyTorch 封装入口",
+        "symbol": "tree_speculative_sampling_target_only",
+        "file": "python/sglang/kernels/aot/csrc/speculative/speculative_sampling.cu",
+        "note": "校验 candidates、retrive_* 四张扁平树表及两份独立均匀随机数张量，派发底层设备验证核。"
+      },
+      {
+        "concept": "多候选树验证状态机与无损残差重采样核",
+        "symbol": "TreeSpeculativeSamplingTargetOnly",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh",
+        "note": "单块沿左孩子-右兄弟遍历验收、原地记录已拒 draft_probs，随后 1024 线程向量化扫描 ReLU(q−p) 完成无损重采样。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：256 桶基数 Top-K",
+        "title": "legacy_radix_topk::select（被 topk.cu 调用）：保序双射、后缀和与双路径细筛",
+        "file": "python/sglang/kernels/aot/include/sgl_kernel/dsa/legacy_radix_topk.cuh",
+        "lines": "L12-L200",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>外层入口 <code>aot/csrc/elementwise/topk.cu</code> 将每块动态共享内存从 128 KB 压至 <code>32 KB</code>（两组 4096 项下标暂存区）以倍增 SM 占用率，并直接调用本核心设备函数完成无排序的精确 Top-2048 筛选，随后在 <code>topk_transform_*_kernel</code> 中于片上原地完成物理页号映射。</p><p><strong>核心执行逻辑：</strong>① <code>coarse_key</code> 与 <code>exact_key</code> 对正数置符号位 1、对负数全位取反实现严格单调无符号双射；② 第一遍统计 FP16 高字节 256 桶直方图并执行 8 轮双缓冲后缀累加和，精准定位满足 <code>histogram[tx] &gt; topk &amp;&amp; histogram[tx+1] &lt;= topk</code> 的唯一阈值桶；③ 若阈值桶元素数 <code>&lt; StashEntries</code>（4096），将其收拢至片上 32 KB 双暂存区 <code>input_idx[0/1]</code> 按 FP32 4 字节乒乓收缩；若意外超出 4096，自动切入逐字节前缀掩码重扫兜底，确保 100% 精确绝不越界！</p>",
+        "code": "// 1. 浮点保序双射：正数翻符号位至上半区，负数全位取反翻转单调序至下半区\n__device__ __forceinline__ uint8_t coarse_key(float x) {\n  const uint16_t bits = __half_as_ushort(__float2half_rn(x));\n  const uint16_t key = (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000u);\n  return static_cast<uint8_t>(key >> 8); // 抽取高 8 位落入 0..255 号粗筛桶\n}\n__device__ __forceinline__ uint32_t exact_key(float x) {\n  const uint32_t bits = __float_as_uint(x);\n  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); // 完整 32 位精确保序键\n}\n\n// 2. 粗筛 Pass：1024 线程原子建 256 桶直方图 → 8 轮双缓冲后缀和 → 定位唯一阈值桶\nfor (int idx = tx; idx < length; idx += BlockSize) {\n  atomicAdd(&histogram[coarse_key(input[row_start + idx])], 1);\n}\n__syncthreads();\nfor (int i = 0; i < 8; ++i) { // Suffix Sum：histogram[b] = 桶号 >= b 的元素总数\n  if (tx < kRadix) {\n    const int offset = 1 << i, src = i & 1;\n    int value = histogram_buf[src][tx];\n    if (tx < kRadix - offset) value += histogram_buf[src][tx + offset];\n    histogram_buf[src ^ 1][tx] = value;\n  }\n  __syncthreads();\n}\nif (tx < kRadix && histogram[tx] > topk && histogram[tx + 1] <= topk) threshold_bin_id = tx;\n__syncthreads();\n\nconst int coarse_above = histogram[coarse_threshold + 1];\nint remaining = topk - coarse_above; // 高于阈值桶的全收，仅需在阈值桶中补齐 remaining 个\nconst int coarse_population = histogram[coarse_threshold] - coarse_above;\n\n// 3. 双路径细筛：桶内 >= 4096 走逐字节掩码重扫防溢出；常态走 32KB 片上双暂存乒乓收缩\nif (coarse_population >= StashEntries) {\n  // 极端扎堆自愈路径：按 FP32 4 个字节逐层细化掩码 prefix，绝不发生片上缓冲溢出\n  for (int level = 0; level <= 4; ++level) { /* 掩码过滤 + 写出严格高桶 + 更新 prefix */ }\n  return;\n}\n// 常态极速路径：高桶直接落入 output，仅将阈值桶下标装入 input_idx[0] 供 4 轮片上乒乓精筛\nfor (int idx = tx; idx < length; idx += BlockSize) {\n  const float value = input[row_start + idx];\n  const int bin = coarse_key(value);\n  if (bin > coarse_threshold) {\n    const int pos = atomicAdd(&counter, 1);\n    if (pos < topk) output[pos] = idx;\n  } else if (bin == coarse_threshold) {\n    const int pos = atomicAdd(&num_input[0], 1);\n    if (pos < StashEntries) {\n      input_idx[0][pos] = idx;\n      atomicAdd(&histogram[(exact_key(value) >> 24) & 0xFFu], 1); // 顺手统计首字节直方图\n    }\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2：Philox 与折叠 Gumbel2",
+        "title": "sampling.cuh：无状态 Philox4x32-10、~w 折叠防除零 Gumbel2 与 23-bit 均匀数",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/sampling.cuh",
+        "lines": "L18-L86",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>为大词表并行融合采样提供纯无状态、零分支发散、单周期直通 GPU 特殊函数单元（MUFU）且完全免疫 FP32 边界除零与零概率误抽的底层随机数原语。</p><p><strong>核心执行逻辑：</strong>① <code>lg2_approx_ftz</code> 直接内联 PTX 指令 <code>lg2.approx.ftz.f32</code>（跳过非规格化数修复）；② <code>philox</code> 与 <code>curand_philox4</code> 实现 10 轮计数器型无状态伪随机，坐标映射完全对齐 PyTorch CUDA Graph 的 Philox 状态布局；③ <code>gumbel2_fast</code> 用按位取反 <code>~w</code> 折叠出 <code>t = min(v, 1 - v) ∈ [2^-33, 0.5]</code>，在 <code>!hi &amp;&amp; t &lt; 2^-7</code> 处改用 4 阶泰勒多项式彻底消除 <code>1.0f - v</code> 舍入为 1 导致的除零爆炸；④ <code>uniform_23bit</code> 生成精确半步居中的 23 位均匀数，保证对任意正规总和 <code>c</code> 恒有 <code>u * c &lt; c</code>。</p>",
+        "code": "// 1. 直通 GPU MUFU 特殊函数单元：关闭非规格化数修复，全正规数输入下精确等价且更快\nSGL_DEVICE float lg2_approx_ftz(float x) {\n  float y;\n  asm(\"lg2.approx.ftz.f32 %0, %1;\" : \"=f\"(y) : \"f\"(x));\n  return y;\n}\n\n// 2. Philox4x32-10 无状态计数器伪随机：10 轮 32x32->64 位宽乘 + 异或置换，一步产 4 词\nSGL_DEVICE uint4 philox(uint4 c, uint2 k) {\n#pragma unroll\n  for (int32_t i = 0; i < 10; ++i) {\n    const uint32_t hi0 = __umulhi(0xD2511F53u, c.x), lo0 = 0xD2511F53u * c.x;\n    const uint32_t hi1 = __umulhi(0xCD9E8D57u, c.z), lo1 = 0xCD9E8D57u * c.z;\n    c = make_uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);\n    k.x += 0x9E3779B9u; // 黄金比例 Weyl 常数\n    k.y += 0xBB67AE85u; // sqrt(3)-1 Weyl 常数\n  }\n  return c;\n}\n\n// 3. 以 2 为底快速 Gumbel：-log2(-log2(1-v)) = G/ln2 + log2(ln2)，绝不改变 ArgMax 胜者\nSGL_DEVICE float gumbel2_fast(uint32_t x) {\n  // 折叠均匀数：利用整数按位取反 ~w 精确构造 1-v，彻底避免 FP32 中 1.0f - v 丢失低位变 1.0!\n  constexpr auto folded_uniform = [](uint32_t w) {\n    constexpr float kTwoM32 = 2.3283064365386963e-10f;  // 2^-32\n    return (__uint2float_rn(w >> 31 ? ~w : w) + 0.5f) * kTwoM32;\n  };\n  const float t = folded_uniform(x); // 严格落于 [2^-33, 0.5]，全为正规浮点\n  const bool hi = x >> 31;\n  const float l = -ptx::lg2_approx_ftz(hi ? t : 1.f - t);\n  // 极小端 (v < 2^-7) 改用 4 阶泰勒多项式保高精度，消除高尾 Gumbel 失真与除零 NaN\n  const float e =\n      !hi && t < 0.0078125f ? t * 1.4426950408889634f * (1.f + t * (0.5f + t * (0.33333334f + t * 0.25f))) : l;\n  return -ptx::lg2_approx_ftz(e);\n}\n\n// 4. 23-bit 居中均匀数：u ∈ [2^-24, 1 - 2^-24]，恒有 u * c < c，杜绝反演 CDF 抽中零概率词元\nSGL_DEVICE float uniform_23bit(uint32_t x) {\n  return (__uint2float_rn(x >> 9) + 0.5f) * 1.1920928955078125e-7f;\n}"
+      },
+      {
+        "tab_label": "卡片 3：多候选树投机验证核",
+        "title": "TreeSpeculativeSamplingTargetOnly（由 speculative_sampling.cu 派发）：树遍历与残差重采样",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh",
+        "lines": "L64-L192",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>由外层入口 <code>aot/csrc/speculative/speculative_sampling.cu</code> 校验并派发，在目标大模型单次前向算出整棵草稿树全部概率后，以每请求 1 个 1024 线程块在单个核函数内一次性完成多分支树路径验收、已拒概率登记与 128K 词表无损残差重采样。</p><p><strong>核心执行逻辑：</strong>① 从根节点 <code>cur_index = 0</code> 沿 <code>retrive_next_token</code>（左孩子）与 <code>retrive_next_sibling</code>（右兄弟）扁平表下探；每验一兄弟将目标概率累加入 <code>prob_acc</code>，命中接受判据则记录输出、清零 <code>prob_acc</code> 并跳转至该节点分布与对应 <code>coin</code>，否则将 <code>target_prob_single</code> 原地登记入 <code>draft_probs</code> 后移向下一兄弟；② 跳出验树后<strong>切换至独立的 <code>uniform_samples_for_final_sampling[bx]</code></strong>，1024 线程向量化两遍扫描 <code>max(q - p, 0)</code>（全部接受采 Bonus 时跳过加载 <code>draft_probs</code> 令 <code>p ≡ 0</code>），并在浮点舍入未命中时回退至 <code>last_valid_id</code> 守住正确性。</p>",
+        "code": "// 1. 沿左孩子-右兄弟扁平表逐层验树（单块负责 1 条请求，无动态指针递归）\nfor (uint32_t j = 1; j < num_speculative_tokens; ++j) {\n  cur_index = retrive_next_token[bx * num_draft_tokens + cur_index]; // 跳至第一个左孩子\n  while (cur_index != -1) {\n    IdType2 draft_index = retrive_index[bx * num_draft_tokens + cur_index];\n    IdType2 draft_token_id = candidates[bx * num_draft_tokens + cur_index];\n    DType target_prob_single = target_probs[cur_prob_offset + draft_token_id];\n    prob_acc += target_prob_single; // 累积本层已检验兄弟的目标概率质量\n\n    const bool has_target_mass = target_prob_single > DType(0);\n    if (has_target_mass && (coin < prob_acc / threshold_acc || target_prob_single >= threshold_single)) {\n      prob_acc = 0.; // 接受当前候选！清零累计、切换下一层目标分布与专属硬币\n      cur_prob_offset = (int64_t(bx) * num_draft_tokens + cur_index) * d;\n      coin = uniform_samples[bx * num_draft_tokens + cur_index];\n      predicts[last_accepted_retrive_idx] = draft_token_id;\n      ++num_accepted_tokens;\n      accept_index[bx * num_speculative_tokens + num_accepted_tokens] = draft_index;\n      last_accepted_retrive_idx = draft_index;\n      break;\n    } else {\n      // 拒绝当前兄弟：原地把已试目标概率写入 draft_probs 供残差扣除，再验下一个右兄弟\n      draft_probs[cur_prob_offset + draft_token_id] = target_probs[cur_prob_offset + draft_token_id];\n      cur_index = retrive_next_sibling[bx * num_draft_tokens + cur_index];\n    }\n  }\n  if (cur_index == -1) break; // 本层全部兄弟被拒，退出验树进入残差修正重采样\n}\naccept_token_num[bx] = num_accepted_tokens;\n\n// 2. 必须切换独立终采随机数！两遍向量化扫描残差分布 max(q - p, 0) 保证数学无损\ncoin = uniform_samples_for_final_sampling[bx];\nfor (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {\n  q_vec.fill(DType(0)); p_vec.fill(DType(0));\n  if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {\n    q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);\n    // 全步接受采 Bonus Token 时无被拒草稿，直接跳过加载 draft_probs (p ≡ 0)\n    if (num_accepted_tokens != num_speculative_tokens - 1)\n      p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);\n  }\n  for (uint32_t j = 0; j < VEC_SIZE; ++j) relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));\n  sum_relu_q_minus_p += BlockReduce(...).Sum<VEC_SIZE>(relu_q_minus_p);\n}\nDType u = coin * sum_relu_q_minus_p; // Pass 2 前缀扫描首个越过 u 的词元，未命中则回退 last_valid_id\nint sampled_id = (temp_storage.sampled_id == d)\n                     ? (temp_storage.last_valid_id == -1 ? d - 1 : temp_storage.last_valid_id)\n                     : temp_storage.sampled_id;\npredicts[last_accepted_retrive_idx] = sampled_id;"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "对 IEEE-754 单精度浮点数执行并行基数选择（Radix Select）时，可以直接将原始 32 位比特流当作无符号整数逐字节分桶，因为 IEEE-754 正负数都天然按比特字典序单调递增。",
+        "ans": "F",
+        "ok": "火眼金睛排雷成功！IEEE-754 负数采用原码存储且符号位为 1，直接当无符号整数解读既排在正数之后又呈逆序，必须先做保序双射（正数翻符号位为 1，负数全位按位取反）！",
+        "bad": "经典数值大坑！负浮点数原始比特在无符号整数域中大于正数且大小完全倒置，必须执行 (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u) 保序双射后才能分桶！"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 SGLang 的并行基数 Top-K 核函数（topk.cu / legacy_radix_topk.cuh）中，将动态共享内存从 128 KB 缩减到 32 KB 可以显著提高 SM 驻留占用率；而一旦遇到极端分布导致粗筛阈值桶内元素数超过 4096 装不下片上暂存区时，算法会自动切回逐字节掩码重扫输入以保证 100% 精确。",
+        "ans": "T",
+        "ok": "对高性能与极端鲁棒性双赢架构把握得极为透彻！32 KB 换来常态高 Occupancy，溢出重扫兜底守住零丢数、零越界底线。",
+        "bad": "完全正确！这正是 legacy_radix_topk::select 兼顾极致占用率（32 KB 双 4K 暂存区）与极端全同值分布下 100% 精确度的精妙双路径设计。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "采用无状态计数器伪随机算法（Philox4x32-10）替代传统状态机伪随机后，核函数不仅能按线程坐标独立并行生成随机数且原生支持 CUDA Graph 设备侧偏移，还能在全局加载 Logits 尚未返回片上的延迟窗口内提前并发执行随机计算以掩盖算术开销。",
+        "ans": "T",
+        "ok": "把算法无状态性与 GPU 访存延迟隐藏联系得天衣无缝！softmax_sample_kernel 的 kPreVecs 预抽样正是这一原理的教科书范例。",
+        "bad": "完全正确！Philox4x32-10 无状态、零串行依赖的特性，使它既完美契合 CUDA Graph 捕获，又能趁 Logits 在途空档白嫖算力。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在基于 Gumbel-Max 的并行采样中，如果直接以 FP32 计算 -log(-log(1.0f - v))（其中 v 为 32 位均匀随机数），在 v 极小（如 v ≈ 2⁻²⁶）时由于 1.0f - v 被舍入成精确的 1.0f，会引发 log(1)=0 进而在外层对数处产生 +∞ 或 NaN 数值灾难。",
+        "ans": "T",
+        "ok": "对 IEEE-754 尾数精度边界洞若观火！这正是 sampling.cuh 中采用 ~w 折叠均匀数并在极小端切 4 阶泰勒多项式的根本动因。",
+        "bad": "完全正确！FP32 尾数仅 23 位，1.0f − 2⁻²⁶ 必然舍入回 1.0f，导致内层对数为 0、外层对数爆炸，必须用整数按位取反 ~w 构造折叠均匀数化解。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在多候选树投机解码验证核（TreeSpeculativeSamplingTargetOnly）中，当同一父节点下的某个兄弟候选被拒绝后，核函数立刻终止整棵树的验证并直接丢弃后续兄弟节点。",
+        "ans": "F",
+        "ok": "树遍历逻辑清晰无误！当前兄弟被拒时，核函数把它的目标概率登记入 draft_probs，并顺着 retrive_next_sibling 指针继续检验同层下一个兄弟（同时保持 prob_acc 持续累加），只有同层所有兄弟均被拒（-1）才终止验树！",
+        "bad": "切勿与链式投机混淆！树状投机的精髓就在于同一层有多个兄弟备选：一个兄弟被拒后会累加其概率、记入 draft_probs 并转向 retrive_next_sibling 继续尝试。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在多候选树投机验证核末尾执行无损残差重采样 ReLU(q − p) 时，可以直接复用该层验树阶段已经用过的同一个均匀随机数 coin，无需单独准备独立的 uniform_samples_for_final_sampling。",
+        "ans": "F",
+        "ok": "概率论素养极高！验树全拒已经隐含条件事件 {coin ≥ P_acc}，若复用该 coin 将彻底丢失 [0, P_acc) 区间，严重破坏无损等价性，必须使用完全独立的终采随机数！",
+        "bad": "致命概率误区！进入残差重采样的前提是 coin ≥ P_acc，旧 coin 已不再服从 Uniform(0, 1)，必须换用独立的 uniform_samples_for_final_sampling 才能保持全概率严格等于 q(v)。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "采用 exact_key(x) = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u) 对三个单精度浮点数 a = -2.0（0xC0000000）、b = -0.5（0xBF000000）、c = +1.0（0x3F800000）做保序映射后，其无符号 32 位整数键的十六进制表示及升序排列正确的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. a → 0x3FFFFFFF < b → 0x40FFFFFF < c → 0xBF800000"
+          },
+          {
+            "v": "B",
+            "t": "B. b → 0x3F000000 < a → 0x40000000 < c → 0xBF800000"
+          },
+          {
+            "v": "C",
+            "t": "C. c → 0x3F800000 < b → 0xBF000000 < a → 0xC0000000"
+          },
+          {
+            "v": "D",
+            "t": "D. a → 0x40000000 < b → 0x41000000 < c → 0x3F800000"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "逐位按位运算精确满分！~0xC0000000 = 0x3FFFFFFF，~0xBF000000 = 0x40FFFFFF，0x3F800000 | 0x80000000 = 0xBF800000，严格保持 -2.0 < -0.5 < +1.0！",
+        "bad": "动手按位验证：a 为负取反 ~0xC0000000 = 0x3FFFFFFF；b 为负取反 ~0xBF000000 = 0x40FFFFFF；c 为正符号位置 1 得 0xBF800000，明显 0x3FFFFFFF < 0x40FFFFFF < 0xBF800000，选 A。"
+      },
+      {
+        "id": "mc2",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的单遍融合采样原语（sampling.cuh & softmax_sample.cuh）中，关于以 2 为底的快速 Gumbel 变换 gumbel2_fast 与指数竞赛比较的优化原理，以下哪项表述完全准确？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. -log2(-log2(1 - v)) 与标准自然对数 Gumbel 噪声之间存在非线性扭曲，只能用于近似采样"
+          },
+          {
+            "v": "B",
+            "t": "B. -log2(-log2(1 - v)) = G / ln 2 + log2(ln 2)，仅差全局正缩放与常数平移，完全不改变 ArgMax 胜者；且内层指数竞赛用交叉乘 e_h * best_den > best_e * den_h 消除除法"
+          },
+          {
+            "v": "C",
+            "t": "C. 指数竞赛每次比较必须对每个词元先执行两次 FP64 双精度自然对数，再做块级排序"
+          },
+          {
+            "v": "D",
+            "t": "D. uniform_23bit(x) 会故意输出精确的 0.0 与 1.0 以扩大采样覆盖范围"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "数学等价性与指令微优化双满分！换底仅差正缩放加平移丝毫不改 ArgMax，无除法交叉乘更是把内层循环压榨到极致。",
+        "bad": "核对换底恒等式：-log₂(-log₂(1-v)) = -log₂(-ln(1-v)/ln 2) = G/ln 2 + log₂(ln 2)，对所有词元完全一致，不改 ArgMax；且交叉乘免除内层除法，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "请结合下方看图推演：某请求在父节点 #0 处执行无损树投机验证（threshold_single = threshold_acc = 1.0），当前硬币 coin = 0.50，三个兄弟的目标概率依次为 A=0.20、B=0.25、C=0.15。请问最终哪个兄弟被接受？此前共有几个兄弟的概率被写入了 draft_probs？",
+        "svg": "<svg viewBox=\"0 0 820 176\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"176\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图推演：某请求树投机验证（threshold_single = threshold_acc = 1.0，无损模式）</text>\n\n  <rect x=\"26\" y=\"42\" width=\"166\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"109\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">父节点 #0</text>\n  <text x=\"109\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">coin = 0.50</text>\n  <text x=\"109\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">3 个兄弟候选</text>\n\n  <line x1=\"194\" y1=\"79\" x2=\"218\" y2=\"79\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"222\" y=\"42\" width=\"174\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"309\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">兄弟 A (#1)</text>\n  <text x=\"309\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">target_prob = 0.20</text>\n  <text x=\"309\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">next_sibling = #2</text>\n\n  <line x1=\"398\" y1=\"79\" x2=\"422\" y2=\"79\" stroke=\"var(--warning)\" stroke-width=\"1.8\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"426\" y=\"42\" width=\"174\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"513\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">兄弟 B (#2)</text>\n  <text x=\"513\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">target_prob = 0.25</text>\n  <text x=\"513\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">next_sibling = #3</text>\n\n  <line x1=\"602\" y1=\"79\" x2=\"626\" y2=\"79\" stroke=\"var(--warning)\" stroke-width=\"1.8\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"630\" y=\"42\" width=\"166\" height=\"74\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"713\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">兄弟 C (#3)</text>\n  <text x=\"713\" y=\"86\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">target_prob = 0.15</text>\n  <text x=\"713\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">next_sibling = -1</text>\n\n  <rect x=\"26\" y=\"128\" width=\"770\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"411\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">问：按 TreeSpeculativeSamplingTargetOnly 逻辑，哪一个兄弟被接受？之前有几个兄弟被写入 draft_probs？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 兄弟 B 被接受；此前共 1 个兄弟写入 draft_probs"
+          },
+          {
+            "v": "B",
+            "t": "B. 兄弟 C 被接受；此前共 2 个兄弟（A 和 B）写入 draft_probs"
+          },
+          {
+            "v": "C",
+            "t": "C. 全部三个兄弟均被拒绝；共 3 个兄弟写入 draft_probs"
+          },
+          {
+            "v": "D",
+            "t": "D. 兄弟 A 被接受；共 0 个兄弟写入 draft_probs"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "状态机推演分毫不差！验 A：prob_acc=0.20 < 0.50 拒（写 A）；验 B：prob_acc=0.45 < 0.50 拒（写 B）；验 C：prob_acc=0.45+0.15=0.60 > 0.50 接受 C！",
+        "bad": "按循环逐个累加 prob_acc：A 累计 0.20 < 0.50（拒，写 draft_probs）；B 累计 0.20+0.25=0.45 < 0.50（拒，写 draft_probs）；C 累计 0.45+0.15=0.60 > 0.50（接受！），选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 TreeSpeculativeSamplingTargetOnly 核函数中，如果某条请求的草稿树沿某路径一路全部被接受（num_accepted_tokens == num_speculative_tokens - 1），核函数在末尾重采样阶段会如何处理，以额外白嫖 1 个 Bonus Token？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 直接跳过末尾采样阶段，本步不产生 Bonus Token"
+          },
+          {
+            "v": "B",
+            "t": "B. 跳过加载 draft_probs（令 p_vec 保持全 0），使残差 max(q - p, 0) 自然退化为纯目标分布 q，从而直接从最后一个接受节点的 target_probs 采样 1 个 Bonus Token"
+          },
+          {
+            "v": "C",
+            "t": "C. 把 target_probs 全部清零，直接复制上一个被接受的词元作为 Bonus Token"
+          },
+          {
+            "v": "D",
+            "t": "D. 触发设备同步让 CPU 重新启动一次普通 Top-P 采样核"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "对边界代码逻辑的洞察极其敏锐！仅靠一句 `if (num_accepted_tokens != num_speculative_tokens - 1)` 跳过加载 `draft_probs`，就把“拒绝修正采样”与“全接受 Bonus 采样”优雅统一为同一套向量化扫描管线！",
+        "bad": "对照源码第 113/146 行：全部接受时最后叶节点没有草稿被拒，直接不读 draft_probs（p=0），于是 max(q-0, 0)=q 直接采出无损 Bonus Token，选 B。"
+      },
+      {
+        "id": "mc5",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 SGLang 的并行基数 Top-K 与页表融合算子（topk.cu & legacy_radix_topk.cuh）中，以下哪些工程优化真实存在并有效提升了端到端性能？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当输入有效长度 length ≤ TopK 时，直接短路走 naive_topk_cuda 填 0..length-1 与 -1 哨兵，免去全部直方图开销"
+          },
+          {
+            "v": "B",
+            "t": "B. 粗筛阶段利用 FP16 保序高字节 256 桶与 8 轮双缓冲后缀和，一轮即可淘汰 98% 以上非 Top-K 候选"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 topk_transform_decode_kernel / prefill_kernel 中把选出的 Top-K 局部下标保留在共享内存 s_indices，顺手原地查表映射为 KV Cache 物理页号写出"
+          },
+          {
+            "v": "D",
+            "t": "D. 强制为每条请求分配 256 KB 动态共享内存以一次装下整个 128K 词表做双调排序"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三项真实工业优化全数精准勾选！D 不仅违背了该核刻意压减 SMEM 至 32 KB 的设计宗旨，也超出了硬件单块共享内存物理上限。",
+        "bad": "A（短序列短路）、B（FP16 粗筛后缀和）、C（片上融合页表查表）均是 topk.cu 中的真实核心优化；D 严重违背硬件限制，选 A、B、C。"
+      },
+      {
+        "id": "mc6",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于无状态随机数与底层采样安全边界设计（sampling.cuh & speculative/sampling.cuh），下列哪些论断符合第一性原理？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. curand_philox4 通过传入设备侧 seed_ptr 与 offset_ptr（并叠加图内固定偏移），使采样核在 CUDA Graph 多次重放时无需重新捕获即可每次产出全新随机序列"
+          },
+          {
+            "v": "B",
+            "t": "B. uniform_23bit(x) = ((x >> 9) + 0.5) * 2^-23 将所有可能取值严格钳位在 [2^-24, 1 - 2^-24]，保证反演 CDF 时零概率词元绝不可能被抽中"
+          },
+          {
+            "v": "C",
+            "t": "C. 在残差重采样扫描末尾，若浮点舍入导致总和略小于阈值 u 而未触发命中，核函数会安全回退到扫描期间记录的 last_valid_id，防止写出越界词元 ID"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了消除线程发散，gumbel2_fast 允许直接输入未折叠的 v = 0 到 lg2.approx.ftz 中，由硬件自动返回 0.0"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三项底层数值与系统安全防线全部精准识别！D 明显错误（lg2(0) 会产生 -∞，绝不会返回 0.0）。",
+        "bad": "A（CUDA Graph 指针偏移）、B（23-bit 居中防零概率）、C（last_valid_id 舍入兜底）均为真实代码铁律；D 违背浮点算术常识，选 A、B、C。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "对 32 位 IEEE-754 浮点数做保序双射映射时：若最高符号位为 0（正数），将其与 0x80000000u 按位或；若最高符号位为 1（负数），应对全部 32 位执行 【空1】 运算；由此并行基数选择把大词表 Top-K 筛选的平均复杂度从全排序的 O(V log V) 降为近似线性的 【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：对负数执行的位运算",
+            "std": "按位取反（~bits）",
+            "accept": [
+              "按位取反",
+              "~bits",
+              "取反",
+              "按位非",
+              "bitwise NOT",
+              "按位取反（~bits）",
+              "~"
+            ]
+          },
+          {
+            "ph": "空2：基数选择时间复杂度",
+            "std": "O(V)",
+            "accept": [
+              "O(V)",
+              "O(N)",
+              "线性",
+              "O(n)",
+              "O(v)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 topk.cu 的 256 桶基数选择中，粗筛阶段执行 8 轮双缓冲 【空1】 后，唯一满足第 t 项大于 TopK 且第 t + 1 项小于等于 TopK 的桶即为阈值桶；为提升 SM 占用率，片上双暂存区总大小被精简为 【空2】 KB（每轮最多暂存 4096 项，超出则触发溢出重扫兜底）。",
+        "blanks": [
+          {
+            "ph": "空1：求桶号 ≥ b 总数的累加操作",
+            "std": "后缀累加和（Suffix Sum）",
+            "accept": [
+              "后缀和",
+              "后缀累加和",
+              "Suffix Sum",
+              "suffix sum",
+              "后缀扫描",
+              "反向前缀和",
+              "后缀累加和（Suffix Sum）"
+            ]
+          },
+          {
+            "ph": "空2：片上双暂存区字节容量（KB）",
+            "std": "32",
+            "accept": [
+              "32",
+              "32KB",
+              "32 KB"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "GPU 大词表采样首选基于计数器的无状态伪随机算法 【空1】（经 10 轮宽乘法与异或置换一次产出 4 个 32 位随机字）；在 CUDA Graph 静态捕获模式下，核函数通过读取设备指针 【空2】 与 offset_ptr 动态获取最新随机状态，实现零重捕获随机演进。",
+        "blanks": [
+          {
+            "ph": "空1：并行伪随机算法全称或简称",
+            "std": "Philox4x32-10",
+            "accept": [
+              "Philox4x32-10",
+              "Philox",
+              "philox",
+              "Philox4x32",
+              "philox4x32-10"
+            ]
+          },
+          {
+            "ph": "空2：种子设备指针名",
+            "std": "seed_ptr",
+            "accept": [
+              "seed_ptr",
+              "seed",
+              "随机种子指针",
+              "种子指针"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 softmax_sample_kernel 的单遍指数竞赛中，比较两个候选比值 e_h / E_h 与 best_e / best_den 时，为彻底消灭内层循环的浮点除法，改用等价乘法判断式 【空1】；而在反演 CDF 采样中，uniform_23bit(x) 将随机输出严格限制在闭区间 [2⁻²⁴, 【空2】] 内以杜绝零概率词元被误抽。",
+        "blanks": [
+          {
+            "ph": "空1：无除法交叉乘判断式",
+            "std": "e_h * best_den > best_e * den_h",
+            "accept": [
+              "e_h * best_den > best_e * den_h",
+              "e_h*best_den > best_e*den_h",
+              "e_h * best_den > best_e * E_h",
+              "交叉乘法",
+              "交叉乘",
+              "e1*E2 > e2*E1"
+            ]
+          },
+          {
+            "ph": "空2：区间上界表达式",
+            "std": "1 - 2^-24",
+            "accept": [
+              "1 - 2^-24",
+              "1-2^-24",
+              "1 - 2⁻²⁴",
+              "1-2⁻²⁴"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在多候选树投机验证核中，草稿树拓扑被展平为无指针数组，其中指向当前节点第一个子候选的数组名为 【空1】，指向同层下一个兄弟候选的数组名为 【空2】（无更多孩子或兄弟时记为 -1）。",
+        "blanks": [
+          {
+            "ph": "空1：左孩子数组名",
+            "std": "retrive_next_token",
+            "accept": [
+              "retrive_next_token",
+              "左孩子表",
+              "next_token",
+              "左孩子数组"
+            ]
+          },
+          {
+            "ph": "空2：右兄弟数组名",
+            "std": "retrive_next_sibling",
+            "accept": [
+              "retrive_next_sibling",
+              "右兄弟表",
+              "next_sibling",
+              "右兄弟数组"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "某节点处有 2 个兄弟草稿依次被拒绝，它们在目标大模型下的概率分别为 0.18 和 0.22。在原地将两者写入 draft_probs 后，该节点用于无损残差重采样 ReLU(q − p) 的归一化总质量 Z = 【空1】；若某条路径一路全部接受草稿而进入 Bonus Token 采样阶段，则核函数跳过加载 draft_probs 使 p ≡ 【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：残差分布总质量 Z",
+            "std": "0.6",
+            "accept": [
+              "0.6",
+              "0.60",
+              "60%",
+              "3/5"
+            ]
+          },
+          {
+            "ph": "空2：Bonus 阶段的草稿概率 p",
+            "std": "0",
+            "accept": [
+              "0",
+              "0.0",
+              "全0",
+              "零"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "大词表/长序列并行基数选择（Radix Select）两阶段算法与占用率设计推导",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "假设我们需要对每条请求长为 V = 131,072 的 FP32 相关性分数数组精确选出 Top-K = 2048 个最大下标并映射为物理 KV Cache 页号：① 说明为什么不能直接拿 FP32 原始比特做基数分桶，并证明保序双射变换如何严格恢复全实数域单调性；② 拆解“FP16 高字节粗筛 + 32 KB 片上双暂存乒乓细筛 + 溢出掩码重扫”三层机制的协作流程，说明为什么把 SMEM 从 128 KB 降为 32 KB 能在绝大多数场景加速，同时又不怕全同值极端输入？",
+        "svg": null,
+        "demo": "① 浮点保序双射必要性与单调性证明：\nIEEE-754 单精度浮点数格式为 [1位符号 S | 8位偏移阶码 E | 23位尾数 M]。对于正数（S=0），数值增大对应 (E, M) 字典序严格增大；但对于负数（S=1），绝对值越大反而数值越小，即原码比特值越大数值越小，且因 S=1 整体排在正数之后。\n施加变换 exact_key(x) = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u)：\n• 所有正数最高位变为 1，落入 [0x80000000, 0xFF800000]，低 31 位原样保留，维持严格递增；\n• 所有负数全位取反，最高位变为 0 落入 [0x007FFFFF, 0x7FFFFFFF]（严格小于全部正数），同时低 31 位按位取反正好将逆序绝对值翻转回正序（绝对值越大取反后越小）！\n因此任意两有限浮点数 x < y 当且仅当 exact_key(x) < exact_key(y)。\n② 三层协作机制与 32 KB 占用率权衡：\n• 粗筛 Pass：转为 FP16 保序键取高 8 位分 256 桶，1024 线程原子累加直方图后跑 8 轮双缓冲后缀和，锁定唯一满足 Suffix[t] > 2048 且 Suffix[t+1] <= 2048 的阈值桶 t。高于 t 的桶直接落入 output，低于 t 的桶（通常 >98%）直接丢弃。\n• 32 KB 片上双暂存常态路径：若 SMEM 申请 128 KB，单颗 SM 仅能驻留 1 个 CTA，访存延迟难以隐藏；压减至 32 KB（2 组 × 4096 项 int）使单 SM 可并发驻留多个 CTA，占用率翻倍！只要阈值桶元素数 < 4096，仅收集其下标进暂存区 A，随后按 FP32 完整 4 字节在片上 A/B 间乒乓收缩，不再重扫 131K 片外 HBM，并在片上 s_indices 原地查表输出物理页号。\n• 溢出自愈兜底路径：当极端输入（例如 10 万个分数全为 0.0）导致阈值桶元素数 ≥ 4096 时，自动切入逐字节前缀掩码重扫分支，每轮固定 1 字节掩码直接扫输入并写入严格高桶与末轮平局项，彻底杜绝片上缓冲溢出导致的越界或丢数。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】清晰指出 IEEE-754 负数原码逆序且符号位为 1 的问题，严格证明正数置符号位 1、负数全位取反后的全域单调双射性"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】完整描述 FP16 高字节 256 桶 + 8 轮后缀和定位阈值桶 + 片上双暂存乒乓收缩及原地页表查表融合"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确分析 128 KB → 32 KB 对 SM 驻留 CTA 占用率的提升，并说清阈值桶 ≥ 4096 时逐字节掩码重扫的 100% 精确兜底逻辑"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "看图诊断：Gumbel-Max 底层数值陷阱破解与单遍融合采样流水设计",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "请结合下方数值安全诊断图剖析现代大词表单遍融合采样算子（sampling.cuh & softmax_sample.cuh）：① 定量解释朴素 FP32 实现 -log(-log(1.0f - v)) 为何会在极大 Gumbel 尾部引发除零 NaN，而 gumbel2_fast 如何用“以 2 为底换底 + ~w 折叠均匀数 + 4 阶泰勒多项式”同时解决数值安全、精度与 MUFU 性能问题？② 结合 Philox4x32-10 无状态特性，阐述 softmax_sample_kernel 如何通过预抽样掩盖 HBM 访存延迟、交叉乘免除法以及 uniform_23bit 防止反演抽中零概率词元？",
+        "svg": "<svg viewBox=\"0 0 820 190\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"190\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">数值安全诊断图：Gumbel 噪声生成中“朴素 1−v 减法”与“折叠均匀数 + 级数展开”对比</text>\n\n  <rect x=\"24\" y=\"44\" width=\"376\" height=\"128\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"212\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素实现：直接用 FP32 算 -log(-log(1.0f - v))</text>\n  <text x=\"40\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 随机字 x 极小时，v = (x+0.5)·2⁻³² ≈ 2⁻²⁶</text>\n  <text x=\"40\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• FP32 尾数仅 23 位：1.0f − 2⁻²⁶ 被舍入为精确 1.0f！</text>\n  <text x=\"40\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 致命灾难：-log(1.0f) = 0 → -log(0) = +∞ (NaN/溢出)!</text>\n  <text x=\"40\" y=\"158\" font-size=\"12\" fill=\"var(--muted-foreground)\">高尾端极端大 Gumbel 样本全部崩坏失真！</text>\n\n  <rect x=\"420\" y=\"44\" width=\"376\" height=\"128\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"608\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ gumbel2_fast：~w 折叠 + 泰勒级数 + MUFU.LG2</text>\n  <text x=\"436\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 按最高位 hi = x&gt;&gt;31 折叠：t = min(v, 1−v) ∈ [2⁻³³, 0.5]</text>\n  <text x=\"436\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 1−v 直接由整数按位取反 ~x 生成，零尾数丢失！</text>\n  <text x=\"436\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• hi=0 且 t &lt; 2⁻⁷ 时改用 4 阶多项式精确求 -log₂(1−t)</text>\n  <text x=\"436\" y=\"158\" font-size=\"12\" fill=\"var(--primary)\">• 全域仅 2 次 MUFU.LG2，永不除零，最大误差 1.3×10⁻⁵！</text>\n</svg>",
+        "demo": "① 朴素除零崩溃根因与 gumbel2_fast 三重破解：\nFP32 尾数仅 23 位（机器精度 2⁻²⁴）。对于 32 位均匀随机字，当其落入极小区间（例如 v ≈ 2⁻²⁶）时，直接计算 1.0f - v 会因指数差超出 23 位尾数而被舍入为精确的 1.0f！此时内层 -log(1.0f) = 0.0f，外层再求 -log(0.0f) 瞬间爆炸为 +∞/NaN，而该区域恰对应采样中起决定性作用的高尾大 Gumbel 样本！\ngumbel2_fast 的三重破解：\n(a) 以 2 为底换底：-log₂(-log₂(1-v)) = G / ln 2 + log₂(ln 2)，全局正乘数加常数平移绝不改变 ArgMax 胜者，且直通 GPU MUFU 原生单指令 lg2.approx.ftz.f32；\n(b) 整数折叠防截断：按最高位 hi = x >> 31 把区间折半，hi=1 时直接用 ~x 构造 1 - v 的精确对应值，令 t = min(v, 1-v) ∈ [2⁻³³, 0.5] 永不丢失低位尾数且全为正规浮点；\n(c) 极小端泰勒级数：当 hi=0 且 t < 2⁻⁷ 时，直接用 4 阶多项式 t · log₂(e) · (1 + t/2 + t²/3 + t³/4) 精确计算 -log₂(1-t)，既避开 lg2(1-t) 靠近 1 处的粗精度区，又保证单线程束内始终走统一单 MUFU 路径不产生双对数发散，全区间最大误差 ≤ 1.3×10⁻⁵！\n② Philox 延迟掩盖、无除法竞赛与 23 位防零概率：\n• 延迟掩盖：核函数先把全部 Logits 的向量加载发射出去，立即在 HBM 数据在途的数百周期窗口内执行前 kPreVecs 组无状态 Philox4x32-10 随机运算（且由 seed_ptr/offset_ptr 原生支持 CUDA Graph），把算术开销完全藏在访存延迟下。\n• 无除法指数竞赛：内层遍历比较 e_h / E_h > best_e / best_den 时，改用完全等价的交叉乘法 e_h * best_den > best_e * den_h，彻底剔除昂贵的浮点除法，仅在跨束/跨 Cluster 归约前做一次 lg2 减法。\n• 23 位防零概率：反演 CDF 使用 uniform_23bit(x) = ((x >> 9) + 0.5) * 2⁻²³，严格落在 [2⁻²⁴, 1 - 2⁻²⁴]，保证对任意正规 FP32 概率和 c 恒有 0 < u * c < c，杜绝零概率词元在首端或末端因舍入被误抽。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准定位 FP32 23 位尾数导致 1.0f − v 舍入为 1.0 引发除零爆炸，讲透以 2 为底换底不改 ArgMax、~w 折叠与 t < 2⁻⁷ 泰勒展开三大机制"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】清晰说明 Philox4x32-10 无状态性如何实现 Logits 加载在途预抽样延迟掩盖及 CUDA Graph 指针偏移兼容"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】写出无除法交叉乘判断式并证明 uniform_23bit 落在 [2⁻²⁴, 1−2⁻²⁴] 如何确保 0 < u·c < c 杜绝抽中零概率词元"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "多候选树投机解码验证的扁平数据结构与全概率无损数学证明",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "设某请求的一棵草稿树在某父节点下挂有 m 个互异兄弟候选词元 s_1, s_2, …, s_m，目标大模型给出的真实概率分布为 q(·)，采用无损参数 threshold_single = threshold_acc = 1.0：① 详细说明 TreeSpeculativeSamplingTargetOnly 如何利用左孩子-右兄弟扁平四表结构完成整棵树的迭代验证；② 严格写出数学证明：对于词表中的任意词元 v（分 v ∈ {s_1,…,s_m} 和 v ∉ {s_1,…,s_m} 两种情形），经过“累积兄弟接受 + 原地写 draft_probs + 独立终采随机数 ReLU(q − p) 残差重采样”后，最终输出 v 的总概率严格等于 q(v)；③ 说明若误用验树阶段的旧硬币代替独立终采硬币，公式在哪一步会崩坏？",
+        "svg": null,
+        "demo": "① 左孩子-右兄弟扁平四表迭代验证：\n四张连续设备表 candidates（候选词 ID）、retrive_index（物理槽位）、retrive_next_token（首左孩子索引，-1 示叶）、retrive_next_sibling（下右兄弟索引，-1 示末兄弟）彻底取代了动态链表指针。\n单块从根 cur_index = 0 出发，外层按深度最多迭代 num_speculative_tokens - 1 步，每步先跳到左孩子，内层 while 沿右兄弟链遍历：累加 target_prob_single 至 prob_acc，若 target_prob_single > 0 且 coin < prob_acc 则接受该兄弟、写 predicts 与 accept_index、清零 prob_acc 并切换 cur_prob_offset 与新 coin 进入下一层；否则把该兄弟的 q(s_k) 原地记入 draft_probs 后走向右兄弟。\n② 无损等价性严格证明：\n令 P_acc = Σ_{k=1}^m q(s_k) ≤ 1，验树硬币 coin ~ Uniform(0, 1)。\n• 情形一（v = s_k 属于兄弟集合）：兄弟 s_k 被直接接受当且仅当前面 k−1 个兄弟皆未接受而第 k 个兄弟满足接受条件，即 coin 落入半开区间 [Σ_{j<k} q(s_j), Σ_{j≤k} q(s_j))。该区间长度严格等于 q(s_k)，故直接接受概率为 q(s_k)。若全部 m 个兄弟被拒，s_k 已被原地写入 p(s_k) = q(s_k)，导致残差 max(q(s_k) - p(s_k), 0) = 0，故残差采样选中 s_k 的概率为 0。综上 P(输出 s_k) = q(s_k) + 0 = q(s_k)！\n• 情形二（v 不属于兄弟集合）：v 不可能被直接接受（概率 0），仅能在全部兄弟被拒（即 coin ≥ P_acc，概率为 1 - P_acc）后经残差分布 r(v) 被选中。残差总质量 Z = Σ_{x∉S} q(x) = 1 - P_acc，且对 v ∉ S 有 p(v) = 0，故 r(v) = q(v) / (1 - P_acc)。采用与 coin 统计独立的 coin_final ~ Uniform(0, 1) 从 r(·) 采样，由条件独立性得：\nP(输出 v) = P(coin ≥ P_acc) · P(残差选中 v | coin ≥ P_acc) = (1 - P_acc) · [q(v) / (1 - P_acc)] = q(v)！\n两种情形均严格等于目标分布 q(v)，证毕！\n③ 复用旧硬币的崩坏机理：\n若复用旧 coin，则上式中的条件独立性彻底失效！在事件 {coin ≥ P_acc} 条件下，coin 实际服从 [P_acc, 1) 上的截断分布而非 [0, 1)，阈值 u = coin · Z 将永远落于 [P_acc · Z, Z)，导致残差分布中累积质量处于前缀 [0, P_acc · Z) 内的所有词元永远不可能被抽中，彻底破坏无损等价性！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰阐述四张扁平树表含义及无递归双层迭代（接受跳子层重置 prob_acc/coin，拒绝记 draft_probs 移右兄弟）"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】分 v ∈ S（区间长度 q(s_k) + 残差清零）与 v ∉ S（全拒概率 (1−P_acc) 乘独立残差 q(v)/(1−P_acc)）完成严密无损证明"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】精准指出复用旧 coin 会因条件截断在 [P_acc, 1) 破坏独立性，导致残差前缀区间词元永久无法被抽中"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "端到端系统协同设计：从 128K 词表采样到投机解码的带宽与边界防护",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K5",
+          "K6"
+        ],
+        "prompt": "某大模型（词表 V = 131,072，BF16 权重，FP32 Logits/Probs）采用 EAGLE 树投机解码（每步提交 N_d = 32 个候选草稿节点，平均单步接受 3.2 个词元，加上 1 个修正/Bonus 词元平均推进 4.2 词元）：① 从 Roofline 访存带宽角度定量说明，为什么树投机验证核（1024 线程向量化扫 ReLU(q − p)）和并行 Top-K 基数筛选核必须控制到百微秒以内？计算单请求树验证阶段残差重采样两遍扫描 [V] 的精确 HBM 流量（MB）；② 梳理树验证核中针对“全步接受 Bonus Token”与“浮点舍入致扫描未命中”的两处关键防御性工程代码，解释缺少任一处会引发什么线上事故？",
+        "svg": null,
+        "demo": "① 带宽占比分析与残差扫描 HBM 精算：\n投机解码通过单次权重搬运摊薄 4.2 个输出词元，将每词元等效解码延迟压低约 3~4 倍（例如 70B 量化模型每步总耗时仅约 8~12 ms，甚至小模型仅 1~2 ms）。若后处理（Top-K 基数筛 + 采样 + 树验证）退化为全排序或多核碎片拖延到毫秒级，就会直接吃掉投机解码辛苦换来的大半加速比！\n残差重采样两遍扫描流量精算（单请求，FP32 = 4 字节）：\n• Pass 1（算总和 Z）：读取 target_probs[V] 与 draft_probs[V] 共 2 × 131,072 × 4 B = 1,048,576 B = 1.0 MB；\n• Pass 2（前缀扫描落位，最坏扫满全词表，平均扫约半词表）：最坏再读 1.0 MB（平均 ~0.5 MB），总流量 1.5 ~ 2.0 MB！\n按 3000 GB/s 带宽计算（小批靠并发隐藏或单请求 L2 命中，1 MB 仅占 80 MB L2 的 1.25%！），第二遍几乎 100% 命中 L2 缓存，单请求验证核实际耗时仅十几微秒，几乎零开销！\n② 两处防御性工程代码及其缺失后果：\n• 防线 1（Bonus Token 特判 `if (num_accepted_tokens != num_speculative_tokens - 1)`）：当整条路径全部接受时，最后一个叶节点下方没有任何被拒绝的兄弟草稿，其对应的 draft_probs 槽位可能包含未清零的历史脏数据或全 0 之外的残留值！若不跳过加载 draft_probs，脏数据会错误扣减目标概率 q，甚至导致整行残差全为 0 引发非法采样；跳过加载令 p_vec ≡ 0，零成本直接采出 100% 纯目标 Bonus Token！\n• 防线 2（末有效词元回退 `last_valid_id`）：在 FP32 累加求 Z 和 Pass 2 前缀扫描时，由于浮点加法的舍入误差（以及不同规约树顺序的末位差异），当 coin_final 极接近 1.0 时，Pass 2 扫完全部 V 个词元后的总和 aggregate 可能比 u = coin_final * Z 略小 1~2 个 ULP，导致前缀条件 aggregate > u 始终未触发，sampled_id 停留在越界哨兵 d (= V)！若缺少 last_valid_id 回退，核函数会把非法词元 ID = V 写进 predicts，直接导致下一步 Embedding 查表发生 CUDA 非法显存访问（Illegal Memory Access）整机崩溃！回退至扫描期间记录的最后一个正概率词元 last_valid_id 既保证绝不越界，又确保只抽合法正概率词元。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准算出单请求两遍残差扫描流量为 1.0 MB/遍（总 1.5–2.0 MB，且 1 MB 可驻留 L2），阐明后处理微秒级预算对保住投机加速比的意义"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确讲清全步接受采 Bonus 时必须跳过加载 draft_probs，否则历史残留脏数据会污染残差分布甚至导致全零崩溃"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】透彻阐明浮点舍入导致 aggregate < u 时 sampled_id 滞留越界哨兵 d 的机理，以及 last_valid_id 兜底防止下一步 Embedding 非法访存崩溃的作用"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：并行基数选择（Radix Select）、保序双射与 32 KB 双路径（对应 Q1, Q2, Q7, Q11, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：IEEE-754 保序双射变换与 32 KB 双暂存 vs 溢出重扫两级精筛机制</text>\n\n  <rect x=\"22\" y=\"44\" width=\"390\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"217\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">IEEE-754 32-bit 浮点保序双射数轴</text>\n  <line x1=\"42\" y1=\"114\" x2=\"392\" y2=\"114\" stroke=\"var(--foreground)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"217\" y1=\"98\" x2=\"217\" y2=\"130\" stroke=\"var(--warning)\" stroke-width=\"2\"/>\n  <text x=\"128\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">负数区间 (~bits)</text>\n  <text x=\"306\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正数区间 (bits | 0x80000000)</text>\n  <text x=\"58\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">-∞ → 0x007FFFFF</text>\n  <text x=\"217\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">-0.0 / +0.0 界</text>\n  <text x=\"356\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">+∞ → 0xFF800000</text>\n  <text x=\"217\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">高位字节比较直接等价于浮点数大小比较！</text>\n  <text x=\"217\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">后缀和满足 Suffix[t] &gt; K 且 Suffix[t+1] ≤ K 唯一确定阈值桶</text>\n\n  <rect x=\"428\" y=\"44\" width=\"390\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">32 KB SMEM 占用率权衡与双路径自愈</text>\n  <text x=\"444\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 若动态 SMEM 设为 128 KB → 单 SM 只能驻留 1 CTA</text>\n  <text x=\"444\" y=\"116\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 压缩至 32 KB (2×4096×4B) → SM 占用率翻倍提升！</text>\n  <text x=\"444\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 常态（99.9%）：阈值桶 &lt; 4096 → 片上双暂存乒乓 4 轮</text>\n  <text x=\"444\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">• 极端（如全 0 扎堆）：桶内 ≥ 4096 → 逐字节掩码重扫</text>\n  <text x=\"444\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">既享高占用率极速，又彻底杜绝静态缓冲溢出丢数！</text>\n</svg>",
+      "svg_caption": "图解 1：IEEE-754 32-bit 浮点保序双射数轴与 32 KB 片上双暂存 vs 极端溢出重扫双路径",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q1（判断 · F）&amp; Q7（单选 · A）&amp; Q13（填空）：</strong>IEEE-754 负数须执行 <code>按位取反（~bits）</code> 映射到无符号下半区并翻转单调序：<code>-2.0 → 0x3FFFFFFF</code> &lt; <code>-0.5 → 0x40FFFFFF</code> &lt; <code>+1.0 → 0xBF800000</code>；基数选择将复杂度降至 <code>O(V)</code>。</li>\n  <li><strong>Q2（判断 · T）&amp; Q11（多选 · A, B, C）&amp; Q14（填空）：</strong>粗筛跑 8 轮双缓冲 <code>后缀累加和（Suffix Sum）</code> 锁定阈值桶；动态 SMEM 精简至 <code>32</code> KB（2×4096×4B）以翻倍提升占用率，桶内超 4096 自动走逐字节掩码重扫兜底；短序列短路走 <code>naive_topk_cuda</code>，长序列顺手于片上完成物理页表映射。</li>\n</ul>\n<p><strong>解答题 Q19 采分要点：</strong>先严格证明正数置符号位 1、负数全位取反的全实数单调双射；再拆解 FP16 粗筛后缀和、32 KB 双暂存乒乓与片上页表融合；最后讲清 128 KB → 32 KB 的占用率红利与 ≥4096 溢出掩码重扫自愈。</p>"
+    },
+    {
+      "title": "专题二：Philox4x32-10、单遍指数竞赛与底层数值安全防线（对应 Q3, Q4, Q8, Q12, Q15, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：Philox4x32-10 访存掩盖调度、无除法指数竞赛与 23-bit 零概率防护</text>\n\n  <rect x=\"22\" y=\"44\" width=\"388\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">访存与随机数生成流水线掩盖（softmax_sample）</text>\n  <rect x=\"38\" y=\"80\" width=\"356\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">LDG 批量发射全部 Logits 全局加载（HBM 在途）</text>\n  <rect x=\"38\" y=\"116\" width=\"356\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"216\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">趁 HBM 延迟窗口并发跑 kPreVecs 组 Philox 抽样!</text>\n  <rect x=\"38\" y=\"152\" width=\"356\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Logits 抵达即刻无除法比大小 e_h·best_den &gt; best_e·den_h</text>\n  <text x=\"216\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">附：seed_ptr/offset_ptr 指针间接寻址原生支持 CUDA Graph!</text>\n\n  <rect x=\"426\" y=\"44\" width=\"392\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"622\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">uniform_23bit 杜绝零概率词元被误抽（数学证明）</text>\n  <text x=\"442\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 映射公式：u = ((x &gt;&gt; 9) + 0.5) × 2⁻²³</text>\n  <text x=\"442\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 23 位无符号整取 0 .. 2²³−1 → u 严格落在：</text>\n  <text x=\"442\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  [ 2⁻²⁴,  1 − 2⁻²⁴ ]（半 ULP 精确居中表示）</text>\n  <text x=\"442\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">• 性质 1：u &gt; 0 → 首段零概率区间永远无法达到 u</text>\n  <text x=\"442\" y=\"192\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 性质 2：对任意正规 FP32 总和 c，u·c 严格 &lt; c，</text>\n  <text x=\"442\" y=\"210\" font-size=\"12\" fill=\"var(--muted-foreground)\">  彻底杜绝末尾零概率词元因舍入 u·c == c 而被误抽！</text>\n</svg>",
+      "svg_caption": "图解 2：Logits 在途预抽 Philox 延迟掩盖、无除法交叉乘与 uniform_23bit 杜绝零概率词元证明",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q3（判断 · T）&amp; Q15（填空）：</strong>计数器型无状态算法 <code>Philox4x32-10</code> 无需线程串行状态，通过设备指针 <code>seed_ptr</code> / <code>offset_ptr</code> 原生兼容 CUDA Graph，并能在 Logits 访存在途期间白嫖算力掩盖延迟。</li>\n  <li><strong>Q4（判断 · T）&amp; Q8（单选 · B）&amp; Q12（多选 · A, B, C）&amp; Q16（填空）：</strong>以 2 为底 Gumbel 仅差全局正缩放与常数平移绝不改 ArgMax；<code>~w</code> 折叠均匀数与极小端 4 阶泰勒多项式彻底避免 <code>1.0f - v</code> 舍入为 1 引起的除零 NaN；内层指数竞赛采用零除法交叉乘 <code>e_h * best_den &gt; best_e * den_h</code>；反演 CDF 的 <code>uniform_23bit</code> 严格落于 <code>[2^-24, 1 - 2^-24]</code> 杜绝抽中零概率词元。</li>\n</ul>\n<p><strong>解答题 Q20 采分要点：</strong>定量点破 FP32 23 位尾数导致 1.0f−v 变 1.0 的除零崩溃，逐条拆解换底、~w 折叠与泰勒级数三板斧；随后说明 Philox 延迟掩盖、无除法交叉乘与 uniform_23bit 的 0 &lt; u·c &lt; c 数学保障。</p>"
+    },
+    {
+      "title": "专题三：多候选树投机验证与无损残差重采样 ReLU(q − p)（对应 Q5, Q6, Q9, Q10, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：Q9 兄弟累加接受判定轨迹（左）与独立终采随机数无损证明（右）</text>\n\n  <rect x=\"22\" y=\"44\" width=\"390\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"217\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Q9 逐步追踪（coin = 0.50, 阈值 = 1.0）</text>\n  <text x=\"38\" y=\"94\" font-size=\"12\" fill=\"var(--error)\">1. 兄弟 A (#1): prob_acc = 0.20 &lt; 0.50 → 拒绝！</text>\n  <text x=\"38\" y=\"114\" font-size=\"12\" fill=\"var(--muted-foreground)\">   写入 draft_probs[#0, A] = 0.20（计第 1 个）</text>\n  <text x=\"38\" y=\"138\" font-size=\"12\" fill=\"var(--error)\">2. 兄弟 B (#2): prob_acc = 0.20+0.25=0.45 &lt; 0.50 → 拒!</text>\n  <text x=\"38\" y=\"158\" font-size=\"12\" fill=\"var(--muted-foreground)\">   写入 draft_probs[#0, B] = 0.25（计第 2 个）</text>\n  <text x=\"38\" y=\"182\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 兄弟 C (#3): prob_acc = 0.45+0.15=0.60 &gt; 0.50 → 接受!</text>\n  <text x=\"38\" y=\"206\" font-size=\"12\" fill=\"var(--primary)\">结论：兄弟 C 被接受，此前共 2 个兄弟写入 draft_probs！</text>\n\n  <rect x=\"428\" y=\"44\" width=\"390\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全概率无损等价性（为何必须用独立终采硬币）</text>\n  <text x=\"444\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 设兄弟被接受概率和 = Σ_{i∈S} q(i) = P_acc</text>\n  <text x=\"444\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 全部被拒事件：{ coin ≥ P_acc }，概率 = 1 − P_acc</text>\n  <text x=\"444\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 若复用同一 coin：条件分布缩在 [P_acc, 1]，</text>\n  <text x=\"444\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">  将完全漏掉词表前半段概率质量，严重失真！</text>\n  <text x=\"444\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 换用独立 coin_final ~ U(0,1) 采残差 r(v) = q(v)/(1−P_acc)：</text>\n  <text x=\"444\" y=\"208\" font-size=\"12\" fill=\"var(--primary)\">  对非候选词 v：P(选中 v) = (1−P_acc) · q(v)/(1−P_acc) = q(v) ✓</text>\n</svg>",
+      "svg_caption": "图解 3：Q9 三兄弟累加判定轨迹（左）与独立终采随机数保持全概率严格等于 q(v) 证明（右）",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q5（判断 · F）&amp; Q9（看图单选 · B）&amp; Q17（填空）：</strong>扁平树以 <code>retrive_next_token</code> 指向左孩子、<code>retrive_next_sibling</code> 指向右兄弟。Q9 中 A 累计 0.20 拒（写 A）、B 累计 0.45 拒（写 B）、C 累计 0.60 &gt; 0.50 接受 C，此前共 2 个兄弟写入 <code>draft_probs</code>。</li>\n  <li><strong>Q6（判断 · F）&amp; Q10（单选 · B）&amp; Q18（填空）：</strong>残差总质量 Z = 1 − (0.18 + 0.22) = <code>0.6</code>；必须使用独立终采随机数防条件截断偏斜；全部接受采 Bonus Token 时跳过加载 <code>draft_probs</code> 使 p ≡ <code>0</code>。</li>\n</ul>\n<p><strong>解答题 Q21 &amp; Q22 采分要点：</strong>Q21 必须分 v ∈ S 与 v ∉ S 两类写出全概率严格等于 q(v) 的证明并指出复用旧硬币破坏条件独立性的根因；Q22 准确算出残差两遍扫描流量（1.0 MB/遍、总 1.5–2.0 MB 可驻留 L2），并阐明跳过读脏 <code>draft_probs</code> 与 <code>last_valid_id</code> 防止写入越界词元 ID 导致 Embedding 崩溃两道防线。</p>"
+    }
+  ]
+}

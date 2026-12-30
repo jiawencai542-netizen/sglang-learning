@@ -1,0 +1,908 @@
+{
+  "id": "ch05_02",
+  "chapter": 5,
+  "section": "5.2",
+  "title": "LayerNorm / RMSNorm、Welford 算法与残差垂直融合",
+  "subtitle": "从 LayerNorm 与 RMSNorm 的数学结构差异切入，吃透破除灾难性抵消的并行 Welford 合并算法、单遍寄存器驻留与层级化规约、残差+归一化+FP8 垂直融合账本及 Blackwell 混合精度优化。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "4.1 Warp 洗牌指令（Shuffle）与零共享内存蝶形寄存器通信",
+    "4.3 并行规约（Parallel Reduction）七级性能优化",
+    "5.1 逐元素与门控激活融合的 Roofline 带宽账本"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "LayerNorm vs RMSNorm 数学与硬件开销对比",
+      "summary": "掌握 LayerNorm、RMSNorm 及 GemmaRMSNorm（1+w 变体）的公式与计算步骤，阐明 RMSNorm 取消均值中心化带来的规约减半与大模型普适优势。"
+    },
+    {
+      "id": "K2",
+      "name": "灾难性抵消与并行 Welford（Chan）单遍算法",
+      "summary": "剖析朴素单遍方差公式 E[x²]−(E[x])² 在 FP32 下引发灾难性抵消甚至负方差 NaN 的机理，掌握单线程 Welford 递推与三元组 (n, μ, M₂) 并行合并公式。"
+    },
+    {
+      "id": "K3",
+      "name": "层级化规约拓扑与单遍寄存器驻留极限",
+      "summary": "掌握按隐藏维 D 划分的 Half-Warp / 单 Warp / 多 Warp CTA 三级规约拓扑，以及“读一次驻留寄存器避免重读 HBM”的容量与溢出边界核算。"
+    },
+    {
+      "id": "K4",
+      "name": "Fused Add + RMSNorm (+ FP8 量化) 垂直融合账本",
+      "summary": "精算独立核与二合一/三合一垂直融合的 HBM 字节账本（10D→8D、13D→7D），理解残差流 16-bit 原地更新并确保融合后舍入一致性的关键约束。"
+    },
+    {
+      "id": "K5",
+      "name": "微架构精细优化：双累加链、混合 FMA 与 HF 舍入序",
+      "summary": "理解双独立累加器打破 FMA 延迟链提升 ILP、Blackwell 原生 fma.rn.f32.bf16 免转平方，以及标准缩放 (x·w)·r 与 HF 顺序 T(x·r)·w 的精度分叉。"
+    },
+    {
+      "id": "K6",
+      "name": "静态权重 PDL 前置预取与 Packed CTA 防死锁",
+      "summary": "掌握在 PDLWaitPrimary 前预取共享权重掩盖延迟的设计，以及多行打包块（kRowsPerCTA > 1）尾块越界行用谓词填零、禁止早退防栅栏死锁的铁律。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、归一化演进：LayerNorm 到 RMSNorm",
+      "title": "为什么现代大模型几乎全面从 LayerNorm 转向 RMSNorm？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>与上一节每个元素完全独立的逐元素激活不同，<strong>归一化层（Normalization）</strong>是大模型中第一类具有<strong>行内全局数据依赖（Row-wise Reduction）</strong>的访存密集型算子：一个 Token 隐藏向量 <code>x = (x₀, x₁, …, x<sub>D−1</sub>)</code> 中任何一个元素的输出，都依赖于整行全部 <code>D</code> 个元素的聚合统计量。在大模型演进史中，先后涌现了三类核心变体：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>归一化类型</th><th>数学定义（逐行作用，行宽 D）</th><th>所需行内规约量</th><th>代表模型与硬件代价特征</th></tr></thead><tbody><tr><td><strong>LayerNorm</strong></td><td><code>μ = (1/D)Σx<sub>i</sub></code>；<code>σ² = (1/D)Σ(x<sub>i</sub>−μ)²</code>；<br/><code>y<sub>i</sub> = [(x<sub>i</sub>−μ) / √(σ²+ε)] · γ<sub>i</sub> + β<sub>i</sub></code></td><td>2 个统计量（均值 μ + 方差 σ²）</td><td>GPT-2/3、BERT；需双统计量规约（或 Welford 三元组），且需读权重 γ 与偏置 β 两份参数</td></tr><tr><td><strong>RMSNorm</strong></td><td><code>RMS² = (1/D)Σx<sub>i</sub>²</code>；<br/><code>y<sub>i</sub> = [x<sub>i</sub> / √(RMS²+ε)] · w<sub>i</sub></code></td><td>仅 1 个统计量（平方和 Σx<sub>i</sub>²）</td><td>Llama 1/2/3、Qwen、DeepSeek、Mistral；省去均值减法、偏置 β 与一半通信量，天然免受抵消</td></tr><tr><td><strong>GemmaRMSNorm</strong></td><td><code>y<sub>i</sub> = [x<sub>i</sub> / √(RMS²+ε)] · (1 + w<sub>i</sub>)</code></td><td>仅 1 个统计量（平方和 Σx<sub>i</sub>²）</td><td>Gemma 1/2/3、MiniMax；权重零初始化，将微调偏移量居中在 0 附近避免低比特加 1 精度损失</td></tr></tbody></table></div><p>从硬件执行视角看，RMSNorm 之所以成为现代大模型的绝对霸主，绝不仅是因为省去了那几条减法和加法指令（那些运算在访存受限核里本就便宜），而是它在系统层面切中了三大要害：① <strong>规约通信量减半</strong>：行内规约只需交换 1 个标量 <code>sum_sq</code>，而 LayerNorm 必须同时同步均值与方差（或 Welford 的计数、均值、二阶中心矩三个量），跨 Warp 共享内存和 Shuffle 通信直接翻倍；② <strong>天然免疫大数相减的数值崩塌</strong>：平方和 <code>Σx<sub>i</sub>²</code> 每一项恒非负，绝不会出现正负大数相抵导致的精度丧失；③ <strong>省去偏置向量 β</strong>：虽然权重与偏置仅占行宽 <code>D</code>（常驻 L2），但减少一组向量寄存器占用直接缓解了大隐藏维下的寄存器压力，让整行输入更容易驻留在寄存器内实现单遍读写！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、数值分析核心：灾难性抵消与并行 Welford",
+      "title": "为什么绝不能用 E[x²] − (E[x])² 算方差？并行 Welford 合并公式严谨推导",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>针对仍需计算均值和方差的 LayerNorm（例如多模态视觉编码器、传统 Transformer 或部分混合架构），一个直击灵魂的工程问题是：<strong>能否只把整行数据从 HBM 读入片上一次（Single-Pass），同时算出精确的均值 μ 与方差 σ²？</strong></p><p>许多初学者第一反应会搬出概率论课本上的恒等式 <code>Var(X) = E[X²] − (E[X])²</code>：遍历一遍数据，同时累加 <code>Σx<sub>i</sub></code> 和 <code>Σx<sub>i</sub>²</code>，最后相减即可！在数学实数域里这无可挑剔，但在 IEEE-754 FP32 有限字长浮点世界里，这是臭名昭著的<strong>灾难性抵消（Catastrophic Cancellation）</strong>炸弹！</p><p>举一个极简数值反例：假设某激活行元素围绕均值 <code>10000</code> 做幅度为 <code>1</code> 的正常波动（如 <code>10000, 10001, 10002</code>，真实方差为 <code>2/3 ≈ 0.6667</code>）。计算 <code>x<sub>i</sub>²</code> 时，其数值量级飙升至 <code>1.0002 × 10⁸</code>。回忆第 0 章的 FP32 浮点精度：在 <code>10⁸</code> 量级附近，FP32 仅有的 23 位尾数对应的最小相邻间隔（1 ULP）已经膨胀到 <strong><code>8.0</code></strong>！也就是说，<code>E[x²]</code> 与 <code>(E[x])²</code> 在累加过程中早已被舍入误差污染了 ±8 的量级，真实方差 <code>0.6667</code> 彻底淹没在有效位之外！当这两个近似相等的巨大浮点数相减时，有效数字全部抵消，结果不仅误差高达数百倍，甚至极易算出<strong>负数方差</strong>，代入倒数平方根 <code>rsqrt</code> 后整行瞬间爆炸为 <code>NaN</code>！</p><p>为了在<strong>单遍遍历</strong>下兼具绝对数值稳定性，算法界引入了经典的 <strong>Welford 在线算法</strong> 及其支持 GPU 大规模并行的 <strong>Chan-Golub-LeVeque 并行合并推广（Parallel Welford）</strong>：</p><div class='tb-callout tint-primary'><strong>一、单线程流式 Welford 递推（处理到第 k 个元素 x<sub>k</sub> 时）：</strong><br/>维护二元组 <code>(μ<sub>k</sub>, M<sub>2,k</sub>)</code>，其中 <code>M<sub>2,k</sub> = Σ<sub>i=1..k</sub> (x<sub>i</sub> − μ<sub>k</sub>)²</code> 表示当前已见元素的二阶中心矩之和：<br/>• 第一步（旧均值偏差）：<code>δ<sub>1</sub> = x<sub>k</sub> − μ<sub>k−1</sub></code><br/>• 第二步（增量更新均值）：<code>μ<sub>k</sub> = μ<sub>k−1</sub> + δ<sub>1</sub> / k</code><br/>• 第三步（新均值偏差并累加中心矩）：<code>δ<sub>2</sub> = x<sub>k</sub> − μ<sub>k</sub></code>，<code>M<sub>2,k</sub> = M<sub>2,k−1</sub> + δ<sub>1</sub> · δ<sub>2</sub></code><br/><strong>二、多线 / 多 Warp 并行合并公式（将任意两个互不相交子集 A=(n<sub>A</sub>, μ<sub>A</sub>, M<sub>2,A</sub>) 与 B=(n<sub>B</sub>, μ<sub>B</sub>, M<sub>2,B</sub>) 合并）：</strong><br/>• <code>n = n<sub>A</sub> + n<sub>B</sub></code>，<code>δ = μ<sub>B</sub> − μ<sub>A</sub></code><br/>• 合并均值：<code>μ = μ<sub>A</sub> + δ · (n<sub>B</sub> / n)</code><br/>• 合并中心矩：<code>M<sub>2</sub> = M<sub>2,A</sub> + M<sub>2,B</sub> + δ² · (n<sub>A</sub> · n<sub>B</sub> / n)</code><br/>最终整行方差严格等于 <code>σ² = M<sub>2</sub> / D</code>！</div><p>请欣赏这个并行合并公式的数学美感：首先，无论 <code>δ<sub>1</sub>·δ<sub>2</sub></code> 还是 <code>M<sub>2,A</sub> + M<sub>2,B</sub> + δ²·(n<sub>A</sub>n<sub>B</sub>/n)</code>，每一项都是基于局部均值差构造的<strong>恒非负量</strong>，永远不会出现两个 <code>10⁸</code> 大数相减的抵消崩溃，也绝不可能算出负方差！其次，该三元组二元运算严格满足<strong>交换律与结合律</strong>，因此可以直接套用第 4 章的 <strong>Warp Shuffle 蝶形规约树</strong>（每轮同时洗牌传递 <code>n</code>、<code>μ</code>、<code>M<sub>2</sub></code> 三个寄存器），仅需 5 步寄存器通信就在单 Warp 内合出精准均值与方差！</p>",
+      "svg": "<svg viewBox=\"0 0 840 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"280\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">LayerNorm 单遍方差求解：朴素公式灾难性抵消 vs Welford 并行合并树（Chan 算法）</text>\n\n  <!-- Left: Catastrophic Cancellation -->\n  <rect x=\"18\" y=\"42\" width=\"320\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"178\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素单遍：Var = E[x²] − (E[x])²</text>\n  <text x=\"178\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">反例：x = {10000.0, 10001.0, 10002.0}（真方差 2/3）</text>\n  <rect x=\"34\" y=\"96\" width=\"288\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"178\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">FP32 有效十进制仅 ~7 位，x² ≈ 1.0002×10⁸</text>\n  <text x=\"178\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">低位微小波动 (+0.67) 在大数平方中被彻底抹平！</text>\n  <line x1=\"178\" y1=\"140\" x2=\"178\" y2=\"162\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"34\" y=\"164\" width=\"288\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"178\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">两个 ~10⁸ 近似大数相减 → 灾难性抵消</text>\n  <text x=\"178\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">结果可能归零甚至为负 → rsqrt 输出 NaN！</text>\n  <text x=\"178\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若改用传统两遍法（先求 μ 再重读算 (x-μ)²）</text>\n  <text x=\"178\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">大隐藏维无法全驻寄存器时 HBM 读流量翻倍！</text>\n\n  <!-- Right: Parallel Welford -->\n  <rect x=\"356\" y=\"42\" width=\"466\" height=\"222\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"589\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 单遍数值稳定：并行 Welford 三元组 (n, μ, M₂) 归约</text>\n\n  <!-- Two sub-groups A and B -->\n  <rect x=\"372\" y=\"78\" width=\"206\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"475\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">线程/分片 A：(n_A, μ_A, M₂,A)</text>\n  <text x=\"475\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">逐元素：δ = x − μ；μ += δ/n</text>\n  <text x=\"475\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">M₂ += δ · (x − μ_new) ≥ 0</text>\n\n  <rect x=\"600\" y=\"78\" width=\"206\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"703\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">线程/分片 B：(n_B, μ_B, M₂,B)</text>\n  <text x=\"703\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">始终围绕局部均值累积偏差平方</text>\n  <text x=\"703\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">绝不做两个大数平方相减！</text>\n\n  <!-- Merge arrows -->\n  <line x1=\"475\" y1=\"136\" x2=\"545\" y2=\"162\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"703\" y1=\"136\" x2=\"633\" y2=\"162\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Merged box -->\n  <rect x=\"372\" y=\"164\" width=\"434\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"589\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Warp Shuffle / SMEM 蝶形并行合并公式（完全满足结合律）</text>\n  <text x=\"589\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">δ = μ_B − μ_A ；  n = n_A + n_B ；  μ = μ_A + δ · (n_B / n)</text>\n  <text x=\"589\" y=\"224\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">M₂ = M₂,A + M₂,B + δ² · (n_A · n_B / n)   ⇒   σ² = M₂ / D</text>\n  <text x=\"589\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">恒非负、单遍读取全行、直接接入 Warp 洗牌树实现 O(log₂32) 级规约！</text>\n</svg>",
+      "svg_caption": "图 1：朴素单遍方差公式的灾难性抵消崩溃 vs 并行 Welford（Chan）三元组归约合并机制"
+    },
+    {
+      "badge": "三、层级化规约与单遍寄存器驻留",
+      "title": "按隐藏维 D 精准切分规约拓扑：如何只读一次 HBM 完成整行归一化？",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>回到现代大模型最核心的 RMSNorm，计算分为逻辑上的两段：<strong>第一段</strong>遍历整行 <code>x[0..D−1]</code> 求平方和并算出全行共享的缩放标量 <code>r = 1 / √(Σx<sub>i</sub>² / D + ε)</code>；<strong>第二段</strong>将每个元素乘以 <code>r · w<sub>i</sub></code> 写回输出。如果第一段读完 HBM 就把 <code>x<sub>i</sub></code> 扔掉，第二段再去 HBM 重新读一遍 <code>x<sub>i</sub></code>，单 Token 的 HBM 读流量就会凭空翻倍（平白多出 <code>+2D</code> 字节）！</p><p>因此，高性能 RMSNorm 核函数的第一核心设计原则是<strong>单遍寄存器驻留（Single-Pass Register Caching）</strong>：在第一段用 128-bit（或 Blackwell 256-bit）宽向量把整行数据读入各线程的私有寄存器数组 <code>x[kVecsPerThread]</code> 后，<strong>死死留在寄存器里绝不丢弃</strong>；紧接着完成行内规约算出 <code>r</code>；第二段直接读取寄存器里热乎的 <code>x</code> 和预取好的 <code>weight</code> 算完写回，<strong>整行 HBM 严格只读 1 遍、只写 1 遍</strong>！</p><p>为了既不让单线程寄存器过多导致溢出（Local Spill，见第 2 章），又不为短行浪费线程资源，工业级算子库（如 SGLang 的 <code>impl/norm.cuh</code> 与 <code>rmsnorm.cuh</code>）根据隐藏维 <code>D</code> 建立了精密的<strong>三级并行映射拓扑</strong>：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>隐藏维档位（BF16）</th><th>线程映射粒度（每行线程数）</th><th>片上规约路径与同步代价</th><th>寄存器驻留账本与典型应用场景</th></tr></thead><tbody><tr><td><strong>极短行</strong><br/>（如 D = 64 / 128）</td><td><strong>Sub-Warp / Half-Warp</strong><br/>（8 或 16 线程处理 1 行；1 个 Warp 并行管 2~4 行）</td><td>仅在子束内用局部宽度（如 16-lane）Warp Shuffle 蝶形规约；<strong>零共享内存、零块同步栅栏</strong></td><td>D=128 配 16 线程 → 每线程仅持 8×BF16 = 16B（4 个 32-bit 寄存器），典型用于多头注意力的 <strong>QK-Norm</strong>！</td></tr><tr><td><strong>中等短行</strong><br/>（如 D = 256）</td><td><strong>单 Warp 整行</strong><br/>（恰好 32 线程处理 1 行）</td><td>完整 5 步 Warp Shuffle（掩码 16→8→4→2→1）；<strong>零共享内存、零块同步栅栏</strong></td><td>每线程持 8×BF16 = 16B，零跨 Warp 通信开销</td></tr><tr><td><strong>大模型主干行</strong><br/>（D = 2048 ~ 8192）</td><td><strong>多 Warp 线程块（CTA 级）</strong><br/>（如 128~512 线程 = 4~16 Warps/行）</td><td>两级规约：Warp 内 Shuffle → 各 Warp 领头写入极小共享内存 <code>s_partial[kWarps]</code> → <strong>仅 1 次块同步</strong> → 全线程齐读累加算 <code>rsqrt</code></td><td>如 D=4096 配 256 线程：每线程仅 2 个 16B 向量（16×BF16 = 8 个 32-bit 寄存器），稳居寄存器上限内且零溢出！</td></tr><tr><td><strong>超宽行边界</strong><br/>（如 D ≥ 32768）</td><td>单块最大 1024 线程仍装不下全行于寄存器时</td><td>触发<strong>两遍流式回退（2-Pass）</strong>：第一遍流式累加平方和，第二遍重读输入缩放（优先命中 L2 缓存）</td><td>强行硬塞寄存器会触发 Local Spill 到片外本地内存，性能反而雪崩</td></tr></tbody></table></div><p>这里藏着两个极其精巧的工程绝技：① 在 SGLang 的 <code>rmsnorm.cuh</code> 多 Warp 规约中，传统教科书通常需要<strong>两次</strong>块同步栅栏（第一次把 Warp 部分和写入 SMEM 让 Warp 0 规约，第二次把 Warp 0 算好的 <code>rsqrt</code> 广播给全块）；而 <code>rmsnorm.cuh</code> 在仅 4~16 个 Warp 写入 <code>s_partial</code> 并完成<strong>唯一一次</strong>块同步后，直接让<strong>块内每一条线程</strong>自己用极短展开循环把这 4~16 个共享内存浮点加起来并各自算 <code>rsqrt</code>（因为全部线程齐读相同共享地址触发第 3 章学过的硬件广播 0 Bank 冲突！），直接硬生生砍掉了第二道同步栅栏！② 在 <code>impl/norm.cuh</code> 的 <code>apply_norm_half_warp</code> 中，16 条线程处理 128 元素时把每线程 8 个元素拆成前后两个部分和 <code>part[0], part[1]</code> 各自做 16-lane 蝶形规约再相加，精准复现了 32-lane 规约的浮点加法结合顺序，保证切换并行度后输出<strong>逐位一致</strong>！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、残差垂直融合与 FP8 量化联动",
+      "title": "Fused Add + RMSNorm (+ FP8 量化)：省掉一整轮 HBM 往返的终极垂直融合",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>观察现代 Pre-Norm Transformer 层（如 Llama/Qwen/DeepSeek）的真实数据流：每一个注意力模块或 FFN 模块的输出 <code>x</code>，都要立刻与主干残差流 <code>residual</code> 相加（更新残差 <code>residual ← residual + x</code>），然后紧接着把更新后的残差送入下一个子层的 RMSNorm，甚至随后直接量化为 FP8 E4M3 喂给下一层的 FP8 线性投影！</p><p>如果我们把这三个紧邻的访存密集型算子逐一拆开执行，每一层都要付出惨重的 HBM 读写往返（下面以单 Token 隐藏维 <code>D</code>、BF16 = 2 字节、FP8 = 1 字节计，因全局权重 <code>w</code> 仅 <code>2D</code> 字节被全部 <code>N</code> 个 Token 在 L2 中摊薄，忽略其分摊项）：</p><ul><li><strong>独立二核（Residual Add 核 + RMSNorm 核）：</strong>Add 核读 <code>x</code>(2D) + 读 <code>residual</code>(2D) + 写新 <code>residual'</code>(2D) = 6D 字节；RMSNorm 核重读 <code>residual'</code>(2D) + 写归一化输出 <code>out</code>(2D) = 4D 字节；合计 <strong><code>10D</code> 字节</strong>与 2 次 Kernel Launch！</li><li><strong>垂直二合一融合（Fused Add + RMSNorm 单核）：</strong>核函数一次性读入 <code>x</code>(2D) 与 <code>residual</code>(2D)，在寄存器内算出 <code>res' = T(x + residual)</code>，<strong>顺手写回 HBM 的 <code>residual</code> 缓冲（2D）以供下一残差跳连使用，同时把这份 <code>res'</code> 原封不动留在寄存器里</strong>，直接累加平方和、规约 <code>rsqrt</code>、乘以权重并原地覆写 <code>input</code>（2D）！总流量降至 <strong><code>8D</code> 字节</strong>（省去完整一轮 2D 字节重读，理论加速 <code>10/8 = 1.25×</code>，且消除 1 次启动开销与额外输出显存）。</li><li><strong>垂直三合一融合（Fused Add + RMSNorm + 静态 FP8 量化）：</strong>在 FP8 推理链路中，拆分为 Add(6D) + RMSNorm(4D) + FP8 Quant(读 BF16 2D + 写 FP8 1D = 3D) 总流量高达 <strong><code>13D</code> 字节</strong>！而融合单核只需把静态量化缩放倒数 <code>1/scale</code> 直接乘进归一化系数 <code>factor = rsqrt × (1/scale)</code>，在寄存器末尾直接一步转成 FP8 E4M3 写出（仅 <strong><code>1D</code> 字节</strong>！），总 HBM 流量狂砍至 <strong><code>7D</code> 字节</strong>，理论带宽加速比高达 <strong><code>13 / 7 ≈ 1.86×</code></strong>！</li></ul><p><strong>不可逾越的精度一致性细节：</strong>在 Fused Add + RMSNorm 中，残差流在 HBM 里是以 16-bit（BF16/FP16）存储的。写回 <code>residual</code> 缓冲的数值已经过一次向 16-bit 的舍入（<code>res_16 = T(x + res)</code>）。那么紧接着做平方和与归一化时，应该用“未舍入的 FP32 和”还是“已舍入的 <code>res_16</code>”？工业标准（包括 SGLang 与 FlashInfer）的答案非常明确：<strong>必须使用已经舍入回 16-bit 的 <code>res_16</code> 作为 RMSNorm 的输入！</strong>这样才能确保融合核的归一化输入与“拆开两核时从 HBM 读回 16-bit 残差流”严格一致，不会在深层 80~120 层网络中因微小的精度漂移累积出生成文本分叉。</p>",
+      "svg": "<svg viewBox=\"0 0 840 285\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"285\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">残差连接 + RMSNorm 垂直融合：HBM 流量账本与寄存器单遍驻留全景（BF16=2B，FP8=1B）</text>\n\n  <!-- Row 1: Unfused -->\n  <rect x=\"18\" y=\"42\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"32\" y=\"63\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">① 拆分为独立两核（Residual Add 核 + RMSNorm 核，忽略远小于 N·D 的共享权重 w）</text>\n  <rect x=\"32\" y=\"73\" width=\"142\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"103\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 x(2D) + res(2D)</text>\n  <line x1=\"174\" y1=\"87\" x2=\"204\" y2=\"87\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"206\" y=\"73\" width=\"130\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"271\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">核1 写回 res'(2D)</text>\n  <line x1=\"336\" y1=\"87\" x2=\"366\" y2=\"87\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"368\" y=\"73\" width=\"136\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"436\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">核2 重读 res'(2D)</text>\n  <line x1=\"504\" y1=\"87\" x2=\"534\" y2=\"87\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"536\" y=\"73\" width=\"128\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"600\" y=\"91\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核2 写 Out(2D)</text>\n  <text x=\"744\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">流量：10D 字节</text>\n  <text x=\"744\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（若 Norm 两遍则 12D！）</text>\n\n  <!-- Row 2: Fused Add + RMSNorm -->\n  <rect x=\"18\" y=\"124\" width=\"804\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"145\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② 垂直融合单核（Fused Add + RMSNorm，寄存器驻留 res'，同时更新 res 与 x）</text>\n  <rect x=\"32\" y=\"155\" width=\"142\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"103\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 x(2D) + res(2D)</text>\n  <line x1=\"174\" y1=\"169\" x2=\"204\" y2=\"169\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"206\" y=\"151\" width=\"330\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"371\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">寄存器内算 res' = T(x+res) → 写回 res(2D) 并驻留寄存器</text>\n  <text x=\"371\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接由寄存器算 Σ(res')² → 规约 rsqrt → 乘 w</text>\n  <line x1=\"536\" y1=\"169\" x2=\"566\" y2=\"169\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"568\" y=\"155\" width=\"100\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"618\" y=\"173\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写 Out(2D)</text>\n  <text x=\"744\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">流量：8D 字节</text>\n  <text x=\"744\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">1.25×（vs 两核）</text>\n\n  <!-- Row 3: Fused Add + RMSNorm + FP8 Quant -->\n  <rect x=\"18\" y=\"206\" width=\"804\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"32\" y=\"227\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ 终极三合一融合（Fused Add + RMSNorm + FP8 静态量化，SGLang rmsnorm.cuh）</text>\n  <rect x=\"32\" y=\"237\" width=\"496\" height=\"26\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"280\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">将缩放因子合并为 factor = rsqrt / scale，寄存器内直接转写 FP8 E4M3（仅 1D 字节！）</text>\n  <line x1=\"528\" y1=\"250\" x2=\"566\" y2=\"250\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"568\" y=\"237\" width=\"100\" height=\"26\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"618\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">写 FP8(1D)</text>\n  <text x=\"744\" y=\"246\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">流量：7D 字节！</text>\n  <text x=\"744\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">vs 三核 13D = 1.86×</text>\n</svg>",
+      "svg_caption": "图 2：Residual Add + RMSNorm (+ FP8 量化) 拆分多核与二合一/三合一垂直融合的 HBM 字节账本全景"
+    },
+    {
+      "badge": "五、微架构精雕细琢与防死锁守则",
+      "title": "双累加链 ILP、Blackwell 混合 FMA、权重 PDL 预取与 Packed CTA 防死锁",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>当算法架构已经敲定为单遍寄存器驻留垂直融合后，真正拉开“80% 带宽利用率”与“95% 逼近理论极限带宽”差距的，是四处极其考究的 GPU 微架构与并发控制细节：</p><ul><li><strong>1. 双独立累加链（acc0 / acc1）打破 FMA 延迟链：</strong>在 CUDA Core 中，一条 FP32 乘加指令（FFMA）通常具有约 4 个时钟周期的执行流水线延迟。如果对线程内持有的 16 个元素只用单一变量 <code>acc</code> 串行累加 <code>acc = fma(v, v, acc)</code>，后一条指令就必须苦等前一条写回 <code>acc</code>，形成严格串行依赖链。将偶数位置元素累加到 <code>acc0</code>、奇数位置元素累加到 <code>acc1</code>，两条毫无数据依赖的累加链在流水线中交错双发，瞬间翻倍指令级并行度（ILP），直到进入 Warp Shuffle 前才做一次 <code>acc0 + acc1</code>！</li><li><strong>2. Blackwell 混合精度指令与 HF 舍入顺序分叉：</strong>在 Ampere/Hopper 架构上，将 BF16 平方累加到 FP32 需先执行显式转换指令再做 FFMA；而 Blackwell（SM100+）新增了原生混合精度指令 <code>fma.rn.f32.bf16</code>，一条指令直接吃进两个 BF16 操作数并累加到 FP32 寄存器，彻底省掉转换指令对且保持单次舍入逐位等价！此外，在最终输出缩放时存在两种数学等价但舍入微异的顺序：标准高效顺序先把 <code>x · w</code> 乘出精确 FP32 积再乘以 <code>factor</code>（单次舍入）；而 HuggingFace Transformers 参考实现则先将 <code>x · r</code> 强行舍入回 BF16/FP16 再乘权重 <code>w</code>。生产核通过编译期布尔开关 <code>kCastXBeforeOutMul</code> 同时兼顾极致速度与严格对齐测试。</li><li><strong>3. PDL 前置预取共享权重：</strong>规范化权重 <code>weight[D]</code> 是静态常量，完全不依赖前驱 GEMM 正在计算的输出张量 <code>input</code>。因此 SGLang 的 <code>rmsnorm_kernel</code> 刻意把 <code>weight</code> 的宽向量加载和 FP8 倒数缩放 <code>1/scale</code> 的计算统统安排在 <code>PDLWaitPrimary</code> <strong>之前</strong>！这样在前驱核最后几波尚未退场时，所有线程已经把权重稳稳装入寄存器，一放行即全速冲刺读写 <code>input/residual</code>。</li><li><strong>4. 多行打包块（Packed CTA）的防死锁红线：</strong>当隐藏维较小或每行只用 1~2 个 Warp 时，如果每个线程块只管 1 行，块太小会受限于单 SM 最大常驻块数上限（如 16/32 块）而无法打满 SM 活跃线程数。此时采用<strong>每块打包多行（<code>kRowsPerCTA &gt; 1</code>）</strong>的策略。但当总 Token 数 <code>num_tokens</code> 不是 <code>kRowsPerCTA</code> 的整数倍时，最后一个线程块里会出现越界多余行（<code>row ≥ num_tokens</code>）。<strong>铁血禁忌：绝不能对越界行的线程直接执行早退返回！</strong>因为该块内负责有效行的其余 Warp 随后会执行线程块级同步栅栏，若越界 Warp 提前退出，有效 Warp 将陷入永久硬件死锁！正确写法是保持全块所有线程同进同出，仅用布尔谓词 <code>valid = (row &lt; num_tokens)</code> 屏蔽全局加载与存储（越界行寄存器填 0、不写回 HBM），并老老实实一起跨过线程块同步栅栏！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "Fused Add + RMSNorm (+ FP8 量化) 单遍寄存器驻留五步沙盘",
+    "subtitle": "追踪单行 D=4096（BF16）、256 线程（8 Warps）、每线程 2 个 128-bit 向量的完整硬件数据流",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "PDL 提前启动：抢跑预取静态权重 weight 与量化缩放因子",
+        "desc": "借助 Hopper/Blackwell PDL，在前驱投影 GEMM 尾波尚未完全退出前，RMSNorm 核已在空闲 SM 上发射，抢先完成坐标计算与静态只读权重预取。",
+        "metrics": [
+          {
+            "label": "权重预取量/线程",
+            "value": "2 × 16B (16×BF16)",
+            "tone": "primary"
+          },
+          {
+            "label": "权重缓存命中",
+            "value": "L2 广播高命中",
+            "tone": "success"
+          },
+          {
+            "label": "越界行处理",
+            "value": "谓词屏蔽不早退",
+            "tone": "warning"
+          },
+          {
+            "label": "核间尾波重叠",
+            "value": "延迟隐藏",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：weight[0..1] 已稳居各线程私有寄存器，等待 PDLWaitPrimary 信号放行。",
+        "points": [
+          "权重向量与全局 FP8 scale 是只读静态参数，在 PDLWaitPrimary 之前加载既安全又能重叠前驱 GEMM 尾波时间。",
+          "多行打包模式下计算 valid = (row < num_tokens)，绝不让越界线程早退，防止后续块同步死锁。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 1：PDL 抢先启动，在等待前驱输出前预取静态权重 weight 入寄存器</text>\n\n  <rect x=\"24\" y=\"46\" width=\"234\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"141\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">前驱核（如 O-Proj / Down GEMM）</text>\n  <text x=\"141\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最后几个尾波块正在收尾写 input</text>\n  <text x=\"141\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">其余空闲 SM 已被 PDL 提前分配给本核</text>\n\n  <line x1=\"258\" y1=\"89\" x2=\"296\" y2=\"89\" stroke=\"var(--primary)\" stroke-width=\"1.6\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"298\" y=\"46\" width=\"278\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"437\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Fused RMSNorm 核抢跑工作</text>\n  <text x=\"437\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 算行号 row、Warp/Lane 与越界标志 valid</text>\n  <text x=\"437\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">2. 128-bit 预取权重 weight[0..1]（命中 L2）</text>\n\n  <rect x=\"24\" y=\"148\" width=\"552\" height=\"74\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"300\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">为何权重可以前置加载？</text>\n  <text x=\"300\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">权重向量 weight[D] 是只读模型常量（仅 8 KB，被所有 Token 共享且常驻 L2 缓存）</text>\n  <text x=\"300\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">在 PDLWaitPrimary 前提前载入寄存器，零数据竞争且隐藏全部权重访存延迟！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "合并加载 input & residual → 寄存器内打包相加 → 写回残差并驻留",
+        "desc": "前驱就绪后，各线程背靠背 128-bit 合并读入 input 与 residual，在寄存器内完成 16-bit 打包相加，一边把新残差写回 HBM，一边把同样舍入后的结果留在寄存器中。",
+        "metrics": [
+          {
+            "label": "单线程 HBM 读取",
+            "value": "4 × 16B = 64 字节",
+            "tone": "primary"
+          },
+          {
+            "label": "寄存器驻留量",
+            "value": "16×BF16 = 8 寄存器",
+            "tone": "success"
+          },
+          {
+            "label": "舍入一致性",
+            "value": "写回与 Norm 同值",
+            "tone": "success"
+          },
+          {
+            "label": "节省冗余流量",
+            "value": "砍掉 2D 字节重读",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：更新后的残差已写入 HBM 供下层跳连，且副本常驻寄存器无需再读 HBM！",
+        "points": [
+          "先在寄存器内将 x + res 舍入到 BF16/FP16 再同时写回 residual 与喂给归一化，确保和未融合两核完全一致。",
+          "单行 D=4096 分摊给 256 线程，每线程仅需驻留 16 个 BF16（8 个 32 位寄存器），远低于溢出警戒线。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 2：合并加载 x 与 residual → 寄存器内打包相加 → 就地更新残差流并驻留</text>\n\n  <rect x=\"24\" y=\"46\" width=\"166\" height=\"62\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">HBM input[row]</text>\n  <text x=\"107\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程读 2×16B = 16×BF16</text>\n\n  <rect x=\"24\" y=\"120\" width=\"166\" height=\"62\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"107\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">HBM residual[row]</text>\n  <text x=\"107\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程读 2×16B = 16×BF16</text>\n\n  <line x1=\"190\" y1=\"77\" x2=\"236\" y2=\"104\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"190\" y1=\"151\" x2=\"236\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"238\" y=\"60\" width=\"194\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"335\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">线程私有寄存器 x[2]</text>\n  <text x=\"335\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">打包半精度加：x = T(x + res)</text>\n  <text x=\"335\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">① 写回新 residual 流供下层用</text>\n  <text x=\"335\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">② 留在寄存器直接喂给 Norm！</text>\n  <text x=\"335\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（舍入后的值严格一致）</text>\n\n  <line x1=\"432\" y1=\"114\" x2=\"466\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"468\" y=\"76\" width=\"108\" height=\"76\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"522\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HBM 更新</text>\n  <text x=\"522\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">residual'</text>\n  <text x=\"522\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">128-bit 写回</text>\n\n  <rect x=\"24\" y=\"194\" width=\"552\" height=\"32\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"300\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">省去独立 Add 核写完再被 Norm 核重读的那一轮完整 4D 字节读写往返！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "双累加链（acc0 / acc1）并发累加平方和（含 Blackwell 混合 FMA）",
+        "desc": "无需再碰 HBM，直接在寄存器内遍历 16 个元素，分奇偶两条独立 FP32 累加链并行发射乘加指令，充分隐藏 FMA 延迟。",
+        "metrics": [
+          {
+            "label": "累加精度",
+            "value": "FP32 双链并行",
+            "tone": "primary"
+          },
+          {
+            "label": "FMA 延迟隐藏",
+            "value": "ILP 翻倍",
+            "tone": "success"
+          },
+          {
+            "label": "Blackwell 加速",
+            "value": "fma.rn.f32.bf16",
+            "tone": "success"
+          },
+          {
+            "label": "灾难性抵消风险",
+            "value": "零（恒非负累加）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：每线程产出局部平方和 acc0 + acc1，零全局内存访问。",
+        "points": [
+          "奇偶拆分 acc0 与 acc1 两条独立依赖链，打破 FP32 FFMA 的 4 周期流水线串行等待瓶颈。",
+          "在 Blackwell 架构上使用原生 fma.rn.f32.bf16 直接乘加 BF16 到 FP32，省去显式类型转换指令对。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 3：寄存器内双累加链（acc0 / acc1）并发求平方和，打破 FMA 延迟链</text>\n\n  <rect x=\"24\" y=\"48\" width=\"264\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"156\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">偶数位链：acc0（FP32 累加）</text>\n  <text x=\"156\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc0 = fma(x[0], x[0], acc0)</text>\n  <text x=\"156\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc0 = fma(x[2], x[2], acc0) ...</text>\n  <text x=\"156\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">每步可与 acc1 在流水线中交替发射</text>\n\n  <rect x=\"312\" y=\"48\" width=\"264\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"444\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">奇数位链：acc1（FP32 累加）</text>\n  <text x=\"444\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc1 = fma(x[1], x[1], acc1)</text>\n  <text x=\"444\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acc1 = fma(x[3], x[3], acc1) ...</text>\n  <text x=\"444\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">隐藏 4 拍 FP32 FMA 数据依赖延迟</text>\n\n  <rect x=\"24\" y=\"168\" width=\"552\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"300\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Blackwell（SM100+）架构专属加速：fma.rn.f32.bf16</text>\n  <text x=\"300\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接把两个 BF16 乘加进 FP32 累加器，彻底省掉“BF16 → FP32 显式转换指令对”！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "两级极简规约（Warp Shuffle + 单次块同步）算出全行 rsqrt",
+        "desc": "先在 8 个 Warp 内用 5 步寄存器蝶形洗牌各自求得 Warp 部分和；Lane 0 写入仅 32 字节的共享内存数组，经过唯一一次块同步后，全块线程广播读出 8 个数算 rsqrt。",
+        "metrics": [
+          {
+            "label": "共享内存用量",
+            "value": "仅 8 × 4B = 32 字节",
+            "tone": "success"
+          },
+          {
+            "label": "块同步栅栏数",
+            "value": "仅 1 次（砍掉第2次）",
+            "tone": "success"
+          },
+          {
+            "label": "Warp 内通信",
+            "value": "5 步蝶形 Shuffle",
+            "tone": "primary"
+          },
+          {
+            "label": "SMEM Bank 冲突",
+            "value": "0 冲突（全束广播）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "执行状态：全行 256 条线程同步获得一致的归一化倒数平方根 r = rsqrt(sum/D + eps)。",
+        "points": [
+          "由于每行仅 8 个 Warp，同步一次后让每条线程自己把 8 个共享浮点加起来算 rsqrt，省掉第二道 __syncthreads()！",
+          "所有线程同拍读取 s_partial[0..7] 的相同地址，触发共享内存硬件广播，严格 0 Bank 冲突。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">状态 4：两级高效规约（Warp 洗牌 + 极小 SMEM）→ 全行广播 rsqrt 倒数平方根</text>\n\n  <!-- Stage 1: Warp Shuffle -->\n  <rect x=\"24\" y=\"46\" width=\"174\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"111\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第一级：8 个 Warp 内</text>\n  <text x=\"111\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">5 步蝶形 Shuffle 求和</text>\n  <text x=\"111\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Δ = 16 → 8 → 4 → 2 → 1</text>\n  <text x=\"111\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">纯寄存器通信 · 0 SMEM</text>\n  <text x=\"111\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">产出 8 个 Warp 部分和</text>\n\n  <line x1=\"198\" y1=\"103\" x2=\"226\" y2=\"103\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Stage 2: SMEM + Barrier -->\n  <rect x=\"228\" y=\"46\" width=\"166\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"311\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第二级：跨 Warp 汇总</text>\n  <text x=\"311\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Lane 0 写入 s_partial[8]</text>\n  <text x=\"311\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">仅需 1 次块同步栅栏！</text>\n  <text x=\"311\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全线程齐读 8 个浮点相加</text>\n  <text x=\"311\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">（硬件全束广播 0 冲突）</text>\n\n  <line x1=\"394\" y1=\"103\" x2=\"422\" y2=\"103\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Stage 3: rsqrt -->\n  <rect x=\"424\" y=\"46\" width=\"152\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"500\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">求归一化系数 r</text>\n  <text x=\"500\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">mean_sq = sum × (1/D)</text>\n  <text x=\"500\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">r = rsqrt(mean_sq + ε)</text>\n  <text x=\"500\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接由所有 256 线程</text>\n  <text x=\"500\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">立即可用，省去第 2 次栅栏！</text>\n\n  <rect x=\"24\" y=\"176\" width=\"552\" height=\"46\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"300\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">细节亮眼：省去第二次块同步！</text>\n  <text x=\"300\" y=\"213\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">因为仅 8 个部分和，全块同步一次后让每个线程自己加 8 个数算 rsqrt，直接砍掉第二道栅栏延迟！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "寄存器直出缩放（支持 BF16 或融合 FP8 E4M3）并触发下游 PDL",
+        "desc": "全程未执行第二遍 HBM 读取！直接取寄存器内的 x 与 weight 乘以合并系数 factor，按模式写回 BF16（总流量 8D）或 FP8 E4M3（总流量 7D），并触发 PDL 唤醒下游核。",
+        "metrics": [
+          {
+            "label": "BF16 融合总流量",
+            "value": "8D 字节 (1.25×)",
+            "tone": "primary"
+          },
+          {
+            "label": "FP8 三合一总流量",
+            "value": "7D 字节 (1.86×)",
+            "tone": "success"
+          },
+          {
+            "label": "HBM 读遍历次数",
+            "value": "严格仅 1 遍！",
+            "tone": "success"
+          },
+          {
+            "label": "写回合并效率",
+            "value": "100% 宽向量写回",
+            "tone": "success"
+          }
+        ],
+        "status_line": "推演完成：以单遍零重读极限效率闭环完成 Residual Add + RMSNorm (+ FP8 Quant)！",
+        "points": [
+          "融合 FP8 静态量化时，把 1/scale 直接合并到 factor = r × scale_inv 中，寄存器内一步转写 FP8，写回流量直接腰斩。",
+          "最后执行 PDLTriggerSecondary，允许下一层 QKV/Up GEMM 提前在空闲 SM 启动预热。"
+        ],
+        "svg": "<svg viewBox=\"0 0 600 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"600\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"300\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">状态 5：零重读 HBM！直接由寄存器缩放写回（BF16 或融合 FP8）并触发 PDL</text>\n\n  <rect x=\"24\" y=\"46\" width=\"262\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"155\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">分支 A：标准 BF16 输出（覆写 input）</text>\n  <text x=\"155\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">out = BF16((x_reg × w_reg) × r)</text>\n  <text x=\"155\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（HF 兼容模式：先转 BF16(x·r) 再乘 w）</text>\n  <text x=\"155\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">128-bit 写回原 input 缓冲区（2D B）</text>\n\n  <rect x=\"314\" y=\"46\" width=\"262\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"445\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">分支 B：融合静态 FP8 量化输出</text>\n  <text x=\"445\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">合并缩放：factor = r × (1 / scale)</text>\n  <text x=\"445\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">out8 = FP8_E4M3((x_reg × w_reg) × factor)</text>\n  <text x=\"445\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">写回流量腰斩至 1D 字节！总流量 7D B</text>\n\n  <rect x=\"24\" y=\"168\" width=\"552\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"300\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">闭环收益：全程 HBM 只读 1 遍 x、1 遍 res，写 1 遍 res'、1 遍 Out（7D~8D 字节）</text>\n  <text x=\"300\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">发射 PDLTriggerSecondary 唤醒下游 QKV-Proj 或 GateUp-Proj GEMM 提前加载权重！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "现在我们逐行对照 SGLang 生产级归一化算子库的三份核心真实源码：`rmsnorm.cuh`（四合一全功能 JIT 主核）、`impl/norm.cuh`（Warp / Half-Warp / CTA 三级归一化设备模板）以及 `fused_add_rms_norm_kernel.cu`（AOT 侧 FlashInfer 融合入口）。",
+    "dictionary": [
+      {
+        "concept": "四合一全功能 RMSNorm 融合主核",
+        "symbol": "rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh",
+        "note": "单核覆盖 PLAIN / FUSED_ADD / QUANT / FUSED_ADD_QUANT 四种模式，含权重 PDL 预取、双链平方和与单栅栏规约"
+      },
+      {
+        "concept": "行分块参数与 Packed CTA 调度描述",
+        "symbol": "RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh",
+        "note": "静态验证 16B/32B 向量宽度、每线程向量数上限（≤16防寄存器溢出）与编译期边界谓词 in_bound"
+      },
+      {
+        "concept": "Blackwell 混合精度乘加 PTX 原语",
+        "symbol": "device::math::fma_f32_bf16",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/math.cuh",
+        "note": "SM100+ 发射 fma.rn.f32.bf16 直接乘加 BF16 到 FP32，省掉显式转换指令对"
+      },
+      {
+        "concept": "维度分级设备归一化（Warp / CTA）",
+        "symbol": "device::norm::apply_norm_warp / apply_norm_cta",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/impl/norm.cuh",
+        "note": "D≤256 走零 SMEM 单 Warp 路径，D>256 走 33-float 共享内存缓冲 CTA 路径"
+      },
+      {
+        "concept": "16 线程保序半束归一化（D=128）",
+        "symbol": "device::norm::apply_norm_half_warp",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/impl/norm.cuh",
+        "note": "用 16 线程归一化 128 元素行，拆分 part[0]/part[1] 各自 16-lane 规约，逐位保持 32-lane 规约结合顺序"
+      },
+      {
+        "concept": "AOT 残差融合 RMSNorm 调度入口",
+        "symbol": "sgl_fused_add_rmsnorm",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/fused_add_rms_norm_kernel.cu",
+        "note": "完成张量维度与设备校验后，调用 FlashInfer 原地更新 input 与 residual 的 FusedAddRMSNorm 核"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：JIT 四合一融合 RMSNorm 主核",
+        "title": "rmsnorm_kernel：权重 PDL 前置预取、单遍寄存器驻留、单栅栏规约与 FP8 融合",
+        "file": "python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh",
+        "lines": "L84-L214",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>这是工业级 GPU 算子设计的教科书级范本，在一个模板核里优雅融合了普通 RMSNorm、残差加（Fused Add）与静态 FP8 量化。整行数据读入寄存器数组 <code>x[kVecsPerThread]</code> 后在两阶段之间完全驻留，严格做到 HBM 单遍读取。</p><p><strong>四大工程亮点：</strong>① 在 <code>PDLWaitPrimary</code> 之前先预取静态权重 <code>weight</code> 与 <code>scale_inv</code>；② Fused Add 先执行打包 16-bit 加法写回 <code>residual</code>，再用同一份舍入值做平方和；③ 用 <code>acc0/acc1</code> 双累加链配合 Blackwell <code>fma_f32_bf16</code> 提升 ILP；④ 跨 Warp 汇总采用“写入 <code>s_partial</code> → 仅 1 次 <code>__syncthreads()</code> → 每线程齐读累加算 <code>rsqrt</code>”，直接省掉第二道同步栅栏！</p>",
+        "code": "template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL>\n__global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(\n    const RMSNormParams __grid_constant__ params) {\n  using namespace device;\n  using T = typename Tile::T;\n  using T2 = packed_t<T>;\n  using vec_t = AlignedVector<T2, Tile::kPacks>;\n  constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);\n  constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);\n  constexpr float kInvDim = 1.0f / static_cast<float>(Tile::kDim);\n  constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;\n\n  const auto tid = threadIdx.x % Tile::kThreadsPerRow;\n  const auto row_in_cta = threadIdx.x / Tile::kThreadsPerRow;\n  const auto warp_in_row = tid / kWarpThreads;\n  const auto lane_id = tid % kWarpThreads;\n  const auto row = blockIdx.x * Tile::kRowsPerCTA + row_in_cta;\n  // Packed CTA 越界行不可早退！用 valid 谓词屏蔽读写，确保全块共过 __syncthreads()\n  const bool valid = Tile::kRowsPerCTA == 1 || row < params.num_tokens;\n  __shared__ float s_partial[Tile::kRowsPerCTA][Tile::kWarpsPerRow];\n\n  // 1) 在 PDLWaitPrimary 前抢跑加载只读静态权重与 FP8 缩放倒数，隐藏前驱尾波延迟\n  vec_t weight[Tile::kVecsPerThread];\n#pragma unroll\n  for (uint32_t i = 0; i < Tile::kVecsPerThread; ++i) {\n    if (Tile::in_bound(i, tid)) weight[i].load(params.weight, i * Tile::kThreadsPerRow + tid);\n    else weight[i].fill(T2{});\n  }\n  float scale_inv = kQuant ? (1.0f / params.scale[0]) : 1.0f;\n  PDLWaitPrimary<kUsePDL>();                           // 等待前驱核写完 input\n\n  // 2) 单遍加载 input 驻留寄存器 x[]，若启用 Fused Add 则顺手加上 residual 并写回\n  const auto input_ptr = assume_global(pointer::offset<T>(params.input, row * params.input_stride));\n  vec_t x[Tile::kVecsPerThread];\n#pragma unroll\n  for (uint32_t i = 0; i < Tile::kVecsPerThread; ++i) {\n    if (valid && Tile::in_bound(i, tid)) x[i].load(input_ptr, i * Tile::kThreadsPerRow + tid);\n    else x[i].fill(T2{});\n  }\n  if constexpr (kFusedAdd) {\n    const auto residual_ptr = assume_global(pointer::offset<T>(params.residual, row * params.residual_stride));\n    vec_t res[Tile::kVecsPerThread];\n#pragma unroll\n    for (uint32_t i = 0; i < Tile::kVecsPerThread; ++i) {\n      if (valid && Tile::in_bound(i, tid)) res[i].load(residual_ptr, i * Tile::kThreadsPerRow + tid);\n      else res[i].fill(T2{});\n      for (uint32_t j = 0; j < Tile::kPacks; ++j)      // 16-bit 打包加，保证舍入与残差流一致\n        x[i][j] = ReductionTrait<ReductionOp::SUM, T2>::reduce(x[i][j], res[i][j]);\n      if (valid && Tile::in_bound(i, tid)) x[i].store(residual_ptr, i * Tile::kThreadsPerRow + tid);\n    }\n  }\n\n  // 3) 寄存器内双累加链 acc0/acc1 并行算平方和（Blackwell 走免转换混合 FMA）\n  float acc0 = 0.0f, acc1 = 0.0f;\n#pragma unroll\n  for (uint32_t i = 0; i < Tile::kVecsPerThread; ++i) {\n#pragma unroll\n    for (uint32_t j = 0; j < Tile::kPacks; ++j) {\n      if constexpr (kMixedFMA) {\n        const auto& e = unpack(x[i][j]);\n        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);\n        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);\n      } else {\n        const auto v = cast<fp32x2_t>(x[i][j]);\n        acc0 = fmaf(v.x, v.x, acc0);\n        acc1 = fmaf(v.y, v.y, acc1);\n      }\n    }\n  }\n  // 4) Warp 内蝶形规约 + 跨 Warp 仅用 1 次 __syncthreads() 全员广播汇总\n  constexpr uint32_t kReduceLanes = std::min(Tile::kThreadsPerRow, kWarpThreads);\n  float sum = warp::reduce_sum<kReduceLanes>(acc0 + acc1);\n  if constexpr (Tile::kWarpsPerRow > 1) {\n    if (lane_id == 0) s_partial[row_in_cta][warp_in_row] = sum;\n    __syncthreads();\n    sum = 0.0f;\n#pragma unroll\n    for (uint32_t w = 0; w < Tile::kWarpsPerRow; ++w) sum += s_partial[row_in_cta][w];\n  }\n  const float r = math::rsqrt(sum * kInvDim + params.eps);\n  // 5) 合并缩放因子（BF16 用 r，FP8 融合用 r * scale_inv），寄存器直出写回\n  const float factor = kQuant ? r * scale_inv : r;\n  // ... 依据 kCastXBeforeOutMul 决定 (x*w)*factor 或 T(x*r)*w，并按 kQuant 写出 FP8 或 BF16\n}"
+      },
+      {
+        "tab_label": "卡片 2：Warp / Half-Warp / CTA 设备原语",
+        "title": "impl/norm.cuh：三级维度自适应归一化与 16-lane 保序归约技巧",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/impl/norm.cuh",
+        "lines": "L62-L159",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>该头文件是 SGLang JIT 内部被多个融合算子（如 QK-Norm、AllReduce+RMSNorm）复用的通用设备端归一化库。它通过编译期模板参数 <code>kUseCTA</code> 区分 <code>kDim ≤ 256</code>（纯单 Warp 零共享内存规约）与 <code>kDim &gt; 256</code>（使用 <code>kSmemBufferSize = 33</code> 浮点共享缓冲的 CTA 两级规约：前 32 槽存各 Warp 和，第 32 号槽存 Warp 0 算完的 <code>norm_factor</code>）。</p><p><strong>极高含金量彩蛋（<code>apply_norm_half_warp</code>）：</strong>针对大模型最常见的 <code>head_dim = 128</code>，改用 16 条线程（半个 Warp）处理一行可将并发头数翻倍；为防止规约顺序改变引入浮点微小差异，它巧妙地把每线程 8 元素拆成 <code>part[0]</code> 与 <code>part[1]</code> 各自做 16-lane 蝶形洗牌，最后相加精确复原了 32-lane 蝶形树的最后一步 <code>xor-1</code> 合并序！</p>",
+        "code": "template <int64_t kDim, bool kUseCTA, typename PackedFloat, std::size_t N>\nSGL_DEVICE AlignedVector<PackedFloat, N> apply_norm_impl(\n    const AlignedVector<PackedFloat, N> input, const AlignedVector<PackedFloat, N> weight,\n    const float eps, float* smem_buffer, uint32_t num_warps) {\n  float sum_of_squares = 0.0f;\n#pragma unroll\n  for (auto i = 0u; i < N; ++i) {\n    const auto fp32_input = cast<fp32x2_t>(input[i]);  // 打包半精度解包为 FP32 双元\n    sum_of_squares += fp32_input.x * fp32_input.x + fp32_input.y * fp32_input.y;\n  }\n  sum_of_squares = warp::reduce_sum(sum_of_squares);   // 第一级：Warp 内零 SMEM 蝶形规约\n  float norm_factor;\n  if constexpr (kUseCTA) {                             // 大隐藏维（>256）：跨 Warp 共享内存两级规约\n    const auto warp_id = threadIdx.x / kWarpThreads;\n    smem_buffer[warp_id] = sum_of_squares;\n    __syncthreads();\n    if (warp_id == 0) {                                // 仅由 Warp 0 汇聚最多 32 个部分和\n      const auto tx = threadIdx.x;\n      const auto local_sum = tx < num_warps ? smem_buffer[tx] : 0.0f;\n      sum_of_squares = warp::reduce_sum(local_sum);\n      smem_buffer[32] = math::rsqrt(sum_of_squares / kDim + eps); // 第 33 槽存广播结果\n    }\n    __syncthreads();\n    norm_factor = smem_buffer[32];                     // 全块广播读取（0 Bank 冲突）\n  } else {\n    norm_factor = math::rsqrt(sum_of_squares / kDim + eps);       // 短行零栅栏直接算\n  }\n  AlignedVector<PackedFloat, N> output;\n#pragma unroll\n  for (auto i = 0u; i < N; ++i) {                      // 寄存器内直接缩放，零二次 HBM 读取\n    const auto fp32_input = cast<fp32x2_t>(input[i]);\n    const auto fp32_weight = cast<fp32x2_t>(weight[i]);\n    output[i] = cast<PackedFloat, fp32x2_t>({\n        fp32_input.x * norm_factor * fp32_weight.x,\n        fp32_input.y * norm_factor * fp32_weight.y,\n    });\n  }\n  return output;\n}\n\n// 16-lane 半束归一化 128 元素行：拆成 part[0]/part[1] 各自 16-lane 规约，逐位保序等价 32-lane！\ntemplate <typename PackedFloat>\nSGL_DEVICE AlignedVector<PackedFloat, 4> apply_norm_half_warp(\n    AlignedVector<PackedFloat, 4> input, const AlignedVector<PackedFloat, 4>& weight, float eps) {\n  float part[2] = {0.0f, 0.0f};\n#pragma unroll\n  for (auto i = 0u; i < 4; ++i) {\n    const auto x = cast<fp32x2_t>(input[i]);\n    part[i / 2] += x.x * x.x + x.y * x.y;              // 保留原本相邻两 lane 的分组结构\n  }\n  part[0] = warp::reduce_sum<16>(part[0]);             // 仅在 16-lane 子束内做 xor-8..1\n  part[1] = warp::reduce_sum<16>(part[1]);\n  const float norm_factor = math::rsqrt((part[0] + part[1]) / 128 + eps); // 复现最终合并步\n  // ... 寄存器内逐对乘 norm_factor * weight 返回\n  return input;\n}"
+      },
+      {
+        "tab_label": "卡片 3：AOT 侧残差融合 RMSNorm 入口",
+        "title": "sgl_fused_add_rmsnorm：原地双缓冲契约校验与 FlashInfer 调度",
+        "file": "python/sglang/kernels/aot/csrc/elementwise/fused_add_rms_norm_kernel.cu",
+        "lines": "L24-L59",
+        "explain_html": "<p><strong>核心设计逻辑：</strong>在 AOT 预编译算子路径中，SGLang 通过 <code>sgl_fused_add_rmsnorm</code> 封装了 FlashInfer 的经典原地融合核。注意接口设计本身就是垂直融合内存观的体现：函数<strong>没有独立的 <code>output</code> 参数</strong>——它原地覆写 <code>residual</code> 为 <code>input + residual</code>，同时原地覆写 <code>input</code> 为归一化结果 <code>RMSNorm(residual') * weight</code>！</p><p><strong>工程细节：</strong>入口严格校验三张张量位于同一 GPU、维度精确匹配 <code>(batch_size, hidden_size)</code> 与 <code>(hidden_size)</code>，并将行步长 <code>input.stride(0)</code>、<code>residual.stride(0)</code> 以及 <code>enable_pdl</code> 透传给底层核函数，使其无缝兼容非紧凑切片张量与 Hopper PDL 流水线。</p>",
+        "code": "void sgl_fused_add_rmsnorm(\n    torch::Tensor input, torch::Tensor residual, torch::Tensor weight,\n    double eps, bool enable_pdl) {\n  CHECK_INPUT(input);                                  // 校验张量位于 CUDA 设备且连续\n  CHECK_INPUT(residual);\n  CHECK_INPUT(weight);\n  auto device = input.device();\n  CHECK_EQ(residual.device(), device);                 // 强制三张量同卡，防跨卡非法指针\n  CHECK_EQ(weight.device(), device);\n  CHECK_DIM(2, input);                                 // input:    [batch_size, hidden_size]\n  CHECK_DIM(2, residual);                              // residual: [batch_size, hidden_size]\n  CHECK_DIM(1, weight);                                // weight:   [hidden_size]\n  CHECK_EQ(input.size(0), residual.size(0));\n  CHECK_EQ(input.size(1), residual.size(1));\n  CHECK_EQ(input.size(1), weight.size(0));\n  unsigned int batch_size = input.size(0);\n  unsigned int hidden_size = input.size(1);\n  cudaStream_t torch_current_stream = at::cuda::getCurrentCUDAStream();\n  // 按 PyTorch 标量类型分发 FP16 / BF16 / FP32 模板实例\n  DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {\n    // 原地双更新：residual <- input + residual；input <- RMSNorm(residual) * weight\n    cudaError_t status = norm::FusedAddRMSNorm(\n        static_cast<c_type*>(input.data_ptr()),\n        static_cast<c_type*>(residual.data_ptr()),\n        static_cast<c_type*>(weight.data_ptr()),\n        batch_size, hidden_size,\n        input.stride(0), residual.stride(0),           // 透传行步长，兼容切片视图\n        eps, enable_pdl, torch_current_stream);\n    TORCH_CHECK(status == cudaSuccess, \"FusedAddRMSNorm failed\");\n    return true;\n  });\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "相比 LayerNorm，RMSNorm 取消了均值中心化步骤与偏置参数 β，不仅使行内并行规约需要交换的统计量减少一半，而且因平方和累加项恒非负，天然避免了方差计算中的大数相减灾难性抵消。",
+        "ans": "T",
+        "ok": "判断准确！RMSNorm 只需规约单一恒非负标量 Σx²，既省一半通信又彻底免疫灾难性抵消。",
+        "bad": "完全正确！这是 Llama/Qwen/DeepSeek 等现代大模型全面转向 RMSNorm 的核心数学与硬件原因。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 FP32 单精度下使用单遍公式 Var(x) = E[x²] − (E[x])² 计算 LayerNorm 方差时，只要所有输入元素都是有限正数，计算出的方差结果就必然大于等于 0，绝不会导致 rsqrt 产生 NaN。",
+        "ans": "F",
+        "ok": "排雷成功！当输入均值很大而方差很小时（如 10000 ± 1），E[x²] 与 (E[x])² 在 FP32 舍入误差下可能出现 E[x²] < (E[x])²，算出负方差并在 rsqrt 中引爆 NaN！",
+        "bad": "危险的直觉误区！实数恒等式在有限精度浮点下会爆发灾难性抵消，E[x²] 舍入后完全可能略小于 (E[x])²，从而算出负方差导致 NaN！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 SGLang 的 rmsnorm_kernel 多 Warp 行规约中，各 Warp 将部分和写入极小共享内存数组 s_partial 后，只要经过唯一一次块同步栅栏，全块所有线程就可以齐读这几个部分和各自累加并计算 rsqrt，从而省去第二道块同步栅栏。",
+        "ans": "T",
+        "ok": "洞察精准！全块线程齐读 s_partial[0..kWarps-1] 触发硬件广播零 Bank 冲突，且直接省掉了“Warp 0 规约后再写回 SMEM + 第二次 __syncthreads()”的延迟！",
+        "bad": "完全正确！这是 rmsnorm.cuh 中极为经典的单栅栏规约优化，兼顾零冲突广播与更低同步开销。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Fused Add + RMSNorm 垂直融合核中，由于残差流在寄存器内可以直接保持 FP32 和，因此为了追求更高精度，应该用未舍入的 FP32 残差和计算 RMSNorm，而同时把舍入后的 BF16 残差写回 HBM。",
+        "ans": "F",
+        "ok": "非常严谨！残差流写回 HBM 后已被舍入为 BF16，工业界（如 SGLang/FlashInfer）强制先将 x+res 打包舍入为 16-bit 再同时写回残差与作为 RMSNorm 输入，确保与非融合两核的数学语义严丝合缝。",
+        "bad": "这会破坏与两核分离基线的数值一致性！SGLang 源码明确注释：必须把打包相加舍入一次后的 16-bit 值同时写回残差流并用于归一化。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在计算每线程局部平方和时，将元素拆分为 acc0 与 acc1 两条独立的 FP32 累加链交错执行，主要目的是减少浮点指令总条数，从而把算术运算量砍半。",
+        "ans": "F",
+        "ok": "概念极其清晰！双累加链的浮点乘法和加法总条数丝毫未减（甚至最后多 1 次 acc0+acc1），它的核心作用是打破单链 FFMA 的 4 周期串行数据依赖，提升指令级并行度（ILP）隐藏流水线延迟！",
+        "bad": "双累加链并不减少浮点指令总数！它是用来打破单累加器前后指令的数据相关性、翻倍指令级并行度（ILP）以隐藏 FMA 延迟的。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "当一个线程块被配置为打包处理多行（kRowsPerCTA > 1）且内部使用块同步栅栏 __syncthreads() 时，如果最后一个线程块内存在越界行（row >= num_tokens），负责越界行的线程必须留在核内填零并照常参与块同步，严禁提前 return。",
+        "ans": "T",
+        "ok": "安全意识满分！提前 return 会导致有效行 Warp 永远等不到退出 Warp 抵达栅栏，直接引发 GPU 硬件永久挂死（Deadlock）！",
+        "bad": "这是铁律！只要核函数内存在 __syncthreads()，任何部分 Warp 提前 return 都会造成块同步永久死锁，必须用谓词屏蔽访存并统一过栅栏。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "Gemma 系列与 MiniMax 模型广泛采用的 GemmaRMSNorm 将标准权重乘法改为 y_i = (x_i / RMS) × (1 + w_i)。这一改动最主要的数值与训练工程动机是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 能够把 HBM 读取权重的字节数减少一半"
+          },
+          {
+            "v": "B",
+            "t": "B. 允许权重参数 w 以 0 为中心初始化，避免低比特格式（BF16/FP16）下微小的权重更新量叠加在 1.0 上时因尾数截断而丢失"
+          },
+          {
+            "v": "C",
+            "t": "C. 可以省去行内平方和的并行规约步骤"
+          },
+          {
+            "v": "D",
+            "t": "D. 让 RMSNorm 自动等价于带均值中心化的 LayerNorm"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "深刻理解了低比特数值机理！在 BF16（仅 7 位尾数）下，1.0 + 0.001 会直接被舍入回 1.0 吞掉微小更新；而以 0 为中心存储偏移量 w 再在 FP32 内算 (1.0f + w) 则完整保留微小变化精度！",
+        "bad": "核心原因是浮点精度分布：在 0 附近 BF16 精度极高，而在 1.0 附近相邻间隔高达 2^-7 ≈ 0.0078；存偏移量 w 并在 FP32 里加 1 可保留微调精度，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "采用 Chan-Welford 并行算法合并两个数据子集：子集 A 有 (n_A = 4, μ_A = 10.0, M₂,A = 6.0)，子集 B 有 (n_B = 4, μ_B = 14.0, M₂,B = 10.0)。合并后的总体均值 μ 与二阶中心矩 M₂ 分别是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. μ = 12.0，M₂ = 16.0"
+          },
+          {
+            "v": "B",
+            "t": "B. μ = 12.0，M₂ = 32.0"
+          },
+          {
+            "v": "C",
+            "t": "C. μ = 12.0，M₂ = 48.0"
+          },
+          {
+            "v": "D",
+            "t": "D. μ = 11.0，M₂ = 48.0"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "手算完美！δ = 14 - 10 = 4，n = 8；μ = 10 + 4 × (4/8) = 12.0；M₂ = 6 + 10 + 4² × (4×4 / 8) = 16 + 16 × 2 = 48.0！",
+        "bad": "切勿忘记交叉补偿项 δ² · (n_A n_B / n)！δ=4，补偿项 = 16 × (16/8) = 32，故 M₂ = 6 + 10 + 32 = 48.0，选 C。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "对隐藏维 D = 4096 的 BF16 向量执行单遍寄存器驻留 RMSNorm，配置每行 256 线程（8 Warps）与 128-bit（16 字节）宽向量加载。忽略循环变量等少量临时寄存器，每条线程仅用于同时缓存输入向量 x 与权重向量 weight，大约需要占用多少个 32-bit 物理寄存器？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4 个 32-bit 寄存器"
+          },
+          {
+            "v": "B",
+            "t": "B. 8 个 32-bit 寄存器"
+          },
+          {
+            "v": "C",
+            "t": "C. 16 个 32-bit 寄存器（x 占 8 个，weight 占 8 个）"
+          },
+          {
+            "v": "D",
+            "t": "D. 64 个 32-bit 寄存器"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "核算精准！每行总字节 = 4096 × 2B = 8192B，分摊给 256 线程 → 每线程负责 32B（即 2 个 16B 向量 = 8 个 32-bit 寄存器）；同时缓存 x 与 weight 共需 8 + 8 = 16 个 32-bit 寄存器，非常充裕、零溢出！",
+        "bad": "每线程负责 4096 / 256 = 16 个 BF16 = 32 字节 = 8 个 32-bit 寄存器，同时存 x 和 weight 共 16 个 32-bit 寄存器，选 C。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在大模型 FP8 推理链路中，比较“三核独立（BF16 Add + BF16 RMSNorm + BF16→FP8 静态量化）”与“单核三合一垂直融合（Fused Add + RMSNorm + FP8 量化）”，忽略共享权重与标量 scale 的极小分摊，单 Token HBM 总流量从多少降至多少？理论带宽加速比是多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从 10D 字节降至 8D 字节，加速比 1.25×"
+          },
+          {
+            "v": "B",
+            "t": "B. 从 13D 字节降至 7D 字节，加速比约 1.86×"
+          },
+          {
+            "v": "C",
+            "t": "C. 从 12D 字节降至 6D 字节，加速比 2.00×"
+          },
+          {
+            "v": "D",
+            "t": "D. 从 14D 字节降至 8D 字节，加速比 1.75×"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "账本无懈可击！三核：Add(读4D写2D=6D) + Norm(读2D写2D=4D) + Quant(读2D写1D=3D) = 13D；三合一：读 x(2D) + 读 res(2D) + 写 res'(2D) + 写 fp8(1D) = 7D；加速比 = 13/7 ≈ 1.86×！",
+        "bad": "注意 FP8 每元素仅占 1 字节！三核流量 = 6D + 4D + 3D = 13D；融合单核 = 2D+2D+2D+1D = 7D，加速比 13/7 ≈ 1.86×，选 B。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 SGLang 的 rmsnorm.cuh 与 impl/norm.cuh 中的数值与微架构精细优化，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在 Blackwell（SM100+）架构上，fma.rn.f32.bf16 可以直接将两个 BF16 相乘累加至 FP32，免去显式转换指令对且与回退路径逐位等价"
+          },
+          {
+            "v": "B",
+            "t": "B. kCastXBeforeOutMul 开关用于复现 HuggingFace 参考实现中“先将 x·r 舍入回低精度、再与权重 w 相乘”的舍入轨迹"
+          },
+          {
+            "v": "C",
+            "t": "C. apply_norm_half_warp 用 16 条线程处理 128 元素行时，拆成 part[0] 与 part[1] 各自做 16-lane 规约再相加，目的是逐位保持原 32-lane 规约的浮点加法结合序"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要在 FP32 中计算 rsqrt，无论采用 (x·w)·r 还是 T(x·r)·w，在 BF16 输出上都保证 100% 逐位相同"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！D 错误在于 T(x·r) 经历了一次中间 7 位尾数截断，与 (x·w)·r 的单次舍入结果在边界位点上可能相差 1 ULP。",
+        "bad": "正确答案为 A、B、C。D 忽视了中间向 BF16/FP16 舍入引入的额外截断误差。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 RMSNorm 核函数中的 PDL 协同与 Packed CTA 调度设计，以下说法哪些是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将权重向量 weight[D] 和 FP8 缩放倒数 1/scale 放在 PDLWaitPrimary 之前加载，可与前驱 GEMM 尾波重叠且无数据竞争"
+          },
+          {
+            "v": "B",
+            "t": "B. 当隐藏维较小、单行仅需少量线程时，通过 kRowsPerCTA > 1 让单个线程块打包多行，可避免受限于每 SM 最大块数上限而导致 Occupancy 过低"
+          },
+          {
+            "v": "C",
+            "t": "C. 当某行仅分配单 Warp 或 Sub-Warp（kWarpsPerRow == 1）时，不需要任何块同步栅栏 __syncthreads() 和共享内存部分和数组"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了节省共享内存，可以将整个 batch 的输入张量全部先搬进共享内存，再交给所有线程块共享"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "掌握得非常扎实！D 犯了第 3 章的根本概念错误：共享内存是线程块私有的且仅几百 KB，不可能跨线程块共享整个 batch！",
+        "bad": "正确选项为 A、B、C。共享内存是单 CTA 私有片上存储，无法跨块共享整个 batch。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "与 LayerNorm 相比，RMSNorm 省去了对输入减去行（空1）的中心化步骤以及可学习的偏置项 β；而 GemmaRMSNorm 则把标准缩放权重改为（空2）的形式，以便权重围绕 0 初始化保留低比特微调精度。",
+        "blanks": [
+          {
+            "ph": "空1：省去的统计量名称",
+            "std": "均值",
+            "accept": [
+              "均值",
+              "平均值",
+              "μ",
+              "mean"
+            ]
+          },
+          {
+            "ph": "空2：Gemma 权重缩放表达式",
+            "std": "1 + w",
+            "accept": [
+              "1 + w",
+              "1+w",
+              "(1+w)",
+              "(1 + w)",
+              "1.0 + w",
+              "1.0+w"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "直接用 E[x²] − (E[x])² 在单遍 FP32 下算方差容易因两个相近大数相减触发（空1）现象甚至算出负方差；采用 Chan-Welford 并行合并算法时，每个线程需在 Warp 洗牌树中协同规约计数 n、均值 μ 以及二阶中心矩（空2）三个状态量。",
+        "blanks": [
+          {
+            "ph": "空1：数值分析经典失真现象名称",
+            "std": "灾难性抵消",
+            "accept": [
+              "灾难性抵消",
+              "Catastrophic Cancellation",
+              "大数相减抵消",
+              "有效数字抵消"
+            ]
+          },
+          {
+            "ph": "空2：二阶中心矩符号或名称",
+            "std": "M2",
+            "accept": [
+              "M2",
+              "M₂",
+              "M_2",
+              "偏差平方和",
+              "二阶中心矩和"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "高性能 RMSNorm 通过将读入的整行输入保留在线程私有（空1）中，避免归一化写回阶段二次重读 HBM；当隐藏维 D ≤ 256 且单 Warp 足以覆盖整行时，仅依靠 Warp（空2）即可完成零共享内存、零块同步的行内规约。",
+        "blanks": [
+          {
+            "ph": "空1：片上最快的线程私有存储",
+            "std": "寄存器",
+            "accept": [
+              "寄存器",
+              "寄存器文件",
+              "Register",
+              "Registers"
+            ]
+          },
+          {
+            "ph": "空2：Warp 级寄存器通信原语",
+            "std": "Shuffle",
+            "accept": [
+              "Shuffle",
+              "洗牌",
+              "洗牌指令",
+              "蝶形洗牌",
+              "Warp Shuffle",
+              "shfl_xor"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "忽略共享权重分摊，单核融合 Fused Add + RMSNorm（BF16）每 Token 的 HBM 总流量为（空1）字节（相比两核拆分节省 2D 字节）；若进一步把静态 FP8 量化融合进同一核函数，把 1/scale 合并进缩放系数并直接写出 FP8 E4M3，总流量可再降至（空2）字节。",
+        "blanks": [
+          {
+            "ph": "空1：BF16 二合一融合流量",
+            "std": "8D",
+            "accept": [
+              "8D",
+              "8*D",
+              "8d",
+              "8×D"
+            ]
+          },
+          {
+            "ph": "空2：FP8 三合一融合流量",
+            "std": "7D",
+            "accept": [
+              "7D",
+              "7*D",
+              "7d",
+              "7×D"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在平方和累加循环中维护 acc0 与 acc1 两条无依赖累加链，核心目的是隐藏 FFMA 指令延迟并提升（空1）；在 Blackwell（SM100+）架构上，可直接发射混合精度 PTX 指令（空2）省掉 BF16 到 FP32 的显式转换指令对。",
+        "blanks": [
+          {
+            "ph": "空1：并行度专业缩写或中文名",
+            "std": "ILP",
+            "accept": [
+              "ILP",
+              "指令级并行",
+              "指令级并行度",
+              "Instruction-Level Parallelism"
+            ]
+          },
+          {
+            "ph": "空2：Blackwell 混合精度乘加指令名",
+            "std": "fma.rn.f32.bf16",
+            "accept": [
+              "fma.rn.f32.bf16",
+              "fma_f32_bf16"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "启用 Hopper/Blackwell 的 PDL 机制时，将静态只读的归一化（空1）向量加载前置到 PDLWaitPrimary 之前，可在前驱核尾波期间完成预取；在多行打包块（kRowsPerCTA > 1）中，若尾块出现越界行，须通过布尔谓词屏蔽读写并让越界线程照常执行（空2）以防止死锁。",
+        "blanks": [
+          {
+            "ph": "空1：静态只读模型参数名称",
+            "std": "weight",
+            "accept": [
+              "weight",
+              "权重",
+              "gamma",
+              "γ"
+            ]
+          },
+          {
+            "ph": "空2：线程块同步原语名称",
+            "std": "__syncthreads()",
+            "accept": [
+              "__syncthreads()",
+              "__syncthreads",
+              "块同步",
+              "线程块同步",
+              "同步栅栏"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "灾难性抵消剖析与 Chan-Welford 并行规约公式推导及应用",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某工程师在编写 FP32 LayerNorm 核函数时，为了只读一遍 HBM，采用单遍同时累加 S₁ = Σx_i 和 S₂ = Σx_i²，再算 σ² = S₂/D − (S₁/D)² 的方案。上线后在视觉编码器深层偶发整行输出 NaN。(1) 从 IEEE-754 FP32 尾数精度角度解释为何该公式会引发灾难性抵消甚至产生负方差导致 NaN，并说明为何 RMSNorm 天然免疫此问题；(2) 写出将两个互不相交子集 A=(n_A, μ_A, M₂,A) 与 B=(n_B, μ_B, M₂,B) 合并的 Chan-Welford 并行公式，并手算验证子集 A={10000, 10002} 与 B={10004, 10006} 合并后的均值 μ、中心矩 M₂ 及总体方差 σ²。",
+        "svg": null,
+        "demo": "(1) FP32 仅有 23 位尾数（约 7.2 位有效十进制数字）。当样本均值为 μ ≈ 10⁴ 而局部波动 σ ≈ 1 时，x² ≈ 10⁸，该量级下 1 ULP 高达 8.0，真实方差信息在平方累加时即被严重舍入截断；随后 S₂/D 与 (S₁/D)² 两个 ~10⁸ 量级的近似大数相减，高位有效数字全部抵消，舍入残差不仅误差极大，还极易出现 S₂/D < (S₁/D)² 导致负方差，代入 rsqrt(σ² + ε) 随即产出 NaN。而 RMSNorm 不减去均值，只累加恒非负的 Σx_i² ≥ 0，没有大数相减过程，天然免疫抵消。\n(2) Chan-Welford 合并公式：n = n_A + n_B；δ = μ_B − μ_A；μ = μ_A + δ · (n_B / n)；M₂ = M₂,A + M₂,B + δ² · (n_A · n_B / n)。\n手算验证：A={10000, 10002} ⇒ n_A=2, μ_A=10001, M₂,A=(−1)²+1²=2；B={10004, 10006} ⇒ n_B=2, μ_B=10005, M₂,B=(−1)²+1²=2。\n合并：δ = 10005 − 10001 = 4；n = 4；μ = 10001 + 4 × (2/4) = 10003；M₂ = 2 + 2 + 4² × (2×2 / 4) = 4 + 16 = 20；总体方差 σ² = M₂ / 4 = 5.0（与真值 [(-3)²+(-1)²+1²+3²]/4 = 20/4 = 5.0 绝对一致，且全过程最大中间数仅 16，彻底消除抵消！）。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】从 FP32 尾数/ULP 精度解释 E[x²]-(E[x])² 灾难性抵消与负方差 NaN 根因"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 2,
+            "label": "【2分】准确说明 RMSNorm 恒非负累加 Σx² 天然免疫大数抵消的原因"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 6,
+            "label": "【6分】正确写出 Chan-Welford 合并公式，并精准手算出 μ=10003、M₂=20、σ²=5.0"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "大隐藏维单遍寄存器驻留核算与三级规约拓扑设计",
+        "pts": 12,
+        "ks": [
+          "K3"
+        ],
+        "prompt": "现需为一款 BF16 大模型设计 RMSNorm 核函数，支持三种典型隐藏维：D₁ = 128（QK-Norm 头维）、D₂ = 5120（70B/MoE 主干维）与 D₃ = 65536（超宽实验层）。(1) 分别给出 D₁、D₂、D₃ 最合理的并行线程拓扑与规约路径（说明每行线程数、每线程负责的 BF16 元素数及是否启用共享内存/两遍回退）；(2) 针对 D₂ = 5120（采用 16 字节向量加载，选 kThreadsPerRow = 320 即 10 个 Warp），精确核算每线程缓存 x 与 weight 的 32-bit 寄存器占用量，并解释 SGLang 的 rmsnorm_kernel 如何仅用 1 次 __syncthreads() 完成 10 个 Warp 的跨束规约与 rsqrt 广播。",
+        "svg": null,
+        "demo": "(1) ① D₁ = 128：采用 Half-Warp（16 线程/行，每线程 8×BF16 = 16B）或单 Warp（32 线程/行），纯 Warp Shuffle 蝶形规约，零 SMEM、零 __syncthreads()；1 个 Warp 并行处理 2 行提高吞吐。\n② D₂ = 5120：采用多 Warp CTA 级单遍寄存器驻留（如 320 线程 = 10 Warp/行），每线程负责 16×BF16 = 32B（2 个 16B 向量），Warp 内 Shuffle 后经极小 SMEM（10 个 float = 40B）汇总。\n③ D₃ = 65536：即使单块打满最大 1024 线程，每线程仍需负责 64×BF16 = 128B（单 x 就占 32 个 32-bit 寄存器，再加 weight、res 与临时变量极易突破 64~96 寄存器压低 Occupancy 甚至触发 Local Spill）；故应切换为 2-Pass 流式回退（第一遍流式累加平方和，第二遍重读输入缩放，尽量命中 L2）。\n(2) D₂ = 5120，每行 16B 向量总数 = 5120 / 8 = 640 个，分给 320 线程则每线程 kVecsPerThread = 2 个向量 = 32B = 8 个 32-bit 寄存器；同时驻留 x 与 weight 仅需 8 + 8 = 16 个 32-bit 寄存器（若加 Fused Add 复用 x 空间亦远低于溢出红线）。单栅栏规约机制：10 个 Warp 先各自在束内完成 5 步 Shuffle，仅 Lane 0 将各自部分和写入 s_partial[0..9]；随后全块执行唯一 1 次 __syncthreads()；紧接着 320 条线程各自在展开循环里读取全部 10 个 s_partial[0..9]（硬件全束广播零 Bank 冲突）求总和并自行计算 rsqrt，从而彻底省去“Warp 0 规约后再写回 + 第二道 __syncthreads()”的同步开销！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】合理规划 D=128（Half-Warp/Warp零SMEM）、D=5120（CTA单遍驻留）、D=65536（防Spill两遍回退）"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精确算出 D=5120/320线程下每线程 2 向量、x+weight 共 16 个 32-bit 寄存器"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】讲透 10 Warp 写 s_partial → 单次栅栏 → 全线程广播读出并各自算 rsqrt 砍掉第二道栅栏的机理"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Transformer 全层 Residual + RMSNorm + FP8 垂直融合系统收益核算",
+        "pts": 12,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某 80 层大模型（每层含 Attention 前与 FFN 前两处 Residual+RMSNorm+FP8 静态量化节点），推理批大小 N = 2048，隐藏维 D = 8192，激活主干为 BF16（2 字节），线性层输入要求 FP8 E4M3（1 字节），运行在有效 HBM 带宽 2.8 TB/s（2.8 × 10¹² B/s）的 GPU 上。(1) 忽略权重与标量分摊，对比“拆分为 Add / RMSNorm / FP8 Quant 三核”与“三合一垂直融合单核”在单次节点调用和整模型 80 层前向中的 HBM 读写总流量与带宽耗时节省；(2) 说明在三合一融合核中，必须遵守哪两条关键数值精度契约（分别涉及残差流更新与缩放因子合并）？",
+        "svg": null,
+        "demo": "(1) 单节点单 Token 流量对比：\n• 三核拆分：Add(读 x 2D + 读 res 2D + 写 res' 2D = 6D) + RMSNorm(读 res' 2D + 写 norm 2D = 4D) + Quant(读 norm 2D + 写 fp8 1D = 3D) = 13D 字节。\n  单节点总流量 = 13 × 2048 × 8192 = 218,103,808 字节 ≈ 218.10 MB；耗时 ≈ 77.89 μs。\n• 三合一垂直融合：读 x(2D) + 读 res(2D) + 写 res'(2D) + 写 fp8(1D) = 7D 字节（节省 6D 字节，理论加速比 13/7 ≈ 1.86×）。\n  单节点总流量 = 7 × 2048 × 8192 = 117,440,512 字节 ≈ 117.44 MB；耗时 ≈ 41.94 μs。\n• 整模型 80 层 × 2 节点 = 160 次调用：累计节省 HBM 流量 = 160 × (218.10 − 117.44) MB ≈ 16,106 MB（约 16.1 GB！）；累计节省端到端纯访存延迟 ≈ 160 × 35.95 μs ≈ 5.75 ms，同时减少 320 次 Kernel Launch！\n(2) 两条核心数值契约：① 残差舍入一致契约：必须先将 x + residual 舍入为 16-bit BF16（与写回 HBM 的 residual' 逐位一致），再以该 16-bit 值输入 RMSNorm 平方和与缩放；② FP32 因子合并与边界保护契约：将 1/scale 预先算出并在 FP32 内合并为 factor = r × scale_inv，在 FP32 下完成 (x·w)·factor 后再一次性饱和截断转为 FP8 E4M3（防止超过 ±448 溢出）。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准列出三核 13D（218.1 MB）与三合一 7D（117.4 MB）账本及 1.86× 加速比"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确核算 160 节点累计节省约 16.1 GB 流量、~5.75 ms 延迟与 320 次启动"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确指出“先舍入 16-bit 残差再 Norm”与“FP32 合并 r/scale 后单次饱和转 FP8”两条精度契约"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "微架构调优排雷：双链 ILP、权重预取与 Packed CTA 死锁诊断",
+        "pts": 10,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "某团队模仿 SGLang 编写了一个面向小隐藏维（D = 1024，每行 2 个 Warp = 64 线程，每块打包 kRowsPerCTA = 4 行 = 256 线程）的 Fused Add + RMSNorm 核函数，并开启了 PDL。压测时遇到两个严重现象：现象一，当 batch_size = 13 时，GPU 核函数直接永久卡死（Hang）；现象二，当 batch_size = 1024 正常跑完时，NCU 显示前驱 GEMM 与本核之间仍有明显气泡且平方和循环有指令依赖停顿。(1) 精准诊断现象一在 batch_size = 13 时发生硬件死锁的根本原因，并给出无死锁的规范修复方案；(2) 针对现象二，结合 PDL 预取时机与循环微架构改造给出两条具体优化措施。",
+        "svg": null,
+        "demo": "(1) 死锁根因诊断：每块打包 4 行，batch_size = 13 需发射 ⌈13/4⌉ = 4 个线程块。其中最后一个线程块（blockIdx.x = 3）负责 row = 12, 13, 14, 15，只有前 2 个 Warp（row = 12）有效，其余 6 个 Warp（row = 13, 14, 15）越界。团队大概率写成了 `if (row >= num_tokens) return;` 提前退出，导致有效行的 2 个 Warp 在跨 Warp 规约执行 `__syncthreads()` 时，永远等不到已退出的 6 个 Warp 抵达栅栏，引发 CTA 硬件永久死锁！\n修复方案：删除越界早退 `return`，改用布尔谓词 `valid = (row < num_tokens)`，仅在全局内存加载/存储处用 `if (valid)` 保护（越界行寄存器填 0、不写回 HBM），确保全部 8 个 Warp 统一抵达并跨过 `__syncthreads()`。\n(2) 性能瓶颈两条优化：① 将静态只读权重 `weight` 的加载（与 `scale_inv` 计算）移到 `PDLWaitPrimary` 之前执行，利用前驱 GEMM 尾波提前把权重预取进寄存器，消除核间冷启动气泡；② 在每线程的平方和循环中，将单一累加器拆为 `acc0` 与 `acc1` 两条无依赖的 FP32 累加链交错发射，隐藏 4 拍 FFMA 延迟并翻倍 ILP（在 Blackwell 架构上进一步采用 `fma.rn.f32.bf16` 省去转换指令）。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准定位 batch=13 尾块 3 行越界线程提前 return 导致 __syncthreads() 死锁，并给出谓词填零修复"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】提出将静态 weight 预取前置到 PDLWaitPrimary 之前以重叠前驱尾波"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】提出双累加链 acc0/acc1 打破 FMA 数据依赖链（及 Blackwell fma.rn.f32.bf16）提升 ILP"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：LayerNorm vs RMSNorm 与并行 Welford 数值破局（对应 Q1, Q2, Q7, Q8, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱一：Welford 单遍递推与并行合并三元组 (n, μ, M₂) 数值稳定性对比</text>\n\n  <rect x=\"24\" y=\"46\" width=\"384\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"216\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">为何单遍 E[x²] − (E[x])² 在 FP32 下必然崩塌？</text>\n  <text x=\"216\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">设样本均值为 μ = 10⁴，标准差 σ = 1（真实方差 = 1）</text>\n  <text x=\"216\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• E[x²] ≈ 10⁸ + 1，FP32 有效精度在 10⁸ 处步长高达 8.0！</text>\n  <text x=\"216\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">• 真实方差 “+1” 比最低有效位（ULP=8）还小，彻底被舍入吞噬！</text>\n  <text x=\"216\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">• 两项相减结果可能出现 -8.0，代入 rsqrt(-8+ε) 爆发 NaN！</text>\n  <text x=\"216\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">结论：LayerNorm 严禁使用朴素平方期望差公式！</text>\n  <text x=\"216\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（而 RMSNorm 不减均值，直接累加 Σx² ≥ 0，天生免疫抵消）</text>\n\n  <rect x=\"430\" y=\"46\" width=\"386\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"623\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Chan-Welford 并行合并实例手算核对</text>\n  <text x=\"623\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分片 A = {10, 12} ⇒ n_A=2, μ_A=11, M₂,A=2</text>\n  <text x=\"623\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分片 B = {14, 16} ⇒ n_B=2, μ_B=15, M₂,B=2</text>\n  <text x=\"623\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">δ = μ_B − μ_A = 4 ； n = 2 + 2 = 4</text>\n  <text x=\"623\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">μ = 11 + 4 × (2/4) = 13</text>\n  <text x=\"623\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">M₂ = 2 + 2 + 4² × (2×2 / 4) = 4 + 16 = 20</text>\n  <text x=\"623\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">总方差 σ² = M₂ / n = 20 / 4 = 5.0（精确无误差！）</text>\n</svg>",
+      "svg_caption": "图解 1：朴素方差公式在 FP32 中的灾难性抵消机理与 Chan-Welford 并行三元组合并手算核对",
+      "body_html": "<p><strong>核心破题口：</strong>LayerNorm 需要“均值 + 方差”双统计量，而 RMSNorm 仅需单一“平方和”，天然具备规约通信减半与免疫抵消两大优势。遇到必须单遍算 LayerNorm 的考题时，立刻警觉 <code>E[x²] − (E[x])²</code> 在大均值小方差下因 FP32 有效尾数不足爆发的<strong>灾难性抵消</strong>（甚至负方差 NaN）！唯一正途是 <strong>Chan-Welford 并行三元组 <code>(n, μ, M₂)</code> 合并公式</strong>：切记合并二阶中心矩时万万不可漏掉交叉补偿项 <code>+ δ² · (n_A · n_B / n)</code>（Q8 中 6 + 10 + 32 = 48.0）。</p><p><strong>客观题速对：</strong>Q1(✓)、Q2(✗)、Q7(B，围绕 0 存储偏移保留低比特微调精度)、Q8(C，μ=12.0, M₂=48.0)、Q13(均值；1+w)、Q14(灾难性抵消；M2)。解答题 Q19 核对三步采分点：ULP=8 截断机理、RMSNorm 免疫理由及 μ=10003, M₂=20, σ²=5.0。</p>"
+    },
+    {
+      "title": "专题二：残差融合 + FP8 静态量化的 HBM 流量账本（对应 Q4, Q10, Q16, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱二：残差融合、单遍寄存器驻留与 FP8 静态量化四级流量阶梯（单 Token，BF16=2B）</text>\n\n  <text x=\"28\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">3 核拆分（Add + Norm + FP8 Quant）</text>\n  <rect x=\"266\" y=\"48\" width=\"442\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"487\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">13D 字节（Add 6D + Norm 4D + Quant 读2D写1D）</text>\n  <text x=\"722\" y=\"65\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1.00× 基线</text>\n\n  <text x=\"28\" y=\"102\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2 核拆分（Add 核 + RMSNorm 核）</text>\n  <rect x=\"266\" y=\"86\" width=\"340\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"436\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">10D 字节（Add 读4D写2D + Norm 读2D写2D）</text>\n  <text x=\"620\" y=\"103\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">（未量化对比基线）</text>\n\n  <text x=\"28\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">垂直融合（Fused Add + RMSNorm）</text>\n  <rect x=\"266\" y=\"124\" width=\"272\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"402\" y=\"141\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">8D 字节（读4D + 写res' 2D + 写out 2D）</text>\n  <text x=\"552\" y=\"141\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1.25×（相比2核）</text>\n\n  <text x=\"28\" y=\"178\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">三合一融合（Add+RMSNorm+FP8）</text>\n  <rect x=\"266\" y=\"162\" width=\"238\" height=\"24\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"385\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">7D 字节（读4D + 写res' 2D + 写fp8 1D）</text>\n  <text x=\"518\" y=\"179\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1.86×（相比3核！）</text>\n\n  <rect x=\"28\" y=\"198\" width=\"784\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注意：若无寄存器驻留（归一化两遍读 HBM），每多读一遍 res' 都会额外平添 +2D 字节，彻底抵消融合红利！</text>\n</svg>",
+      "svg_caption": "图解 2：从独立三核（13D）到二合一（8D）与三合一融合（7D）的 HBM 流量跃迁阶梯",
+      "body_html": "<p><strong>流量账本口诀：</strong>BF16 每元素 2B，FP8 每元素 1B，共享权重 <code>w[D]</code> 分摊到 N 个 Token 可忽略。拆分为 Add + RMSNorm 时，Add 写出的新残差流被 Norm 立刻重读一遍，合计 <code>10D</code>；垂直融合把新残差留驻寄存器，砍掉 2D 重读降至 <code>8D</code>（1.25×）；若进一步把静态 FP8 量化（<code>factor = r / scale</code>）塞进同一核函数，把原本独立 Quant 核的 3D 读写压成寄存器内直接写出 1D FP8，总流量从 <code>13D</code> 狂降至 <strong><code>7D</code>（1.86×）</strong>！</p><p><strong>精度铁律（Q4 高频坑）：</strong>残差流写回 HBM 时已经舍入为 16-bit，因此寄存器里用来算平方和和归一化的必须是<strong>同一份舍入后的 16-bit 值</strong>，才能与两核分离基线逐位对齐。</p><p><strong>客观题速对：</strong>Q4(✗)、Q10(B，13D→7D, 1.86×)、Q16(8D；7D)。解答题 Q21 核对 160 次调用省 16.1 GB 与 5.75 ms。</p>"
+    },
+    {
+      "title": "专题三：三级规约拓扑、微架构 ILP 与 Packed CTA 防死锁（对应 Q3, Q5, Q6, Q9, Q11, Q12, Q15, Q17, Q18, Q20, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解题图谱三：维度自适应分层规约拓扑（Half-Warp / Warp / CTA）与 Packed CTA 防死锁守则</text>\n\n  <!-- Tier 1 -->\n  <rect x=\"20\" y=\"46\" width=\"252\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"146\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① Sub-Warp / Half-Warp 级</text>\n  <text x=\"146\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">适用：小维（如 QK-Norm D=128）</text>\n  <text x=\"146\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">16 线程/行（每线程 8×BF16=16B）</text>\n  <text x=\"146\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">仅用 width=16 局部蝶形 Shuffle</text>\n  <text x=\"146\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">0 SMEM · 0 栅栏 · 1 Warp 管 2 行</text>\n\n  <!-- Tier 2 -->\n  <rect x=\"294\" y=\"46\" width=\"252\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 单 Warp 级（D ≤ 256）</text>\n  <text x=\"420\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">适用：中小维（D=64/128/256）</text>\n  <text x=\"420\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32 线程/行，5 步全束蝶形规约</text>\n  <text x=\"420\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">全行常驻寄存器，一次算完 rsqrt</text>\n  <text x=\"420\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">0 SMEM · 0 块同步栅栏</text>\n\n  <!-- Tier 3 -->\n  <rect x=\"568\" y=\"46\" width=\"252\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"694\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 跨 Warp CTA 级（D &gt; 256）</text>\n  <text x=\"694\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">适用：大模型主干（D=2048~8192）</text>\n  <text x=\"694\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每行多 Warp（如 256 线程=8 Warp）</text>\n  <text x=\"694\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Warp 内 Shuffle → 写 s_partial → 1 次栅栏</text>\n  <text x=\"694\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">平衡每线程向量数（≤16）防寄存器溢出</text>\n\n  <!-- Deadlock warning box -->\n  <rect x=\"20\" y=\"174\" width=\"800\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">多行打包（kRowsPerCTA &gt; 1）死锁红线：最后一个线程块若有越界行（row ≥ num_tokens），严禁直接 return！</text>\n  <text x=\"420\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">正确做法：用谓词 valid = (row &lt; num_tokens) 屏蔽全局读写（越界行寄存器填 0、不写回），但所有线程必须统一抵达 __syncthreads()！</text>\n</svg>",
+      "svg_caption": "图解 3：Half-Warp / Warp / 多 Warp CTA 三级维度映射与 Packed CTA 越界行防死锁准则",
+      "body_html": "<p><strong>寄存器预算与单栅栏规约：</strong>单遍寄存器驻留的前提是“每线程负责的向量数不能触发 Local Spill”。如 Q9 中 D=4096 配 256 线程，每线程 16×BF16 = 8 个 32-bit 寄存器，连同 weight 共 16 个寄存器游刃有余；但若 D=65536 塞不下寄存器，就必须优雅回退至两遍流式。而在多 Warp（4~16 Warp）汇总时，让各 Warp Lane 0 写 <code>s_partial</code> 后只做 <strong>1 次 <code>__syncthreads()</code></strong>，再让全块广播读出并各自算 <code>rsqrt</code>，直接砍掉第二道栅栏！</p><p><strong>并发排雷与微架构细节：</strong>① <code>acc0/acc1</code> 双累加链不减总指令数，而是隐藏 FFMA 4 周期延迟提升 <strong>ILP</strong>；② 静态权重 <code>weight</code> 与 <code>1/scale</code> 前置于 <code>PDLWaitPrimary</code> 掩盖尾波；③ <strong>Packed CTA（kRowsPerCTA > 1）尾块越界行严禁 return</strong>，必须用 <code>valid</code> 谓词屏蔽读写并照常过 <code>__syncthreads()</code>，否则直接死锁（Q6, Q22）！</p><p><strong>客观题速对：</strong>Q3(✓)、Q5(✗)、Q6(✓)、Q9(C，16 个寄存器)、Q11(A, B, C)、Q12(A, B, C)、Q15(寄存器；Shuffle)、Q17(ILP；fma.rn.f32.bf16)、Q18(weight；__syncthreads())。</p>"
+    }
+  ]
+}

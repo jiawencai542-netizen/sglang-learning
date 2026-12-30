@@ -1,0 +1,869 @@
+{
+  "id": "ch03_04",
+  "chapter": 3,
+  "section": "3.4",
+  "title": "原子操作并发竞争瓶颈与分层局部规约优化范式",
+  "subtitle": "剖开 GPU 原子读-改-写硬件竞争与 L2 热点串行化真相，掌握 IEEE-754 位重解释免 CAS 技巧、免返回 red 指令、三级分层局部规约、跨 CTA 自复位事件与 MoE 无原子所有权重构。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "3.1 共享内存 32-Bank 交错硬件组织",
+    "3.3 线程块同步栅栏与三级内存一致性模型"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "原子操作 RMW 本质与 L2 热点串行化瓶颈",
+      "summary": "理解并发读-改-写引发更新丢失的成因，剖析全局原子操作在 L2 缓存分片专用原子 ALU 上排队串行化导致吞吐断崖跌落的硬件根因。"
+    },
+    {
+      "id": "K2",
+      "name": "CAS 通用自旋构造与 IEEE-754 位重解释无循环技巧",
+      "summary": "掌握基于比较并交换（CAS）构造任意自定义原子运算的原理及高竞争重试雪崩缺陷，精通利用 IEEE-754 浮点位序单调性实现免 CAS 浮点原子极值。"
+    },
+    {
+      "id": "K3",
+      "name": "带返回 atom 与免返回 red 原子指令的硬件差异",
+      "summary": "辨析需要回传旧值的 atom 指令与单向发射即忘的 red 归约指令在回程总线占用、寄存器写回端口和流水线发射吞吐上的本质区别。"
+    },
+    {
+      "id": "K4",
+      "name": "三级分层局部规约与私有化（Privatization）范式",
+      "summary": "系统掌握“线程寄存器私有化 → Warp/共享内存块内合并（及直方图多副本）→ 全局单代表提交”的漏斗优化，定量核算全局竞争削减倍率。"
+    },
+    {
+      "id": "K5",
+      "name": "32 位打包原子字构筑跨 CTA 自复位同步事件",
+      "summary": "透彻理解如何用单 32 位全局字的高/低半区同时记录生产者到达数与消费者注册数，结合 Release/Acquire 与末位消费者减去满值实现无主机清零自复位。"
+    },
+    {
+      "id": "K6",
+      "name": "输出所有权切分（Owner-Computes）彻底消灭原子竞争",
+      "summary": "以 SGLang MoE 专家求和算子（moe_sum_reduce）为蓝本，掌握将高竞争散射原子写重构为归属者收集读的工程方法，兼得零原子满带宽与浮点确定性。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、原子本质与热点灾难",
+      "title": "为什么普通并发累加会丢数据？原子 RMW 硬件通路与 L2 热点串行化雪崩",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>当多条 GPU 线程试图同时对同一个内存单元执行“累加 1”或“取最大值”操作时，一条看似简单的累加语句在底层实际由<strong>读出旧值（Read）→ 在运算单元中修改（Modify）→ 写回新值（Write）</strong>三个独立微步组成。若没有任何并发保护，线程 A 与线程 B 几乎同时读到相同的旧值 10，各自加 1 后先后写回 11，原本应该变成 12 的计数器凭空丢掉了一次更新——这就是经典的<strong>更新丢失（Lost Update）数据竞争</strong>。</p><p><strong>原子操作（Atomic Operation）</strong>通过硬件强制把“读-改-写（RMW）”打包成一个<strong>绝对不可分割的事务</strong>：在某条线程的原子事务完成之前，其他任何线程都无法观测到中间态，也无法插队修改同一地址。在现代 NVIDIA GPU 微架构中，原子运算并非把数据老远搬回每个 SM 的计算核心上锁，而是采用了更高效的<strong>近存原子计算（Near-Memory Atomics）</strong>：针对<strong>共享内存</strong>的原子操作由 SM 内部的共享内存控制器（及专用原子单元）就近执行；而针对<strong>全局显存</strong>的原子操作则直接交由全卡共享的 <strong>L2 缓存分片（L2 Partition）内部集成的专用原子算术逻辑单元（Atomic ALU）</strong>就地完成，无需反复把缓存行在多个 SM 的 L1 之间来回倒腾。</p><p>尽管近存原子架构已极为精巧，但它绝无法违背物理串行定律：<strong>对于同一个 32 位内存地址（热点地址），L2 原子 ALU 每周期只能串行处理一笔 RMW 事务！</strong>当算子写得不够讲究，让全卡成千上万条线程同时向同一个全局累加器或寥寥几个直方图热点桶狂轰滥炸时，所有请求都会在同一颗 L2 分片的入口排起长达数万笔的串行长队。此时，GPU 引以为傲的数 TB/s 并发带宽瞬间崩塌至不足峰值的 1%，大量活跃线程束陷入漫长的记分牌停顿（Long Scoreboard Stall），造成百倍乃至千倍的性能雪崩。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "二、CAS 构造、位重解释与 red 指令",
+      "title": "无原生支持时怎么办？CAS 自旋、IEEE-754 位重解释绝技与 atom/red 通路对比",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>GPU 硬件原生只为最常用的整数加减、整数极值、按位逻辑运算及单/半精度浮点加法配备了专用原子电路。一旦算法需要执行硬件没有原生指令的原子更新（例如双精度浮点乘法、自定义规约函数或早期架构上的浮点求最大值），通用的软件构造手段是<strong>比较并交换（Compare-And-Swap，简称 CAS）自旋循环</strong>：线程先读取目标地址的当前旧值 <code>old</code>，在本地寄存器里算出期望的新值 <code>desired</code>，再发起一次原子的 CAS 指令——“如果内存里的当前值仍然等于 <code>old</code>，就把它替换成 <code>desired</code> 并返回成功；否则说明刚才被别人改过了，放弃修改并返回最新值，重新循环再试一次”。</p><p>CAS 虽然万能，却有一个致命软肋：在<strong>高竞争热点</strong>下，假设 32 条线程同时发起 CAS，每轮只有 1 条线程幸运成功，其余 31 条线程全部失败被迫重走一轮全局内存往返！总事务量从 $N$ 膨胀为惊人的 $O(N^2)$ 级<strong>重试雪崩</strong>。因此，顶尖算子工程师总是千方百计避开 CAS 循环。其中最令人拍案叫绝的工业技巧，莫过于 <strong>IEEE-754 浮点数无循环原子求最大值（如 SGLang <code>atomic::max</code>）</strong>：</p><ul><li>回忆第 0 章 IEEE-754 浮点编码：32 位浮点由 1 位符号位、8 位偏移指数和 23 位尾数依次拼接而成。</li><li>对于所有<strong>非负浮点数（符号位为 0）</strong>，其 32 位比特串直接重解释为有符号 32 位整数时，<strong>整数大小顺序与浮点数大小顺序 100% 严格一致</strong>！因此只需直接调用一条原生有符号整型原子最大值指令，无需任何 CAS 循环。</li><li>对于所有<strong>负浮点数（符号位为 1）</strong>，由于采用原码（符号+幅值）而非补码，绝对值越小（数值越大）的负数其 32 位无符号整型数值反而越小（例如 <code>-1.0</code> 对应 <code>0xBF800000</code> 小于 <code>-2.0</code> 对应的 <code>0xC0000000</code>），且正数的高位为 0 天然小于所有负数高位 1！因此对负数直接调用原生<strong>无符号整型原子最小值指令</strong>，既能在负数之间选出更大者，又会在遇到内存中已有非负数时自动保留非负数，<strong>同样 1 条原生指令彻底消灭 CAS 自旋</strong>！</li></ul><p>在 PTX 指令层级，还有一个极易被忽视的隐藏提速按钮——区分<strong>带返回值的原子指令（<code>atom</code>）</strong>与<strong>免返回值的原子归约指令（<code>red</code>）</strong>。常规高级接口的原子加默认返回修改前的旧值，对应 <code>atom</code> 指令：L2 原子 ALU 算完后，必须沿着宝贵的片上回程互连总线把旧值一路传回发起请求的 SM 并写回目标寄存器，这不仅占用了双倍互连流量，还迫使 SM 发射槽为未归还的目标寄存器维持记分牌追踪。然而在绝大多数累加、计数或发送到达信号的场景中，代码根本不需要旧值！改用 PTX 的 <strong><code>red</code>（Reduction，发射即忘型归约指令）</strong>后，请求一经发出即算完成，L2 算完直接丢弃旧值、<strong>零回程总线流量、零目标寄存器写回停顿</strong>，显著拉升密集原子吞吐。</p>",
+      "svg": "<svg viewBox=\"0 0 840 255\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"255\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">原子指令微架构优化：IEEE-754 位重解释免 CAS 极值（左）与 atom vs red 数据通路（右）</text>\n\n  <!-- Left: IEEE-754 Bit Reinterpret -->\n  <rect x=\"20\" y=\"42\" width=\"390\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">IEEE-754 浮点位序单调性（0 次 CAS 循环）</text>\n\n  <rect x=\"38\" y=\"78\" width=\"354\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"215\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">情形 1：待比较值 v ≥ 0（符号位 = 0）</text>\n  <text x=\"215\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">指数/尾数越大，有符号 int32 数值严格越大 → 直接整型 atomicMax！</text>\n\n  <rect x=\"38\" y=\"146\" width=\"354\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"215\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">情形 2：待比较值 v &lt; 0（符号位 = 1）</text>\n  <text x=\"215\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">负得越少（值越大），无符号 uint32 数值越小 → 直接无符号 atomicMin！</text>\n\n  <text x=\"215\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">彻底消灭 CAS 高竞争自旋重试雪崩，1 条原生整数原子搞定</text>\n\n  <!-- Right: atom vs red -->\n  <rect x=\"430\" y=\"42\" width=\"390\" height=\"196\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">带返回值 atom（往返阻塞）vs 免返回 red（发射即忘）</text>\n\n  <!-- atom row -->\n  <rect x=\"448\" y=\"80\" width=\"90\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"493\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SM 发射端</text>\n  <text x=\"493\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等回旧值</text>\n\n  <rect x=\"698\" y=\"80\" width=\"104\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"750\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L2 原子 ALU</text>\n  <text x=\"750\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">读-改-写</text>\n\n  <line x1=\"538\" y1=\"95\" x2=\"694\" y2=\"95\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"616\" y=\"89\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">atom 请求</text>\n  <line x1=\"698\" y1=\"118\" x2=\"542\" y2=\"118\" stroke=\"var(--error)\" stroke-width=\"1.6\" stroke-dasharray=\"4 2\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"616\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">必须回传旧值（占总线+寄存器）</text>\n\n  <!-- red row -->\n  <rect x=\"448\" y=\"152\" width=\"90\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"493\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">SM 发射端</text>\n  <text x=\"493\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">发射即忘</text>\n\n  <rect x=\"698\" y=\"152\" width=\"104\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"750\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L2 原子 ALU</text>\n  <text x=\"750\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">就地累加</text>\n\n  <line x1=\"538\" y1=\"178\" x2=\"694\" y2=\"178\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"616\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">red 单向归约（零回程数据！）</text>\n\n  <text x=\"625\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">不消费旧值时一律选 red：省一半总线回流并免寄存器写回停顿</text>\n</svg>",
+      "svg_caption": "图 1：IEEE-754 浮点位重解释免 CAS 原子求极值机理（左）与带返回值 atom vs 发射即忘 red 指令硬件通路对比（右）"
+    },
+    {
+      "badge": "三、三级分层局部规约与私有化",
+      "title": "破解原子热点的通用核武器：寄存器 → 片上共享内存 → 全局单次提交漏斗模型",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>无论是全局求和、最大最小值统计，还是图像/词表直方图分桶计数，破除全局原子竞争瓶颈最核心、最普适的第一性原则只有六个字：<strong>局部化、分层消化（Privatization &amp; Hierarchical Reduction）</strong>——绝对不要把每一条原始数据直接砸向全局内存，而要构筑一座三级压缩漏斗，把 99.9% 的竞争拦截在离计算核心最近的片上高速存储层中：</p><ol><li><strong>第一级（线程寄存器私有化，0 竞争）：</strong>让每条线程通过网格跨步循环连续处理 <code>R</code> 个输入元素（例如 <code>R = 8</code> 或 <code>16</code>），在自己完全私有的高速寄存器变量中完成局部累加。这一步不产生任何同步或原子开销，瞬间将原子请求频次压缩为原来的 <strong>1 / R</strong>。</li><li><strong>第二级（Warp 洗牌与共享内存块内合并）：</strong><ul><li>对于<strong>单目标规约（如全局求和/极值）</strong>：先用线程束内寄存器洗牌把每 32 条线程的局部和缩成 1 个值，再经共享内存把整块 <code>B</code> 条线程（例如 <code>B = 256</code>）合并为<strong>唯一 1 个块级总和</strong>，全程零原子操作！</li><li>对于<strong>多桶直方图统计（如 256 个桶）</strong>：在共享内存中为每个线程块开辟一份<strong>块私有直方图副本</strong>（仅 256 × 4B = 1 KB），先清零再同步，随后全块线程只对高速片上共享内存发起共享原子加（延迟仅数十周期，且不同 SM 间完全互不干扰）。若桶数极少（例如仅 8 个桶）导致块内共享内存依然热点严重，还可进一步实施<strong>子副本复制（Replication）</strong>——在共享内存中为每组 Warp 开辟独立副本（如 8 份 × 8 桶），汇总阶段再把 8 份合并，彻底消除块内共享原子热点！</li></ul></li><li><strong>第三级（单代表线程全局提交）：</strong>当整个线程块在片上汇总出最终的块级结果后，仅派每块的第 0 号代表线程（或每桶派 1 条线程）向全局内存发起<strong>唯一 1 次免返回 <code>red</code> 原子累加</strong>。</li></ol><p>定量算一笔账：若每线程消化 <code>R = 16</code> 个元素、每块含 <code>B = 256</code> 条线程，原本 1,048,576 次惨烈的全局热点原子加，经三级漏斗直接暴砍 <strong><code>B × R = 4,096</code> 倍</strong>，锐减为区区 256 次零回程的 <code>red</code> 提交！全局原子瓶颈顷刻烟消云散，算子性能重回满速 HBM 带宽极限。</p>",
+      "svg": "<svg viewBox=\"0 0 840 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"260\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">全局原子风暴（左）vs 三级分层局部规约漏斗（右 · 竞争压减 B×R 倍）</text>\n\n  <!-- Left: Global Storm -->\n  <rect x=\"20\" y=\"42\" width=\"276\" height=\"202\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素方案：全员直击全局热点</text>\n  <rect x=\"38\" y=\"78\" width=\"240\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"158\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">256 线程 × 每线程 8 元素</text>\n  <text x=\"158\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">= 2,048 次全局原子请求！</text>\n  <line x1=\"88\" y1=\"122\" x2=\"148\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"158\" y1=\"122\" x2=\"158\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"228\" y1=\"122\" x2=\"168\" y2=\"156\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"38\" y=\"160\" width=\"240\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">单个 L2 原子分片严重阻塞</text>\n  <text x=\"158\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全部请求强制串行排队 2,048 拍</text>\n  <text x=\"158\" y=\"219\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">整卡带宽利用率暴跌不足 1%</text>\n\n  <!-- Right: 3-Level Funnel -->\n  <rect x=\"314\" y=\"42\" width=\"506\" height=\"202\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"567\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 工业范式：寄存器 → 片上 SMEM/Warp → 全局单次提交</text>\n\n  <!-- Level 1 -->\n  <rect x=\"334\" y=\"78\" width=\"466\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"567\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 1 级 · 线程寄存器私有累加（零竞争）：2,048 元素 → 256 个寄存器局部和（压减 8×）</text>\n\n  <line x1=\"567\" y1=\"114\" x2=\"567\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Level 2 -->\n  <rect x=\"374\" y=\"132\" width=\"386\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"567\" y=\"155\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">第 2 级 · Warp 洗牌 + 共享内存块内汇总：256 路 → 1 个块级和（再压减 256×）</text>\n\n  <line x1=\"567\" y1=\"170\" x2=\"567\" y2=\"184\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Level 3 -->\n  <rect x=\"424\" y=\"188\" width=\"286\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"567\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 3 级 · 单代表线程 1 次免返回 red 提交</text>\n  <text x=\"567\" y=\"223\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全局原子总数骤降 2,048 倍！</text>\n</svg>",
+      "svg_caption": "图 2：256 线程直击 L2 热点的原子风暴（左）vs 寄存器→片上归约→全局单次提交三级漏斗压缩 2,048 倍对比（右）"
+    },
+    {
+      "badge": "四、跨 CTA 自复位同步事件",
+      "title": "原子与内存序的高阶艺术：单 32 位字打包构筑跨 CTA 生产-消费自复位事件",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>原子操作在大模型算子中不仅用于数值累加，更是构筑<strong>跨线程块（Cross-CTA）异步同步事件</strong>的核心基石（例如 Split-K 矩阵乘末尾汇合、持久化专家核的跨块流水线信号、多阶段注意力 Combine 握手）。传统做法是在全局内存放一个 32 位计数器，所有生产者完成后原子加 1，消费者自旋等待计数达到生产者总数；但这种朴素计数器存在一个极烦人的工程缺陷——<strong>用完一轮后谁来把它安全地清零？</strong>如果在多消费者尚未全部离开时就贸然清零，还没醒来的消费者会永远死等；如果每次都退回主机端发射显存清零内核，又会白白引入数微秒的内核启动开销。</p><p>SGLang 真实源码 <code>atomic.cuh</code> 中的 <code>device::atomic::Event</code> 给出了一个堪称艺术品的<strong>单 32 位字高低半区打包自复位设计</strong>（默认高 16 位计已注册消费者数、低 16 位计已到达生产者数）：</p><ul><li><strong>生产者到达（Arrive）：</strong>写完全局载荷数据后，调用设备级 Release 语义的免返回原子加 <code>red.release.gpu.global.add.u32</code> 将低 16 位加 <code>n</code>。Release 语义确保生产者之前的所有数据写入全部刷入 L2 后，低位计数递增才对全卡可见。</li><li><strong>多消费者注册与观察（Wait-Multi）：</strong>每个消费者进场时，通过一条原子操作 <code>atom.acquire.gpu.global.add.u32</code> 将高 16 位原子加上自己的份数（<code>n &lt;&lt; 16</code>），同时顺手拿回修改前的旧字 <code>ticket</code>——<strong>一箭双雕同时完成了“领号排队”和“首次检查生产者是否全到”</strong>！若低 16 位尚未凑满 <code>num_producers</code>，则使用 Acquire 语义加载循环自旋，直至看到低 16 位满额（或者看到整字已经变回 0，说明最后一名消费者已提前完成复位！）。</li><li><strong>末位消费者零主机开销自复位：</strong>如何判断自己是不是全网最后一名注册的消费者？极其简单——检查领到的票号高 16 位 <code>(ticket &gt;&gt; 16) + n == num_consumers</code>！只要条件成立，这位“关门人”在醒来后（确认所有生产者已到、所有其他消费者也已拿票入场），直接向该 32 位字发射一条免返回原子加，加上打包满额总值的相反数 <code>-(num_producers | (num_consumers &lt;&lt; 16))</code>！高低半区同步精准归零，整个事件对象瞬间恢复纯净初态，<strong>无需主机端清零即可跨批次无限次复用</strong>！</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、终极解耦：输出所有权切分",
+      "title": "最高明的原子优化是“不用原子”：MoE 汇总从散射原子写到归属者收集读的重构",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>老练的 GPU 架构师心中都有一句至理名言：<strong>“优化原子竞争的最高境界，是通过重塑并行映射视角，把原子操作从算法根部彻底消灭！”</strong>在并发计算中，冲突往往源自采用了<strong>“输入驱动的散射写（Scatter）”</strong>映射——即多个并行任务处理不同的输入片段，最后却需要把结果叠加到同一个共享输出坐标上，被迫引入原子锁。</p><p>大语言模型推理中的<strong>混合专家（MoE，Mixture of Experts）输出汇总阶段</strong>就是最经典的教科书案例。在 DeepSeek / Qwen3 / Mixtral 等 MoE 模型中，每个输入词元（Token）会被门控路由分发给 <code>Top-K</code>（例如 K = 8）个不同专家分别计算隐藏层输出，最终需要将这 K 个专家的输出按路由权重相加合并为该 Token 的单一隐藏向量。如果采用“专家驱动的散射写”——让处理不同专家的线程块在算完之后直接向输出矩阵的 <code>output[token, d]</code> 发起全局浮点 <code>atomicAdd</code>——就会同时引爆三重灾难：① K 路跨 SM 并发原子写竞争导致 L2 拥堵；② 低精度 BF16/FP16 原子加每次读写都引入舍入误差，精度受损；③ 线程块完成次序不可预测，受浮点加法非结合律影响，同一批次每次推理输出都会出现随机比特漂移（破坏<strong>批量不变性与推理确定性</strong>）。</p><p>SGLang 工业级算子 <code>moe_sum_reduce.cu</code> 给出了截然不同的<strong>“输出所有权切分（Owner-Computes / Gather）”</strong>范式：前序 Grouped GEMM 将各专家的输出无冲突、各自独立地写入无重叠的三维中间张量 <code>[token_num, topk_num, hidden_dim]</code>；随后的汇总核函数不再按专家划分线程，而是<strong>严格按输出坐标切分所有权</strong>——为每个 Token 分配一个专属 Warp（大 Token 数场景），Warp 内每条通道线程独占连续 16 个 BF16 输出维度（即 2 个 128-bit 向量包），然后由该线程独自沿固定顺序 <code>k = 0, 1, …, topk_num - 1</code> 依次向量化读取 K 份输入，在私有 <strong>FP32 寄存器数组</strong>中高精度累加并乘以路由缩放系数，最后转回 BF16 一次性 128-bit 合并直写目标输出！整段汇总核函数<strong>0 次原子操作、0 次块内同步栅栏、0 字节共享内存消耗</strong>，轻松跑满显存带宽天花板，同时严格保证 100% 比特级可复现！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "从全局原子风暴到三级分层规约与 MoE 无原子所有权重构沙盘",
+    "subtitle": "5 步交互式推演，逐步把 2,048 次/块的 L2 热点原子风暴压缩至 1 次免返回 red 提交，最终以所有权切分彻底消灭原子操作。",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "朴素全局原子风暴：256 线程直击单一 L2 地址触发严重排队",
+        "desc": "线程块内 256 条线程在循环中直接对同一全局累加地址连续发起 8 次 atomicAdd，单块就制造 2,048 次热点写冲突，L2 原子 ALU 入口被死死堵住。",
+        "metrics": [
+          {
+            "label": "单块全局原子次数",
+            "value": "2,048 次",
+            "tone": "warning"
+          },
+          {
+            "label": "L2 原子分片状态",
+            "value": "严重串行拥塞",
+            "tone": "warning"
+          },
+          {
+            "label": "有效显存带宽",
+            "value": "&lt; 1% 峰值",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "性能警报：成百上千线程齐砸同一 4B 地址，GPU 巨量并行算力退化为单线程串行排队",
+        "points": [
+          "全局原子在 L2 缓存分片的专用原子 ALU 上就地执行，同一地址每周期最多只能放行 1 笔事务。",
+          "若是无原生支持的自定义运算被迫使用 CAS 循环，高竞争下还会引爆 O(N²) 重试雪崩。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：朴素全局原子风暴 —— 256 线程并发原子加同一全局地址引发 L2 队列雪崩</text>\n  <rect x=\"30\" y=\"48\" width=\"224\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"142\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">CTA 内 256 条线程</text>\n  <text x=\"142\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程循环 8 次</text>\n  <text x=\"142\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接对全局 sum[0] 发起</text>\n  <text x=\"142\" y=\"144\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">2,048 次 atomicAdd</text>\n  <text x=\"142\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全部指向同一 4B 地址</text>\n\n  <line x1=\"254\" y1=\"88\" x2=\"366\" y2=\"108\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"254\" y1=\"116\" x2=\"366\" y2=\"116\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"254\" y1=\"144\" x2=\"366\" y2=\"124\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"310\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">海量冲突汇聚</text>\n\n  <rect x=\"372\" y=\"48\" width=\"438\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"591\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">L2 缓存单一分片原子 ALU 严重拥塞</text>\n  <text x=\"591\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RMW 不可分割特性迫使 2,048 个请求在单一地址锁上严格串行执行</text>\n  <text x=\"591\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">更糟：若成百上千个 CTA 同时争抢该热点，队列长度飙升至数十万</text>\n  <text x=\"591\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">实测带宽跌破 HBM 峰值的 1%，Warp 全部停顿在长记分牌等待中</text>\n  <text x=\"591\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（若是手写 CAS 自旋循环，更会因反复失败重试导致总线拥塞雪崩）</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "第 1 级漏斗：线程寄存器私有累加（热点骤降 8 倍）",
+        "desc": "把原子操作彻底移出内层循环！每条线程先在自己独享的寄存器变量中累加完负责的 8 个元素，零竞争、零同步，热点请求瞬间从 2,048 次降到 256 次。",
+        "metrics": [
+          {
+            "label": "单块全局原子次数",
+            "value": "256 次 (-8×)",
+            "tone": "primary"
+          },
+          {
+            "label": "寄存器累加延迟",
+            "value": "1~4 周期",
+            "tone": "success"
+          },
+          {
+            "label": "块内竞争状态",
+            "value": "0 竞争",
+            "tone": "success"
+          }
+        ],
+        "status_line": "初步减压：内层循环全部改为纯寄存器算术指令，但 256 条线程仍各自向全局发起提交",
+        "points": [
+          "将原子操作从热点内层循环抽离至外层，是所有归约类算子最立竿见影的第一步。",
+          "只要单线程消化的元素数 R 越大，寄存器层的压缩倍率就越高。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：第 1 级优化 —— 线程寄存器私有累加，零开销削减 R 倍竞争</text>\n\n  <rect x=\"30\" y=\"48\" width=\"244\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">线程 t 独占本地寄存器 acc</text>\n  <text x=\"152\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在纯寄存器内连续累加</text>\n  <text x=\"152\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自己负责的 R = 8 个输入元素</text>\n  <text x=\"152\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">延迟：仅 1~4 周期（0 竞争！）</text>\n  <text x=\"152\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">彻底告别循环内部的原子指令</text>\n\n  <line x1=\"274\" y1=\"116\" x2=\"338\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"344\" y=\"48\" width=\"466\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"577\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">阶段性收益：热点流量骤降 8 倍（2,048 → 256）</text>\n  <text x=\"577\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 原方案：256 线程 × 8 次 = 2,048 次全局原子</text>\n  <text x=\"577\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• 寄存器私有化后：每块降至 256 次（仅剩每线程 1 个局部和）</text>\n  <text x=\"577\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• 剩余瓶颈：若 256 条线程仍直接齐射全局内存，块内仍有 256 倍冗余竞争！</text>\n  <text x=\"577\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">下一步：把这 256 个寄存器局部和继续在片上 SMEM/Warp 内消化完毕</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "第 2 级漏斗：Warp 洗牌 + 共享内存块内汇总 / 私有直方图副本",
+        "desc": "在离开 SM 之前，把 256 个寄存器局部和通过 Warp 洗牌与共享内存进一步归并为唯一 1 个块级总和（直方图场景则在 SMEM 维护块私有副本及多子副本），把竞争彻底留在片上消化。",
+        "metrics": [
+          {
+            "label": "块内归约后路数",
+            "value": "256 → 1 路",
+            "tone": "success"
+          },
+          {
+            "label": "片上汇总存储",
+            "value": "寄存器 + SMEM",
+            "tone": "primary"
+          },
+          {
+            "label": "块间干扰程度",
+            "value": "0（各 SM 独立）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "片上合流：整块 256 条线程的计算成果凝结为 1 个标量，跨 SM 竞争完全隔离",
+        "points": [
+          "单目标求和/极值通过 Warp+SMEM 规约完全不需要任何共享内存原子即可合并为 1 个值。",
+          "多桶直方图通过共享内存私有化（必要时复制多份副本）将全局原子热点拦截在高速片上 SRAM。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：第 2 级优化 —— Warp 洗牌 + 共享内存块内合并（或私有直方图副本）</text>\n\n  <rect x=\"24\" y=\"48\" width=\"376\" height=\"140\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"212\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">场景 A：全局求和/极值（单热点规约）</text>\n  <text x=\"212\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 每个 Warp 内 32 线程经寄存器洗牌缩成 1 个值</text>\n  <text x=\"212\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 8 个 Warp 写 8 个共享内存槽位 + 块内同步</text>\n  <text x=\"212\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. Warp 0 再次洗牌缩成唯一 1 个块级总和</text>\n  <text x=\"212\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">256 路 → 1 路（零原子完成块内汇聚！）</text>\n\n  <rect x=\"430\" y=\"48\" width=\"386\" height=\"140\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"623\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">场景 B：直方图/分桶计数（多桶原子私有化）</text>\n  <text x=\"623\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 在共享内存中为本 CTA 建立私有直方图副本</text>\n  <text x=\"623\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 所有线程只对高速片上 SMEM 发起共享原子加</text>\n  <text x=\"623\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 若桶极少仍有 SMEM 热点，可再复制 4~8 份子副本</text>\n  <text x=\"623\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">全局热点被完全封锁在片上 SRAM 内部消化！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "第 3 级漏斗：单代表线程发起免返回 red 原子提交（暴降 2,048 倍）",
+        "desc": "全块仅由 0 号线程发起唯一 1 次全局原子加，且选用无需返回旧值的 PTX red（发射即忘）指令，既将全局原子次数压缩 2,048 倍，又省去全部回程总线与寄存器写回停顿。",
+        "metrics": [
+          {
+            "label": "单块全局原子次数",
+            "value": "1 次 (-2048×)",
+            "tone": "success"
+          },
+          {
+            "label": "指令回程数据量",
+            "value": "0 字节 (red)",
+            "tone": "success"
+          },
+          {
+            "label": "有效显存带宽",
+            "value": "逼近硬件峰值",
+            "tone": "success"
+          }
+        ],
+        "status_line": "漏斗闭环：2,048 → 256 → 1 次免返回 red 提交，L2 原子单元彻底恢复清畅",
+        "points": [
+          "凡是业务代码不需要使用修改前旧值的原子累加，底层均应选用 red 而非带返回值的 atom。",
+          "配合 .release.gpu 内存序，单条 red 指令还能直接充当跨 CTA 同步事件的生产者到达信号。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：第 3 级优化 —— 单代表线程以“免返回 red 指令”向全局内存做终极提交</text>\n\n  <rect x=\"26\" y=\"48\" width=\"236\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"144\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">每 CTA 仅派 1 条代表线程</text>\n  <text x=\"144\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">持唯一块级汇总结果</text>\n  <text x=\"144\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">发射 red.relaxed.gpu.global.add</text>\n  <text x=\"144\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单向发射即忘（Fire &amp; Forget）</text>\n  <text x=\"144\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需等待旧值回传 SM</text>\n\n  <line x1=\"262\" y1=\"116\" x2=\"348\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"305\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">仅 1 次！</text>\n\n  <rect x=\"354\" y=\"48\" width=\"460\" height=\"136\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"584\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">三级分层漏斗总账单对比</text>\n  <text x=\"372\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 全局原子总次数：2,048 次/块 → <tspan font-weight=\"700\" fill=\"var(--success)\">1 次/块（暴降 2,048 倍！）</tspan></text>\n  <text x=\"372\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 回程总线流量：相比带返回值的 atom，red 指令再削减 50% 总线往返</text>\n  <text x=\"372\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">• 跨 CTA 同步延伸：若配合 .release.gpu 修饰，单条 red 指令还能兼职</text>\n  <text x=\"386\" y=\"168\" font-size=\"12\" fill=\"var(--primary)\">跨块生产者到达信号（如 SGLang atomic::Event::arrive()）！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "终极解耦：MoE 汇总改用“输出所有权切分”彻底消灭原子操作",
+        "desc": "面对 MoE 多专家输出求和，放弃多专家并发散射 atomicAdd，改为由每个 Warp 独占一个 Token 的输出切片、按固定顺序 16B 向量收集读入并在 FP32 寄存器内累加直写——0 原子、0 同步、满带宽且严格确定！",
+        "metrics": [
+          {
+            "label": "全局原子操作数",
+            "value": "0 次（彻底消灭）",
+            "tone": "success"
+          },
+          {
+            "label": "块内同步栅栏数",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "数值可复现性",
+            "value": "100% 比特确定",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "架构升维：从“散射写（Scatter）”反转为“归属者收集读（Gather）”，根除竞争与浮点漂移",
+        "points": [
+          "每个输出坐标由唯一线程独占写入权，天然免疫一切写写竞争，彻底摆脱原子锁。",
+          "固定顺序 k=0..TopK-1 的 FP32 寄存器累加同时治好了低精度多次舍入与调度随机漂移顽疾。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 215\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"215\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：终极解耦 —— MoE 汇总从“散射原子写”重构为“输出所有权收集读（零原子）”</text>\n\n  <!-- Left: Scatter Atomic -->\n  <rect x=\"24\" y=\"46\" width=\"376\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 传统散射原子写（Scatter-Atomic）</text>\n  <text x=\"212\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Top-K（如 K=8）个专家分别算完后，</text>\n  <text x=\"212\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">并发向同一 Token 输出行 atomicAdd</text>\n  <text x=\"212\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">弊端 1：BF16 原子开销极大且 L2 写竞争严重</text>\n  <text x=\"212\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">弊端 2：累加顺序随机 → 破坏浮点确定性！</text>\n\n  <!-- Right: Owner-Computes Gather -->\n  <rect x=\"426\" y=\"46\" width=\"390\" height=\"146\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"621\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ SGLang moe_sum_reduce 所有权重构（Gather）</text>\n  <text x=\"621\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1 个 Warp 独占 1 个 Token 的输出所有权</text>\n  <text x=\"621\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程用 16B 向量读入 k=0..K-1，纯寄存器 FP32 累加</text>\n  <text x=\"621\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">优势 1：0 原子操作 + 0 同步栅栏 + 满 HBM 带宽</text>\n  <text x=\"621\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">优势 2：固定顺序累加 → 100% 比特级确定性！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的 IEEE-754 位重解释免 CAS 浮点原子、PTX red/atom 内存序指令、32 位自复位跨 CTA 事件以及 MoE 无原子所有权切分汇总核函数，逐行映射到 SGLang 真实生产源码中。",
+    "dictionary": [
+      {
+        "concept": "IEEE-754 位重解释免 CAS 浮点原子最大值",
+        "symbol": "device::atomic::max(float* addr, float value)",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "note": "CUDA 路径对非负数走整型 atomicMax、对负数走无符号整型 atomicMin，1 条指令消灭 CAS 循环；ROCm 回退 CAS"
+      },
+      {
+        "concept": "发射即忘 Release 语义原子归约加",
+        "symbol": "device::atomic::ptx::red_release_add_u32",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "note": "封装 red.release.gpu.global.add.u32，无返回值免回程总线占用，同时将先前写入刷出至同卡 L2 可见"
+      },
+      {
+        "concept": "Acquire 语义原子比较交换与原子加",
+        "symbol": "ptx::atom_acquire_cas_b32 / atom_acquire_add_u32",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "note": "单消费者 CAS 归零与多消费者领号观测的核心原语，确保唤醒后读取到生产者最新数据"
+      },
+      {
+        "concept": "跨 CTA 32 位打包自复位同步事件",
+        "symbol": "device::atomic::Event (arrive / wait / wait_multi)",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "note": "低 16 位计生产者到达、高 16 位计已注册消费者，最后一名消费者减去打包满值实现零主机清零自复位"
+      },
+      {
+        "concept": "无原子所有权切分 + 16B 向量化 MoE 汇总核",
+        "symbol": "moe_sum_reduce_warp_per_token_vec_kernel",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_sum_reduce.cu",
+        "note": "每 Warp 独占 1 个 Token 输出，每 Lane 经 2 次 uint4 (128-bit) 收集读入 16 个 BF16 并在 FP32 寄存器累加直写"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：atomic.cuh 浮点位重解释与 red/atom PTX",
+        "title": "device::atomic::max 与 ptx::red / atom：消灭 CAS 循环与回程总线开销",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "lines": "L20-L66",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>标准 CUDA C++ 并不原生提供 <code>atomicMax(float*, float)</code>；若粗暴使用 CAS 循环，高竞争热点下性能惨不忍睹。此外，跨块同步或只写不读的原子更新若使用默认返回旧值的 <code>atom</code>，会白白浪费回程总线带宽与寄存器写回槽。</p><p><strong>核心执行机制：</strong>在 CUDA 编译路径下，<code>atomic::max</code> 利用 IEEE-754 编码单调性：<code>value &gt;= 0</code> 时直接按有符号 <code>int</code> 调原生 <code>atomicMax</code>，<code>value &lt; 0</code> 时按无符号 <code>unsigned int</code> 调原生 <code>atomicMin</code>，彻底实现零循环单指令浮点求极值！下方的 <code>ptx</code> 命名空间则严格按需区分免返回 <code>red.release</code> / <code>red.relaxed</code> 与带返回 <code>atom.acquire.cas</code> / <code>atom.acquire.add</code>，精准控制内存序与硬件数据通路。</p>",
+        "code": "// 位于 python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh (L20-L66)\nSGL_DEVICE float max(float* addr, float value) {\n#ifndef USE_ROCM\n  float old;\n  // 【IEEE-754 位重解释绝技】：彻底避开 CAS 自旋重试雪崩！\n  // 非负浮点数的位序与有符号 int 严格同序 → 原生 atomicMax\n  // 负浮点数的位序与无符号 uint 严格反序（且正数高位0<负数高位1）→ 原生 atomicMin\n  old = (value >= 0) ? __int_as_float(atomicMax((int*)addr, __float_as_int(value)))\n                     : __uint_as_float(atomicMin((unsigned int*)addr, __float_as_uint(value)));\n  return old;\n#else\n  // 回退路径：标准的 CAS 自旋循环构造（高竞争下存在失败重试开销）\n  int* addr_as_i = (int*)addr;\n  int old = *addr_as_i, assumed;\n  do {\n    assumed = old;\n    old = atomicCAS(addr_as_i, assumed, __float_as_int(fmaxf(value, __int_as_float(assumed))));\n  } while (assumed != old);\n  return __int_as_float(old);\n#endif\n}\n\nnamespace ptx {\n// 免返回、Release 语义（设备级 .gpu）：生产端写完数据后发到达信号，零回程数据！\nSGL_DEVICE void red_release_add_u32(uint32_t* ptr, uint32_t n) {\n  asm volatile(\"red.release.gpu.global.add.u32 [%0], %1;\" ::\"l\"(ptr), \"r\"(n) : \"memory\");\n}\n// 免返回、Relaxed 语义：用于事件计数器复位或无同步依赖的纯数值提交\nSGL_DEVICE void red_relaxed_add_u32(uint32_t* ptr, uint32_t n) {\n  asm volatile(\"red.relaxed.gpu.global.add.u32 [%0], %1;\" ::\"l\"(ptr), \"r\"(n) : \"memory\");\n}\n// 带返回、Acquire 语义 CAS：单消费者轮询并在看到满额生产者时顺手原子清零\nSGL_DEVICE uint32_t atom_acquire_cas_b32(uint32_t* addr, uint32_t compare, uint32_t swap) {\n  uint32_t result;\n  asm volatile(\"atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;\"\n               : \"=r\"(result) : \"l\"(addr), \"r\"(compare), \"r\"(swap) : \"memory\");\n  return result;\n}\n}"
+      },
+      {
+        "tab_label": "卡片 2：atomic.cuh 跨 CTA 自复位事件 Event",
+        "title": "device::atomic::Event：32 位高低半区打包 + 末位消费者自动清零复位",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh",
+        "lines": "L111-L165",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>在 Split-K 或持久内核中，多个生产者 CTA 需要通知多个消费者 CTA 数据已就绪，且同一全局事件变量需要跨多次核函数调用反复复用，不能每次都退回主机端执行 <code>cudaMemset</code> 清零。</p><p><strong>核心执行机制：</strong><code>Event</code> 仅占用全局内存中 1 个 32 位整型 <code>m_handle</code>（低 16 位计生产者到达数、高 16 位计已注册消费者数）：① 生产者 <code>arrive(n)</code> 用 <code>red.release</code> 给低位加 <code>n</code>；② 多消费者 <code>wait_multi</code> 先以单条 <code>atom.acquire.add</code> 往高位加 <code>n &lt;&lt; 16</code> 同时领回票号 <code>ticket</code>（一步完成注册与首次观测）；③ 若生产者未全到，自旋 <code>load_acquire</code> 直到低位凑满或看到整字被末位消费者归零（<code>v == 0</code>）；④ 票号显示自己是最后一名注册消费者的线程（<code>(ticket &gt;&gt; 16) + n == num_consumers</code>），直接用免返回 <code>red_relaxed_add_u32</code> 减去打包满值 <code>final_value</code>，原子清零复原！</p>",
+        "code": "// 位于 python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh (L111-L165)\n// 生产者到达：以设备级 Release 语义把低位生产者计数加 n，确保前序全局写入对消费者可见\nSGL_DEVICE void arrive(uint32_t n = 1) {\n  ptx::red_release_add_u32(&m_handle, n);\n}\n\n// 单消费者极速等待：一旦观测到计数等于 num_producers，立刻用 Acquire-CAS 原子清零复位\nSGL_DEVICE void wait(uint32_t num_producers) {\n  while (ptx::atom_acquire_cas_b32(&m_handle, num_producers, 0) != num_producers)\n    ;\n}\n\n// 多消费者共享等待与自复位（默认高 16 位存消费者数，低 16 位存生产者数）\ntemplate <uint32_t kConsumerBits = 16u>\nSGL_DEVICE void wait_multi(uint32_t num_producers, uint32_t num_consumers, uint32_t n = 1) {\n  constexpr uint32_t kProducerBits = 32 - kConsumerBits;\n  constexpr uint32_t kProducerMask = (1u << kProducerBits) - 1;\n\n  // 1. 原子领号 + 首次观测一步到位：高 16 位加 n，返回的 ticket 高位即“排在我之前的消费者数”\n  const auto ticket = ptx::atom_acquire_add_u32(&m_handle, n << kProducerBits);\n  if ((ticket & kProducerMask) != num_producers) {\n    // 2. 若生产者尚未齐备则以 Acquire 语义轮询；若读到 v == 0 说明末位消费者已提前复位，亦可立刻退出！\n    while (const auto v = ptx::load_acquire_u32(&m_handle)) {\n      if ((v & kProducerMask) == num_producers) break;\n    }\n  }\n\n  // 3. 判定自己是否为最后一名注册的消费者（关门人）：一次性减去总打包值实现原子归零自复位！\n  if ((ticket >> kProducerBits) + n == num_consumers) {\n    const auto final_value = num_producers | (num_consumers << kProducerBits);\n    ptx::red_relaxed_add_u32(&m_handle, -final_value);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3：moe_sum_reduce.cu 无原子所有权重构",
+        "title": "moe_sum_reduce_warp_per_token_vec_kernel：零原子、零同步、16B 向量化确定性归约",
+        "file": "python/sglang/kernels/aot/csrc/moe/moe_sum_reduce.cu",
+        "lines": "L51-L119",
+        "explain_html": "<p><strong>解决的硬件问题：</strong>在 MoE 模型推理中，需要将 <code>[token_num, topk_num, hidden_dim]</code> 的 K 个专家输出沿 <code>topk_num</code> 维求和并乘以路由缩放系数 <code>scale</code>，写入 <code>[token_num, hidden_dim]</code>。若让各专家直接向输出原子加，会造成灾难性的 L2 写竞争、低精度累计舍入误差与浮点非确定性。</p><p><strong>核心执行机制：</strong>该核函数完美演示了“输出所有权切分（Owner-Computes）”范式：① 每个 Warp 独占一个输出 Token <code>t</code>，Warp 内每条 Lane 独占连续 <code>BF16_VEC = 16</code> 个输出维度（即 2 个 16 字节 <code>uint4</code> 向量包）；② 在私有寄存器数组 <code>float acc[16]</code> 中，按固定顺序 <code>k = 0 .. topk_num-1</code> 通过 <code>__ldg</code> 只读缓存加载 <code>Pack16B</code> 并提升为 FP32 高精度累加；③ 循环结束后统一乘 <code>scale</code>、转回 BF16 并直接 16 字节向量写回独占的输出地址——<strong>全程 0 次原子指令、0 次 <code>__syncthreads()</code>、0 字节共享内存，满带宽且 100% 比特确定</strong>！</p>",
+        "code": "// 位于 python/sglang/kernels/aot/csrc/moe/moe_sum_reduce.cu (L51-L119)\nunion Pack16B { uint4 v; __nv_bfloat16 u16[8]; };  // 128-bit 向量包：单条指令吞吐 8 个 BF16\nconstexpr int BF16_VEC = 16;                       // 每条线程每轮独占 16 个连续隐藏维输出\n\ntemplate <int WARPS_PER_BLOCK>\n__global__ void moe_sum_reduce_warp_per_token_vec_kernel(\n    const at::BFloat16* __restrict__ x, at::BFloat16* __restrict__ y,\n    const int64_t token_num, const int64_t hidden_dim, const int64_t topk_num,\n    const int64_t stride_token, const int64_t stride_topk, const int64_t out_stride_token,\n    const float scale) {\n  constexpr int VEC = BF16_VEC;\n  constexpr int PACKS = VEC / 8;  // 16 个 BF16 = 2 个 16B (uint4) 向量包\n\n  // 1. 输出所有权划分：每个 Warp 独占 1 个 Token t，不同线程间输出地址完全互斥零重叠！\n  const int warp_id = threadIdx.x / 32, lane = threadIdx.x % 32;\n  const int64_t t = (int64_t)blockIdx.y * WARPS_PER_BLOCK + warp_id;\n  if (t >= token_num) return;\n\n  const int64_t n_chunks = hidden_dim / VEC;\n  for (int64_t chunk = (int64_t)blockIdx.x * 32 + lane; chunk < n_chunks; chunk += (int64_t)gridDim.x * 32) {\n    const int64_t d = chunk * VEC;\n    const int64_t base = t * stride_token + d;\n\n    // 2. 线程私有 FP32 高精度累加寄存器数组（0 原子竞争、0 共享内存）\n    float acc[VEC];\n    #pragma unroll\n    for (int i = 0; i < VEC; ++i) acc[i] = 0.f;\n\n    // 3. 按严格固定顺序 k = 0..topk_num-1 收集读入（Gather），彻底保证 100% 浮点确定性！\n    #pragma unroll\n    for (int k = 0; k < topk_num; ++k) {\n      #pragma unroll\n      for (int p = 0; p < PACKS; ++p) {\n        const int64_t offset = base + (int64_t)k * stride_topk + p * 8;\n        Pack16B pack = {ldg_cg(reinterpret_cast<const uint4*>(x + offset))};  // 128-bit 向量加载\n        #pragma unroll\n        for (int i = 0; i < 8; ++i) acc[p * 8 + i] += __bfloat162float(pack.u16[i]);\n      }\n    }\n\n    // 4. 缩放并打包为 2 个 16B 向量无锁直写独占输出地址（全程 0 原子、0 同步栅栏！）\n    #pragma unroll\n    for (int i = 0; i < VEC; ++i) acc[i] *= scale;\n    #pragma unroll\n    for (int p = 0; p < PACKS; ++p) {\n      Pack16B outp;\n      #pragma unroll\n      for (int i = 0; i < 8; ++i) outp.u16[i] = __float2bfloat16_rn(acc[p * 8 + i]);\n      *reinterpret_cast<uint4*>(y + t * out_stride_token + d + p * 8) = outp.v;\n    }\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在现代 NVIDIA GPU 上，针对全局显存的原子操作由 L2 缓存分片上的专用原子 ALU 就地执行，因此当数万条线程同时对同一个全局地址发起原子加时，依然可以完全并行而不会串行化。",
+        "ans": "F",
+        "ok": "判断准确！近存原子 ALU 虽然省去了把缓存行在 SM 之间来回搬运的开销，但同一个 4 字节热点地址在 L2 原子单元处每周期仍只能串行处理 1 笔 RMW 事务，数万线程争抢同一地址必将遭遇惨烈串行排队。",
+        "bad": "前半句正确、后半句错误！同一内存地址的不可分割读-改-写（RMW）天生必须串行化，数万线程砸向同一热点会在该 L2 分片入口排成长队导致吞吐断崖跌落！"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "利用 IEEE-754 单精度浮点数的比特位序单调性，在 CUDA 中对非负浮点数可用原生有符号整数 atomicMax、对负浮点数可用原生无符号整数 atomicMin，从而无需 CAS 自旋循环即可实现浮点原子求最大值。",
+        "ans": "T",
+        "ok": "正确！这正是 SGLang atomic.cuh 中 device::atomic::max 的精妙工程实现：单条原生整数原子指令即可完成，彻底消灭 CAS 在高竞争下的重试雪崩。",
+        "bad": "完全正确！非负 IEEE-754 浮点与有符号 int32 严格同序，负 IEEE-754 浮点与无符号 uint32 严格反序，可免 CAS 单指令实现浮点原子求极值。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "当算子只需要对全局计数器做原子加而根本不关心修改前的旧值时，使用免返回值的 PTX 归约指令 red 相比带返回值的 atom 指令，可以省去回程总线数据传回并减轻目标寄存器写回阻塞。",
+        "ans": "T",
+        "ok": "正确！red 是单向“发射即忘（Fire-and-Forget）”指令，L2 原子 ALU 就地算完后无需沿片上互连把旧值传回 SM，大幅节省回程流量与记分牌追踪压力。",
+        "bad": "实际正确！不需要旧值时选用 red 而非 atom，可免除旧值沿回程总线返回 SM 写回寄存器的开销，是高频全局原子提交的必用优化。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "对包含 256 条线程的线程块执行全局求和时，若先让每条线程在寄存器内累加 16 个元素，再通过 Warp 洗牌和共享内存合并为 1 个块级部分和，最后仅由 0 号线程向全局原子加 1 次，则全局原子次数比朴素逐元素原子加减少了 4,096 倍。",
+        "ans": "T",
+        "ok": "算得精准！每块共消化 256 × 16 = 4,096 个元素，朴素方案发 4,096 次全局原子，三级分层规约后每块仅发 1 次，精确压缩 4,096 倍！",
+        "bad": "正确！压缩倍率 = 每块线程数 B × 每线程寄存器累加数 R = 256 × 16 = 4,096 倍。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 SGLang 的跨 CTA 同步事件 device::atomic::Event::wait_multi 中，为了跨多次核函数调用复用同一个全局事件字，每轮执行结束后都必须退回 CPU 主机端调用 cudaMemset 将其清零。",
+        "ans": "F",
+        "ok": "判断准确！Event 把高 16 位留作已注册消费者计数，由最后一名注册的消费者（关门人）直接原子减去打包满额总值实现自动归零，完全无需主机端清零即可跨轮次复用！",
+        "bad": "恰好相反！Event 的精髓正是通过高低半区双计数 + 末位消费者减去满额总值实现“片上自复位”，彻底免除主机端清零开销。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 MoE 推理的专家输出汇总阶段，将多专家并发散射 atomicAdd 重构为按输出 Token 切分所有权的固定顺序收集累加（如 SGLang moe_sum_reduce），不仅彻底消除了原子竞争，还同时保证了浮点累加结果的比特级确定性。",
+        "ans": "T",
+        "ok": "正确！每个输出坐标归唯一线程独占写入，零原子零同步；且固定沿 k=0..TopK-1 在 FP32 寄存器中累加，消除了线程调度随机性带来的浮点非结合律误差漂移。",
+        "bad": "完全正确！所有权切分（Owner-Computes）既清零了原子竞争，又以固定累加顺序保住了 100% 数值确定性。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图 SGLang 跨 CTA 同步事件 device::atomic::Event 的 32 位高低半区结构（默认 kConsumerBits = 16）。当本轮有 num_producers = 4、num_consumers = 3 时，所有生产者和消费者均到位后该 32 位字的十六进制数值是多少？末位消费者应如何将其自复位归零？",
+        "svg": "<svg viewBox=\"0 0 840 165\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"165\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">SGLang 跨 CTA 同步事件 device::atomic::Event 的 32 位打包计数器结构（默认 kConsumerBits = 16）</text>\n\n  <rect x=\"44\" y=\"46\" width=\"366\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"227\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">高 16 位 [bit 31 .. 16]：已注册消费者计数</text>\n  <text x=\"227\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每次消费者调用 wait_multi 时原子加上 (n &lt;&lt; 16)</text>\n\n  <rect x=\"426\" y=\"46\" width=\"366\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">低 16 位 [bit 15 .. 0]：已到达生产者计数</text>\n  <text x=\"609\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每次生产者调用 arrive 时经 red.release 加上 n</text>\n\n  <text x=\"420\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">假设本轮共有 num_producers = 4、num_consumers = 3，最后一位消费者被唤醒后应如何复位该 32 位字？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 数值为 0x0004_0003；末位消费者直接普通赋值写入 0"
+          },
+          {
+            "v": "B",
+            "t": "B. 数值为 0x0003_0004；末位消费者以 red.relaxed 原子加上 -(0x0003_0004) 实现精准归零"
+          },
+          {
+            "v": "C",
+            "t": "C. 数值为 0x0000_0007；由第 1 位到达的消费者负责调用 atomicExch 写入 0"
+          },
+          {
+            "v": "D",
+            "t": "D. 数值为 0x0003_0004；所有 3 名消费者必须各自原子减去 1"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "极其透彻！高 16 位为消费者数 3（0x0003），低 16 位为生产者数 4（0x0004），打包满值为 0x0003_0004；仅票号显示为末位消费者的线程以 red_relaxed_add_u32 加上其相反数，实现零竞争精准归零！",
+        "bad": "选 B！高 16 位存消费者数 3、低 16 位存生产者数 4，故满值为 (3 << 16) | 4 = 0x0003_0004；由最后一名注册的消费者一次性原子减去该满值即可安全自复位。"
+      },
+      {
+        "id": "mc2",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在对 100 万个灰度像素（取值范围 0~255）做直方图统计时，若直接让全部线程对全局内存的 256 个直方图桶发起 atomicAdd，实测发现在纯黑图片（所有像素均为 0）上的耗时竟然比随机噪声图片慢 80 倍以上！其最直接的硬件原因是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 纯黑图片的数据值为 0，GPU 处理整数 0 的加法比非零数慢"
+          },
+          {
+            "v": "B",
+            "t": "B. 随机噪声把原子请求均匀分散到 256 个桶与多颗 L2 分片上并行处理，而纯黑图片让 100 万次原子请求全部砸向唯一热点桶 hist[0]，引发极致串行化排队"
+          },
+          {
+            "v": "C",
+            "t": "C. 纯黑图片会导致共享内存发生 32-Way Bank 冲突"
+          },
+          {
+            "v": "D",
+            "t": "D. 编译器对纯黑图片关闭了 L2 缓存导致全部直写片外 HBM"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "一针见血！直方图性能极度敏感于数据分布偏斜（Skew）：随机图分散于 256 个桶与多个 L2 分片，而纯黑图把 100% 原子请求汇聚到唯一热点地址 hist[0]，让单一 L2 原子单元串行排队 100 万次！",
+        "bad": "选 B！数据分布偏斜引发的单一热点地址串行化是朴素全局原子直方图的致命死穴，这也是必须使用共享内存私有化甚至多副本复制的根本动因。"
+      },
+      {
+        "id": "mc3",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在用 CAS 自旋循环实现自定义原子操作（例如双精度浮点原子乘）时，下列关于高竞争热点下 CAS 行为的描述正确的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 只要使用了 CAS 指令，32 条并发争抢同一地址的线程就能在 1 拍内全部成功返回"
+          },
+          {
+            "v": "B",
+            "t": "B. 每轮并发争抢中至多只有 1 条线程 CAS 成功，其余失败线程必须重新读取最新值并再次发起 CAS，引发严重的重试放大与总线拥塞"
+          },
+          {
+            "v": "C",
+            "t": "C. CAS 指令只能在共享内存上执行，不能用于全局内存"
+          },
+          {
+            "v": "D",
+            "t": "D. CAS 指令自带阻塞睡眠机制，失败线程会自动挂起直到前序所有线程退出核函数"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准！N 条线程同时对同一地址执行 CAS，第 1 轮 1 成功 N-1 失败，第 2 轮 1 成功 N-2 失败……总 CAS 尝试次数高达 N(N+1)/2，呈 O(N²) 级重试放大，因此在高竞争热点处应尽量避开 CAS。",
+        "bad": "选 B！CAS 本质上是乐观无锁重试：每次冲突只有 1 个赢家，其余输家全部被迫重做，并发争抢越激烈，无效重试次数呈平方级爆炸。"
+      },
+      {
+        "id": "mc4",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 PTX 原子归约指令（red）与常规原子指令（atom）的选型与语义，下列哪些说法是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. red 指令不向发起线程返回目标地址修改前的旧值，可显著降低片上回程总线拥塞"
+          },
+          {
+            "v": "B",
+            "t": "B. 当需要实现跨 CTA 消费者领号排队（如 Event::wait_multi 需读取修改前的旧票号 ticket）时，必须使用带返回值的 atom 而不能用 red"
+          },
+          {
+            "v": "C",
+            "t": "C. red 指令同样可以携带 .release.gpu 等内存序与作用域修饰符，胜任生产者到达通知职责"
+          },
+          {
+            "v": "D",
+            "t": "D. red 指令放弃了原子不可分割性，多线程同时发 red 可能会丢失部分累加值"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 三项完美把握了 red 与 atom 的分工边界：两者同样保证严格的硬件原子不可分割性，唯一差异在于是否需要把旧值回传给调用线程！",
+        "bad": "正确答案为 A、B、C。D 项错误：red 是严格不可分割的硬件原子归约指令，绝不会丢失更新，只是省略了不需要的旧值返回通路。"
+      },
+      {
+        "id": "mc5",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "若一个统计仅包含 4 个分类桶（Bucket 0..3）的极端偏斜直方图核函数，在把直方图移入共享内存建立每 CTA 私有副本后，性能仍然受限于块内 256 条线程疯狂争抢同一个共享内存桶 smem_hist[0]。最立竿见影的进阶片上优化手段是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 退回全局内存直接做全局 atomicAdd"
+          },
+          {
+            "v": "B",
+            "t": "B. 在共享内存中采用“多副本复制（Replication）”（如开 8 份或 32 份独立子直方图，让不同 Warp/通道写入不同副本），末尾再一次性合并到 4 个全局桶"
+          },
+          {
+            "v": "C",
+            "t": "C. 在每次共享内存原子加前后都插入一次 __syncthreads()"
+          },
+          {
+            "v": "D",
+            "t": "D. 将 4 个桶的类型从 uint32 改为 double 以拉长原子时间"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "极具工业实战眼光！4 个桶极其袖珍（仅 16 字节），在共享内存中复制 32 份也才 512 字节（且可按列错开避免 Bank 冲突），瞬间将块内片上原子竞争再稀释 32 倍，末尾归并开销几乎为零！",
+        "bad": "选 B！面对桶数极少的高热点直方图，在宽裕的共享内存中实施多副本复制（Replication，如每 Warp 或每 Lane 独立副本）可把块内竞争再压降一个数量级。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】对照 SGLang 真实源码 moe_sum_reduce.cu 的快速路径（moe_sum_reduce_warp_per_token_vec_kernel），该核函数能够跑满显存带宽且零原子冲突的关键设计包括哪些？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 以输出 Token 为单位切分所有权，每个 Warp 独占一个 Token、每条 Lane 独占连续 16 个隐藏维输出"
+          },
+          {
+            "v": "B",
+            "t": "B. 借助 128-bit 向量包（Pack16B / uint4）每次读写吞吐 8 个 BF16 元素，拉满全局合并访存效率"
+          },
+          {
+            "v": "C",
+            "t": "C. 在线程私有 FP32 寄存器数组 acc[16] 中沿固定顺序 k = 0..topk_num-1 累加，兼得高精度与比特级确定性"
+          },
+          {
+            "v": "D",
+            "t": "D. 在核函数末尾对所有输出元素调用了两次 __syncthreads() 与一次全局 atomicAdd"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 完整概括了该生产级核函数的三大杀手锏；因为每个线程的输出地址完全互斥且全部累加都在寄存器内完成，全核 0 次同步、0 次原子！",
+        "bad": "正确答案为 A、B、C。D 项错误：所有权切分让每条线程的输出目标完全互斥，全程既不需要 __syncthreads() 也不需要任何 atomicAdd！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "原子操作通过硬件保证 ____（空1）三步微操作绝对不可分割从而杜绝更新丢失；现代 GPU 上针对全局显存的原子运算由 ____（空2）分片内置的专用原子 ALU 就地执行。",
+        "blanks": [
+          {
+            "ph": "空1：三步英文缩写或中文",
+            "std": "读-改-写（RMW）",
+            "accept": [
+              "RMW",
+              "rmw",
+              "读-改-写",
+              "读改写",
+              "读-改-写（RMW）",
+              "Read-Modify-Write"
+            ]
+          },
+          {
+            "ph": "空2：缓存层级名称",
+            "std": "L2 缓存",
+            "accept": [
+              "L2",
+              "L2缓存",
+              "L2 缓存",
+              "二级缓存"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "利用 IEEE-754 位序单调性实现免 CAS 浮点原子最大值时：对于非负浮点数应调用原生有符号整型 ____（空1）指令，而对于负浮点数应调用原生无符号整型 ____（空2）指令。",
+        "blanks": [
+          {
+            "ph": "空1：非负路径原生原子名",
+            "std": "atomicMax",
+            "accept": [
+              "atomicMax",
+              "原子最大值",
+              "最大值",
+              "max"
+            ]
+          },
+          {
+            "ph": "空2：负数路径原生原子名",
+            "std": "atomicMin",
+            "accept": [
+              "atomicMin",
+              "原子最小值",
+              "最小值",
+              "min"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "PTX 指令集中，需要向发起线程返回目标地址修改前旧值的原子指令助记符前缀为 ____（空1），而无需返回值、单向发射即忘以节省回程总线带宽的原子归约助记符前缀为 ____（空2）。",
+        "blanks": [
+          {
+            "ph": "空1：带返回值前缀",
+            "std": "atom",
+            "accept": [
+              "atom",
+              "atom."
+            ]
+          },
+          {
+            "ph": "空2：免返回值前缀",
+            "std": "red",
+            "accept": [
+              "red",
+              "red."
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "设某规约核函数启动 512 个线程块，每块 256 条线程，每条线程在寄存器中先私有累加 8 个元素，再经片上块内规约由 0 号线程向全局原子加 1 次，则输入总元素数为 1,048,576 时，全局原子总次数从 1,048,576 次骤降至 ____（空1）次，竞争压减倍率为 ____（空2）倍。",
+        "blanks": [
+          {
+            "ph": "空1：最终全局原子次数",
+            "std": "512",
+            "accept": [
+              "512",
+              "512次"
+            ]
+          },
+          {
+            "ph": "空2：压缩倍率（数字）",
+            "std": "2048",
+            "accept": [
+              "2048",
+              "2,048",
+              "2048倍",
+              "2,048倍"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SGLang 的跨 CTA 同步事件 <code>Event</code> 中，生产者到达采用设备级 ____（空1）内存序的免返回原子加，消费者等待采用设备级 ____（空2）内存序的原子加与加载，确保数据刷入 L2 后方被观测。",
+        "blanks": [
+          {
+            "ph": "空1：生产者内存序",
+            "std": "Release",
+            "accept": [
+              "Release",
+              "release",
+              "释放",
+              "Release（释放）"
+            ]
+          },
+          {
+            "ph": "空2：消费者内存序",
+            "std": "Acquire",
+            "accept": [
+              "Acquire",
+              "acquire",
+              "获取",
+              "Acquire（获取）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "SGLang 的 <code>moe_sum_reduce_warp_per_token_vec_kernel</code> 中，每条线程借助 2 个 128-bit 向量包每轮独占处理 ____（空1）个 BF16 输出维度，并在私有 ____（空2）高精度寄存器中累加后无锁直写。",
+        "blanks": [
+          {
+            "ph": "空1：每线程每轮 BF16 数",
+            "std": "16",
+            "accept": [
+              "16",
+              "16个"
+            ]
+          },
+          {
+            "ph": "空2：累加精度类型",
+            "std": "FP32",
+            "accept": [
+              "FP32",
+              "fp32",
+              "float",
+              "单精度",
+              "单精度浮点"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "IEEE-754 位重解释免 CAS 浮点原子极值原理解析与边界验证",
+        "pts": 10,
+        "ks": [
+          "K2",
+          "K1"
+        ],
+        "prompt": "在 SGLang atomic.cuh 中，device::atomic::max 针对 CUDA 平台采用两分支位重解释实现浮点原子最大值：当 value >= 0 时调用有符号整型 atomicMax；当 value < 0 时调用无符号整型 atomicMin。\n（1）请选取具体浮点数值对（如 +1.5 vs +3.0、-3.0 vs -1.5、+1.0 vs -2.0）分别对比它们的 IEEE-754 十六进制编码，严密验证上述两分支在“正正、负负、正负”三种组合下为何均完全正确；\n（2）说明该实现相比通用 CAS 自旋循环在 L2 热点竞争场景下的核心硬件性能优势。",
+        "svg": null,
+        "demo": "（1）三种数值组合的 IEEE-754 十六进制位序验证：\n• 正 vs 正（+1.5 = 0x3FC00000，+3.0 = 0x40400000）：两者符号位均为 0，视作有符号 int32 时 0x40400000 > 0x3FC00000。分支 1（value >= 0）执行有符号 atomicMax，精准选中 +3.0。\n• 负 vs 负（-3.0 = 0xC0400000，-1.5 = 0xBFC00000）：由于 IEEE-754 负数采用原码（符号位 1 + 幅值），数值更大的 -1.5 幅值更小，故视作无符号 uint32 时 0xBFC00000 < 0xC0400000！分支 2（value < 0）执行无符号 atomicMin，精准选中较小的无符号数 0xBFC00000 即 -1.5！\n• 正 vs 负（+1.0 = 0x3F800000，-2.0 = 0xC0000000）：\n  - 若内存旧值为 -2.0（有符号 int32 为负数）、新值 value = +1.0（>=0）：分支 1 执行有符号 atomicMax，正整数 0x3F800000 必然大于负整数 0xC0000000，精准胜出 +1.0；\n  - 若内存旧值为 +1.0（无符号 0x3F800000）、新值 value = -2.0（<0）：分支 2 执行无符号 atomicMin，无符号数 0x3F800000 远小于最高位为 1 的 0xC0000000，精准保留 +1.0！\n（2）相比 CAS 循环的性能优势：\n通用 CAS 循环在 N 路并发热点下每轮仅 1 条线程成功、其余 N-1 条全部失败重传，引发 O(N²) 级重试雪崩并挤爆 SM-L2 互连总线；而位重解释法直接调用单条硬件原生 L2 整型原子指令，每条线程严格只发 1 笔原子事务、0 次失败重试，高竞争下吞吐可领先数倍至数十倍。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】结合 IEEE-754 符号位与原码编码特征，正确验证正正（有符号 max）与负负（无符号 min）的位序单调性。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】完整验证正负交叉的两种情况（旧负新正走有符号 max、旧正新负走无符号 min 均保留正数）。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】准确指出相比 CAS 循环避免了 O(N²) 级高竞争失败重试雪崩，每线程严格单事务完成。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "极端偏斜直方图的三级私有化 + 多副本复制优化与定量核算",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "现需对 1,677,7216（16M）个取值范围为 0~255 的字节数据统计 256 桶直方图，且输入数据极度偏斜（95% 的像素值集中在桶 0 和桶 1）。GPU 启动 1,024 个线程块，每块 256 条线程（8 个 Warp）。\n（1）若采用朴素全局 atomicAdd，热点桶 0 与 1 会遭遇多少量级的原子冲突？\n（2）设计一套完整的“共享内存私有化 + 多副本复制（Replication）+ 免返回 red 提交”三级优化方案，精确核算单块共享内存用量、全局原子总次数以及竞争压缩倍率。",
+        "svg": null,
+        "demo": "（1）朴素全局原子诊断：\n16M 字节中 95%（约 1,594 万次）原子加全部砸向全局内存的桶 0 和桶 1（平均每桶近 800 万次！），全卡数万线程在 L2 单一分片入口疯狂串行排队，性能彻底崩溃。\n（2）三级片上私有化 + 多副本优化设计：\n• 第 1 步（共享内存多副本布局）：由于 95% 集中在 2 个热点桶，仅开 1 份 256 桶 SMEM 副本时块内 256 条线程仍会在 smem_hist[0..1] 处严重碰撞。我们在每块共享内存中为 8 个 Warp 各建 1 份独立副本（即 smem_hist[8][256]；若需进一步避碰可将列宽 Padding 为 257，或让副本按跨步排布）。单块 SMEM 用量仅 8 × 256 × 4B = 8 KB（远低于 48 KB 墙，对 Occupancy 零伤害），同时将块内片上共享原子冲突立刻稀释 8 倍！\n• 第 2 步（片上并行计数与块内归并）：启动后全块协作清零 8 KB 副本并执行块内同步；随后每个 Warp 的线程仅对其专属副本 smem_hist[warp_id][val] 发起高速片上共享原子加（每线程经网格跨步循环处理 16M / (1024×256) = 64 个元素）；循环完毕后再执行 1 次块内同步，由 256 条线程各自负责 1 个桶 b ∈ [0..255]，将 8 份副本的 smem_hist[0..7][b] 在寄存器中无锁求和。\n• 第 3 步（免返回 red 全局提交）：每个线程将自己汇总好的块级桶计数（仅当非零时）用免返回 red.relaxed.gpu.global.add.u32 提交至全局直方图。\n• 定量收益：每块对每个桶最多提交 1 次，全卡对全局桶 0 的原子总次数从 ~800 万次骤降至最多 1,024 次，全局热点竞争压缩高达约 7,800 倍（总全局原子从 16,777,216 次骤降至 ≤ 1,024×256 = 262,144 次，热点桶压缩近 8,000 倍）且省去全部回程总线流量！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】精准量化朴素方案热点压力（约 1,594 万次请求汇聚于 2 个全局热点桶引发 L2 严重串行）。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】给出共享内存每 Warp 多副本（如 8 份 × 256 桶 = 8 KB）清零→同步→片上计数→同步→无锁跨副本汇总的完整流程。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】指出最终提交选用免返回 red 指令（且可跳过零值桶），准确算出全局单热点桶原子降至 ≤1,024 次（压缩数千倍）。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "跨 CTA 自复位事件（Event）高/低半区竞态分析与安全性论证",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K3"
+        ],
+        "prompt": "深度剖析 SGLang atomic.cuh 中 device::atomic::Event::wait_multi 的关键边界场景（设 num_producers = 8，num_consumers = 4，kConsumerBits = 16）：\n（1）为什么代码中消费者轮询循环条件写的是 while (const auto v = load_acquire(&m_handle))，即读到 v == 0 时也立刻跳出循环？请还原一种必然触发 v == 0 跳出的真实并发交错时序；\n（2）解释为什么注释强烈警告“绝不允许第 N+1 轮的生产者在所有第 N 轮消费者彻底退出前提前 arrive”，若违反该约定会导致什么灾难？",
+        "svg": null,
+        "demo": "（1）触发 v == 0 跳出的真实并发交错时序：\n假设 4 名消费者 C0..C3 中，C0 先一步完成 atom_acquire_add（此时生产者只到了 5 个，ticket 低位 = 5 ≠ 8），C0 准备进入轮询 while 循环，但此时 C0 所在的 SM 恰好被调度暂停了几十个周期。\n就在 C0 暂停的瞬间：剩余 3 个生产者全部 arrive（低位凑满 8），紧接着 C1、C2、C3 依次完成 atom_acquire_add（高位依次变为 2、3、4）。作为第 4 名注册者的 C3 发现 (ticket >> 16) + 1 == 4 且低位已满 8，于是 C3 直接放行并执行 red_relaxed_add(-final_value)，瞬间将 m_handle 从 0x0004_0008 复位归零为 0x0000_0000！\n紧接着 C0 恢复执行，首次调用 load_acquire(&m_handle) 读到的已经是 0！如果没有“v == 0 即跳出”的退出条件，C0 就会傻傻死等低位再凑出 8 而永久死锁！加上 while (const auto v = ...) 后，C0 一看 v == 0 就立刻明白“末位关门人已验收完毕并清零”，安全跳出！\n（2）违反代际隔离约定的灾难：\n该 32 位打包字没有额外的奇偶相位位（Phase Bit）。如果在第 N 轮的慢消费者 C0 还没读到 v == 0 之前，第 N+1 轮的新生产者就抢先调用 arrive() 把 m_handle 从 0 改成了 1，那么 C0 醒来后会读到 v = 1（既不是 0 也不是 8），于是错把第 N+1 轮的计数当成第 N 轮未完成，甚至更糟——第 N+1 轮的新消费者与第 N 轮旧计数混加导致永远凑不出精确复位值，引发整套事件状态机错乱死锁！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 6,
+            "label": "【6分】完整还原 C0 领票后短暂停顿 → 其余生产者与末位消费者 C3 凑满并抢先将 m_handle 复位归零 → C0 读到 v==0 安全跳出的交错时序。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】阐明单字无相位位（Phase Bit），一旦第 N+1 轮生产者抢先将 0 改写为非零值，慢消费者将错失归零信号并破坏计数守恒引发死锁。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K3",
+            "pts": 2,
+            "label": "【2分】说明 arrive 采用 red.release 与轮询采用 load_acquire 对跨代数据可见性的支撑作用。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "MoE 路由汇总核函数的无原子所有权重构与带宽核算",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K4"
+        ],
+        "prompt": "某大模型 MoE 推理层参数为：批大小 token_num = 1024，每 Token 激活 topk_num = 8 个专家，隐藏层维度 hidden_dim = 4096，数据类型 BF16（2 字节）。\n（1）对比两种汇总架构：① 散射原子写（8 个专家核函数直接对 [1024, 4096] 输出执行原子加）；② SGLang moe_sum_reduce 的输出所有权切分收集读（独立汇总核读取 [1024, 8, 4096] 并写出 [1024, 4096]），请从原子竞争、浮点精度、确定性三个维度对比优劣；\n（2）针对方案 ②（采用 BF16_VEC = 16、每块 8 个 Warp），请计算所需的 2D 网格尺寸 (grid_x, grid_y)、全核总 HBM 读写字节数，并估算在 HBM 有效带宽 2.4 TB/s 的 GPU 上的理论执行时间（微秒）。",
+        "svg": null,
+        "demo": "（1）两种架构三维度深度对比：\n• 原子竞争与带宽：方案 ① 每个输出坐标遭遇 8 路跨 SM 并发原子写竞争，L2 拥塞严重且无法使用 128-bit 向量合并写；方案 ② 每个输出切片由唯一线程独占，0 原子操作、0 块内同步，读写全走 128-bit（uint4）合并向量，轻松跑满 HBM 带宽。\n• 浮点数值精度：方案 ① 若直接做 BF16 原子加，8 次相加每次都落回仅 7 位尾数的 BF16 舍入，累计误差显著；方案 ② 在私有 FP32 寄存器数组 acc[16] 中高精度完成全部 8 次累加与缩放后仅在写出前舍入 1 次。\n• 数值确定性：方案 ① 受多 CTA 调度随机顺序与浮点加法非结合律影响，输出存在随机比特漂移；方案 ② 按固定顺序 k = 0..7 累加，100% 比特级可复现。\n（2）方案 ② 网格配置与带宽耗时定量核算（参照 moe_sum_reduce.cu）：\n• 每条线程每轮处理 16 个 BF16，每个 Warp（32 线程）单轮覆盖 32 × 16 = 512 个隐藏维元素。n_chunks = 4096 / 16 = 256；grid_x = ceil(256 / 32) = 8。\n• 每块含 WARPS_PER_BLOCK = 8 个 Warp，每 Warp 独占 1 个 Token，故 grid_y = ceil(1024 / 8) = 128。总网格维度为 (grid_x=8, grid_y=128)，共 1,024 个线程块。\n• 全核 HBM 总读写字节数：\n  读入量 = 1024 × 8 × 4096 × 2B = 67,108,864 B（64 MiB）；\n  写出量 = 1024 × 4096 × 2B = 8,388,608 B（8 MiB）；\n  总搬运量 = 72 MiB ≈ 75.50 MB（75,497,472 字节）。\n• 理论执行时间 = 75,497,472 B / (2.4 × 10¹² B/s) ≈ 31.46 微秒（µs）！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】清晰从原子竞争与向量化、FP32 寄存器累加精度、固定顺序比特级确定性三方面完成方案 ① 与 ② 对比。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准算出 grid_x = 8（4096/(16×32)）与 grid_y = 128（1024/8），总计 1,024 个线程块。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准算出读 64 MiB + 写 8 MiB = 72 MiB（约 75.50 MB），推导出约 31.5 µs 理论耗时。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：L2 热点串行化、IEEE-754 位重解释免 CAS 与三级漏斗定量核算（覆盖 Q1, Q2, Q4, Q8, Q9, Q11, Q13, Q14, Q16, Q19, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：三级分层规约的竞争压缩倍乘定律（寄存器 × 块内规约 × 免返回 red）</text>\n\n  <rect x=\"26\" y=\"44\" width=\"234\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"143\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">输入总规模：N = 1,048,576</text>\n  <text x=\"143\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">网格配置：256 个 CTA</text>\n  <text x=\"143\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每块 B = 256 线程</text>\n  <text x=\"143\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每线程处理 R = 16 元素</text>\n  <text x=\"143\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">朴素全局原子：1,048,576 次</text>\n\n  <line x1=\"260\" y1=\"101\" x2=\"298\" y2=\"101\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"302\" y=\"44\" width=\"230\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"417\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">片上两级完全无锁压缩</text>\n  <text x=\"417\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 寄存器累加：÷ 16 倍</text>\n  <text x=\"417\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② Warp+SMEM 块内归约：÷ 256 倍</text>\n  <text x=\"417\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总压缩倍率 = B × R = 4,096×</text>\n\n  <line x1=\"532\" y1=\"101\" x2=\"570\" y2=\"101\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"574\" y=\"44\" width=\"242\" height=\"114\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"695\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">最终全局原子：仅 256 次！</text>\n  <text x=\"695\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每个 CTA 仅 0 号线程发 1 次</text>\n  <text x=\"695\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">优先用免返回 red 省回程带宽</text>\n  <text x=\"695\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">L2 原子开销降至微秒级可忽略</text>\n\n  <text x=\"420\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">定量通式：全局原子削减比 = 每块线程数 B × 每线程寄存器累加数 R（与总元素数除以 CTA 数等价）</text>\n</svg>",
+      "svg_caption": "图解 1：寄存器私有化（÷R）× 块内规约（÷B）× 免返回 red 提交的三级漏斗定量压减定律",
+      "body_html": "<p><strong>解题核心法则：</strong></p><ul><li><strong>为什么偏斜直方图与热点累加会雪崩（Q1, Q8, Q20）：</strong>因为同一个 4B 内存地址在 L2 原子 ALU 上物理串行！当 95% 流量汇聚于 1~2 个桶时，所有并行优势荡然无存；如果还用了 CAS 循环（Q9），更会引爆 O(N²) 重试风暴。</li><li><strong>三级漏斗压减公式（Q4, Q11, Q16, Q20）：</strong>牢记 <strong>全局原子压缩倍率 = 每块线程数 B × 每线程寄存器累加数 R</strong>。面对极少桶数的偏斜直方图（Q11, Q20），仅开 1 份共享内存副本仍会在片上撞车，进阶利器是在共享内存中做<strong>多副本复制（Replication，如 8 份每 Warp 1 份）</strong>，将片上竞争再稀释 8 倍！</li><li><strong>IEEE-754 位重解释免 CAS（Q2, Q14, Q19）：</strong>记住口诀——“非负原码同序走有符号 <code>atomicMax</code>，负数原码反序走无符号 <code>atomicMin</code>”。无论正正、负负还是正负交叉，单条原生整型原子指令均可 100% 精准求得浮点最大值！</li></ul>"
+    },
+    {
+      "title": "专题二：免返回 red vs 带返回 atom 与跨 CTA 自复位事件 Event（覆盖 Q3, Q5, Q7, Q10, Q15, Q17, Q21）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：SGLang Event 32 位打包计数器的跨 CTA 握手与自复位状态演化（4 生产 / 3 消费）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"176\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"112\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">初始态（主机清零）</text>\n  <text x=\"112\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">高16位(消) = 0</text>\n  <text x=\"112\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">低16位(生) = 0</text>\n  <text x=\"112\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">word = 0x0000_0000</text>\n\n  <line x1=\"200\" y1=\"99\" x2=\"228\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"232\" y=\"46\" width=\"184\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"324\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4 生产者依次 arrive</text>\n  <text x=\"324\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">red.release +1 (×4)</text>\n  <text x=\"324\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">低16位(生) → 4 ✓</text>\n  <text x=\"324\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">数据全部刷入 L2</text>\n\n  <line x1=\"416\" y1=\"99\" x2=\"444\" y2=\"99\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"448\" y=\"46\" width=\"180\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"538\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3 消费者领号 wait_multi</text>\n  <text x=\"538\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">atom.acquire +(1&lt;&lt;16)</text>\n  <text x=\"538\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">高16位(消) → 3 ✓</text>\n  <text x=\"538\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">word = 0x0003_0004</text>\n\n  <line x1=\"628\" y1=\"99\" x2=\"656\" y2=\"99\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"660\" y=\"46\" width=\"156\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"738\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">末位消费者自复位</text>\n  <text x=\"738\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 3 人看到 ticket=2</text>\n  <text x=\"738\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">red 减去 0x0003_0004</text>\n  <text x=\"738\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">word 自动归零复用！</text>\n\n  <text x=\"420\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">关键机理：通过减去打包满值 (3&lt;&lt;16 | 4) 实现原子归零，无需主机端额外发射 cudaMemset 清零！</text>\n</svg>",
+      "svg_caption": "图解 2：SGLang Event 32 位高低半区打包计数、并发交错读到 v==0 退出与末位消费者自复位流程",
+      "body_html": "<p><strong>高阶同步精髓点拨：</strong></p><ul><li><strong><code>red</code> 与 <code>atom</code> 的本质分野（Q3, Q10, Q15）：</strong>两者都是严格原子不可分割的；区别在于 <code>red</code> 是单向“发射即忘”（适合生产者到达 <code>arrive()</code>、纯数值提交与事件复位），省去回程总线传输；而消费者领号 <code>wait_multi</code> 需要拿回修改前的旧票号 <code>ticket</code> 决定自己是不是最后一人，因此必须用带返回值的 <code>atom</code>。</li><li><strong>自复位事件 <code>Event</code> 精妙细节（Q5, Q7, Q17, Q21）：</strong>高 16 位计已注册消费者、低 16 位计已到达生产者，故 4 生产 3 消费的满值为 <code>0x0003_0004</code>。最后一名注册的消费者一次性原子减去 <code>0x0003_0004</code> 归零；而先前较慢的消费者在轮询时一旦读到 <code>v == 0</code>，说明关门人已把事件清零，必须立刻跳出（Q21）。</li></ul>"
+    },
+    {
+      "title": "专题三：终极重构——从“散射原子写”到“归属者收集读”（覆盖 Q6, Q12, Q18, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 205\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"205\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：MoE 专家输出汇聚重构 —— 散射原子写 vs 所有权切分收集读（moe_sum_reduce.cu）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"380\" height=\"138\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">多专家并发散射写（Scatter + atomicAdd）</text>\n  <text x=\"40\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 写冲突：K=8 个专家同时对同一 Token 的 y[t, d] 原子加</text>\n  <text x=\"40\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 精度痛点：BF16 原子加每次读写都舍入，累计误差大</text>\n  <text x=\"40\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 不可复现：线程块调度顺序随机，浮点非结合律致结果漂移</text>\n  <text x=\"40\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">结论：在大模型推理高精度确定性场景中被全面淘汰</text>\n\n  <rect x=\"426\" y=\"46\" width=\"390\" height=\"138\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"621\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">归属者收集读（Owner-Computes + 16B 向量化）</text>\n  <text x=\"442\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 写隔离：每 Token 独占 1 个 Warp，每 Lane 独占 16 个 BF16</text>\n  <text x=\"442\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 满带宽：2 条 uint4（128-bit）读入 16 个 BF16 零原子直写</text>\n  <text x=\"442\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 高精度确定性：寄存器 FP32 按固定 k=0..K-1 顺序累加再乘 scale</text>\n  <text x=\"442\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结论：零原子、零同步、满带宽、比特级严格可复现！</text>\n</svg>",
+      "svg_caption": "图解 3：散射原子写 vs SGLang moe_sum_reduce 所有权切分收集读（0 原子、0 同步、16B 向量满带宽）",
+      "body_html": "<p><strong>架构思维升维复盘：</strong></p><ul><li><strong>能消灭原子，就绝不优化原子（Q6, Q12, Q18, Q22）：</strong>MoE 多专家汇总之所以放弃散射原子写，不仅因为 L2 写竞争，更因为大模型推理对低精度舍入与<strong>比特级确定性</strong>有严苛要求。SGLang <code>moe_sum_reduce.cu</code> 将并行视角反转为“按输出 Token 切分所有权”：每个 Warp 独占 1 个 Token，每条 Lane 用 2 个 <code>uint4</code>（128-bit）收集读入 16 个 BF16 维度，在 FP32 寄存器中沿固定 <code>k = 0..K-1</code> 顺序累加再直写，一举拿下<strong>零原子、零同步、满带宽、100% 确定性</strong>四大桂冠！</li><li><strong>Q22 定量核算复核：</strong>每 Warp 覆盖 <code>32 × 16 = 512</code> 维，故 4096 维需 <code>grid_x = 8</code>；每块 8 Warp 管 8 Token，故 1024 Token 需 <code>grid_y = 128</code>；全核仅搬运 64 MiB 读 + 8 MiB 写 = 72 MiB，在 2.4 TB/s 带宽下仅需约 <strong>31.5 µs</strong>！</li></ul>"
+    }
+  ]
+}

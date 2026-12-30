@@ -1,0 +1,909 @@
+{
+  "id": "ch12_04",
+  "chapter": 12,
+  "section": "12.4",
+  "title": "系统特种融合算子：结构化解码词汇位掩码、KV 异步搬运与 Canary 校验",
+  "subtitle": "打通生产级推理引擎“最后一公里”的三类特种系统融合算子：面向结构化生成的 32 倍压缩原地三分支词汇位掩码、兼顾跨布局重排与零 SM 占用批量 DMA 的 KV 异构搬运双引擎，以及防范线上静默数据损坏的 KV Canary 链式哈希与系统级故障取证核。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "第 2 章 2.3 节 128-bit 向量化读写与 2.4 节 L1/L2 缓存控制路径",
+    "第 3 章 3.4 节分层原子规约",
+    "第 10 章 10.3 节 PagedAttention 物理页表与 10.4 节 MLA 压缩缓存"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "词汇位掩码 32 倍压缩与三分支快路径零开销机制",
+      "summary": "理解结构化解码如何用 1-bit 位图原地屏蔽 128K 词表，掌握全允许跳过零访存、全禁用直接纯写负无穷省半数带宽、混合包寄存器改写三分支机理。"
+    },
+    {
+      "id": "K2",
+      "name": "位掩码自适应向量化分发与间接批索引过滤",
+      "summary": "掌握按行步长自动选择 128-bit 向量或标量回退、依据批大小动态调节每线程比特数均衡网格并行度，以及按索引子集精准约束的零浪费设计。"
+    },
+    {
+      "id": "K3",
+      "name": "KV 异步搬运引擎 A：SM 配额节流与编译期跨布局重排",
+      "summary": "掌握零拷贝锁页内存映射、block_quota 节流保护并发计算 SM、绕过 L1 的流式读写指令，以及编译期模板实现 LF/PF/PH 即时转置与 MLA 跳过 V。"
+    },
+    {
+      "id": "K4",
+      "name": "KV 异步搬运引擎 B：零 SM 占用 DMA、区间合并与 ABI 防护",
+      "summary": "理解硬件 Copy Engine 零 SM 占用搬运、连续索引区间合并，以及 cudaMemcpyBatchAsync 批量异步提交中按 Runtime（而非 Driver）版本区分 CUDA 12/13 签名的防崩法则。"
+    },
+    {
+      "id": "K5",
+      "name": "KV Canary 四重纵深校验与前缀雪崩哈希链",
+      "summary": "掌握 Token/Position/SplitMix64 前缀链/多源真实 KV 载荷指纹（Off/Partial/Full）四维校验如何精准区分页表错乱与硬件静默损坏，及固定网格 CUDA Graph 兼容。"
+    },
+    {
+      "id": "K6",
+      "name": "跨平台 32 通道分层健康计数与系统级无锁故障取证",
+      "summary": "掌握宽度 32 异或子组规约兼顾 CUDA Warp32 与 ROCm Wave64 并消减 32 倍原子争用，以及无锁故障环配合系统级内存围栏确保宕机前不丢现场。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、结构化解码特种算子：32 倍压缩原地词汇位掩码",
+      "title": "三分支向量快路径：把 128K 词表语法约束压缩到微秒级零额外显存",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在真实生产业务（如 Agent 工具调用、严格 JSON Schema 输出、代码语法补全）中，推理引擎需要在每一步解码的采样前，根据下推自动机（如 XGrammar）给出的合法词元集合，把 128K~256K 词表中所有违反语法规则的词元原始打分（Logits）强制置为负无穷（−∞），使其经 Softmax 后概率严格归零。</p>\n<p>如果采用朴素的布尔张量掩码（1 字节/词元），128K 词表仅 1 条请求的掩码就需要 128 KB 传输，且传统逐元素读-改-写（Read-Modify-Write）必须完整读取 256 KB 再写回 256 KB（半精度 BF16/FP16 下单行吞吐高达 512 KB 显存流量）。工业级原地词汇位掩码算子通过<strong>极致的比特压缩与三分支硬件快路径</strong>实现了数量级的效率跃升：</p>\n<ul>\n  <li><strong>32 倍紧凑比特压缩与零额外显存原地覆写：</strong>将每 32 个词元的合法状态压缩打包进 1 个 32 位整型字（1 比特代表 1 个词元：1 表示允许，0 表示禁用），128K 词表掩码瞬间从 128 KB 骤降至仅 <strong>16 KB</strong>，极大削减 CPU 状态机生成与 PCIe 下发延迟；核函数直接在原 Logits 显存缓冲区上覆写，额外显存开销严格为 0。</li>\n  <li><strong>128 位向量化与三分支带宽剪枝：</strong>当行步长满足 16 字节对齐时，核函数自动切换至 128 位宽包模式（单次处理 4 个 FP32 或 8 个 BF16/FP16，不对齐时安全回退至标量模式）。对每个打包区间，核函数先把掩码字按位取反（转为 1 代表禁用、0 代表允许）、右移并截出对应的 4 或 8 比特子掩码，随即分流进入三条性能差异悬殊的执行路径：\n    <ol>\n      <li><strong>快路径 1（子掩码全 0，整包全合法）：</strong>直接跳过本包！对 Logits 发起 <strong>0 次读、0 次写</strong>。在开放文本或长字符串值内部，绝大多数词元均合法，几乎以零带宽成本瞬间掠过！</li>\n      <li><strong>快路径 2（子掩码全 1，整包全禁用）：</strong>无需读取原 Logits，直接向显存发射一条 128 位向量纯写指令覆写预构好的全负无穷常量包！在 JSON 结构化键名、括号与标点状态中，高达 98%~99.9% 的词元被禁用，此路径<strong>直接砍掉整整一半（50%）的片外显存读流量</strong>！</li>\n      <li><strong>混合路径 3（有 0 有 1）：</strong>仅在极少数既含合法又含非法词元的边界向量包上，才执行“128 位读入寄存器 → 逐位替换 −∞ → 128 位写回”的标准改写。</li>\n    </ol>\n  </li>\n  <li><strong>动态线程粒度均衡与子集索引过滤：</strong>当批次很小（例如仅 1~2 条请求）时，每线程分配较少的比特数（如 4 比特）以裂变出足够多的线程块铺满全卡 SM；当批次很大（数百条请求）时，每线程切换为处理 16~32 比特以摊薄块启动与寻址开销。同时，核函数支持传入可选的 1 维批次索引数组：当同一批次中只有少数请求开启了结构化输出时，网格纵维仅按开启约束的请求数启动并经索引数组间接寻址，彻底避免无约束请求的无效扫盘。</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 296\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"296\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图 1：结构化解码词汇位掩码三分支快路径（左）与 KV Cache 双引擎异构搬运架构（右）</text>\n\n  <!-- Left: Token Bitmask 3-branch fast path -->\n  <rect x=\"18\" y=\"42\" width=\"414\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"225\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">左侧：128-bit 向量原地掩码三分支（压缩 32 倍）</text>\n  <text x=\"34\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">取反并截取当前包 mask = (~bitmask &gt;&gt; shift) &amp; kPackedMask</text>\n\n  <rect x=\"34\" y=\"100\" width=\"382\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"48\" y=\"119\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">快路径 1：mask == 0（整包 4/8 词元全合法）</text>\n  <text x=\"48\" y=\"137\" font-size=\"12\" fill=\"var(--foreground)\">直接跳过！0 次 Logits 读、0 次写（自由文本极速通过）</text>\n\n  <rect x=\"34\" y=\"154\" width=\"382\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"48\" y=\"173\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">快路径 2：mask == 全 1（整包全禁用，JSON 占 99%）</text>\n  <text x=\"48\" y=\"191\" font-size=\"12\" fill=\"var(--foreground)\">直接 128-bit 覆写 -∞ 向量！省去一半 HBM 读流量！</text>\n\n  <rect x=\"34\" y=\"208\" width=\"382\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"48\" y=\"227\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">混合路径 3：部分允许部分禁用（稀少边界包）</text>\n  <text x=\"48\" y=\"245\" font-size=\"12\" fill=\"var(--foreground)\">128-bit 读入寄存器 → 逐位替换 -∞ → 128-bit 合并写回</text>\n\n  <!-- Right: KV Transfer Dual Engines -->\n  <rect x=\"448\" y=\"42\" width=\"414\" height=\"236\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"655\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">右侧：KV Cache 异步搬运双引擎与布局即时重排</text>\n\n  <rect x=\"464\" y=\"80\" width=\"382\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"478\" y=\"100\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">引擎 A：SM 线程束零拷贝搬运核（支持任意跨布局重排）</text>\n  <text x=\"478\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• cudaHostGetDevicePointer 映射 CPU 锁页内存直通 PCIe</text>\n  <text x=\"478\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• block_quota 限制 SM 配额防饿死计算；ld.nc + st.cg 护 L1</text>\n  <text x=\"478\" y=\"156\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 编译期模板一步实现 LF ↔ PF ↔ PH 重排（MLA 跳过 V）</text>\n\n  <rect x=\"464\" y=\"176\" width=\"382\" height=\"86\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"478\" y=\"196\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">引擎 B：Copy Engine 硬件 DMA 拷贝（零 SM 算力占用）</text>\n  <text x=\"478\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">• 连续索引区间合并（Run Coalescing）大幅削减 DMA 次数</text>\n  <text x=\"478\" y=\"234\" font-size=\"12\" fill=\"var(--foreground)\">• CUDA 12.8+ 单次 cudaMemcpyBatchAsync 批量提交千页</text>\n  <text x=\"478\" y=\"252\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 按 Runtime 版本（非 Driver）区分 8/9 参 ABI 防段错误！</text>\n</svg>",
+      "svg_caption": "图 1：结构化解码 128-bit 三分支位掩码（左）与 KV Cache 双引擎异步搬运架构（右）"
+    },
+    {
+      "badge": "二、KV Cache 异步搬运引擎 A：SM 节流与编译期跨布局重排",
+      "title": "零拷贝直通 CPU 锁页池、SM 配额节流防饥饿与 LF ↔ PF ↔ PH 即时转置",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>在现代长上下文与分层缓存推理系统（如 SGLang HiCache）中，单张 GPU 显存难以装下所有历史会话的 KV Cache，必须频繁在 GPU 显存与主机 CPU 大容量内存之间异步换出（Offload）和换入（Prefetch）。然而 KV Cache 异步搬运远不是一次简单的整块显存拷贝，它同时纠缠着三大系统难题：</p>\n<ul>\n  <li><strong>物理页高度离散且横跨数十层：</strong>由于 PagedAttention 按页动态分配，一段连续对话的 KV 页在显存池中呈随机散列分布，且横跨 32~80 个 Transformer 层。</li>\n  <li><strong>异构存储布局天然冲突：</strong>GPU 端为了逐层计算注意力时合并访存，采用<strong>层优先布局（Layer-First, LF）</strong>，甚至每层独立分配非连续显存指针表；而 CPU 内存池或外部存储为了按整页一次性落盘或跨节点搬运，更青睐<strong>页优先布局（Page-First, PF）</strong>或<strong>页-头融合布局（Page-Head, PH）</strong>。</li>\n  <li><strong>后台搬运绝不能饿死前台推理计算：</strong>KV 卸载往往在独立 CUDA 流中与主计算流（Attention/GEMM）并发执行，如果搬运核占满整卡 132 颗 SM，前台推理延迟将瞬间抖动飙升！</li>\n</ul>\n<p>为此，KV 搬运引擎 A 打造了基于 <strong>SM 线程束零拷贝搬运核</strong>的精细架构：首先在主机端调用零拷贝映射接口将 CPU 锁页内存直接映射进 GPU 统一地址空间，让 GPU 线程束无需发起数千次驱动 DMA 命令就能直接跨 PCIe 读写主机内存；其次引入严格的<strong>线程块配额节流（Block Quota）</strong>——强制将启动的总块数限制在极小的配额（例如仅占用 4~8 颗 SM，足以跑满 PCIe Gen5 约 64 GB/s 双向带宽！），并通过静态计算“每线程束负责页数”把剩余绝大部分 SM 完整让渡给前台计算核！</p>\n<p>在单页搬运微架构上，引擎 A 以 1 个线程束（32 线程）为原子拷贝粒度，在 CUDA 平台上显式采用<strong>只读非相干 64 位加载</strong>与<strong>绕过 L1 的全局缓存存储（st.global.cg）</strong>（在 ROCm 平台上则对 16 字节对齐地址使用 128 位非时态流式指令），彻底杜绝流式 KV 数据冲刷 L1 缓存中的热点激活。更精妙的是，源地址与目标地址的计算函数作为<strong>编译期模板参数</strong>内联注入核函数，使单次核函数搬运即可零分支同时完成 LF ↔ PF ↔ PH 任意组合的跨布局即时转置，且针对 DeepSeek MLA 压缩缓存自动在编译期裁剪掉 V 缓存的搬运分支，做到零冗余指令！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、KV Cache 异步搬运引擎 B：零 SM 占用 DMA 与容器 ABI 防崩法则",
+      "title": "连续区间合并、cudaMemcpyBatchAsync 批量引擎与 Runtime/Driver ABI 陷阱",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>当集群负载极高、哪怕 4 颗 SM 都不愿分给后台数据搬运，或者传输粒度本身已经对齐为规整的整页块时，系统自动切换至<strong>KV 搬运引擎 B——完全不占用任何 SM 算力的硬件拷贝引擎（Copy Engine DMA）</strong>。</p>\n<p>要让硬件 DMA 跑出极限吞吐，必须解决“数万个零散小页把 CPU 驱动提交队列堵死”的痛点，引擎 B 逐级施展了两项系统绝活：</p>\n<ul>\n  <li><strong>连续物理区间合并（Run Coalescing）：</strong>在直接多页搬运路径中，主机端先线性扫描源/目标页索引数组：只要检测到相邻两项同时满足“源索引步进为 1 且目标索引步进为 1”，就将其无缝粘连为一段更长的连续区间，直到断点处才发起一次异步整段拷贝。当 Radix 缓存命中一段连续分配的长前缀时，成百上千次碎片拷贝瞬间坍缩为屈指可数的几次大块 DMA！</li>\n  <li><strong>批量异步 DMA 引擎（cudaMemcpyBatchAsync）：</strong>在跨布局（如 LF ↔ PF）且整页不连续时，即便合并后仍有“页数 × 层数 × 2”高达数千次独立拷贝请求。在 CUDA 12.8 及以上平台，引擎 B 把这数千组源地址、目标地址与字节长度一次性打包进扁平指针数组，附带源/目标物理位置提示（Device/Host）与流序访问属性，通过<strong>单次批量异步拷贝接口</strong>交给 GPU 硬件拷贝引擎统一调度执行，且在提前完整校验完所有区间的越界合法性后才发起提交，确保非法参数绝不会留下“搬了一半的脏数据”！</li>\n</ul>\n<p>尤为珍贵的是真实生产环境踩坑凝练出的一条<strong>动态符号与 ABI 兼容性铁律</strong>：CUDA 13.0 对批量异步拷贝接口做了不向后兼容的函数签名变更——移除了 CUDA 12.8/12.9 版本中的第 8 个错误下标输出参数（从 9 参数变为 8 参数）！在现代云原生容器化部署中，“宿主机已升级 CUDA 13 驱动 + 容器镜像内仍打包 CUDA 12 运行时库（libcudart）”的混合环境极为普遍。由于动态链接解析出的符号实体完全由进程内加载的<strong>运行时库（Runtime）</strong>决定而非宿主机内核驱动，如果错误地依据驱动版本号去决定按 8 参数还是 9 参数调用，函数指针传参错位会把流句柄当成输出指针解引用，瞬间引爆进程段错误（Segfault）！因此工业实现采用“双重门控”：先查驱动版本 ≥ 12080 确认硬件驱动支持能力，再通过进程内静态缓存的<strong>运行时版本号（cudaRuntimeGetVersion ≥ 13000）</strong>精准匹配 8 参或 9 参函数签名，遇到老驱动或不支持的默认空流则静默优雅降级至逐段异步拷贝。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、线上静默损坏终极防线：KV Cache Canary 四重纵深校验",
+      "title": "用区块链式前缀哈希与多源真实载荷指纹，把偶发胡言乱语定格为确定性取证",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>随着推理引擎同时叠加前缀树缓存（Radix Cache）、分层异步卸载（HiCache）、PD 分离 RDMA 传输、投机解码树回滚与 CUDA 图静态池复用，一类最令线上运维闻风丧胆的幽灵故障浮出水面——<strong>KV Cache 静默数据损坏（Silent Data Corruption, SDC）或页表错乱</strong>：某条请求复用了被异步覆盖了一半的脏页、或者某个槽位的物理页被错误映射到了另一段历史前缀，模型不会报错崩溃，而是悄无声息地输出逻辑崩坏的胡言乱语！</p>\n<p>为了在微秒级开销下构筑零盲区的线上免疫防线，SGLang 专门设计了硬件级 <strong>KV Canary（金丝雀）完整性校验核函数</strong>。系统为每个 KV 物理槽位开辟一个极轻量的伴生元数据记录（存放 4 个 64 位整型字段），在每次 KV 写入时同步打下“金丝雀指纹”，而在进入注意力计算前由校验核并发核验<strong>四重纵深防线</strong>：</p>\n<table class=\"tb-table\">\n  <thead>\n    <tr><th>纵深校验层级</th><th>核验内容与数学构造</th><th>精准捕获的故障类型</th></tr>\n  </thead>\n  <tbody>\n    <tr>\n      <td><strong>第 1 维：词元身份校验</strong></td>\n      <td>比对槽位记录的词元编号与调度计划预期词元编号（支持编译期模板按需开关）。</td>\n      <td>单槽页表指针指错、旧请求槽位未清理即被新请求误复用。</td>\n    </tr>\n    <tr>\n      <td><strong>第 2 维：序列位置校验</strong></td>\n      <td>比对槽位记录的位置编号与当前推理计划预期位置。</td>\n      <td>旋转位置编码（RoPE）错位、投机回滚偏移算错。</td>\n    </tr>\n    <tr>\n      <td><strong>第 3 维：前缀链式哈希校验</strong></td>\n      <td>读取当前槽位记录的前驱链哈希，同时按前驱槽位编号现算高雪崩混合哈希 <code>splitmix64_mix3(前驱哈希, 前驱词元, 前驱位置)</code>（序列首槽锚定全局常量）逐位比对。</td>\n      <td><strong>前缀树分叉错接或任意历史祖先槽被悄悄篡改！</strong>即便当前槽本身词元与位置无误，祖先链哈希也会雪崩失配！</td>\n    </tr>\n    <tr>\n      <td><strong>第 4 维：真实 KV 载荷指纹校验</strong></td>\n      <td>通过固定 4 源槽接口（兼容独立 K/V 或 MLA 多缓冲）以 128 位向量读取真实 KV 显存载荷，逐 64 位字以 SplitMix64 异或折叠算出指纹比对。支持<strong>关闭 / 局部首 16 字节抽检 / 全载荷校验</strong>三档开销可调模式！</td>\n      <td><strong>直接揪出真实 KV 载荷损坏！</strong>精准定位元数据无误但 DMA 异步传输竞态未落盘、显存越界踩踏或 GPU 硬件静默位翻转！</td>\n    </tr>\n  </tbody>\n</table>\n<p>更值得称道的是该核函数对 <strong>CUDA Graph 的原生友好设计</strong>：无论当前批次需要校验 10 个还是 10 万个槽位，核函数始终以固定的持久化网格（64 块 × 512 线程）启动，通过读取设备显存中的使能开关（关闭时全核瞬间退出）和动态有效条目数控制网格跨步循环边界，实现静态图捕获后随时零重建动态热启停线上巡检！</p>",
+      "svg": "<svg viewBox=\"0 0 880 286\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"880\" height=\"286\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"440\" y=\"26\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图 2：KV Cache Canary 四重纵深完整性校验与系统级无锁故障取证架构</text>\n\n  <!-- Chain Hash -->\n  <rect x=\"18\" y=\"46\" width=\"278\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <rect x=\"18\" y=\"46\" width=\"278\" height=\"28\" rx=\"8\" fill=\"var(--primary)\"/>\n  <text x=\"157\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">① SplitMix64 前缀哈希链防错换</text>\n  <text x=\"32\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">前驱槽 prev_slot 存 (tok, pos, h_prev)</text>\n  <text x=\"32\" y=\"116\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">H_exp = splitmix64_mix3(h_p, t_p, p_p)</text>\n  <text x=\"32\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">首槽锚定 splitmix64(kAnchor)</text>\n  <rect x=\"30\" y=\"152\" width=\"254\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"157\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">任意历史前缀被篡改或复用错页</text>\n  <text x=\"157\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">整条链哈希雪崩失配，即刻捕获！</text>\n\n  <!-- Real KV Fold -->\n  <rect x=\"310\" y=\"46\" width=\"268\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <rect x=\"310\" y=\"46\" width=\"268\" height=\"28\" rx=\"8\" fill=\"var(--warning)\"/>\n  <text x=\"444\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">② 多源真实 KV 载荷指纹防 SDC</text>\n  <text x=\"324\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">固定 4 源槽 ABI (K/V/MLA 缓冲)</text>\n  <text x=\"324\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">128-bit uint4 向量读载荷字节</text>\n  <text x=\"324\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">三档模式：Off / Partial(16B) / Full</text>\n  <rect x=\"322\" y=\"152\" width=\"244\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"444\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">逐 64 位字 splitmix64 异或折叠</text>\n  <text x=\"444\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直击 DMA 竞态与显存静默损坏！</text>\n\n  <!-- Violation Sink & Reduction -->\n  <rect x=\"592\" y=\"46\" width=\"270\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <rect x=\"592\" y=\"46\" width=\"270\" height=\"28\" rx=\"8\" fill=\"var(--success)\"/>\n  <text x=\"727\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">③ 无锁故障环 + 32 倍减原子计数</text>\n  <text x=\"606\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">四位掩码汇集 Token/Pos/Chain/KV 错</text>\n  <text x=\"606\" y=\"116\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">异常写 violation_ring + threadfence_sys</text>\n  <text x=\"606\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">固定 64 块 × 512 线程 (CUDA Graph 友好)</text>\n  <rect x=\"604\" y=\"152\" width=\"246\" height=\"54\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"727\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">宽度 32 子组规约（兼容 Wave64）</text>\n  <text x=\"727\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每 32 线程仅 1 次全局原子写计数！</text>\n\n  <rect x=\"18\" y=\"234\" width=\"844\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"257\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">系统防护闭环：设备侧 verify_enable 零开销开关 + 4 项比特级根因取证，把隐蔽线上“幻觉事故”当场定格为确定性告警！</text>\n</svg>",
+      "svg_caption": "图 2：KV Canary 四重纵深校验（前缀雪崩链 + 多源真实 KV 载荷指纹 + 系统级无锁故障环 + 跨平台分层计数）"
+    },
+    {
+      "badge": "五、生产可观测性的底层微架构铁律",
+      "title": "跨平台 Wave64 安全的 32 通道分层原子计数与系统级围栏故障落盘",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>即便是看似简单的“记录校验异常”和“统计本轮校验总槽数”两项收尾工作，在数万并发线程的 GPU 上如果随手写就，也会埋下严重的性能陷阱、跨平台隐患或故障现场丢失事故。Canary 校验核展示了两条教科书级的底层并发铁律：</p>\n<p><strong>铁律一：宽度 32 跨平台安全分层规约，把全局健康计数原子争用暴降 32 倍。</strong>线上巡检需要统计一个总健康计数器（已校验槽位总数），以便监控大盘确认金丝雀核确实在正常运转而非空转。如果 32,768 条线程在每校验 1 个槽位时都直接向同一个 64 位全局计数器发起原子加，将引发毁灭性的 L2 原子锁风暴！优化的第一步是每条线程在跨步循环中仅累加私有寄存器局部变量；退出循环后，并非由每条线程直接原子加，而是先执行线程束级寄存器异或归约汇总，再仅由每组 0 号代表线程发起一次全局原子加——<strong>瞬间将原子写争用削减 32 倍</strong>！更精巧的是，为了同时兼容 NVIDIA GPU（32 线程 Warp）和 AMD GPU（ROCm 64 线程 Wavefront），代码严禁手写跨越 32 通道边界的全波前洗牌，而是显式限定规约宽度为 <strong>32 通道子组</strong>：在 Wave64 上一个波前自动拆为两个独立的 32 通道子组，各自以第 0 和第 32 通道为代表提交聚合计数，彻底消除跨架构漏计 Bug！</p>\n<p><strong>铁律二：无锁有界故障环 + 系统级内存围栏确保宕机前死守取证现场。</strong>只有当四维故障位掩码非零（即确实捕捉到了极罕见的静默损坏）时，线程才进入故障记录慢路径：先对环形写入游标执行一次原子自增抢占唯一槽位号，并严格校验槽位号小于环容量防止异常风暴写穿缓冲区；随后将核函数类型、物理槽位号、位置、实存词元、预期词元、实存与预期链哈希以及 4 位故障根因掩码共 8 个完整取证字段写入环形日志槽；最关键的是最后一句——<strong>必须显式执行系统级内存围栏（__threadfence_system）</strong>！普通设备级围栏只保证 GPU 内部其他 SM 可见，而线上监控往往由主机端 CPU 轮询或紧随其后触发紧急崩溃转储；唯有系统级围栏才能强制将故障记录刷出 GPU 缓存域直达全系统一致性视图，保证哪怕下一微秒系统宕机，工程师也一定能拿到第一手完整“黑匣子”证据！</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "系统特种融合算子协同推演沙盘（位掩码三分支 → KV 双引擎搬运 → Canary 四维取证）",
+    "subtitle": "纵览生产推理引擎三大底层特种核的硬件状态机：从 128-bit 三分支原地词汇屏蔽，到 SM 配额节流与批量 DMA ABI 防护，再到四重纵深 Canary 校验与系统级故障黑匣子落盘。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 结构化词汇位掩码",
+        "title": "128-bit 三分支快路径：全允许零访存，全禁用纯写省 50% 带宽",
+        "desc": "面向 128K 词表 BF16 输出，将合法表压缩 32 倍为仅 16 KB 位掩码。每线程取反截出 8 比特子掩码：全 0 合法包直接跳过（0 读 0 写）；JSON 严约束下占 98%+ 的全 1 禁用包直接 128-bit 纯写 -∞（省去读取原 Logits 的一半带宽）；仅极少数混合包执行读-改-写。",
+        "metrics": [
+          {
+            "label": "掩码空间压缩比",
+            "value": "32× (仅 16 KB)",
+            "tone": "success"
+          },
+          {
+            "label": "全禁用包省带宽",
+            "value": "省 50% Logits 读",
+            "tone": "success"
+          },
+          {
+            "label": "额外显存分配",
+            "value": "0 Bytes (原地)",
+            "tone": "primary"
+          },
+          {
+            "label": "向量化包宽度",
+            "value": "128-bit (float4)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：128K 词表非法 Logits 已原地置 -∞，仅开启语法约束的请求子集经间接索引数组被精准触达。",
+        "points": [
+          "位掩码取反后 0 代表保留、1 代表屏蔽，使“全允许跳过”与“全禁用纯写”都能用单次整数相等判断极速分流。",
+          "按 batch 大小动态切换每线程 4/8/16/32 比特，兼顾单请求铺满 SM 与大批量摊薄块开销。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：JSON 结构化解码 128K 词表原地位掩码——128-bit 向量三分支带宽过滤</text>\n\n  <rect x=\"22\" y=\"46\" width=\"244\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"144\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">包 A：bitmask 8 位全 1</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">原始位：1111_1111 (全允许)</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">取反后：0000_0000 == 0</text>\n  <text x=\"38\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 命中快路径 1：continue!</text>\n  <text x=\"38\" y=\"172\" font-size=\"12\" fill=\"var(--muted-foreground)\">Logits HBM 读：0 字节</text>\n  <text x=\"38\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">Logits HBM 写：0 字节</text>\n  <text x=\"38\" y=\"220\" font-size=\"12\" fill=\"var(--primary)\">仅花 1 字节掩码读即放行 8 词!</text>\n\n  <rect x=\"286\" y=\"46\" width=\"248\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"410\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">包 B：bitmask 8 位全 0</text>\n  <text x=\"302\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">原始位：0000_0000 (全禁用)</text>\n  <text x=\"302\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">取反后：1111_1111 == 0xFF</text>\n  <text x=\"302\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 命中快路径 2：纯写 -∞!</text>\n  <text x=\"302\" y=\"172\" font-size=\"12\" fill=\"var(--muted-foreground)\">Logits HBM 读：0 字节 (省50%!)</text>\n  <text x=\"302\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">Logits HBM 写：16B (float4)</text>\n  <text x=\"302\" y=\"220\" font-size=\"12\" fill=\"var(--success)\">JSON 语法受限态占比 &gt; 98%!</text>\n\n  <rect x=\"554\" y=\"46\" width=\"244\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"676\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">包 C：bitmask = 0100_0010</text>\n  <text x=\"570\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">含 2 个合法 JSON 符 + 6 禁词</text>\n  <text x=\"570\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">取反后：1011_1101 (混合)</text>\n  <text x=\"570\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">→ 混合 RMW 路径：</text>\n  <text x=\"570\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">1. 128-bit 读 8 个 BF16</text>\n  <text x=\"570\" y=\"194\" font-size=\"12\" fill=\"var(--foreground)\">2. 寄存器内 6 槽置 -INF</text>\n  <text x=\"570\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">3. 128-bit 原地合并写回</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步 · KV SM 节流跨布局搬运",
+        "title": "零拷贝映射 CPU 锁页内存，4 颗 SM 节流直传并同步完成 LF→PF 转置",
+        "desc": "HiCache 将 128 个离散页跨 32 层卸载到 CPU：引擎 A 用 cudaHostGetDevicePointer 零拷贝映射主机锁页池，通过 block_quota=4 严控仅用 4 颗 SM 跑满 PCIe 带宽（其余 SM 全速算推理），借 ld.nc + st.cg 绕过 L1 缓存并经编译期偏移模板一步完成 LF→PF 布局重排。",
+        "metrics": [
+          {
+            "label": "SM 配额节流",
+            "value": "仅占 4 颗 SM",
+            "tone": "success"
+          },
+          {
+            "label": "L1 缓存保护",
+            "value": "st.global.cg 绕L1",
+            "tone": "success"
+          },
+          {
+            "label": "跨布局转置",
+            "value": "LF→PF 单核同步完",
+            "tone": "primary"
+          },
+          {
+            "label": "MLA 缓存裁剪",
+            "value": "编译期跳过 V 搬运",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：128 个离散页的 32 层 KV 数据已按页优先紧凑排入 CPU 内存，前台推理延迟零抖动。",
+        "points": [
+          "源/目标地址偏移函数通过 C++ 编译期模板注入，杜绝内层循环分支开销，兼容非连续层基址指针表。",
+          "在 ROCm 平台上自动对 16B 对齐地址切用 128-bit 非时态流式加载/存储，以更少 CU 吃满主机互连。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：KV 异步卸载（引擎 A）——SM 配额节流、零拷贝映射与 LF→PF 即时重排</text>\n\n  <rect x=\"22\" y=\"46\" width=\"376\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"210\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 侧 Layer-First 离散页池（32 层 × 分散页）</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 任务：将 128 个离散页跨 32 层卸载至 CPU 锁页内存</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 节流配额：block_quota = 4（仅用 4 颗 SM 搬运！）</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 每块 8 Warps → 共 32 Warps，每 Warp 管 4 页</text>\n  <text x=\"38\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 其余 128 颗 SM 丝毫不受干扰，满血并行跑推理！</text>\n  <text x=\"38\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">• 源地址查 layer_base_tbl[layer] + src_page × item</text>\n  <text x=\"38\" y=\"218\" font-size=\"12\" fill=\"var(--primary)\">• PTX 流式读 ld.global.nc.b64 + 绕 L1 写 st.global.cg.b64</text>\n\n  <line x1=\"402\" y1=\"143\" x2=\"430\" y2=\"143\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"434\" y=\"46\" width=\"362\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">CPU 锁页内存 Page-First 紧凑池（零拷贝映射）</text>\n  <text x=\"450\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• cudaHostGetDevicePointer 暴露给 GPU 虚拟地址</text>\n  <text x=\"450\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 目标地址 = dst_base + dst_page × page_dim + layer × item</text>\n  <rect x=\"448\" y=\"136\" width=\"334\" height=\"50\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"615\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单次核函数同时完成跨 PCIe 传输 + 布局转置!</text>\n  <text x=\"615\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同一页的全部 32 层连续排列，后续落盘仅需 1 次 I/O</text>\n  <text x=\"450\" y=\"214\" font-size=\"12\" fill=\"var(--warning)\">注：DeepSeek MLA 模板置 IsMLA=true 自动跳过 V 缓存</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步 · Copy Engine 批量 DMA",
+        "title": "零 SM 算力占用：连续区间合并与 cudaMemcpyBatchAsync 双 ABI 自适配",
+        "desc": "切换至零 SM 占用的硬件 Copy Engine：先将 src_diff==1 且 dst_diff==1 的连续索引合并成大块减少提交，再在 CUDA 12.8+ 上用 cudaMemcpyBatchAsync 一次性打包提交全部跨层页段，并严格按静态缓存的 cudaRuntimeGetVersion（非驱动版本）选择 8 参或 9 参 ABI 签名防容器段错误。",
+        "metrics": [
+          {
+            "label": "SM 算力占用",
+            "value": "0 颗 SM (纯 DMA)",
+            "tone": "success"
+          },
+          {
+            "label": "区间合并压缩",
+            "value": "6 散页 → 2 大段",
+            "tone": "success"
+          },
+          {
+            "label": "ABI 判定依据",
+            "value": "Runtime 版本号",
+            "tone": "warning"
+          },
+          {
+            "label": "异常原子防脏写",
+            "value": "提交前全计划校验",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：全部异步拷贝已零 SM 开销注入硬件拷贝队列，容器跨 CUDA 12/13 环境 100% 免疫段错误。",
+        "points": [
+          "混合容器（宿主机 CUDA 13 驱动 + 容器 CUDA 12 libcudart）中，dlsym 符号属于 Runtime，按 Driver 版本分发必崩！",
+          "所有区间边界在提交任何异步拷贝前统一校验，防止中段报错导致目标张量处于半新半旧的污染状态。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：KV 异步搬运（引擎 B）——硬件 DMA 区间合并、批量提交与 Runtime ABI 防护</text>\n\n  <rect x=\"22\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 连续索引区间合并（Run Coalescing）</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">输入 src_indices = [10, 11, 12, 13,  40, 41]</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">输入 dst_indices = [ 0,  1,  2,  3,  20, 21]</text>\n  <text x=\"38\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">合并判据：src_diff == 1 &amp;&amp; dst_diff == 1</text>\n  <text x=\"38\" y=\"170\" font-size=\"12\" fill=\"var(--primary)\">→ 6 次离散词元拷贝压缩为仅 2 段大块连续传输：</text>\n  <text x=\"38\" y=\"192\" font-size=\"12\" fill=\"var(--foreground)\">  段 1：[10..13]→[0..3] (len=4)；段 2：[40..41]→[20..21]</text>\n  <text x=\"38\" y=\"218\" font-size=\"12\" fill=\"var(--muted-foreground)\">全程交由独立硬件 Copy Engine 执行，消耗 0 颗 SM!</text>\n\n  <rect x=\"422\" y=\"46\" width=\"374\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② cudaMemcpyBatchAsync 与容器 ABI 防段错误</text>\n  <text x=\"438\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 千页 × 32 层 K/V 打包为单次硬件批量 DMA 提交</text>\n  <text x=\"438\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 附带 srcLocHint / dstLocHint 与流序访问属性</text>\n  <rect x=\"436\" y=\"132\" width=\"346\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"609\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">关键坑：CUDA 13 移除了 failIdx 参数 (9 参→8 参)!</text>\n  <text x=\"609\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">容器内 cu12 libcudart 配宿主机 cu13 驱动时，必须按</text>\n  <text x=\"609\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">cudaRuntimeGetVersion() (非 Driver!) 选 ABI 签名!</text>\n  <text x=\"438\" y=\"220\" font-size=\"12\" fill=\"var(--muted-foreground)\">旧驱动或默认 NULL 流自动优雅降级至 cudaMemcpyAsync</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步 · KV Canary 四重纵深校验",
+        "title": "重算前驱 SplitMix64 哈希链 + 折叠真实 KV 16B 指纹揪出静默损坏",
+        "desc": "持久化固定网格（64×512）校验核读取槽位 1042：词元、位置及沿前驱槽 1041 重算的 SplitMix64 哈希链全部通过，但在 Partial 模式下用 uint4 读入真实 K/V 缓冲首 16 字节并折叠比对时，精准命中 Bit 3（RealKvHashMismatch），将“DMA 竞态/静默位翻转”与“页表错乱”一刀区分！",
+        "metrics": [
+          {
+            "label": "网格与图兼容",
+            "value": "固定 64×512 块",
+            "tone": "primary"
+          },
+          {
+            "label": "前缀哈希链校验",
+            "value": "通过 ✓ (页表正常)",
+            "tone": "success"
+          },
+          {
+            "label": "真实 KV 指纹",
+            "value": "失配 ✗ (揪出真凶)",
+            "tone": "warning"
+          },
+          {
+            "label": "热开关成本",
+            "value": "*verify_enable==0 秒退",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：四维故障位掩码精准定罪 RealKvHashMismatch，锁定槽位 1042 的真实 KV 载荷静默损坏！",
+        "points": [
+          "Partial 模式仅校验每源首 16 字节（单条 uint4 加载），以极低显存流量捕捉整页未搬完或错页覆写事故。",
+          "固定 4 源槽 ABI 让同一份核函数同时覆盖常规独立 K/V 缓冲、MLA 联合缓冲及辅助缩放因子缓冲。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：KV Canary 完整性核验——前缀哈希链重算 + 多源真实 KV 载荷 16B 指纹比对</text>\n\n  <rect x=\"22\" y=\"46\" width=\"378\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"211\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">待验槽位 slot = 1042（固定 64×512 持久化网格）</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">① 检查 *verify_enable != 0，界定 active 有效项</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">② 读 Canary 4 字段：token=884, pos=15, chain, kv_hash</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">③ 沿 prev_slot=1041 重算前驱链哈希：</text>\n  <text x=\"38\" y=\"162\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">   expected_chain == stored_chain ✓ (前缀链完整!)</text>\n  <text x=\"38\" y=\"186\" font-size=\"12\" fill=\"var(--foreground)\">④ 128-bit uint4 读取真实 K/V 缓冲首 16B (Partial 模式)</text>\n  <text x=\"38\" y=\"210\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">   发现 expected_kv_hash ≠ stored_kv_hash ✗ !</text>\n\n  <line x1=\"404\" y1=\"143\" x2=\"430\" y2=\"143\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"434\" y=\"46\" width=\"362\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"615\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">四维故障位掩码精准定罪（Zero False-Negative）</text>\n  <text x=\"450\" y=\"98\" font-size=\"12\" fill=\"var(--success)\">• Bit 0 (ChainHashMismatch)：0 (正常)</text>\n  <text x=\"450\" y=\"122\" font-size=\"12\" fill=\"var(--success)\">• Bit 1 (TokenMismatch)    ：0 (正常)</text>\n  <text x=\"450\" y=\"146\" font-size=\"12\" fill=\"var(--success)\">• Bit 2 (PositionMismatch) ：0 (正常)</text>\n  <text x=\"450\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• Bit 3 (RealKvHashMismatch)：1 ← 揪出真凶!</text>\n  <rect x=\"448\" y=\"184\" width=\"334\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"615\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">定性诊断：页表元数据未错，但真实 KV 显存被篡改/未搬完!</text>\n  <text x=\"615\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接区分“调度器页表 Bug”与“DMA 竞态/显存硬件静默错”</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步 · 无锁取证环与跨平台计数",
+        "title": "系统级围栏落盘黑匣子日志，32 通道子组规约削减 32 倍原子争用",
+        "desc": "发现异常的线程原子抢占故障环槽位、写出 8 字段完整取证现场并执行 __threadfence_system() 确保 CPU/宕机转储立即可见；随后全核所有线程通过宽度严格限定为 32 的跨架构子组异或规约汇总有效校验槽数，每 32 线程仅 1 次全局原子写更新健康计数大盘。",
+        "metrics": [
+          {
+            "label": "故障可见域",
+            "value": "System 全系统围栏",
+            "tone": "warning"
+          },
+          {
+            "label": "故障环越界防护",
+            "value": "seq < ring_capacity",
+            "tone": "success"
+          },
+          {
+            "label": "全局原子降幅",
+            "value": "暴降 32 倍争用",
+            "tone": "success"
+          },
+          {
+            "label": "跨平台 Wave 兼容",
+            "value": "CUDA32 & ROCm64",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：黑匣子故障现场已跨越内存域安全落盘，健康大盘精准记账，巡检核毫秒级无感收官！",
+        "points": [
+          "__threadfence_system() 比设备级 __threadfence() 跨越更广的一致性边界，确保主机侧 CPU 立刻读到无撕裂故障行。",
+          "显式宽度 32 子组规约在 ROCm Wave64 上拆成 2 个独立子组各自提交，避免手写全波前洗牌跨界导致漏计。"
+        ],
+        "svg": "<svg viewBox=\"0 0 820 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"260\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：系统级无锁故障环取证落盘与跨架构 32 通道分层健康计数归约</text>\n\n  <rect x=\"22\" y=\"46\" width=\"380\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">① 故障现场原子落盘（record_violation）</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. seq = atomicAdd(sink.write_index, 1) 无锁抢槽</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">2. 校验 seq &lt; ring_capacity 绝不越界写坏显存</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">3. 完整写出 8 字段现场：slot/pos/token/hash/fail_bits</text>\n  <rect x=\"36\" y=\"156\" width=\"352\" height=\"70\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"212\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4. 关键收尾：执行 __threadfence_system()!</text>\n  <text x=\"212\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">保证异常记录跨越 GPU/CPU 内存域立即可见，</text>\n  <text x=\"212\" y=\"215\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">哪怕下一微秒触发断言停机也不丢故障现场！</text>\n\n  <rect x=\"422\" y=\"46\" width=\"374\" height=\"194\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"609\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 宽度 32 跨架构分层健康计数（降 32 倍原子争用）</text>\n  <text x=\"438\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 网格跨步循环内仅递增私有寄存器 local_active_count</text>\n  <text x=\"438\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 循环末调用 warp::reduce_sum&lt;32&gt;(local_active_count)</text>\n  <text x=\"438\" y=\"140\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 每 32 通道子组仅 lane%32==0 发起 1 次 atomicAdd!</text>\n  <rect x=\"436\" y=\"156\" width=\"346\" height=\"70\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"609\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨 CUDA (Warp=32) 与 ROCm (Wave=64) 架构安全!</text>\n  <text x=\"609\" y=\"197\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Wave64 自动切为 2 个独立 32 通道子组各自归约，</text>\n  <text x=\"609\" y=\"215\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全局 slot_run_counter 原子争用流量暴降 32 倍！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "结合 SGLang 生产代码库中结构化语法掩码、KV 异构搬运与 Canary 线上完整性巡检三份真实源码，逐行核对三分支快路径、双引擎与 ABI 签名防护以及系统级故障取证的底层实现。",
+    "dictionary": [
+      {
+        "concept": "三分支向量化原地词汇位掩码核",
+        "symbol": "LogitsBitmaskKernel<T, PackedT, kBitsPerThread>",
+        "file": "python/sglang/kernels/aot/csrc/grammar/apply_token_bitmask_inplace_cuda.cu",
+        "note": "对取反子掩码做全 0 跳过、全 1 纯写 -INF、混合 RMW 三分支分流，并按行步长自适应 float4 128-bit 向量化。"
+      },
+      {
+        "concept": "SM 线程束零拷贝跨布局 KV 搬运核",
+        "symbol": "transfer_kernel_impl / transfer_item_warp / block_quota",
+        "file": "python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu",
+        "note": "借 cudaHostGetDevicePointer 映射 CPU 锁页内存、block_quota 节流 SM、ld.nc+st.cg 护 L1，编译期模板完成 LF/PF/PH 转置。"
+      },
+      {
+        "concept": "硬件 Copy Engine 批量异步拷贝与 ABI 防护",
+        "symbol": "transfer_kv_page_first_direct_impl / cudaMemcpyBatchAsync",
+        "file": "python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu",
+        "note": "单次提交千段跨层页 DMA，静态缓存 cudaRuntimeGetVersion 精准辨识 CUDA 12(9参)/13(8参) 签名防止容器段错误。"
+      },
+      {
+        "concept": "KV Canary 四重纵深校验持久化核",
+        "symbol": "canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN>",
+        "file": "python/sglang/kernels/jit/csrc/kv_canary/canary_verify.cuh",
+        "note": "固定 64×512 网格兼容 CUDA Graph，一次核验词元、位置、前缀哈希链与真实 KV 载荷，末步 32 通道子组规约减 32 倍原子争用。"
+      },
+      {
+        "concept": "SplitMix64 前缀链与多源真实 KV 折叠",
+        "symbol": "compute_slot_hash / real_kv_fold_sources / splitmix64_mix3",
+        "file": "python/sglang/kernels/jit/csrc/kv_canary/canary_common.cuh",
+        "note": "以 uint4 向量化读多源真实 KV 载荷支持 Off/Partial(16B)/Full 三档指纹，前驱哈希链雪崩捕捉前缀错接。"
+      },
+      {
+        "concept": "无锁有界故障环与系统级现场围栏",
+        "symbol": "record_violation (__threadfence_system)",
+        "file": "python/sglang/kernels/jit/csrc/kv_canary/canary_common.cuh",
+        "note": "原子抢占环形日志槽写出 8 字段故障现场后执行系统级围栏，保证主机侧与崩溃转储立即可见。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：原地三分支词汇位掩码",
+        "title": "LogitsBitmaskKernel：32 倍位图压缩、128-bit 三分支剪枝与间接子集索引",
+        "file": "python/sglang/kernels/aot/csrc/grammar/apply_token_bitmask_inplace_cuda.cu",
+        "lines": "L84-L131",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>结构化输出每步需对 128K 词表做合法性屏蔽。朴素布尔掩码体积大 32 倍且全量读-改-写耗费双倍显存流量。本核函数在 <code>logits</code> 上零额外显存原地执行，并按行步长自动选择 <code>float4</code> 128-bit 宽包（每次覆盖 4 个 FP32 或 8 个 BF16/FP16）。</p><p><strong>核心执行逻辑：</strong>① 支持 <code>indices</code> 间接行索引，未开启语法约束的请求零触碰；② 读取 <code>int32</code> 位掩码字并按位取反（使 1=禁用、0=允许），移位截出当前 <code>kAlignment</code> 比特子掩码 <code>bitmask_val</code>；③ <strong>快路径 1</strong>（<code>== 0</code>）直接 <code>continue</code> 实现零读写；<strong>快路径 2</strong>（<code>== kPackedMask</code>）免读原值直接 128-bit 纯写预构 <code>PackedNegativeInfinity</code> 省去一半带宽；仅极少混合包走寄存器读-改-写！</p>",
+        "code": "// 原地 128-bit 向量词汇位掩码：kAlignment = sizeof(float4)/sizeof(T) (BF16 下为 8)\ntemplate <typename T, typename PackedT, int32_t kBitsPerThread>\n__global__ void __launch_bounds__(THREADS_PER_THREAD_BLOCK) LogitsBitmaskKernel(\n    T* __restrict__ logits, const int32_t* __restrict__ bitmask, const int32_t* __restrict__ indices,\n    int32_t vocab_size, int32_t logits_stride, int32_t bitmask_stride) {\n  constexpr int kAlignment = sizeof(PackedT) / sizeof(T);\n  constexpr uint32_t kPackedMask = (1 << kAlignment) - 1; // 全禁用掩码（8元素时为 0xFF）\n\n  // 间接批次索引：仅对开启结构化约束的请求子集行施加掩码，普通请求零开销\n  const int batch_idx = (indices == nullptr) ? blockIdx.y : indices[blockIdx.y];\n  const int block_offset = blockIdx.x * THREADS_PER_THREAD_BLOCK * kBitsPerThread;\n  T* logits_gmem_ptr = logits + batch_idx * logits_stride + block_offset;\n  const int32_t* bitmask_gmem_ptr = bitmask + batch_idx * bitmask_stride + block_offset / BITS_PER_BLOCK;\n  const int bitmask_inner_idx = threadIdx.x % (BITS_PER_BLOCK / kAlignment);\n  T logits_reg[kAlignment];\n\n#pragma unroll\n  for (int offset = threadIdx.x * kAlignment; offset < THREADS_PER_THREAD_BLOCK * kBitsPerThread;\n       offset += THREADS_PER_THREAD_BLOCK * kAlignment) {\n    if (block_offset + offset >= vocab_size) break;\n\n    // 关键取反：将 1=允许/0=禁用 转为 1=待屏蔽/0=保留，并截取当前向量包的 kAlignment 比特\n    const uint32_t bitmask_val =\n        (~bitmask_gmem_ptr[offset / BITS_PER_BLOCK] >> (bitmask_inner_idx * kAlignment)) & kPackedMask;\n\n    if (bitmask_val == 0) {           // 快路径 1：整包全合法 → 0 次 Logits 读、0 次写！\n      continue;\n    }\n    if (bitmask_val == kPackedMask) { // 快路径 2：整包全禁用 → 免读原值，直接 128-bit 纯写 -INF！\n      *reinterpret_cast<PackedT*>(logits_gmem_ptr + offset) = PackedNegativeInfinity<T, PackedT>();\n      continue;\n    }\n    // 慢路径 3（极少数混合边界包）：128-bit 读入寄存器 → 按位覆写 -INF → 128-bit 合并写回\n    *reinterpret_cast<PackedT*>(logits_reg) = *reinterpret_cast<PackedT*>(logits_gmem_ptr + offset);\n#pragma unroll\n    for (int i = 0; i < kAlignment; i++) {\n      if ((bitmask_val >> i) & 1) logits_reg[i] = NegativeInfinity<T>();\n    }\n    *reinterpret_cast<PackedT*>(logits_gmem_ptr + offset) = *reinterpret_cast<PackedT*>(logits_reg);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2：KV 双引擎搬运与 ABI",
+        "title": "transfer.cu：SM 节流流式转置搬运与 cudaMemcpyBatchAsync 双版本 ABI 防护",
+        "file": "python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu",
+        "lines": "L53-L65 & L315-L340 & L1110-L1141",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>解决分层 KV 缓存卸载/换入时的离散页碎片、LF/PF 布局冲突、后台搬运抢占 SM 算力，以及容器化混合环境调用 <code>cudaMemcpyBatchAsync</code> 的段错误陷阱。</p><p><strong>核心执行逻辑：</strong>① <strong>SM 搬运引擎</strong>以 Warp 粒度执行 <code>ld.global.nc.b64</code> + <code>st.global.cg.b64</code>（绕过 L1 防缓存污染），用 <code>block_quota</code> 严格节流 SM 占用，通过编译期模板参数 <code>SrcOffsetFn/DstOffsetFn</code> 与 <code>IsMLA</code> 一次搬运顺带完成跨布局重排并裁剪 MLA 无效 V 缓存；② <strong>Copy Engine 批量 DMA 引擎</strong>先查 <code>cudaDriverGetVersion &gt;= 12080</code> 做能力门控，再用进程内静态缓存的 <code>cudaRuntimeGetVersion &gt;= 13000</code>（绝非 Driver 版本！）精确匹配 8 参/9 参 ABI 签名。</p>",
+        "code": "// 1. SM 搬运微核：每 Warp 搬运一项，显式 ld.nc 读 + st.cg 绕 L1 写，杜绝一次性 KV 污染片上缓存\n__device__ __forceinline__ void\ntransfer_item_warp(int32_t lane_id, const void* src_addr, void* dst_addr, int64_t item_size_bytes) {\n  const uint64_t* __restrict__ src = static_cast<const uint64_t*>(src_addr);\n  uint64_t* __restrict__ dst = static_cast<uint64_t*>(dst_addr);\n  const int total_chunks = item_size_bytes / sizeof(uint64_t);\n#pragma unroll\n  for (int j = lane_id; j < total_chunks; j += WARP_SIZE) {\n    uint64_t tmp;\n    asm volatile(\"ld.global.nc.b64 %0,[%1];\" : \"=l\"(tmp) : \"l\"(src + j) : \"memory\");\n    asm volatile(\"st.global.cg.b64 [%0],%1;\" ::\"l\"(dst + j), \"l\"(tmp) : \"memory\");\n  }\n}\n\n// 2. 编译期跨布局重排搬运核（由 block_quota 限制 SM 配额，不饿死前台计算流）\nfor (int i = 0; i < items_per_warp; ++i) {\n  int64_t item_id = warp_id * items_per_warp + i;\n  if (item_id >= num_items) break;\n  const int64_t src_page_id = src_indices[item_id], dst_page_id = dst_indices[item_id];\n  for (int64_t layer_id = start_layer_id; layer_id < start_layer_id + num_layers_to_process; ++layer_id) {\n    const char* src_ptr = SrcOffsetFn(static_cast<const char*>(src_k), src_k_layer_tbl, layer_id, src_layout_dim, src_page_id, item_size_bytes);\n    char* dst_ptr = DstOffsetFn(static_cast<char*>(dst_k), dst_k_layer_tbl, layer_id, dst_layout_dim, dst_page_id, item_size_bytes);\n    transfer_item_warp(lane_id, src_ptr, dst_ptr, item_size_bytes);\n    if constexpr (!IsMLA) { /* MLA 架构编译期直接裁剪 V 缓存搬运 */\n      transfer_item_warp(lane_id, src_v_ptr, dst_v_ptr, item_size_bytes);\n    }\n  }\n}\n\n// 3. Copy Engine 批量异步拷贝的双重版本门控：Driver 判能力，Runtime 定 8/9 参 ABI 签名防段错误！\nint driver_version = 0;\nif (cudaDriverGetVersion(&driver_version) != cudaSuccess || driver_version < 12080) {\n  fallback_to_page_copy(); return; // 旧驱动优雅降级\n}\nstatic void* cuda_memcpy_batch_async_sym = dlsym(RTLD_DEFAULT, \"cudaMemcpyBatchAsync\");\nstatic int runtime_version = 0;\nstatic cudaError_t runtime_version_err = cudaRuntimeGetVersion(&runtime_version);\n// 关键防崩：容器内 cu12 libcudart 配宿主机 cu13 驱动时，符号原型跟随 runtime 而非 driver！\nstatic const bool use_v13_signature = runtime_version >= 13000;"
+      },
+      {
+        "tab_label": "卡片 3：KV Canary 四重校验核",
+        "title": "canary_verify_kernel：四维防线、固定图网格与跨架构 32 通道分层原子计数",
+        "file": "python/sglang/kernels/jit/csrc/kv_canary/canary_verify.cuh",
+        "lines": "L49-L138",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>在生产环境以微秒级低开销捕获页表错乱、前缀树错接、DMA 竞态与显存静默数据损坏（SDC），同时做到原生兼容 CUDA Graph 静态图热开关、兼容 CUDA/ROCm 双平台且不引发全局原子计数锁风暴。</p><p><strong>核心执行逻辑：</strong>① 固定启动 <code>64×512</code> 网格，开头由 <code>*p.verify_enable == 0</code> 支持零重建热关闭；② 网格跨步遍历有效校验槽，一次核验前驱 <code>compute_slot_hash</code> 链、词元、位置和 <code>real_kv_fold_sources</code> 真实 KV 载荷四项防线，按位掩码聚合根因并写入带 <code>__threadfence_system()</code> 的无锁故障环；③ 循环末采用宽度严格为 <code>32</code> 的跨架构 <code>warp::reduce_sum&lt;32&gt;</code> 分层规约健康计数（在 ROCm Wave64 上自动切为两个 32 通道子组），将全局原子写争用直降 32 倍！</p>",
+        "code": "// 固定 64 块 × 512 线程启动（原生兼容 CUDA Graph），设备侧开关与长度支持动态热控制\ntemplate <bool CHECK_VERIFY_EXPECTED_TOKEN>\n__global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {\n  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;\n  const uint32_t stride = gridDim.x * blockDim.x;\n  if (tid == 0) atomicAdd(reinterpret_cast<unsigned long long*>(p.kernel_run_counter), 1ULL);\n  if (*p.verify_enable == 0) return; // 设备侧热开关：关闭巡检时全网格零拷贝秒退\n\n  const int32_t active = min(*p.verify_num_valid, p.verify_capacity);\n  uint32_t local_active_count = 0; // 私有寄存器计数，循环内零原子操作\n  for (uint32_t entry_idx = tid; entry_idx < static_cast<uint32_t>(active); entry_idx += stride) {\n    ++local_active_count;\n    const int64_t slot_idx = p.verify_slot_indices[entry_idx];\n    if (slot_idx == kTokenToKvSlotPadding) continue;\n\n    // 1. 加载 Canary 伴生槽四字段：token、position、前驱链哈希、真实 KV 载荷指纹\n    const int64_t stored_token = canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldToken);\n    const int64_t stored_position = canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldPosition);\n    const int64_t stored_chain_hash = canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldPrevHash);\n    const int64_t stored_real_kv_hash = canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldRealKvHash);\n\n    // 2. 重算前驱 SplitMix64 链哈希 + 向量化折叠多源真实 KV 载荷（支持 Off/Partial/Full）\n    const bool prev_reachable = (p.verify_prev_slot_indices[entry_idx] != kTokenToKvSlotPadding);\n    const int64_t expected_chain_hash =\n        prev_reachable ? static_cast<int64_t>(compute_slot_hash(p.canary_buf, p.slot_stride_bytes, p.verify_prev_slot_indices[entry_idx]))\n                       : stored_chain_hash;\n    const int64_t expected_real_kv_hash =\n        static_cast<int64_t>(real_kv_fold_sources(p.sources, p.num_sources, slot_idx, p.real_kv_hash_mode));\n\n    // 3. 四维故障位掩码定罪，仅在罕见异常时写无锁故障环并执行 __threadfence_system()\n    FailReason fail_reason_bits{};\n    if (prev_reachable && stored_chain_hash != expected_chain_hash) fail_reason_bits |= FailReason::kVerifyChainHashMismatch;\n    if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {\n      if (p.verify_expected_tokens[entry_idx] != -1 && stored_token != p.verify_expected_tokens[entry_idx])\n        fail_reason_bits |= FailReason::kVerifyTokenMismatch;\n    }\n    if (stored_position != p.verify_expected_positions[entry_idx]) fail_reason_bits |= FailReason::kVerifyPositionMismatch;\n    if (stored_real_kv_hash != expected_real_kv_hash) fail_reason_bits |= FailReason::kVerifyRealKvHashMismatch;\n    if (fail_reason_bits != FailReason{}) record_violation(p.violation_sink, ViolationRow{...});\n  }\n\n  // 4. 宽度 32 跨架构安全子组规约（CUDA Warp32 & ROCm Wave64 双平台正确），全局原子写直降 32 倍！\n  const uint32_t warp_active_count = device::warp::reduce_sum<device::kWarpThreads>(local_active_count);\n  if ((threadIdx.x % device::kWarpThreads) == 0u && warp_active_count != 0u) {\n    atomicAdd(reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(warp_active_count));\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在结构化解码原地词汇位掩码核（LogitsBitmaskKernel）中，当一个 128-bit 向量包对应的子位掩码经取反后全部为 1（即整包词元均被语法禁用）时，核函数必须先从显存读出该包原始 Logits 再逐个改写为负无穷写回。",
+        "ans": "F",
+        "ok": "抓住了快路径 2 的灵魂！整包全禁用时根本不需要读取原 Logits，直接发射一条 128-bit 纯写指令覆写全负无穷向量包，直接省去 50% 的 Logits 显存流量！",
+        "bad": "注意三分支优化精髓：全合法跳过（0 读 0 写），全禁用直接纯写 PackedNegativeInfinity（0 读 1 写，省去整整一半带宽！），只有极少数混合包才读-改-写。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "ApplyTokenBitmaskInplace 支持通过可选的一维 indices 索引数组指定当前批次中实际开启结构化语法约束的请求子集，从而避免对同批次内无约束普通请求的 Logits 执行无效扫盘。",
+        "ans": "T",
+        "ok": "混合批次工程细节把握精准！网格纵维仅启动 indices.size(0) 行，未开启语法约束的请求零触碰、零开销。",
+        "bad": "完全正确！batch_idx = (indices == nullptr) ? blockIdx.y : indices[blockIdx.y] 正是为了支持混批下仅处理有语法约束的请求子集。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 KV Cache SM 线程束异步搬运核（transfer_kernel_impl）中，为了最大化后台卸载吞吐，应该无限制地为每个待搬运物理页分配一个独立线程块铺满全部 SM，而不必设置 block_quota 上限。",
+        "ans": "F",
+        "ok": "系统级资源隔离意识满分！PCIe 带宽仅需少数几颗 SM（如 block_quota=4~8）就能跑满；若不节流铺满全部 132 颗 SM，会直接饿死并发执行的主推理计算流造成严重延迟抖动！",
+        "bad": "大忌！后台 KV 卸载与主计算流并发运行，必须用 block_quota 限制 SM 配额，既打满 PCIe 带宽又把绝大多数 SM 留给主计算。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在容器化环境（宿主机安装 CUDA 13 驱动、容器镜像内使用 CUDA 12 运行时库）调用动态解析的 cudaMemcpyBatchAsync 时，应当依据 cudaRuntimeGetVersion() 而非 cudaDriverGetVersion() 来选择 8 参数还是 9 参数的函数签名，否则会导致参数错位引爆段错误。",
+        "ans": "T",
+        "ok": "顶级生产排雷记忆！dlsym 解析出的是进程内 libcudart 提供的符号，其 ABI 严格遵循 Runtime 版本；按 Driver 版本误判 8 参/9 参会直接把 stream 当成 failIdx 指针解引用导致 Segfault！",
+        "bad": "完全正确！这是 SGLang transfer.cu 源码中亲历验证过的经典云原生混合容器 ABI 大坑：Driver 版本查能力，Runtime 版本定函数签名。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 KV Canary 完整性校验核中，即使当前槽位自身的 token 与 position 字段完全正确，如果其前驱历史槽位被悄悄替换或篡改，重算出的 SplitMix64 前缀链哈希依然会与当前槽位存储的 stored_chain_hash 失配从而被精准捕获。",
+        "ans": "T",
+        "ok": "链式防篡改直觉精准！splitmix64_mix3(prev_hash, prev_token, prev_position) 构筑了区块链式前缀依赖，任意历史祖先槽错接都会触发雪崩失配。",
+        "bad": "完全正确！这正是前缀链式哈希比单纯校验单槽元数据强大得多的地方——它能一眼识破前缀树错接或祖先槽位被静默覆写。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 canary_verify_kernel 捕捉到损坏并向无锁环形故障日志（violation_ring）写入 8 个取证字段后，仅需普通块级同步 __syncthreads() 即可保证主机端 CPU 立刻看到完整日志，无需使用系统级内存围栏 __threadfence_system()。",
+        "ans": "F",
+        "ok": "跨设备内存一致性拿捏得死死的！__syncthreads() 只管单块内共享内存可见性，绝不刷新 GPU 到 CPU 的系统一致性域；唯有 __threadfence_system() 才能确保主机侧或宕机转储拿到完整现场！",
+        "bad": "严重内存序误区！主机端巡检或紧随的崩溃转储跨出了 GPU 设备域，必须调用 __threadfence_system() 刷新系统级一致性视图。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "请结合下方看图精算：在词表 V = 131,072、BF16（2 字节）输出的严格 JSON 受限态下，假设 100% 的 128-bit 向量包均为全禁用（全命中快路径 2 纯写 -∞）。求：① 紧凑 1-bit 位掩码单行仅占多少 KB？② 相比无条件读-改-写（读 256 KB + 写 256 KB = 512 KB），快路径 2 对 Logits 的显存访问总流量减少了多少？",
+        "svg": "<svg viewBox=\"0 0 820 176\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"176\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图精算：128K 词表（V=131,072）BF16 结构化解码原地掩码的流量对比（严格 JSON 态）</text>\n\n  <rect x=\"24\" y=\"44\" width=\"246\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">场景参数</text>\n  <text x=\"147\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">V = 131,072，BF16 (2B)</text>\n  <text x=\"147\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Logits 整行 = 256 KB</text>\n\n  <rect x=\"288\" y=\"44\" width=\"244\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"410\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">紧凑位掩码大小</text>\n  <text x=\"410\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每词元 1 bit (int32 打包)</text>\n  <text x=\"410\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单行位掩码仅 = ? KB</text>\n\n  <rect x=\"550\" y=\"44\" width=\"246\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"673\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">JSON 严格受限态</text>\n  <text x=\"673\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">假设 100% 打包全为禁用</text>\n  <text x=\"673\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全命中快路径 2（纯写 -∞）</text>\n\n  <rect x=\"24\" y=\"128\" width=\"772\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">问：① 单行位掩码占多少 KB？② 相比无条件读-改-写（读256+写256=512 KB），快路径 2 对 Logits 总流量减少多少？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. ① 16 KB；② 减少 50%（仅纯写 256 KB，省去全部 256 KB 读流量）"
+          },
+          {
+            "v": "B",
+            "t": "B. ① 32 KB；② 减少 25%（仍需读 128 KB）"
+          },
+          {
+            "v": "C",
+            "t": "C. ① 16 KB；② 减少 100%（0 读 0 写）"
+          },
+          {
+            "v": "D",
+            "t": "D. ① 128 KB；② 无减少（仍为 512 KB）"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "精算快准稳！131,072 比特 = 16,384 字节 = 16 KB（较布尔表 128 KB 压缩 8 倍，较 int32 布尔压缩 32 倍）；快路径 2 直接覆写全负无穷包，省去全部 256 KB 读流量即直降 50%！",
+        "bad": "逐项核对：① 131,072 / 8 = 16,384 B = 16 KB；② 全禁用走快路径 2 免读原值直接纯写 256 KB，相对 512 KB RMW 流量精确减少 50%（注意 0 读 0 写是全允许的快路径 1），选 A。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 KV Cache SM 线程束异步搬运核（transfer.cu）中，CUDA 平台上的 transfer_item_warp 显式使用了 `ld.global.nc.b64` 与 `st.global.cg.b64` 指令对，其核心硬件考量是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 强制把所有卸载的冷 KV 页永久锁死在每颗 SM 的 L1 数据缓存中"
+          },
+          {
+            "v": "B",
+            "t": "B. 用只读非相干路径加载源数据，用 .cg（Cache Global）绕过 L1 缓存直写目标地址，防止一次性流式 KV 数据冲刷污染正在并发计算的 L1 热点数据"
+          },
+          {
+            "v": "C",
+            "t": "C. 这两条指令是张量核心矩阵乘的专用数据加载原语"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了在 GPU 内核里自动完成对 KV 数据的 Zstd 无损压缩"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "衔接第 2 章缓存修饰符学以致用！流式一次性数据严禁冲刷 L1，CUDA 用 st.global.cg 绕过 L1，ROCm 用 __builtin_nontemporal_load/store 非时态旁路，殊途同归！",
+        "bad": "回顾第 2 章 2.4 节缓存策略：.cg（Cache Global）表示在 L2 缓存但显式绕过 L1 缓存，专为保护片上 L1 不被流式大块拷贝污染而设，选 B。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 KV 异步搬运引擎 B 中的两种硬件 Copy Engine 路径（transfer_kv_direct 与 transfer_kv_page_first_direct_impl），下列哪项描述准确揭示了两者的核心优化机制？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. transfer_kv_direct 强制把每条连续请求拆成逐字节异步拷贝以提升公平性"
+          },
+          {
+            "v": "B",
+            "t": "B. transfer_kv_direct 检测 src_diff == 1 && dst_diff == 1 合并连续页段减少拷贝次数；page_first_direct 在 CUDA 12.8+ 上将 num_pages × num_layers × (1或2) 次拷贝一次性打包给 cudaMemcpyBatchAsync 提交"
+          },
+          {
+            "v": "C",
+            "t": "C. 两者都必须在每次单页拷贝结束后调用 cudaDeviceSynchronize() 等待完成"
+          },
+          {
+            "v": "D",
+            "t": "D. 两者均通过启动 1024 个 SM 线程块把数据搬进共享内存再写回 CPU"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "双引擎脉络一清二楚！前者用连续区间合并（Run Coalescing）压减调用次数，后者用批量 DMA 引擎把千段跨层页传输收束为单次提交，全程零 SM 算力开销！",
+        "bad": "引擎 B 走的是 0 SM 占用的硬件 Copy Engine：transfer_kv_direct 靠 src_diff==1 && dst_diff==1 合并连续段，page_first_direct 靠 cudaMemcpyBatchAsync 一次性批量下发，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 KV Canary 完整性校验核中，当某物理槽位的校验报告仅置位了 `kVerifyRealKvHashMismatch`，而 `kVerifyTokenMismatch`、`kVerifyPositionMismatch` 和 `kVerifyChainHashMismatch` 均为 0 时，最有可能对应的线上故障根因是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 调度器在 Radix 前缀树分配了错误的历史祖先页，但真实 KV 字节完好无损"
+          },
+          {
+            "v": "B",
+            "t": "B. 伴生页表元数据与前缀链拓扑完全正确，但真实 KV 显存载荷本身遭到了未同步完成的异步 DMA 竞态、其他核越界踩踏或硬件静默位翻转（SDC）"
+          },
+          {
+            "v": "C",
+            "t": "C. 核函数的 verify_enable 开关被误设为 0 导致全核未执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 真实 KV 校验模式被设为 RealKvHashMode::kNone"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "线上故障根因定位精准如手术刀！四维故障位掩码最大的工程价值就在于瞬间把“调度器逻辑错页”和“底层显存载荷静默损坏/DMA 竞态”剥离定罪！",
+        "bad": "逐项排除：Token/Pos/Chain 全过说明页表与前缀元数据完全正确；若 verify_enable=0 或 kNone 模式则绝不会触发 RealKvHashMismatch，因此必是真实 KV 载荷字节本身受损，选 B。"
+      },
+      {
+        "id": "mc5",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 canary_verify_kernel 的工程实现中，以下哪些并发与系统设计保障了该核既能无缝嵌入 CUDA Graph 生产流，又能在 CUDA 与 ROCm 双平台保持高性能与高可靠？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 始终启动固定 64 块 × 512 线程网格，通过设备显存标量 *verify_enable 和 *verify_num_valid 动态控制热开关与跨步循环边界，无需重新捕获 CUDA Graph"
+          },
+          {
+            "v": "B",
+            "t": "B. 循环内仅递增私有寄存器 local_active_count，末步调用限定宽度为 32 的 device::warp::reduce_sum<32>，使 CUDA Warp32 与 ROCm Wave64 均按 32 通道子组安全归约且全局原子加争用降 32 倍"
+          },
+          {
+            "v": "C",
+            "t": "C. 写入无锁环形日志 violation_ring 时严格校验 seq < ring_capacity 防越界，并紧跟 __threadfence_system() 确保异常记录跨设备域立即可见"
+          },
+          {
+            "v": "D",
+            "t": "D. 要求每条线程每校验完 1 个槽位就立刻对全局 slot_run_counter 发起 1 次系统级原子加并执行一次全网格同步"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三条工业级系统铁律全数拿下！D 是会彻底拖垮性能的典型反模式。",
+        "bad": "A（固定网格+设备热开关）、B（32 通道跨架构分层规约降 32 倍原子争用）、C（有界故障环+系统级围栏）均直接源自 canary_verify.cuh；D 严重错误，选 A、B、C。"
+      },
+      {
+        "id": "mc6",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于结构化解码位掩码核（apply_token_bitmask_inplace_cuda.cu）与跨布局 KV 搬运核（transfer.cu）的自适应分发技巧，以下说法正确的有：",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 位掩码核会检查 logits_stride 是否整除 sizeof(float4)/sizeof(T)，对齐时走 float4 128-bit 向量包，非对齐时自动安全回退至标量类型 T"
+          },
+          {
+            "v": "B",
+            "t": "B. 位掩码核依据 num_rows 与 vocab_size 动态选择 kBitsPerThread ∈ {4, 8, 16, 32}，在小批量下拆出更多块铺满 SM，在大批量下减少块启动开销"
+          },
+          {
+            "v": "C",
+            "t": "C. KV 搬运核针对 Page-Head 布局（[page_num, head_num, page_size, layer_num, head_dim]）内嵌按 head_id 循环的专属核函数，而针对 DeepSeek MLA 则用 if constexpr (!IsMLA) 在编译期彻底消除 V 缓存搬运"
+          },
+          {
+            "v": "D",
+            "t": "D. 位掩码核要求所有词表大小必须严格等于 32,768，且仅支持 FP32 不支持 FP16 与 BF16"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "对三处模板元编程自适应分发细节如数家珍！D 错误（源码支持任意词表大小及 FP32/FP16/BF16 三种精度）。",
+        "bad": "A（对齐检查+标量回退）、B（4/8/16/32 动态粒度）、C（PH 专属核+MLA 编译期裁剪）均是真实源码特性；D 与源码相悖，选 A、B、C。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "结构化解码词汇位掩码用 1 比特表示 1 个词元，将 int32 打包位掩码相对 32 位布尔数组压缩了 【空1】 倍；对于 128-bit 向量包（BF16 下 kAlignment = 8），当按位取反后的子掩码等于 0（全合法）时执行跳过实现 0 读 0 写，当等于 0xFF（全禁用）时直接覆写预构的全 【空2】 向量包从而省去一半 Logits 带宽。",
+        "blanks": [
+          {
+            "ph": "空1：压缩倍数",
+            "std": "32",
+            "accept": [
+              "32",
+              "32倍",
+              "32x",
+              "32×"
+            ]
+          },
+          {
+            "ph": "空2：屏蔽覆写常量值",
+            "std": "负无穷（-∞）",
+            "accept": [
+              "负无穷",
+              "-∞",
+              "-INF",
+              "-inf",
+              "-INFINITY",
+              "负无穷（-∞）",
+              "PackedNegativeInfinity"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 ApplyTokenBitmaskInplace 中，当输入 logits 为 FP32 且行步长整除 4 时，打包类型 PackedT 选择 128 位的 【空1】（每次处理 4 个词元）；随后分发函数根据批次行数与词表长度在 {4, 8, 16, 【空2】} 四档中自动选择每线程负责的比特数 kBitsPerThread 以平衡并行度。",
+        "blanks": [
+          {
+            "ph": "空1：128-bit 打包向量类型名",
+            "std": "float4",
+            "accept": [
+              "float4",
+              "128-bit",
+              "128位"
+            ]
+          },
+          {
+            "ph": "空2：最大每线程比特数档位",
+            "std": "32",
+            "accept": [
+              "32",
+              "32位",
+              "32比特"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 KV 异步搬运引擎 A 中，主机端通过调用 【空1】 获取 CPU 锁页内存的 GPU 设备可访问指针实现零拷贝直通；启动核函数时通过参数 【空2】 严格限制最多使用的线程块数量，防止后台搬运饿死并发运行的前台计算流。",
+        "blanks": [
+          {
+            "ph": "空1：CUDA 锁页内存映射 API",
+            "std": "cudaHostGetDevicePointer",
+            "accept": [
+              "cudaHostGetDevicePointer",
+              "hipHostGetDevicePointer",
+              "resolve_device_accessible_ptr"
+            ]
+          },
+          {
+            "ph": "空2：SM 线程块配额节流参数名",
+            "std": "block_quota",
+            "accept": [
+              "block_quota",
+              "SM配额",
+              "块配额"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 KV 异步搬运引擎 B 中，transfer_kv_direct 在相邻两项同时满足 src_diff == 1 且 【空1】 时将其合并为单次连续拷贝；而在 CUDA 12.8+ 上调用 cudaMemcpyBatchAsync 时，必须依据静态缓存的 【空2】 版本号（而非驱动版本号）来判断使用 8 参数还是 9 参数的函数签名。",
+        "blanks": [
+          {
+            "ph": "空1：目标索引连续判据",
+            "std": "dst_diff == 1",
+            "accept": [
+              "dst_diff == 1",
+              "dst_diff==1",
+              "目标索引差为1",
+              "目标连续"
+            ]
+          },
+          {
+            "ph": "空2：决定 ABI 签名的版本类型",
+            "std": "Runtime（运行时）",
+            "accept": [
+              "Runtime",
+              "运行时",
+              "cudaRuntimeGetVersion",
+              "libcudart",
+              "Runtime（运行时）",
+              "runtime"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "KV Canary 校验核为每个物理槽位构造前缀链式哈希时，采用高雪崩混合函数 【空1】 混入前驱槽的 prev_hash、token 与 position；在核验真实 KV 载荷指纹时，除关闭（kNone）与全校验（kFull）外，还提供仅用单条 uint4 校验每源首 【空2】 字节的低开销抽检模式（kPartial）。",
+        "blanks": [
+          {
+            "ph": "空1：链式哈希混合函数名",
+            "std": "splitmix64（splitmix64_mix3）",
+            "accept": [
+              "splitmix64",
+              "splitmix64_mix3",
+              "SplitMix64",
+              "splitmix64（splitmix64_mix3）"
+            ]
+          },
+          {
+            "ph": "空2：kPartial 抽检字节数",
+            "std": "16",
+            "accept": [
+              "16",
+              "16B",
+              "16字节",
+              "16 字节"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "canary_verify_kernel 捕捉到故障并写入无锁环形日志 violation_ring 后，必须紧跟系统级内存围栏 【空1】 确保主机端立即可见；而在退出前统计总校验槽位数 slot_run_counter 时，通过宽度限定为 32 的子组规约，将全局原子写次数较每线程直接原子加削减了 【空2】 倍。",
+        "blanks": [
+          {
+            "ph": "空1：系统级内存围栏原语",
+            "std": "__threadfence_system()",
+            "accept": [
+              "__threadfence_system()",
+              "__threadfence_system",
+              "threadfence_system",
+              "系统级围栏",
+              "系统级内存围栏"
+            ]
+          },
+          {
+            "ph": "空2：原子争用削减倍数",
+            "std": "32",
+            "accept": [
+              "32",
+              "32倍",
+              "32x",
+              "32×"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "结构化解码词汇位掩码的三分支带宽精算与动态并行度设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某大模型词表 V = 131,072，输出 Logits 为 FP16（2 字节），单批并发 B = 64 条请求，其中 16 条开启严格 JSON Schema 结构化输出、48 条为自由聊天请求：① 若采用传统方案（忽略子集过滤、用 1 字节布尔表对全批 64 条做无分支读-改-写），与 SGLang 的 LogitsBitmaskKernel（启用 indices 子集过滤 + 1-bit 紧凑掩码 + 128-bit 三分支，假设 JSON 态中 99% 包全禁用、1% 包混合）相比，请精确计算两者的单步总显存读写流量（MB）及流量削减倍数；② 解释为什么 ApplyTokenBitmaskInplaceDispatchToBitsPerThread 要根据 num_rows 动态在 {4, 8, 16, 32} 之间切换 kBitsPerThread？",
+        "svg": null,
+        "demo": "① 单步总显存流量精算对比：\n单行 FP16 Logits 体积 = 131,072 × 2 B = 256 KB = 0.25 MB。\n• 传统无分支全批方案（64 条请求）：\n  - 读 1B 布尔掩码：64 × 128 KB = 8 MB；\n  - 读 Logits：64 × 0.25 MB = 16 MB；\n  - 写 Logits：64 × 0.25 MB = 16 MB；\n  - 总流量 = 8 + 16 + 16 = 40 MB！\n• SGLang LogitsBitmaskKernel（indices 仅触发 16 条 JSON 请求，其余 48 条 0 流量）：\n  - 读 1-bit 位掩码：16 × (131,072 / 8 B) = 16 × 16 KB = 0.25 MB；\n  - 99% 全禁用包命中快路径 2（0 读，纯写 -INF）：16 × 0.25 MB × 0.99 = 3.96 MB；\n  - 1% 混合包命中慢路径 3（1 读 1 写）：16 × 0.25 MB × 0.01 × 2 = 0.08 MB；\n  - 总流量 = 0.25 + 3.96 + 0.08 = 4.29 MB！\n流量削减倍数 = 40 / 4.29 ≈ 9.32 倍！若处于自由文本全合法段（快路径 1），总流量更可骤降至仅 0.25 MB（压缩高达 160 倍！）。\n② 动态切换 kBitsPerThread ∈ {4, 8, 16, 32} 的并行度权衡：\n每线程块固定 256 线程。公式目标是将整卡并发块数维持在约 1024 块（2048/256 × 128）：\n• 当开启约束的请求数 num_rows 很小（如 1~8 条）时，必须选择更小的 kBitsPerThread（如 4 或 8），使每行切出 131072 / (256 × 4) = 128 个线程块，轻松铺满整卡上百颗 SM 跑满 HBM 带宽；\n• 当 num_rows 很大（如 128~512 条）时，行级并行度本身已足够饱和全部 SM，此时调大 kBitsPerThread 至 16 或 32，让每线程在寄存器循环内处理更多向量包，显著减少海量小块调度、地址基址重算与波次尾部开销！",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】精准算出传统方案总流量 40 MB 与 SGLang 方案约 4.29 MB（含 0.25 MB 掩码 + 3.96 MB 纯写 + 0.08 MB 混合），得出约 9.3 倍压缩"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】清晰指出 indices 子集过滤免除 48 条无约束请求、1-bit 压缩掩码与快路径 2 省去 50% 读流量三大来源"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确讲清小 num_rows 选小 kBitsPerThread 裂变线程块铺满 SM、大 num_rows 选大值摊薄块调度与寻址开销的权衡"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "看图诊断：云原生容器下 KV 异步批量拷贝段错误剖析与双引擎选型指南",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "请结合下方线上事故诊断图回答 KV Cache 异步搬运（transfer.cu）的核心系统问题：① 深入剖析为什么在“宿主机 CUDA 13 驱动 + 容器内 CUDA 12 运行时”环境中，按 cudaDriverGetVersion() 分发 cudaMemcpyBatchAsync 签名会瞬间引爆 Segfault，而源码是如何用“驱动能力门控 + 静态缓存 Runtime 版本 + 优雅降级”构筑防崩护城河的？② 对比引擎 A（SM 线程束零拷贝搬运核）与引擎 B（硬件 Copy Engine 批量 DMA）在 SM 干扰、布局转置灵活性与缓存控制上的异同，给出生产系统的选型准则。",
+        "svg": "<svg viewBox=\"0 0 820 192\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"820\" height=\"192\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"410\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">线上事故诊断图：容器内运行 SGLang KV 卸载（cudaMemcpyBatchAsync）突发 Segfault 根因对比</text>\n\n  <rect x=\"24\" y=\"44\" width=\"376\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"212\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 错误分发：按 cudaDriverGetVersion() 判签名</text>\n  <text x=\"40\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 宿主机升级至 CUDA 13.0 驱动 (driver_ver = 13000)</text>\n  <text x=\"40\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 容器镜像内仍是 CUDA 12.8 libcudart (runtime = 12080)</text>\n  <text x=\"40\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• dlsym 拿到的是 9 参 v12 符号，却按 8 参 v13 调用！</text>\n  <text x=\"40\" y=\"158\" font-size=\"12\" fill=\"var(--error)\">• stream 错位落入 failIdx 指针槽 → 解引用直接 Segfault！</text>\n\n  <rect x=\"420\" y=\"44\" width=\"376\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"608\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 正确分发：驱动门控 + 运行时版本定 ABI 签名</text>\n  <text x=\"436\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• 能力门控：driver_version &gt;= 12080 确认内核态支持</text>\n  <text x=\"436\" y=\"114\" font-size=\"12\" fill=\"var(--foreground)\">• 签名选择：静态缓存 cudaRuntimeGetVersion() &gt;= 13000</text>\n  <text x=\"436\" y=\"136\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 100% 匹配进程内实际加载的 libcudart 函数原型！</text>\n  <text x=\"436\" y=\"158\" font-size=\"12\" fill=\"var(--primary)\">• 若遇旧驱动/NULL 流/不支持错误，优雅降级逐页拷贝</text>\n</svg>",
+        "demo": "① 混合容器环境 Segfault 根因与防崩护城河：\nCUDA 13.0 从 cudaMemcpyBatchAsync 函数原型中移除了第 8 个参数 `size_t* failIdx`（参数从 9 个缩为 8 个）。在容器化生产集群中，宿主机物理驱动常早于容器基础镜像升级，出现 driver_version = 13000 而容器内 libcudart 仍为 runtime_version = 12080 的组合。由于 `dlsym(RTLD_DEFAULT, \"cudaMemcpyBatchAsync\")` 解析出的函数实体来自进程内加载的 libcudart 动态库（9 参数 v12 实现），若错误用 driver_version >= 13000 去走 8 参数 v13 调用约定，调用方传入的第 8 个参数 `cudaStream_t stream` 会被 v12 实现误当作 `size_t* failIdx` 指针写入（第 9 个参数读到栈垃圾），解引用非法流地址当场触发 Segfault！\n源码的三层护城河：\n(a) 驱动门控：`cudaDriverGetVersion(&driver_version) >= 12080` 确认底层驱动支持硬件批量拷贝；\n(b) 运行时定 ABI：`static` 缓存 `cudaRuntimeGetVersion(&runtime_version) >= 13000`（进程常量，C++11 线程安全静态初始化，热路径 0 API 开销）严格对齐 libcudart 的 8 参或 9 参原型；\n(c) 全场景降级：遇默认 NULL 流（BatchAsync 拒绝 NULL 流）、旧驱动、缺符号或返回 `cudaErrorNotSupported` 时自动清错误并无缝降级为逐段 `cudaMemcpyAsync`，同时在提交前先校验全部区间越界防半脏写。\n② 双引擎系统对比与选型准则：\n• 引擎 A（SM 零拷贝搬运核）：借 `cudaHostGetDevicePointer` 直通 CPU 锁页内存，用 `block_quota` 把 SM 占用锁在 4~8 颗防饿死主计算，以 `ld.nc` + `st.cg`（ROCm 用 128-bit 非时态）绕过 L1 防污染；最大王牌是编译期模板函数支持任意细粒度跨布局即时转置（LF ↔ PF ↔ PH，且 MLA 裁剪 V）。适用场景：需要跨 Page-Head 等不连续细粒度转置、单页尺寸极小或需单核避开大量零散 DMA 描述符构建时。\n• 引擎 B（Copy Engine DMA）：0 颗 SM 算力占用，彻底与计算流物理硬件隔离；经 `src_diff==1 && dst_diff==1` 连续区间合并及 `cudaMemcpyBatchAsync` 批量下发压榨 PCIe 极限。适用场景：主推理处于算力满载态不容分走任何 SM，且 KV 按整页规整搬运（LF ↔ LF 或 LF ↔ PF）的大吞吐卸载/预取！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准点破 CUDA 13 移除 failIdx 导致 9参→8参 变更，解释 dlsym 符号随容器内 libcudart (Runtime) 而非宿主机 Driver，传参错位解引用 stream 致 Segfault"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】完整写出三层防崩设计（Driver >= 12080 能力门控 + 静态缓存 Runtime >= 13000 定签名 + NULL 流/老驱动降级与前置全计划越界校验）"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】系统对比双引擎在 SM 占用/block_quota、L1 绕过防污染、跨布局（LF/PF/PH/MLA）转置能力及区间合并/BatchAsync 上的选型边界"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "KV Canary 四重纵深校验架构与线上故障分诊实战",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "假设某千卡大模型推理集群在开启 HiCache 异步卸载与 Radix 前缀复用后，偶发长对话回答乱码。现部署 SGLang 的 KV Canary 校验体系进行在线巡检：① 结合 canary_verify_kernel 完整说明四个校验维度分别如何工作，重点推导前缀链式哈希（SplitMix64）与多源真实 KV 载荷折叠（Off/Partial/Full）的协同机制；② 给出三类典型线上异常（A：仅 kVerifyChainHashMismatch 置位；B：仅 kVerifyRealKvHashMismatch 置位；C：Token/Position/Chain/RealKV 全置位）的根因分诊结论；③ 解释如何通过“固定网格 + 设备热开关 + 32 通道子组规约 + 系统级围栏故障环”在生产环境中同时达成低开销、CUDA Graph 兼容与零丢现场。",
+        "svg": null,
+        "demo": "① 四重纵深校验协同机制：\n每个物理 KV 槽位维护伴生 4×64-bit 记录 (token, position, prev_hash, real_kv_hash)。校验核并发遍历有效槽位：\n• 维 1/2（词元与位置）：直接核对槽内存储的 token（编译期模板开关）与 position 是否匹配当前调度计划；\n• 维 3（SplitMix64 前缀哈希链）：对非首槽，顺着 prev_slot_idx 读取前驱槽的 (prev_hash, token, position)，经高雪崩函数 splitmix64_mix3 现算预期链哈希与本槽 stored_chain_hash 比对（首槽锚定 splitmix64(kCanaryChainAnchor)），确保整条历史前缀拓扑无断裂、无篡改；\n• 维 4（多源真实 KV 载荷指纹）：通过固定 4 槽源数组（real_kv_buf_0..3）按页偏移以 128-bit uint4 读取真实 KV 字节并逐 64 位字异或折叠至 SplitMix64；支持 kNone（仅查元数据）、kPartial（每源仅 1 条 uint4 抽检首 16 字节，极低带宽开销即可抓出整页未搬完或错写）与 kFull（全字节校验捕捉任意单比特 SDC）三档按需调节！\n② 三类线上故障根因分诊：\n• A（仅 ChainHashMismatch）：当前槽自身词元与位置碰巧一致，但其前驱祖先槽已被篡改或前缀树分叉错接到了另一段不同历史前缀上！\n• B（仅 RealKvHashMismatch）：页表分配与前缀链拓扑完全正确，但真实 KV 载荷字节本身与写入时指纹不符——直指后台异步 DMA 卸载/回迁流同步缺失（读到搬了一半的旧数据）、其他算子越界写踩踏或 GPU HBM 静默硬件位翻转（SDC）！\n• C（四维全失配）：整槽物理页被完全张冠李戴（例如空闲页池回收竞态把正在使用的页重新分配给了另一条完全无关的请求）。\n③ 生产低开销、图兼容与防丢现场四支柱：\n• 固定 64 块 × 512 线程网格 + 设备显存标量 `*verify_enable`（0 时全核秒退）与 `*verify_num_valid`，无缝融入 CUDA Graph 无需重捕获；\n• 私有寄存器累计数 + 宽度 32 子组 `warp::reduce_sum<32>`，兼容 CUDA Warp32 与 ROCm Wave64 并把全局原子计数争用直降 32 倍；\n• 异常时仅慢路径原子抢占无锁有界 `violation_ring` 槽位（校验 `seq < ring_capacity` 防写穿），写出 8 字段完整取证行后紧跟 `__threadfence_system()`，确保主机侧 CPU 巡检与宕机核心转储立即可见不丢现场。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰阐述 Token/Position/SplitMix64 前缀链/4 源 uint4 真实 KV 指纹（含 Off/Partial 16B/Full 三档）四重防线机理"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】对 A（祖先篡改/前缀错接）、B（DMA 竞态/越界踩踏/硬件 SDC）、C（整页分配错乱/回收竞态）三类位掩码组合给出精准分诊"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】完整总结固定网格热开关 CUDA Graph 兼容、32 通道跨架构子组规约降 32 倍争用，以及有界故障环 + __threadfence_system() 落盘"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "第 12 章特种算子纵览：从硬件微架构视角提炼“防缓存污染、零同步、少原子”共性法则",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K3",
+          "K6"
+        ],
+        "prompt": "横向贯通本节三类看似迥异的系统特种融合算子（结构化词汇位掩码、KV 异步搬运双引擎、KV Canary 完整性校验），并联系本章 12.1~12.3 节内容：① 总结它们在“流式数据防缓存污染”、“零额外显存/零 CPU 同步兼容 CUDA Graph”以及“分层削减全局原子争用”三个维度上分别落地了哪些具体底层原语或数据结构？② 若让你为一个支持 FP8 KV Cache 的超长上下文推理引擎设计端到端保护与卸载方案，应如何组合配置 Canary 抽检模式、KV 搬运引擎与位掩码快路径？",
+        "svg": null,
+        "demo": "① 贯穿全章的三大硬件共性工程法则：\n• 法则 1——流式一次性数据严禁污染片上缓存：\n  - 12.2 节 Decode MoE 流式权重：SM120 用 `ld.global.nc.L1::no_allocate` 护 L1，SM100 用 TMA `L2::evict_first` 护 L2；\n  - 12.4 节 KV 异步搬运核：CUDA 用 `ld.global.nc.b64` + `st.global.cg.b64` 绕 L1，ROCm 用 128-bit `__builtin_nontemporal_load/store`；\n  - 12.4 节词汇位掩码核：全允许跳过 0 访存、全禁用直接纯写免读，同样极大减少了无效数据挤占 L1/L2 缓存。\n• 法则 2——设备侧自治与静态上界，彻底拥抱 CUDA Graph 零 CPU 同步：\n  - 12.1/12.2 节：静态最坏对齐上界、设备侧指针推算核与单调 64 位 Epoch 免 memset；\n  - 12.3 节：Philox 设备侧 `seed_ptr/offset_ptr` 间接寻址；\n  - 12.4 节：Canary 校验核以固定 64×512 网格配设备显存 `*verify_enable` 热开关和 `*verify_num_valid` 动态边界，位掩码核以原地零显存覆写与 `indices` 间接索引无动态分配。\n• 法则 3——能无原子就无原子，必须原子就分层聚合并严守内存域：\n  - 12.1 节：小批对齐用共享内存二维私有表零原子、加权汇总用每束独占词元零原子；\n  - 12.4 节：Canary 校验先私有寄存器累加，再经宽度 32 跨平台安全子组规约把 `slot_run_counter` 全局原子写降 32 倍；故障记录慢路径写完后以 `__threadfence_system()` 跨出设备域保证主机可见。\n② 面向 FP8 超长上下文引擎的端到端组合方案：\n• KV 卸载/换入层：后台高算力并发期优先走引擎 B（Copy Engine + 连续区间合并 + CUDA 12.8+ `cudaMemcpyBatchAsync` 按 Runtime 判 ABI）实现 0 SM 干扰；遇到细粒度 Page-Head 转置时切引擎 A 并设 `block_quota = 4~8` 严控 SM 配额；\n• KV 完整性巡检层：在线高吞吐服务常驻启用 Canary `kPartial`（仅抽检每源首 16 字节，1 条 uint4 即可配合 SplitMix64 前缀链揪出 99%+ 错页与未完 DMA），仅在故障复现或灰度压测时通过设备热开关无缝切至 `kFull` 捕单比特 SDC；\n• 结构化解码层：开启 `ApplyTokenBitmaskInplace` 并传入 `indices` 精准聚焦受限请求，确保自由对话 0 干扰、JSON 严受限态吃满快路径 2 省半数带宽。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】精准归纳跨节落地的防缓存污染原语（L1::no_allocate / L2::evict_first / st.global.cg / nontemporal 与位掩码快路径剪枝）"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】系统提炼零同步 CUDA Graph 兼容范式（固定网格热开关、静态上界、设备指针）与分层减原子/系统围栏铁律"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】给出合理的 FP8 超长上下文组合落地方案（双搬运引擎按算力与布局分工、Canary Partial 常驻/Full 灰度热切、位掩码子集过滤）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：结构化解码 128-bit 三分支位掩码与动态分发（对应 Q1, Q2, Q7, Q12, Q13, Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：结构化解码词汇位掩码 128-bit 三分支流量精算（对应 Q7 / Q13 / Q19）</text>\n\n  <rect x=\"22\" y=\"44\" width=\"254\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"149\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">朴素无分支 RMW 掩码</text>\n  <text x=\"38\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 布尔掩码：128 KB/行</text>\n  <text x=\"38\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 读 Logits：256 KB</text>\n  <text x=\"38\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 写 Logits：256 KB</text>\n  <text x=\"38\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">总流量 = 640 KB/行</text>\n  <text x=\"38\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">大量全允许/全禁用词元白读!</text>\n\n  <rect x=\"292\" y=\"44\" width=\"256\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">快路径 2：严格 JSON 全禁用态</text>\n  <text x=\"308\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 位掩码(1b)：131072/8 = 16 KB</text>\n  <text x=\"308\" y=\"116\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 读 Logits：0 KB (整包免读!)</text>\n  <text x=\"308\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 纯写 -∞：256 KB (float4)</text>\n  <text x=\"308\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Logits 流量骤降 50% (仅 256KB)</text>\n  <text x=\"308\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">总流量仅 272 KB（提速 2.35×）</text>\n\n  <rect x=\"564\" y=\"44\" width=\"254\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"691\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">快路径 1：自由文本全允许态</text>\n  <text x=\"580\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 位掩码读：16 KB</text>\n  <text x=\"580\" y=\"116\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 读 Logits：0 KB</text>\n  <text x=\"580\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 写 Logits：0 KB</text>\n  <text x=\"580\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总流量仅 16 KB (压缩 40×!)</text>\n  <text x=\"580\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">接近零成本穿过非受限区间</text>\n</svg>",
+      "svg_caption": "图解 1：128K 词表 BF16 结构化解码三分支（全允许/全禁用/混合）显存流量对比精算",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q1（判断 · F）&amp; Q7（看图单选 · A）&amp; Q13（填空）：</strong>1-bit 位掩码较 int32 布尔数组压缩 <code>32</code> 倍，131,072 词元单行仅占 <code>16</code> KB。严格 JSON 全禁用态走快路径 2 直接覆写 <code>负无穷（-∞）</code> 向量包，免除全部 256 KB 读流量，相对 512 KB RMW 流量精确减少 <code>50%</code>！</li>\n  <li><strong>Q2（判断 · T）&amp; Q12（多选 · A, B, C）&amp; Q14（填空）：</strong>支持 <code>indices</code> 间接子集过滤免扰普通请求；FP32 步长整除 4 时打包类型为 <code>float4</code>，并按批大小在 <code>{4, 8, 16, 32}</code> 间动态调节每线程比特数。</li>\n</ul>\n<p><strong>解答题 Q19 采分要点：</strong>精准核算传统全批 64 条无分支方案（8 + 16 + 16 = 40 MB）与 SGLang 子集+位图+三分支方案（0.25 + 3.96 + 0.08 = 4.29 MB，约 9.3 倍压缩），并说清小批量选小 kBitsPerThread 裂变线程块铺满 SM、大批量选大值摊薄块调度开销的权衡。</p>"
+    },
+    {
+      "title": "专题二：KV Cache 异步搬运双引擎与容器 ABI 防段错误（对应 Q3, Q4, Q8, Q9, Q15, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：KV 搬运双引擎对比（SM 节流跨布局核 vs 硬件 DMA 批量拷贝引擎）</text>\n\n  <rect x=\"22\" y=\"44\" width=\"388\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">引擎 A：transfer_kernel_impl（零拷贝 + SM 节流）</text>\n  <text x=\"38\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 优势：支持 LF ↔ PF ↔ PH 任意细粒度即时转置</text>\n  <text x=\"38\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 零拷贝：cudaHostGetDevicePointer 映射 CPU 锁页池</text>\n  <text x=\"38\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 防干扰：block_quota 锁死占用 SM 数保并发推理</text>\n  <text x=\"38\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">• 防污染：CUDA 用 ld.nc + st.cg；ROCm 用 128b 非时态</text>\n  <text x=\"38\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">代价：占用少量 SM（配额可控），不走独立 DMA 队列</text>\n\n  <rect x=\"426\" y=\"44\" width=\"392\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"622\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">引擎 B：Copy Engine DMA（区间合并 + BatchAsync）</text>\n  <text x=\"442\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 优势：0 颗 SM 算力消耗，与全部张量计算彻底并行！</text>\n  <text x=\"442\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">• 压缩提交：src_diff==1 &amp;&amp; dst_diff==1 连续区间合并</text>\n  <text x=\"442\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">• 批量引擎：cudaMemcpyBatchAsync 一炮发千段异步拷贝</text>\n  <text x=\"442\" y=\"160\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• ABI 护城河：静态缓存 Runtime 版本辨 8/9 参防段错</text>\n  <text x=\"442\" y=\"194\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适用：页粒度规整拷贝与高算力满载下的后台异步卸载</text>\n</svg>",
+      "svg_caption": "图解 2：SM 线程束零拷贝搬运引擎（左）vs Copy Engine 硬件 DMA 批量拷贝引擎（右）",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q3（判断 · F）&amp; Q8（单选 · B）&amp; Q15（填空）：</strong>引擎 A 调用 <code>cudaHostGetDevicePointer</code> 零拷贝映射 CPU 锁页内存，用 <code>block_quota</code> 节流 SM 保护前台计算，以 <code>ld.global.nc.b64</code> + <code>st.global.cg.b64</code> 绕过 L1 防缓存污染，并在编译期模板内完成 LF/PF/PH 转置及 MLA 裁剪 V。</li>\n  <li><strong>Q4（判断 · T）&amp; Q9（单选 · B）&amp; Q16（填空）：</strong>引擎 B 零 SM 占用，靠 <code>src_diff == 1 &amp;&amp; dst_diff == 1</code> 合并连续页段，并在 CUDA 12.8+ 用 <code>cudaMemcpyBatchAsync</code> 批量提交；因 CUDA 13 移除 <code>failIdx</code> 参数，必须按静态缓存的 <code>Runtime（运行时）</code> 版本号选 8/9 参签名防容器段错误！</li>\n</ul>\n<p><strong>解答题 Q20 采分要点：</strong>彻底讲清混合容器下 dlsym 符号随 libcudart (Runtime) 而非宿主机 Driver、传参错位解引用 stream 引发 Segfault 的根因，列全三层防护（Driver 门控 + Runtime 定签名 + NULL 流/旧驱动降级与前置边界校验），并系统对比双引擎选型准则。</p>"
+    },
+    {
+      "title": "专题三：KV Canary 四重纵深校验、跨平台归约与全章共性法则（对应 Q5, Q6, Q10, Q11, Q17, Q18, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 236\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"236\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：Canary 前缀哈希链雪崩效应与跨 CUDA/ROCm Wave64 安全 32 通道归约</text>\n\n  <rect x=\"22\" y=\"44\" width=\"388\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"216\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SplitMix64 哈希链防历史前缀错换</text>\n  <rect x=\"38\" y=\"84\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"86\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">槽 0 (Anchor)</text>\n  <text x=\"86\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">h₀ = SM(A)</text>\n\n  <line x1=\"136\" y1=\"106\" x2=\"160\" y2=\"106\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"164\" y=\"84\" width=\"102\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"215\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">槽 1 (被错换!)</text>\n  <text x=\"215\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">tok' ≠ tok</text>\n\n  <line x1=\"268\" y1=\"106\" x2=\"292\" y2=\"106\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"296\" y=\"84\" width=\"100\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"346\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">槽 2 (检验)</text>\n  <text x=\"346\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">h₂ 失配!</text>\n\n  <text x=\"38\" y=\"158\" font-size=\"12\" fill=\"var(--foreground)\">• 哪怕槽 2 自身 token/pos 正确，重算前驱槽 1</text>\n  <text x=\"38\" y=\"178\" font-size=\"12\" fill=\"var(--foreground)\">  哈希立即与槽 2 存的 stored_chain_hash 失配！</text>\n  <text x=\"38\" y=\"202\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 捕获后写 violation_ring + __threadfence_system()</text>\n\n  <rect x=\"426\" y=\"44\" width=\"392\" height=\"174\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"622\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">跨架构 Wavefront 安全规约（ROCm Wave64 避坑）</text>\n  <rect x=\"444\" y=\"84\" width=\"172\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"530\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">子组 0 (Lane 0..31)</text>\n  <text x=\"530\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">lane 0 汇总 → 1次原子加</text>\n\n  <rect x=\"628\" y=\"84\" width=\"172\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"714\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子组 1 (Lane 32..63)</text>\n  <text x=\"714\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">lane 32 汇总 → 1次原子加</text>\n\n  <text x=\"444\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">• 强制 width=32 异或规约：CUDA 上 1 束 1 次原子加，</text>\n  <text x=\"444\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">  ROCm Wave64 上拆成 2 个 32 通道子组各做 1 次原子加</text>\n  <text x=\"444\" y=\"202\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 规避手写全波前洗牌跨界漏计，全局原子争用降 32 倍！</text>\n</svg>",
+      "svg_caption": "图解 3：SplitMix64 前缀雪崩链防篡改（左）与跨 CUDA/ROCm Wave64 安全 32 通道子组规约（右）",
+      "body_html": "<p><strong>客观题逐题速核：</strong></p>\n<ul>\n  <li><strong>Q5（判断 · T）&amp; Q10（单选 · B）&amp; Q17（填空）：</strong>前缀链用 <code>splitmix64</code>（<code>splitmix64_mix3</code>）把祖先槽串成雪崩依赖；<code>kPartial</code> 模式每源仅 1 条 uint4 抽检首 <code>16</code> 字节。仅 <code>RealKvHashMismatch</code> 置位说明页表元数据正确但真实 KV 载荷遭 DMA 竞态、越界踩踏或硬件 SDC。</li>\n  <li><strong>Q6（判断 · F）&amp; Q11（多选 · A, B, C）&amp; Q18（填空）：</strong>异常落盘故障环后必须调用 <code>__threadfence_system()</code> 跨设备域刷给主机可见；宽度 32 子组规约同时安全兼容 CUDA Warp32 与 ROCm Wave64，并把全局原子争用直降 <code>32</code> 倍。</li>\n</ul>\n<p><strong>解答题 Q21 &amp; Q22 采分要点：</strong>Q21 需答全四维防线机理、三类掩码组合精准分诊及固定图网格+跨平台规约+系统围栏四支柱；Q22 须横向串联第 12 章全部 4 节，提炼出防缓存污染、零同步 CUDA Graph 兼容与分层减原子三大硬件共性铁律并给出 FP8 超长上下文组合落地方案。</p>"
+    }
+  ]
+}

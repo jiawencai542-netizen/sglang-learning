@@ -1,0 +1,921 @@
+{
+  "id": "ch07_04",
+  "chapter": 7,
+  "section": "7.4",
+  "title": "持久化内核（Persistent Kernel）、软件 Tile 调度与尾延迟掩盖",
+  "subtitle": "打通现代 GPU 算子系统级吞吐与微秒级延迟的最后一公里：从波次量化尾效应破局，吃透常驻 SM 持久化内核跨 Tile 序言/尾声重叠、Static/Dynamic/CLC 三代调度器、一波流动态分片与 PDL 跨核流水。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "7.2 Hopper（SM90）革命：WGMMA、TMA、mbarrier 与 Warp 专业化",
+    "7.3 Blackwell（SM100/SM120）演进：tcgen05 UMMA、2-CTA 与 TMEM",
+    "6.5 瘦长矩阵与尾部优化：Split-K、Stream-K、GEMV 与 L2 Swizzling"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "波次量化（Wave Quantization）与尾效应诊断",
+      "summary": "定量建立传统每块一 Tile 模式下的波次利用率公式 T / (⌈T/S⌉ × S)，剖析余数尾波闲置与反复重启 CTA 冷启动开销的性能灾难。"
+    },
+    {
+      "id": "K2",
+      "name": "持久化内核常驻 SM 模型与跨 Tile 重叠",
+      "summary": "掌握仅启动物理 SM 槽位数量 CTA 并由软件循环持续领料的持久化范式，理解其通过多累加器槽位重叠上一 Tile 尾声与下一 Tile 序言的核心红利。"
+    },
+    {
+      "id": "K3",
+      "name": "Static / Dynamic 原子 / Blackwell CLC 三代调度器",
+      "summary": "深度对比静态网格跨步、动态全局原子信号量工作窃取与 Blackwell 硬件集群启动控制（CLC）异步预取调度器的延迟、均衡与确定性权衡。"
+    },
+    {
+      "id": "K4",
+      "name": "一波流动态 Split-KV 方程与 LPT 降序均衡",
+      "summary": "吃透 GPU 端元调度核如何依据 sm_margin 与 min_blocks_floor 动态切分长序列填满一整波，并结合 LPT（最长任务优先）防止变长/因果长尾尖峰。"
+    },
+    {
+      "id": "K5",
+      "name": "L2 缓存局部性感知分组与物理 SM 域亲和",
+      "summary": "掌握 GQA 注意力 L2 驻留头分组容量精算、2D Super-Tile Swizzle，以及读取 %smid 按物理内存域就近切分工作单元（makeCut）的系统优化思想。"
+    },
+    {
+      "id": "K6",
+      "name": "超级融合持久化核（Mega-Kernel）与 PDL 跨核重叠",
+      "summary": "剖析单持久核通过单调 Epoch 与细粒度标志融合全链路多算子（零 memset 复用），以及 Hopper/Blackwell 可编程依赖启动（PDL）掩盖核间启动气泡。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、尾效应诊断与持久化破局",
+      "title": "为什么传统“每块一 Tile”会损失近半算力？波次量化与持久化跨 Tile 重叠机理",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>前面三节我们把单个线程块内部的张量核心、TMA、mbarrier 和 TMEM 都武装到了牙齿。可把核函数真正放到拥有 <strong>132 颗 SM（H100）</strong>或 <strong>148 颗 SM（B200）</strong>的旗舰 GPU 上全卡一跑，往往会发现端到端吞吐远低于单块理论峰值！罪魁祸首往往藏在块间调度与核函数边界的两大系统级损耗中：</p><ul><li><strong>损耗一：波次量化（Wave Quantization）与尾效应（Tail Effect）。</strong>在传统的“每个输出分块启动一个独立线程块（1 CTA = 1 Tile）”范式下，若单 SM 仅能常驻 1 个重型 CTA（因吃满共享内存或寄存器），全卡一波最多并行执行 <code>S = N_SM</code> 个 CTA。假设某次推理恰好有 <code>T</code> 个工作量相同的输出 Tile，硬件被迫拆成 <strong><code>W = ⌈T / S⌉</code> 波</strong>顺序执行，全卡平均有效 SM 利用率为 <strong><code>η = T / (⌈T / S⌉ × S)</code></strong>！以 B200（<code>S = 148</code>）跑 <code>T = 160</code> 个 Tile 为例：第 1 波 148 颗 SM 全速狂飙耗时 <code>1.0 T</code>，第 2 波仅剩 <strong>12 个余数 Tile</strong>，导致整整 <strong>136 颗 SM 彻底空转看戏</strong>却依然白白拖出整整 <code>1.0 T</code> 墙钟时间！总有效利用率骤降至 <code>160 / 296 = 54.05%</code>——仅仅多出 8% 的工作量，执行时间却瞬间翻倍！</li><li><strong>损耗二：CTA 反复销毁重建与 Prologue/Epilogue 算力气泡。</strong>在传统模式下，每当一个 Tile 算完，它的 CTA 必须走完完整的<strong>尾声（Epilogue：从 TMEM/寄存器导出、做激活/缩放并写回 HBM）</strong>，然后销毁退出、释放共享内存与 TMEM；硬件调度器再把新 CTA 派上这颗 SM，重新执行整套<strong>序言（Prologue：预取 TMA 描述符、初始化全套 mbarrier、申请 TMEM、等待第一批 TMA 数据从 HBM 缓慢抵达）</strong>。在这段长长的“上一块尾声 + 换块开销 + 下一块序言”窗口内，芯片上最昂贵的 Tensor Core 处于 100% 闲置气泡状态！对于 K 维较短（如 1024~2048）的 GEMM 或短序列 Attention，这些气泡轻轻松松吃掉 20%~35% 的有效算力！</li></ul><p><strong>持久化内核（Persistent Kernel）</strong>正是彻底根治这两大顽疾的现代架构基石。它的核心范式转变极其干脆：<strong>不再按逻辑问题规模启动成千上万个短命 CTA，而是只启动恰好等于全卡物理常驻槽位数（<code>Grid = N_SM × k</code>，典型如 <code>N_SM × 1</code>）的长命常驻 CTA；每个 CTA 一经落地便常驻物理 SM 不退出，在内部通过软件循环持续领取并处理一个又一个逻辑 Tile，直至全盘任务清空！</strong></p><p>持久化内核带来的绝不仅是省去几十微秒的硬件 CTA 派发与重复 <code>mbarrier/TMEM</code> 初始化，它最震撼的微架构红利在于<strong>彻底打通了相邻两个逻辑 Tile 之间的异步流水线——实现跨 Tile 的 Prologue / Mainloop / Epilogue 全重叠</strong>！借助多角色 Warp 专业化以及双份（或四份，如 <code>ergo_persistent_experts</code> 中的 <code>kAccs = 4</code>）片上累加器槽位：当尾声线程束还在慢条斯理地从 TMEM 槽位 0 读出 Tile 0 的结果并做 BF16 打包写回 HBM 时，TMA 生产线程束早已无缝跨入 Tile 1 提前灌满共享内存，MMA 消费线程束也已经切换至 TMEM 槽位 1 全速点燃 Tile 1 的矩阵乘！只要单 Tile 的主循环计算时间大于尾声耗时，整张 GPU 上除了第一块最初的冷启动与最后一块最终写回外，中间成百上千个 Tile 的序言与尾声延迟被 <strong>100% 隐藏归零</strong>！</p>",
+      "svg": "<svg viewBox=\"0 0 840 295\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"295\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">单 SM 时序对比：传统“每块一 Tile”（气泡串行暴露）vs 持久化内核（跨 Tile Prologue/Epilogue 全重叠）</text>\n\n  <!-- Top: Traditional Non-Persistent -->\n  <rect x=\"20\" y=\"42\" width=\"800\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"64\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 传统模式（1 CTA = 1 Tile）：每个 Tile 退出销毁再重启，Prologue 与 Epilogue 彻底暴露成算力气泡！</text>\n\n  <rect x=\"36\" y=\"78\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"69\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Pro 0</text>\n  <rect x=\"104\" y=\"78\" width=\"160\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"184\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Tile 0 主循环 MMA</text>\n  <rect x=\"266\" y=\"78\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"299\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">Epi 0</text>\n\n  <rect x=\"336\" y=\"78\" width=\"46\" height=\"36\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"359\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">切块</text>\n\n  <rect x=\"386\" y=\"78\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"419\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Pro 1</text>\n  <rect x=\"454\" y=\"78\" width=\"160\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"534\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Tile 1 主循环 MMA</text>\n  <rect x=\"616\" y=\"78\" width=\"66\" height=\"36\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"649\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">Epi 1</text>\n\n  <rect x=\"686\" y=\"78\" width=\"118\" height=\"36\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"745\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">总耗时显著拉长</text>\n  <text x=\"420\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">在 Epi 0 + 硬件重启 CTA + Pro 1 期间，昂贵的 Tensor Core 长时间彻底空转！</text>\n\n  <!-- Bottom: Persistent Kernel with Cross-Tile Overlap -->\n  <rect x=\"20\" y=\"162\" width=\"800\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"36\" y=\"184\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 持久化内核（常驻 SM 池 + 多角色异步）：Tile 1 的 Prologue/MMA 与 Tile 0 的 Epilogue 完美重叠！</text>\n\n  <!-- Row 1: TMA Producer -->\n  <text x=\"36\" y=\"213\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">TMA 束</text>\n  <rect x=\"96\" y=\"195\" width=\"70\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"131\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">预取 T0</text>\n  <rect x=\"168\" y=\"195\" width=\"150\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"243\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">搬运 T0 其余 K</text>\n  <rect x=\"320\" y=\"195\" width=\"160\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"400\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">提前无缝预取 T1！</text>\n  <rect x=\"482\" y=\"195\" width=\"160\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"562\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">提前无缝预取 T2！</text>\n\n  <!-- Row 2: MMA Consumer -->\n  <text x=\"36\" y=\"241\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">MMA 束</text>\n  <rect x=\"168\" y=\"223\" width=\"174\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"255\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tile 0 MMA (Acc 槽 0)</text>\n  <rect x=\"344\" y=\"223\" width=\"174\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"431\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tile 1 MMA (Acc 槽 1)</text>\n  <rect x=\"520\" y=\"223\" width=\"174\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"607\" y=\"240\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tile 2 MMA (Acc 槽 2)</text>\n\n  <!-- Row 3: Epilogue -->\n  <text x=\"36\" y=\"269\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">尾声束</text>\n  <rect x=\"344\" y=\"251\" width=\"94\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"391\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Epi 0 写回</text>\n  <rect x=\"520\" y=\"251\" width=\"94\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"567\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Epi 1 写回</text>\n  <rect x=\"696\" y=\"251\" width=\"94\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"743\" y=\"268\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Epi 2 写回</text>\n\n  <!-- Highlight overlap box -->\n  <rect x=\"650\" y=\"195\" width=\"154\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"727\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">中间气泡完全归零!</text>\n</svg>",
+      "svg_caption": "图 1：传统“每块一 Tile”气泡暴露时序（上）vs 持久化内核跨 Tile Prologue/MMA/Epilogue 无缝重叠时序（下）"
+    },
+    {
+      "badge": "二、三代软件与硬件 Tile 调度器",
+      "title": "常驻 SM 如何领料？Static Grid-Stride、Dynamic 原子窃取与 Blackwell 硬件 CLC 全景对比",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>一旦 CTA 常驻 SM 接管了任务分发权，核心设计问题便转化为：<strong>“常驻在 148 颗 SM 上的 CTA，该用什么协议领取下一个待办 Tile？”</strong>从 Hopper 到 Blackwell，工业界大模型算子（完整映射在 SGLang 的 <code>tile_scheduler.py</code>）沉淀出了三代各有千秋的调度器架构：</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>调度模式</th><th>领料核心机制</th><th>通信与延迟开销</th><th>变长 / 因果负载均衡</th><th>硬件代际与典型场景</th></tr></thead><tbody><tr><td><strong>① 静态网格跨步</strong><br/>(Static / Stream-K Cut)</td><td>CTA <code>b</code> 固定按步长 <code>+G</code> 领取，或按连续工作单元区间 <code>[a, b)</code> 预切分</td><td><strong>零全局原子开销</strong>，纯寄存器整数加法，100% 执行确定性</td><td>若各 Tile 耗时悬殊则易出现严重长尾失衡（除非用 Stream-K 切到单 K 迭代粒度）</td><td>全代通用；最适合工作量完全均匀的规整密集 GEMM 或静态精确均分单元的 MoE</td></tr><tr><td><strong>② 动态原子信号量</strong><br/>(Dynamic Work-Stealing)</td><td>全卡共享全局显存 <code>tile_count_semaphore</code>（int32[1]），空闲 CTA 调 <code>atomicAdd(sem, 1)</code> 抢领下一 Tile</td><td>每次领料需跨 L2 执行全局原子加并广播给块内各角色，且末块退出须负责归零复位</td><td><strong>极佳！</strong>先跑完短序列的 SM 立刻自动抢领新任务，彻底抹平变长与因果不均衡</td><td>Ampere / Hopper / Blackwell 通用；SM90 变长 FlashAttention-3 主力调度器</td></tr><tr><td><strong>③ Blackwell 硬件 CLC</strong><br/>(Cluster Launch Control)</td><td>按全问题逻辑网格启动，先完工的物理 SM/Cluster 向芯片硬件调度器发 CLC 指令<strong>异步取消并窃取</strong>尚未发射的远端待办 CTA 坐标！</td><td><strong>零全局显存原子竞争！</strong>配合异步管道 <code>prefetch_next_work</code> 在计算当前 Tile 时后台预取下一块坐标</td><td><strong>极佳且受硬件功耗/抢占友好！</strong>兼容多租户 GPU 抢占（若其他任务急需 SM，CLC 自动停止窃取让出硬件）</td><td>Blackwell SM100 专属终极形态；FlashAttention-4 / CUTLASS 4.x 旗舰动态持久调度器</td></tr></tbody></table></div><p>请特别体会 <strong>Blackwell CLC（Cluster Launch Control）</strong>的高明之处！传统软件动态持久化内核有两个隐痛：一是全局显存 <code>atomicAdd</code> 信号量存在 L2 往返延迟且容易与其他并发 CUDA Stream 死占 SM 不放（抢占不友好）；二是必须自己额外传一块全局工作区且在退出时小心归零。而 Blackwell 把“工作窃取”直接做进了硬件任务派发引擎：开发者仍按逻辑 Tile 数正常提交网格，每颗常驻 SM 内部设一个轻量的调度角色（或由加载束兼任），在当前 Tile 还在算的时候就通过 <code>PipelineClcFetchAsync</code> 异步向硬件发送一条 CLC 查询（附带一个 <code>mbarrier</code>），硬件调度器从尚未启动的逻辑网格队头“撕下”一个待办集群坐标异步写回本 SM 共享内存并敲响屏障！如果全盘逻辑网格已被抢空（或系统因优先级调度要求缩容），硬件自动返回“无效标志”，CTA 优雅退出——真正做到了<strong>软件动态窃取的极致负载均衡 + 硬件原生异步零竞争 + 多任务抢占安全</strong>三位一体！</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、变长与因果负载填平术",
+      "title": "LPT 最长任务优先降序 + GPU 元调度“一波流（One-Wave Rule）”动态 Split-KV 方程",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>动态工作窃取虽能自动把空闲 SM 派去干活，但如果任务排队顺序不合理，或者单个任务本身就巨大无比，依然会爆发惨烈的长尾拖延！这在大模型注意力推理中尤为突出：一方面，因果注意力（Causal Attention）的下三角掩码导致序列末尾的 Q 分块需要扫描完整的 K/V 长度，而开头的 Q 分块几乎算几步就完，两者耗时相差数十倍；另一方面，连续批处理（Continuous Batching）中往往同时混杂着 32 个 128-token 的短请求和 1 个 32,768-token 的超长上下文请求。</p><p>工业界推理引擎（以 SGLang <code>prepare_scheduler.py</code> 为典范）祭出了两记黄金组合拳，彻底将锯齿状的拖尾削平如镜：</p><ol><li><strong>最长任务优先调度（LPT，Longest Processing Time First）：</strong>由经典调度理论可知，若把耗时最长的“大石头”（超长序列、因果矩阵最底部的 Q 行块）留在队列最后，万一在 99% 任务都完成时才被某颗 SM 领走，其余 147 颗 SM 就只能干等这颗 SM 跑完整个超长块！LPT 策略反其道而行之——<strong>按计算量从大到小降序排布虚拟 Tile 编号</strong>，开局第一秒就让大石头全部上机并行跑，把成百上千个细碎的短任务留在队尾充当“填缝沙子”。当某颗 SM 先跑完大石头后立刻捞几粒细沙填平缝隙，最终全卡 148 颗 SM 几乎在同一微秒齐刷刷收工！</li><li><strong>GPU 端零主机同步元调度 + “一波流（One-Wave Rule）”动态 Split-KV：</strong>如果当前批次里一共只有 4 条超长序列（比如 Decode 阶段 <code>batch = 4</code>、每条长 32K），哪怕把这 4 个头都开局跑上，也只能占满极少数 SM，绝大多数 SM 依然闲置，必须沿 KV 序列长度维把长序列劈成多段并行算（Split-KV），最后再由轻量 Combine 核归并 LSE！可到底每条序列该劈成几段？劈少了 SM 吃不饱，劈多了 Combine 合并与局部写回开销反噬性能！而且在 CUDA Graph 模式下，绝不允许把变长序列长度拷贝回 CPU 去算分片数（会彻底打断异步流！）。</li></ol><p>SGLang 的 <code>FlashPrepareScheduler</code> 在 GPU 上启动一个仅需 1~2 个 CTA 的极轻前置核，扫描全部请求的变长长度后，用经典的<strong>一波流动态分片方程</strong>瞬间为每条序列 <code>i</code> 算出专属最优切分数：</p><div class='tb-callout tint-primary'><strong>一波流（One-Wave Rule）动态 Split-KV 精算方程：</strong><br/>① 汇总全批次总计算块量 <code>total_blocks = ∑(num_m_blocks[i] × num_n_blocks[i])</code>；<br/>② 计算单颗 SM 的理想一波配额：<code>blocks_per_sm = max(⌊total_blocks × sm_margin × nheads_computed / (num_sm × ctas_per_sm)⌋, 1)</code>，其中安全余量系数 <code>sm_margin = max(num_sm / 128 + 0.001, 1.1)</code>（例如 B200 148 SM 下约为 <code>1.156</code>，刻意略微抬高单 SM 配额以防向上取整多溢出几个孤零零的块掉进第 2 波！）；<br/>③ 对极小批量施加保底约束 <code>min_blocks_floor</code> 防止单分片太短得不偿失，最终得出序列 <code>i</code> 的动态分片数：<strong><code>num_splits_dynamic[i] = min(⌈num_n_blocks[i] / blocks_per_sm⌉, num_splits_static)</code></strong>。</div><p>细味这个公式的工程智慧：它不需要任何人工调参，面对混合批处理时自动令短序列保持 <code>1</code> 份不劈分（零合并代价），同时精准地把超长序列劈成恰好塞满 <code>num_sm</code> 整整一波的分片数，堪称变长推理自动负载均衡的教科书范本！</p>",
+      "svg": "<svg viewBox=\"0 0 840 275\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"275\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">变长 / 因果注意力拖尾诊断：朴素静态调度（严重长尾尖峰）vs LPT 降序 + 一波流动态 Split-KV</text>\n\n  <!-- Left: Unbalanced -->\n  <rect x=\"20\" y=\"42\" width=\"388\" height=\"214\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素调度：长序列 / 底部因果块落在队尾</text>\n\n  <text x=\"36\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">SM 0</text>\n  <rect x=\"78\" y=\"80\" width=\"76\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短请求</text>\n  <rect x=\"158\" y=\"80\" width=\"232\" height=\"22\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"274\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">长时间闲置干等...</text>\n\n  <text x=\"36\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">SM 1</text>\n  <rect x=\"78\" y=\"112\" width=\"110\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"133\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">中等请求</text>\n  <rect x=\"192\" y=\"112\" width=\"198\" height=\"22\" rx=\"3\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"291\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">闲置空转...</text>\n\n  <text x=\"36\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">SM 2</text>\n  <rect x=\"78\" y=\"144\" width=\"60\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短块</text>\n  <rect x=\"142\" y=\"144\" width=\"248\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"266\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">超长 32K KV 单块拖尾！</text>\n\n  <rect x=\"36\" y=\"182\" width=\"356\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"214\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">整卡延迟被最慢的 1 颗 SM 死死锁住！</text>\n  <text x=\"214\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">尾部利用率暴跌，HBM 带宽浪费超过 60%</text>\n\n  <!-- Right: LPT + One-Wave Dynamic Split-KV -->\n  <rect x=\"432\" y=\"42\" width=\"388\" height=\"214\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"626\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 一波流动态 Split-KV + LPT 降序填缝</text>\n\n  <text x=\"448\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">SM 0</text>\n  <rect x=\"490\" y=\"80\" width=\"94\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"537\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">32K 分片 0</text>\n  <rect x=\"588\" y=\"80\" width=\"70\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"623\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短块填缝</text>\n\n  <text x=\"448\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">SM 1</text>\n  <rect x=\"490\" y=\"112\" width=\"94\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"537\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">32K 分片 1</text>\n  <rect x=\"588\" y=\"112\" width=\"66\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"621\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短块填缝</text>\n\n  <text x=\"448\" y=\"160\" font-size=\"12\" fill=\"var(--foreground)\">SM 2</text>\n  <rect x=\"490\" y=\"144\" width=\"94\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"537\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">32K 分片 2</text>\n  <rect x=\"588\" y=\"144\" width=\"72\" height=\"22\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"624\" y=\"159\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短块填缝</text>\n\n  <!-- Finish line -->\n  <line x1=\"666\" y1=\"74\" x2=\"666\" y2=\"174\" stroke=\"var(--success)\" stroke-width=\"2\" stroke-dasharray=\"4 2\"/>\n  <text x=\"738\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">齐头并进</text>\n  <text x=\"738\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">一波收工!</text>\n\n  <rect x=\"448\" y=\"182\" width=\"356\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">耗时砍半！全卡 SM 几乎同时收束，零拖尾</text>\n  <text x=\"626\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">长序列按 num_splits_dynamic 劈开 + LPT 短块补尾</text>\n</svg>",
+      "svg_caption": "图 2：变长与因果注意力拖尾对比——朴素调度长尾尖峰（左）vs LPT 降序 + 一波流动态 Split-KV 齐头收工（右）"
+    },
+    {
+      "badge": "四、片上局部性与物理域亲和",
+      "title": "均衡与局部性的双赢：L2 缓存驻留头分组、Super-Tile Swizzle 与 %smid 物理域切分",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>很多工程师在初写持久化调度器时容易走向另一个极端：只盯着“每颗 SM 分到的工作量完全相等”，却把 Tile 顺序打散得支离破碎。结果计算单元看似都在忙，性能剖析器却亮起红灯——<strong>L2 缓存命中率雪崩、HBM 带宽飙升至原来的两倍！</strong>在现代 GPU 上，一流的 Tile 调度器永远必须在“全卡 SM 负载均衡”与“片上 L2/内存域局部性”之间走钢丝并实现双赢：</p><ul><li><strong>策略 1：密集 GEMM 的 2D Super-Tile Swizzling（组状光栅扫描）。</strong>回顾第 6 章的 L2 Swizzling 原理，在持久化 GEMM 中，我们不让连续编号的 Tile 沿整行扫完所有 N 再换下一行 M（那样第 0 行把整个庞大的 B 矩阵全刷出 L2 后，第 1 行又得全部从 HBM 重读一遍），而是把输出网格竖着切成宽为 <code>GROUP_M</code>（常取 4 或 8）的“超级竖条（Super-Tile）”，让并发执行的几十颗 SM 在同一时刻集中攻坚相邻的 <code>GROUP_M</code> 行与相邻的若干列。这样同一块 B 权重从 HBM 读进 50 MB~126 MB 的共享 L2 缓存后，瞬间被多颗 SM 复用 4~8 遍，HBM 实际流量暴降！</li><li><strong>策略 2：GQA 注意力的 L2 驻留头分组（<code>get_num_nheads_in_l2</code>）。</strong>在分组查询注意力（GQA）中，多达 4~16 个 Query 头共享同一份体积庞大的 KV Cache。SGLang 的 <code>prepare_scheduler.py</code> 在 GPU 上直接进行定量缓存容量核算：先按每个 KV 块的字节数 <code>size_one_kvblock = tile_n × (d + dv) × 2</code> 与有效 L2 配额计算出 L2 最多能装下多少个 KV 块（<code>max_kvblocks_in_l2</code>），随后在 <code>{16, 8, 4, 2, 1}</code> 中挑出能确保 KV 全驻留 L2 的最大分组数 <code>nheads_in_l2</code>，命令调度器把共享同一 KV 头的相邻多个 Q 头打包连着派发——让昂贵的 KV Cache 只穿过一次 HBM 总线，就能在 L2 里喂饱一整组 Q 头！</li><li><strong>策略 3：多芯片/多内存域的物理 SM 亲和调度（<code>%smid</code> → Domain 映射）。</strong>在 Blackwell（如 B200 双裸片 NV-HBI 封装）等超大规模芯片上，整张卡的 SM 并非完全对称等价，不同物理区域的 SM 访问不同 HBM 内存控制器的延迟与带宽存在亲和性差异！SGLang 极致低延迟 MoE 核函数 <code>ergo_persistent_experts.cuh</code> 在启动时，每颗常驻 CTA 直接读取 PTX 硬件特殊寄存器 <strong><code>%smid</code></strong>，通过主机预先标定好的拓扑表 <code>smDom[smid]</code> 查出自己隶属的物理域编号 <code>dom</code> 与域内序号 <code>didx</code>，随后调用 <code>makeCut</code> 精准划定本 CTA 在本物理域内负责的连续工作单元区间 <code>[a, b)</code>，并只从挂载在本域上的权重镜像 <code>wimg[dom]</code> 读取数据！这种“软件调度器直接感知物理硅片拓扑”的极致设计，把跨裸片流量与尾延迟压榨到了物理极限。</li></ul>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "五、超级融合核与 PDL 跨核流水",
+      "title": "吞噬微秒级核间尾延迟：Mega-Kernel 无锁细粒度流水与可编程依赖启动（PDL）",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>当单个算子内部已经卷到极致（仅需十几至几十微秒）时，大模型推理低延迟 Decode 场景的头号敌人就变成了<strong>“算子与算子之间的缝隙”</strong>：每切一次独立核函数，不仅要承受约 2~5 μs 的驱动发射与隐式全卡栅栏等待（等待上一核最慢的那 1 颗 SM 彻底吐完最后 1 字节，才能启动下一核！），还迫使庞大的中间激活张量完整写回片外 HBM 再被下一核重新读回。面向这道终极高墙，现代 GPU 推理引擎祭出了两把斩断核间尾延迟的绝世利剑：</p><ol><li><strong>终极单核化——协作持久化超级融合核（Mega-Kernel）：</strong>以 SGLang 源自 TensorRT-LLM 的 <code>ergo_persistent_experts.cuh</code> 为代表，它直接用<strong>协作启动（Cooperative Launch）</strong>一次拉起恰好等于全卡物理 SM 数的常驻 CTA，把整个 MoE 层的<strong>门控 Top-K 路由 + 专家重平衡放置 + 激活在线微缩放量化 + 第一层专家矩阵乘 FC1 + 平方激活与再量化 + 第二层专家矩阵乘 FC2 + 跨块局部和归并 + RMSNorm 归一化 + 跨卡 AllReduce</strong> 统统融进同一个持久化核函数里！更惊艳的是它的<strong>三项工程绝技</strong>：① <strong>早期预取重叠量化</strong>：刚算完路由放置，还没开始给输入激活做量化，线程块就立刻派发前 <code>nEarly</code> 批（最多 8 级）专家权重的 TMA 预取，把 HBM 冷启动延迟藏进量化计算里！② <strong>块级无锁细粒度流水（<code>hFlag</code> / <code>partFlag</code>）</strong>：FC1 绝不等全卡所有专家都算完才进 FC2，而是每算完 1 个激活分片 <code>tile</code> 立刻用带释放语义的存储写 <code>hFlag[slot, tile] = epoch</code>，下游 FC2 的专职加载束（Warp 2）一旦轮询看到 <code>hFlag == epoch</code> 就立刻发 TMA 拉进共享内存送去算 FC2，实现<strong>跨层流水重叠</strong>！③ <strong>单调递增 64 位 Epoch 免清零复用</strong>：整个核函数从不依赖每次调用前耗时的 <code>cudaMemset</code> 清零数千个标志位，而是每启动一次就把全局版本号 <code>epoch</code> 加 1，所有生产/消费一律对比是否等于当前 <code>epoch</code>，最后由最后一个收尾的 CTA（通过 <code>atomicAdd(donePtr, 1) == G - 1</code> 判定）重置计数并发布新 <code>epoch</code>！</li><li><strong>跨核无痛重叠——Hopper/Blackwell 可编程依赖启动（PDL，Programmatic Dependent Launch）：</strong>并非所有算子都能融进一个 Mega-Kernel（比如通用组件 <code>FlashPrepareScheduler → FlashAttention</code> 或前置 <code>RMSNorm → lmhead_umma</code>）。Hopper（SM90+）为此新增了硬件级跨核重叠指令族 <strong><code>griddepcontrol</code>（PDL）</strong>：当同一条 CUDA Stream 上的两个相邻核启用 PDL 后，上游主核（Primary Kernel）在完成核心计算或即将收尾前执行 <strong><code>griddepcontrol.launch_dependents</code></strong>——硬件调度器不等上游核完全退清，立刻把下游依赖核（Secondary Kernel）派发到刚刚腾空的空闲 SM 上！下游核抢跑执行一切<strong>不依赖上游输出结果的前置工作</strong>（如预热 TMA 描述符、初始化 <code>mbarrier</code>、申请 TMEM、甚至提前从 HBM 预取只读的大权重矩阵！），直到真正要读取上游核写出的激活张量 <code>X</code> 或调度元数据的前一行，才执行 <strong><code>griddepcontrol.wait</code></strong> 精准卡口等待上游主核彻底落盘。如此一来，下游核的启动开销与冷启动序言被严丝合缝地塞进了上游核的尾声里，实现了真正意义上的<strong>“核间零气泡”</strong>！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "持久化内核跨 Tile 流水与调度推演沙盘：从尾效应诊断到 PDL + 跨 Tile 重叠 + Mega-Kernel",
+    "subtitle": "5 步沉浸式演绎现代 GPU 如何用常驻 SM 池、一波流元调度、多槽累加器重叠与硬件 CLC 榨干最后一微秒尾延迟",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "波次量化尾效应诊断：140 Tile 在 132 颗 SM 上损失近半算力",
+        "desc": "采用传统“每输出 Tile 启动 1 个 CTA”模式时，140 个 Tile 在 132 颗 SM 上被迫拆为 2 波：第 1 波满载耗时 1.0T，第 2 波仅 8 颗 SM 干活、124 颗 SM 闲置却同样拉出 1.0T，有效利用率暴跌至 53.0%，且换块时序言与尾声完全暴露。",
+        "metrics": [
+          {
+            "label": "总波次耗时",
+            "value": "2.0 T（翻倍）",
+            "tone": "warning"
+          },
+          {
+            "label": "尾波活跃 SM",
+            "value": "仅 8 / 132",
+            "tone": "warning"
+          },
+          {
+            "label": "平均硬件利用率",
+            "value": "53.0%",
+            "tone": "warning"
+          },
+          {
+            "label": "核心病灶",
+            "value": "波次量化 + 冷启动",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：尾波导致全卡 93.9% 的 SM 干坐看戏，急需持久化池与动态切分破局。",
+        "points": [
+          "波次利用率公式 η = T / (⌈T/S⌉ × S) 呈剧烈锯齿状，每当 T 刚超过 SM 数的整数倍时利用率瞬间腰斩。",
+          "传统 CTA 销毁重启迫使每块独立支付 mbarrier 初始化、TMEM 分配、首块等待与尾声写回气泡。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：波次量化（Wave Quantization）诊断——140 个 Tile 跑在 132 颗 SM 上的尾效应灾情</text>\n\n  <rect x=\"24\" y=\"46\" width=\"376\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第 1 波（132 颗 SM 100% 满载）</text>\n  <rect x=\"42\" y=\"84\" width=\"340\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"212\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Tile 0 .. Tile 131 并行全速计算</text>\n  <text x=\"212\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">所有 132 颗 SM 满负荷运转，耗时 1.0 T</text>\n  <text x=\"212\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">满波利用率：132 / 132 = 100%</text>\n  <text x=\"212\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">尚余 140 − 132 = 8 个 Tile 排队等待第 2 波</text>\n\n  <line x1=\"400\" y1=\"124\" x2=\"438\" y2=\"124\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"444\" y=\"46\" width=\"372\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"630\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">第 2 波（尾波灾难：仅 8 颗 SM 干活！）</text>\n  <rect x=\"462\" y=\"84\" width=\"52\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"488\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8 SM</text>\n  <rect x=\"520\" y=\"84\" width=\"278\" height=\"52\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"659\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">其余 124 颗 SM 彻底空转吃灰！</text>\n  <text x=\"659\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">却同样耗费整整 1.0 T 墙钟时间！</text>\n  <text x=\"630\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">全核平均利用率 = 140 / (2×132) = 53.0%！</text>\n  <text x=\"630\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅多出 8 个 Tile 就让总耗时翻倍！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "GPU 元调度（一波流动态 Split-KV）+ PDL 提前唤醒下游常驻池",
+        "desc": "上游极轻核 FlashPrepareScheduler 在 GPU 上扫描变长序列，用一波流方程计算每条长序列的动态分片数与 L2 驻留头数，并立即发射 griddepcontrol.launch_dependents。下游持久化核提前启动在空闲 SM 上抢跑初始化与权重预取，直到读元数据前才 wait。",
+        "metrics": [
+          {
+            "label": "CPU-GPU 同步",
+            "value": "0 次（CUDA Graph 友好）",
+            "tone": "success"
+          },
+          {
+            "label": "一波流余量因子",
+            "value": "sm_margin ≈ 1.156",
+            "tone": "primary"
+          },
+          {
+            "label": "核间重叠机制",
+            "value": "PDL griddepcontrol",
+            "tone": "success"
+          },
+          {
+            "label": "持久化网格尺寸",
+            "value": "Grid = N_SM × k",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：下游持久化核已借助 PDL 掩盖启动延迟并常驻全卡物理 SM。",
+        "points": [
+          "sm_margin 略微抬高每 SM 配额防止极少数溢出块掉进第 2 波；min_blocks_floor 防止小批次切分过碎。",
+          "PDL 允许下游核把不依赖上游结果的序言（如预取权重、分 TMEM）重叠进上游核的尾声窗口中。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：GPU 端元调度（Prepare Scheduler）+ 可编程依赖启动（PDL）掩盖核间启动延迟</text>\n\n  <rect x=\"24\" y=\"46\" width=\"276\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"162\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">上游极轻元调度核（1~2 CTA）</text>\n  <text x=\"162\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 扫描 cu_seqlens 算总块数</text>\n  <text x=\"162\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 一波流公式算 num_splits_dynamic</text>\n  <text x=\"162\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ 算 L2 驻留头分组 nheads_in_l2</text>\n  <rect x=\"40\" y=\"156\" width=\"244\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"162\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">发射 griddepcontrol.launch_dependents</text>\n\n  <line x1=\"300\" y1=\"124\" x2=\"352\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"326\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">PDL 提前</text>\n\n  <rect x=\"358\" y=\"46\" width=\"458\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"587\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">下游持久化主核（网格 = N_SM 常驻池）提前并发预热！</text>\n  <rect x=\"376\" y=\"84\" width=\"204\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"478\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">不等上游退出即刻跑序言！</text>\n  <text x=\"478\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">init mbarrier + alloc TMEM + 预取权</text>\n\n  <line x1=\"580\" y1=\"113\" x2=\"612\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"616\" y=\"84\" width=\"184\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"708\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">griddepcontrol.wait</text>\n  <text x=\"708\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅在读元数据前精准卡口</text>\n\n  <rect x=\"376\" y=\"156\" width=\"424\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"588\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零 CPU-GPU 同步，把核间切换延迟与冷启动序言彻底重叠掩盖！</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "多累加器槽位环形推进：Tile k 尾声与 Tile k+1 序言/MMA 彻底重叠",
+        "desc": "常驻 SM 内部的 TMEM 被划分为多组独立累加器槽位（如 kAccs = 4）。当 MMA 束算完 Tile 0 提交 acc_full[0] 后，不等 Epilogue 写完便立刻切换至槽位 1 算 Tile 1；TMA 束早已提前预取 Tile 1、2 数据，彻底抹平跨 Tile 气泡。",
+        "metrics": [
+          {
+            "label": "TMEM 累加器环",
+            "value": "4 槽位循环",
+            "tone": "success"
+          },
+          {
+            "label": "跨 Tile 序言气泡",
+            "value": "0 周期（全隐藏）",
+            "tone": "success"
+          },
+          {
+            "label": "跨 Tile 尾声气泡",
+            "value": "被下块 MMA 掩盖",
+            "tone": "success"
+          },
+          {
+            "label": "块间同步手段",
+            "value": "acc_full / acc_empty",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：TMA、UMMA 与 Epilogue 跨越 Tile 边界无缝接力，Tensor Core 全程满载。",
+        "points": [
+          "在传统每块一 Tile 模式下，CTA 物理边界硬生生斩断了这种跨 Tile 流水重叠；持久化常驻让整颗 SM 化为连续生产线。",
+          "利用双屏障 acc_full / acc_empty 保护多组 TMEM 累加器，确保 MMA 不会覆盖尚未被 Epilogue 读出的旧槽位。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：常驻 CTA 内部多累加器槽位（如 kAccs = 4）实现跨 Tile 的 MMA 与尾声全重叠</text>\n\n  <rect x=\"24\" y=\"46\" width=\"236\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">TMEM 4 槽位累加器环</text>\n  <rect x=\"40\" y=\"80\" width=\"204\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"142\" y=\"97\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Acc 槽 0：Tile 0 → Epilogue 读</text>\n  <rect x=\"40\" y=\"108\" width=\"204\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"142\" y=\"125\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Acc 槽 1：Tile 1 → MMA 正在算</text>\n  <rect x=\"40\" y=\"136\" width=\"204\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"153\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Acc 槽 2：Tile 2 → TMA 预取中</text>\n  <rect x=\"40\" y=\"164\" width=\"204\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"142\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Acc 槽 3：空闲就绪</text>\n\n  <line x1=\"260\" y1=\"124\" x2=\"306\" y2=\"124\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"312\" y=\"46\" width=\"504\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"564\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">双屏障解耦握手（acc_full / acc_empty 环形相位推进）</text>\n\n  <rect x=\"330\" y=\"84\" width=\"224\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"442\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">MMA 束绝不干等 Epilogue！</text>\n  <text x=\"442\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">commit(acc_full[0]) 后秒切槽 1</text>\n\n  <rect x=\"572\" y=\"84\" width=\"226\" height=\"58\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"685\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Epilogue 束并行排空写回</text>\n  <text x=\"685\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">tmemLd 读完 arrive(acc_empty[0])</text>\n\n  <rect x=\"330\" y=\"154\" width=\"468\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"564\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">只要 Tile 算力 &gt; 尾声写回耗时，整个内核的尾声延迟被 100% 隐藏！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "三代 Tile 领料引擎对比与 Blackwell CLC 异步工作窃取",
+        "desc": "针对规整密集矩阵选零开销 Static；针对 SM90 变长/因果注意力选 Dynamic 全局原子信号量 + LPT 降序；在 Blackwell SM100 上升级硬件 CLC（Cluster Launch Control），后台异步向硬件调度器预取下一待办集群坐标，零全局原子竞争且多任务抢占友好。",
+        "metrics": [
+          {
+            "label": "Static 领料开销",
+            "value": "0 原子（纯加法）",
+            "tone": "primary"
+          },
+          {
+            "label": "Dynamic 适用场景",
+            "value": "变长/因果/MoE",
+            "tone": "warning"
+          },
+          {
+            "label": "Blackwell CLC",
+            "value": "硬件异步窃取",
+            "tone": "success"
+          },
+          {
+            "label": "拖尾消除法则",
+            "value": "LPT 大块先行",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：长任务率先上机，CLC 在后台零竞争窃取填缝小块，全卡 SM 齐头收尾。",
+        "points": [
+          "LPT 将耗时最长的任务排在最前面，留细碎短块填补最后几微秒缝隙，彻底消除“最后 1 颗 SM 孤军奋战”长尾尖峰。",
+          "CLC 异步管线（PipelineClcFetchAsync）把获取下一 Tile 坐标的延迟也藏进当前 Tile 的计算周期里。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：三大软件/硬件 Tile 领料引擎对比——Static vs Dynamic 原子 vs Blackwell 硬件 CLC</text>\n\n  <rect x=\"24\" y=\"46\" width=\"248\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"148\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">① Static Grid-Stride</text>\n  <text x=\"148\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">tile += grid_clusters</text>\n  <text x=\"148\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 零全局原子 · 确定性</text>\n  <text x=\"148\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">✗ 变长/因果场景易失衡</text>\n  <text x=\"148\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：规整密集 GEMM</text>\n\n  <rect x=\"296\" y=\"46\" width=\"248\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"420\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② Dynamic 原子信号量</text>\n  <text x=\"420\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">atomicAdd(&amp;sem, 1) 窃取</text>\n  <text x=\"420\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 抹平变长/MoE 倾斜</text>\n  <text x=\"420\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">△ 有原子延迟，退出须归零</text>\n  <text x=\"420\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：SM90 变长 Attention</text>\n\n  <rect x=\"568\" y=\"46\" width=\"248\" height=\"156\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"692\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ Blackwell 硬件 CLC</text>\n  <text x=\"692\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">硬件取消并窃取未发 CTA</text>\n  <text x=\"692\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 异步 prefetch_next_work</text>\n  <text x=\"692\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 零全局显存原子竞争！</text>\n  <text x=\"692\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">SM100 动态持久化终极态</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "超级融合持久化核跨阶段无锁流水与 Epoch 零清零自复位",
+        "desc": "在极低延迟 Decode MoE（ergo_persistent_experts）中，常驻 CTA 读取 %smid 按物理域均分工作单元，FC1 刚算完单个激活分片即发布 hFlag = epoch 唤醒 FC2 专职加载束；最后 1 个完成的 CTA 原子推进全局 epoch，下次启动免 cudaMemset 零开销复用。",
+        "metrics": [
+          {
+            "label": "核启动次数压缩",
+            "value": "7 核 → 1 核",
+            "tone": "success"
+          },
+          {
+            "label": "物理域亲和",
+            "value": "%smid 查本地镜像",
+            "tone": "primary"
+          },
+          {
+            "label": "标志复位成本",
+            "value": "0 次 cudaMemset",
+            "tone": "success"
+          },
+          {
+            "label": "跨阶段延迟",
+            "value": "微秒级块级流水",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：单持久化核闭环完成路由/量化/双层 MoE/归一化/通信，末块推进 epoch 优雅收官。",
+        "points": [
+          "通过单调递增 64 位 epoch 版本号区分不同轮次推理，彻底消除每步推理前耗时的全局标志数组清零操作。",
+          "跨 CTA 切分的同一 Tile 由非终结 CTA 写入 part 缓冲并置 partFlag，由终结 CTA（finisher）汇总合并，实现 Stream-K 级精准均衡。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"225\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：超级融合持久化核（ergo_persistent_experts）跨阶段无锁细粒度流水与 Epoch 收官</text>\n\n  <rect x=\"24\" y=\"48\" width=\"166\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 域亲和切分</text>\n  <text x=\"107\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读 %smid 查物理域</text>\n  <text x=\"107\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">makeCut 均分工作单元</text>\n  <text x=\"107\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">在量化完成前已发</text>\n  <text x=\"107\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">nEarly 批早期权重预取</text>\n\n  <line x1=\"190\" y1=\"122\" x2=\"220\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"224\" y=\"48\" width=\"186\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"317\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② FC1 算完即发信号</text>\n  <text x=\"317\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跨 CTA 切块用 partFlag</text>\n  <text x=\"317\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">finisher 汇聚写中间激活 h</text>\n  <rect x=\"238\" y=\"138\" width=\"158\" height=\"44\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"317\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">publish(hFlag, epoch)</text>\n  <text x=\"317\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">逐块放行，不等全核同步!</text>\n\n  <line x1=\"410\" y1=\"122\" x2=\"440\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"444\" y=\"48\" width=\"182\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"535\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ FC2 细粒度拉取重叠</text>\n  <text x=\"535\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Loader 束轮询 hFlag</text>\n  <text x=\"535\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">就绪即 TMA 灌入 FC2</text>\n  <text x=\"535\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">随后融合 RMSNorm</text>\n  <text x=\"535\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">与跨卡 AllReduce 写回</text>\n\n  <line x1=\"626\" y1=\"122\" x2=\"656\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"660\" y=\"48\" width=\"156\" height=\"148\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"738\" y=\"70\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ 末块推进 Epoch</text>\n  <text x=\"738\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">atomicAdd(donePtr,1)</text>\n  <text x=\"738\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若 == G − 1 归零计数</text>\n  <text x=\"738\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">stRelease(epoch)</text>\n  <text x=\"738\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零 memset 复用全套标志</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的持久化内核与软硬件 Tile 调度体系精准映射到 SGLang 真实源码：包含 GPU 端一波流元调度与 PDL（prepare_scheduler.py）、三代 Tile 调度器状态机含 Blackwell CLC（tile_scheduler.py），以及融合全链路的 MoE 超级持久化核函数（ergo_persistent_experts.cuh）。",
+    "dictionary": [
+      {
+        "concept": "一波流动态 Split-KV 方程",
+        "symbol": "num_splits_for_sequence",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/prepare_scheduler.py",
+        "note": "依据总块数、sm_margin、min_blocks_floor 在 GPU 上动态算出每条长序列的最优 Split-KV 分片数"
+      },
+      {
+        "concept": "L2 驻留头分组精算与 PDL 触发",
+        "symbol": "FlashPrepareScheduler.get_num_nheads_in_l2 / griddepcontrol_launch_dependents",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/prepare_scheduler.py",
+        "note": "核算 L2 可驻留 KV 块数选定紧邻调度的头分组，并发射 PDL 允许下游注意力核提前预热"
+      },
+      {
+        "concept": "三代调度模式与 Blackwell CLC 预取",
+        "symbol": "SchedulingMode / ClcSchedulerState / DynamicPersistentSchedulerState",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/tile_scheduler.py",
+        "note": "统一封装 STATIC、DYNAMIC（原子信号量）与 Blackwell CLC 硬件异步工作窃取状态机"
+      },
+      {
+        "concept": "物理 SM 域亲和与精确区间均分",
+        "symbol": "ergo_persistent::makeCut / %smid",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "读取 %smid 定位物理内存域，用 makeCut 将 4 张工作表精确平摊至同域 G 颗常驻 SM（Stream-K 切分）"
+      },
+      {
+        "concept": "4 槽 TMEM 跨 Tile 重叠与跨阶段无锁流水",
+        "symbol": "mmaLoopWarp / loaderLoop / epilogueLoop",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "借助 kAccs=4 累加器环重叠 MMA 与尾声，并用 hFlag/partFlag=epoch 实现 FC1→FC2 逐块无锁接力"
+      },
+      {
+        "concept": "协作启动与单调 Epoch 免清零自复位",
+        "symbol": "ergoExpertsKernel / ErgoPersistentExperts::run",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "note": "enable_cooperative(true) 常驻全卡 SM，由最后一个退出的 CTA 原子更新 epoch 免除 cudaMemset"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：一波流元调度与 PDL (prepare_scheduler.py)",
+        "title": "GPU 端零主机同步元调度：一波流 Split-KV 方程、PDL 与 L2 驻留头分组",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/prepare_scheduler.py",
+        "lines": "L41-L73, L230-L250, L418-L439",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在变长批量注意力推理（且兼容 CUDA Graph 严禁 CPU-GPU 同步）下，解决短序列与超长序列混排导致的严重尾波闲置和 L2 缓存颠簸，并用 PDL 掩盖元调度核与主注意力核之间的切换延迟。</p><p><strong>核心执行逻辑：</strong>① <code>num_splits_for_sequence</code> 引入安全余量 <code>sm_margin = max(num_sm / 128 + 0.001, 1.1)</code>（防极少数溢出块掉进第 2 波），并支持 <code>min_blocks_floor</code> 保底防小批次切得过碎，精准算出每条序列的 <code>num_splits_dynamic</code>；② 核函数入口即调用 <code>griddepcontrol_launch_dependents()</code> 借 PDL 让下游注意力核提前启动预热，同时由线程 0 归零 <code>tile_count_semaphore</code>；③ <code>get_num_nheads_in_l2</code> 根据 L2 可容纳的 KV 块上限选出 <code>{16,8,4,2,1}</code> 紧邻头分组，在负载均衡之外牢牢护住 L2 命中率。</p>",
+        "code": "@cute.jit\ndef num_splits_for_sequence(\n    num_n_blocks: Int32, total_blocks: Int32, num_sm: Int32 | int,\n    nheads_computed: int | Int32, num_splits_static: Int32,\n    zfill_padded_output: cutlass.Constexpr[bool] = False,\n    ctas_per_sm: cutlass.Constexpr[int] = 1, min_blocks_floor: cutlass.Constexpr = None,\n) -> Int32:\n    # 安全余量系数（如 B200 148 SM 得 1.15625）：略微抬高单 SM 配额，防极少数块溢出到第 2 波！\n    sm_margin = max(Float32(num_sm) / 128 + 0.001, 1.1)\n    target_ctas = Float32(num_sm) * ctas_per_sm # 一波可容纳的目标常驻 CTA 总数\n    blocks_per_sm = cutlass.max(\n        Int32((Float32(total_blocks) * sm_margin * Float32(nheads_computed) / target_ctas)), Int32(1)\n    )\n    if const_expr(min_blocks_floor is not None): # 小批次保底：防止把极短任务切太碎得不偿失\n        low_ctas, min_blocks = min_blocks_floor\n        floor = cute.ceil_div(total_blocks * nheads_computed, low_ctas)\n        blocks_per_sm = cutlass.max(blocks_per_sm, cutlass.min(floor, Int32(min_blocks)))\n    # 长序列动态劈多份填满全卡一波，短序列自动保持 1 份免除合并开销\n    num_splits_dynamic = cutlass.min(cute.ceil_div(num_n_blocks, blocks_per_sm), num_splits_static)\n    return num_splits_dynamic\n\n# --- 元调度核入口：触发 PDL 提前拉起下游持久核，并复位动态调度原子信号量 ---\nif const_expr(self.use_pdl):\n    cute.arch.griddepcontrol_launch_dependents() # 允许下游主核重叠跑无关序言，吞噬核间切换延迟\nif const_expr(tile_count_semaphore is not None):\n    if tidx == 0:\n        tile_count_semaphore[0] = Int32(0)       # 仅线程 0 复位动态窃取信号量，免额外 cudaMemset\n\n# --- L2 驻留头分组精算：确保同组 Q 头复用 L2 中常驻的 KV 块 ---\ndef get_num_nheads_in_l2(self, num_n_blocks: Int32):\n    max_kvblocks_in_l2 = self.max_kvblocks_in_l2 # 由 L2 容量 ÷ 单 KV 块字节数得出\n    if num_n_blocks * Int32(16) <= max_kvblocks_in_l2:   nheads_in_l2 = Int32(16)\n    elif num_n_blocks * Int32(8) <= max_kvblocks_in_l2:  nheads_in_l2 = Int32(8)\n    elif num_n_blocks * Int32(4) <= max_kvblocks_in_l2:  nheads_in_l2 = Int32(4)\n    elif num_n_blocks * Int32(2) <= max_kvblocks_in_l2:  nheads_in_l2 = Int32(2)\n    else:                                                nheads_in_l2 = Int32(1)\n    if const_expr(not self.packgqa):\n        nheads_in_l2 *= self.qhead_per_khead     # GQA 下将共享同份 KV 的多个 Q 头连续绑定\n    return cutlass.min(nheads_in_l2, self.nheads_computed)"
+      },
+      {
+        "tab_label": "卡片 2：三代调度器与 CLC (tile_scheduler.py)",
+        "title": "FlashAttention 三代 Tile 调度抽象：Static、Dynamic 原子信号量与 Blackwell 硬件 CLC",
+        "file": "python/sglang/kernels/ops/attention/flash_attn/cute/tile_scheduler.py",
+        "lines": "L28-L33, L84-L135",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在单一算子框架中优雅统一静态网格跨步、Hopper 原子信号量动态窃取与 Blackwell SM100 硬件 CLC 异步窃取三种调度范式，并将“预取下一块坐标”本身也做成一套与计算重叠的异步流水线。</p><p><strong>核心设计亮点：</strong>① <code>SchedulingMode</code> 明确划分 <code>STATIC</code> / <code>DYNAMIC</code> / <code>CLC</code> 三代模式；② 在 <code>ClcSchedulerState</code> 中，专用调度束调用 <code>prefetch_next_work</code>：先占异步管道空槽、取对应 <code>mbarrier_addr</code>，再调用 <code>_hw_scheduler.advance_to_next_work(mbarrier_addr)</code> 异步请求硬件调度器取消并窃取远端未发 CTA 坐标——计算当前 Tile 的同时后台完成窃取，零全局显存原子竞争；③ 在 <code>DynamicPersistentSchedulerState</code> 中，则由加载束在后台通过 <code>atomicAdd</code> + <code>write_work_info</code> 将窃取到的 <code>(block, head, batch, split)</code> 写入共享内存缓冲区再 <code>producer_commit</code> 通知所有消费束。</p>",
+        "code": "# 统一抽象三代持久调度范式：静态步进 / 动态原子信号量 / Blackwell 硬件 CLC\nclass SchedulingMode(IntEnum):\n    NONE = auto()     # 传统非持久化（1 CTA = 1 Tile）\n    STATIC = auto()   # 静态网格跨步（零原子开销，适于均匀密集负载）\n    DYNAMIC = auto()  # 全局原子信号量动态窃取（抹平 SM90 变长与因果不均衡）\n    CLC = auto()      # Blackwell SM100 硬件 Cluster Launch Control 异步工作窃取\n\n# Blackwell 硬件 CLC 调度状态机：把“向硬件调度器窃取下一块”本身流水线化！\n@dataclass\nclass ClcSchedulerState(SchedulerState):\n    _hw_scheduler: ClcDynamicPersistentTileScheduler # 底层硬件 CLC 取消/窃取引擎句柄\n\n    def prefetch_next_work(self, *, loc=None, ip=None):\n        # ① 申请 CLC 异步响应缓冲区空槽（等消费者用完旧坐标）\n        self._pipeline.producer_acquire(self._producer_state, loc=loc, ip=ip)\n        # ② 取出该槽位绑定的 mbarrier 地址\n        mbarrier_addr = self._pipeline.producer_get_barrier(self._producer_state, loc=loc, ip=ip)\n        # ③ 异步发射硬件 CLC 查询：取消远端未发射 CTA 并把坐标写回本地 SMEM 后敲响 mbarrier\n        self._hw_scheduler.advance_to_next_work(mbarrier_addr, loc=loc, ip=ip)\n        # ④ 推进生产侧环形指针（当前 Tile 还在算，下一块坐标已后台预取就绪！）\n        self._producer_state.advance(loc=loc, ip=ip)\n\n# Hopper/通用动态信号量调度状态机：atomicAdd 窃取后经共享内存 + mbarrier 分发全块\n@dataclass\nclass DynamicPersistentSchedulerState(SchedulerState):\n    _work_info: cute.Tensor # 位于 SMEM 的 4 元坐标槽位 [block, head, batch, split]\n\n    def write_work_info(self, block: Int32, head: Int32, batch: Int32, split: Int32):\n        self._work_info[0] = block # 生产者写入刚窃取到的逻辑 Tile 坐标后 producer_commit 唤醒全块\n        self._work_info[1] = head\n        self._work_info[2] = batch\n        self._work_info[3] = split"
+      },
+      {
+        "tab_label": "卡片 3：超级持久融合核 (ergo_persistent_experts.cuh)",
+        "title": "极致低延迟 MoE Mega-Kernel：%smid 物理域亲和、4 槽 TMEM 跨 Tile 重叠与 Epoch 自复位",
+        "file": "python/sglang/kernels/jit/csrc/moe/ergo_persistent_experts.cuh",
+        "lines": "L468-L482, L991-L1002, L1536-L1614",
+        "explain_html": "<p><strong>解决什么硬件瓶颈：</strong>在 1~8 Token 极低延迟 MoE Decode 场景中，传统 7 个独立核函数带来的核间启动、栅栏等待与中间激活 HBM 往返开销远大于计算本身。该核采用协作启动让每个物理 SM 常驻 1 个 CTA，把全链路融进单核并压榨到微秒级。</p><p><strong>核心工程绝技：</strong>① 读 <code>%smid</code> 映射物理内存域 <code>dom</code>，调用 <code>makeCut</code> 把 FC1/FC2 四张工作列表按精确比例均分给同域 <code>G</code> 颗常驻 SM（等价 Stream-K 消除波次尾效应）；② 刚排完路由趁激活还在量化时，立刻抢跑发射前 <code>nEarly</code> 批专家权重预取掩盖 HBM 冷启动；③ 主循环采用 <code>kAccs = 4</code> 组 TMEM 累加器槽位，通过 <code>kBarAccEmpty/Full</code> 双屏障实现跨 Tile 的 MMA 与尾声全重叠；④ 结尾由最后 1 个退出的 CTA（<code>atomicAdd(donePtr, 1) == G - 1</code>）归零计数器并 <code>stRelease</code> 递增全局 64 位 <code>epoch</code>，彻底免去下次调用前的 <code>cudaMemset</code>！</p>",
+        "code": "// 按物理域内 G 颗常驻 SM 精确切分 4 张工作列表（FC1 A/B 与 FC2 A/B）的连续区间 [a, b)\n__device__ __forceinline__ void makeCut(Cut& c, int E, int dom, int didx, int G) {\n  c.E = E; c.EA = (E + 1) >> 1; c.dom = dom; c.didx = didx; c.G = G;\n  c.n[0] = 0;\n  for (int L = 0; L < kLists; ++L) {\n    c.U[L] = ((L & 1) ? E - c.EA : c.EA) * kUnitsD; // 本列表在当前物理域的总工作单元数\n    c.a[L] = (c.U[L] * didx) / G;                   // 类似 Stream-K：精准平摊，彻底消灭波次尾效应\n    c.b[L] = (c.U[L] * (didx + 1)) / G;\n    c.n[L + 1] = c.n[L] + c.b[L] - c.a[L];          // 前缀和统计本 CTA 累计工作单元数\n  }\n}\n\n// --- MMA 束跨 Tile 循环：利用 kAccs = 4 组 TMEM 累加器实现与 Epilogue 彻底重叠 ---\nfor (int tLo = lastLo; tLo + nu > a; tLo -= nu) {\n  ++ti;\n  int const acc = ti & (kAccs - 1);                 // 轮换使用 0..3 号 TMEM 累加器槽位\n  if (ti >= kAccs) {                                // 仅当 4 槽全满绕回时才等最早槽位被尾声读空\n    mbarWait(barBase + 8 * (kBarAccEmpty + acc), ((ti / kAccs) - 1) & 1, 3);\n    tcFenceAfter();\n  }\n  uint32_t const d = tmem + kTmD + 8 * acc;         // 立即点火下一 Tile，绝不等上块尾声写回！\n}\n\n// --- 持久化主核：读取物理 %smid 查域 → 抢跑早期预取重叠量化 → 角色专职循环 → 末块推进 Epoch ---\nuint32_t smid;\nasm volatile(\"mov.u32 %0, %%smid;\" : \"=r\"(smid));   // 读取物理 SM 编号实现内存域亲和就近取权重\nint const sd = p.smDom[smid];\nCut c; makeCut(c, E, sd >> 8, sd & 0xff, p.nDom[sd >> 8]);\nint const nEarly = n < kStages ? n : kStages;\nif (tid < nEarly) issueUnit(p, smBase, barBase, c, tid, slotWin, policyEvictFirst()); // 趁量化提前预取！\nquantBatch(sm, 0, xv);                              // 与早期权重 HBM 预取完全并发重叠\n// ... Warp 0(TMA 生产) / Warp 1(UMMA 计算) / Warp 2(FC2 hFlag 加载) / Warp 4..7(尾声) 并发狂飙 ...\nif (tid == 0) {\n  __threadfence();\n  uint32_t* donePtr = reinterpret_cast<uint32_t*>(p.epochPtr + 1);\n  if (atomicAdd(donePtr, 1u) == static_cast<uint32_t>(G) - 1) { // 仅最后一个收官的 CTA 触发\n    *donePtr = 0u;\n    __threadfence();\n    stRelease(p.epochPtr, epoch);                   // 递增全局 epoch：下次启动免 cudaMemset 零成本复用\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在传统“1 个输出 Tile 启动 1 个 CTA”的模式下，当总 Tile 数略微超出单波物理 SM 常驻容量（例如 148 颗 SM 上运行 160 个耗时相等的 Tile）时，会因波次量化（Wave Quantization）引发严重尾效应，导致全卡平均利用率骤降至 55% 以下。",
+        "ans": "T",
+        "ok": "核算极其敏锐！160 个 Tile 被迫拆为 2 波（148 + 12），第 2 波 136 颗 SM 空转，平均利用率 = 160 / (2×148) = 54.05% < 55%！",
+        "bad": "完全正确！套用波次利用率公式 T / (⌈T/S⌉ × S) = 160 / 296 ≈ 54.05%，余数尾波几乎吞噬了一半硬件算力。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "持久化内核（Persistent Kernel）相比传统非持久化内核的唯一收益仅仅是省去了硬件派发 CTA 的微小开销，对于相邻两个 Tile 之间的 Prologue（序言）与 Epilogue（尾声）重叠没有任何帮助。",
+        "ans": "F",
+        "ok": "排雷精准！跨 Tile 隐藏序言与尾声恰恰是持久化内核最核心的微架构杀手锏——借助常驻 SM 池与多累加器槽位，Tile k+1 的 TMA 预取与 MMA 可与 Tile k 的尾声写回完全并发重叠！",
+        "bad": "严重低估持久化内核！省 CTA 派发只是小头，真正让吞吐暴涨的是打破 CTA 物理边界后实现了相邻 Tile 之间 Prologue、Mainloop 与 Epilogue 的无缝重叠！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "Blackwell（SM100）引入的硬件集群启动控制（CLC，Cluster Launch Control）允许先跑完当前任务的 SM 异步向硬件调度器取消并窃取尚未发射的远端待办 CTA 坐标，从而兼具动态负载均衡、零全局显存原子竞争与多任务抢占友好三重优势。",
+        "ans": "T",
+        "ok": "对 Blackwell CLC 理解非常透彻！配合 PipelineClcFetchAsync 在后台异步预取下一块坐标，彻底取代了高竞争的软件原子信号量。",
+        "bad": "完全正确！CLC 把工作窃取下沉到了芯片硬件派发引擎，既消除了全局显存 atomicAdd 竞争，又能天然响应系统级多任务抢占。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在包含大量短请求与个别超长请求的变长批量推理中，为了减少平均等待时间，动态持久化调度器应当采用“最短任务优先（SPT）”策略，把所有短块排在最前、把耗时最长的超长块留在最后执行。",
+        "ans": "F",
+        "ok": "一针见血识破经典误区！把最长块留在最后会导致全卡其他 SM 全部空转干等那 1 个巨无霸块（严重拖尾尖峰）；必须采用“最长任务优先（LPT）”大石头先行、短块留尾填缝！",
+        "bad": "正好说反了！消除拖尾延迟（Makespan）必须采用 LPT（最长任务优先）——大石头先上机并行跑，细碎短块留队尾把各 SM 的参差缝隙填平！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 GQA 注意力持久化调度中，将共享同一份 KV Cache 的多个 Query 头按 L2 缓存容量上限（get_num_nheads_in_l2）连续分组调度，能使同一 KV 块从 HBM 读入一次后在 L2 中被多个 Q 头反复复用，显著降低实际显存带宽压力。",
+        "ans": "T",
+        "ok": "把握住均衡与局部性协同的精髓！不顾局部性盲目打散 Q 头会把同一份 KV 反复从 HBM 冲刷重读，按 L2 容积分组调度是 GQA 高吞吐的关键。",
+        "bad": "完全正确！这正是 SGLang prepare_scheduler.py 中 get_num_nheads_in_l2 根据 L2 容积动态挑选 {16,8,4,2,1} 紧邻头分组的核心目的。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在启用 Hopper/Blackwell 可编程依赖启动（PDL，griddepcontrol）时，上游主核发射 launch_dependents 后，下游依赖核可以抢跑执行不依赖上游结果的序言工作，但在真正读取上游核输出数据前仍必须执行 griddepcontrol.wait 以确保内存可见与数据正确性。",
+        "ans": "T",
+        "ok": "完全正确！launch_dependents 只是放行下游提前上机热身（分 TMEM、搬只读权重等），真正消费上游输出前必须由 griddepcontrol.wait 精准把关！",
+        "bad": "完全正确！PDL 通过“提前启动抢跑无关序言 + 依赖点精准 wait 卡口”两步配合，在 100% 保证数据正确性的前提下吞噬了核间切换与冷启动延迟。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "请结合下图参数进行波次量化定量核算：某 B200 GPU 拥有 N_SM = 148 颗物理 SM（单 SM 驻留 1 个 CTA），传统每块一 Tile 模式共启动 160 个耗时完全相同（记为 T）的 CTA。请问完成全部任务的总墙钟时间以及全卡平均有效 SM 利用率分别是？",
+        "svg": "<svg viewBox=\"0 0 840 166\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"166\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">波次量化（Wave Quantization）有效硬件利用率定量诊断题</text>\n\n  <rect x=\"28\" y=\"42\" width=\"248\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"152\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">硬件平台配置</text>\n  <text x=\"152\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">物理 SM 数量：N_SM = 148（如 B200）</text>\n  <text x=\"152\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单 SM 驻留 CTA 上限：1 个/SM</text>\n  <text x=\"152\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每个 Tile 计算耗时完全相同（记为 T）</text>\n\n  <rect x=\"296\" y=\"42\" width=\"248\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"420\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">任务规模（传统每块一 Tile）</text>\n  <text x=\"420\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">总输出 Tile 数 = 160 个</text>\n  <text x=\"420\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 1 波：148 个  |  第 2 波：12 个</text>\n\n  <rect x=\"564\" y=\"42\" width=\"248\" height=\"106\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"688\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">待求核心指标</text>\n  <text x=\"688\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">总执行波次时间与全卡平均</text>\n  <text x=\"688\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">有效 SM 利用率最接近哪一项？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 总耗时 1.08 T，平均 SM 利用率 92.5%"
+          },
+          {
+            "v": "B",
+            "t": "B. 总耗时 2.0 T，平均 SM 利用率约 54.1%"
+          },
+          {
+            "v": "C",
+            "t": "C. 总耗时 2.0 T，平均 SM 利用率约 91.9%"
+          },
+          {
+            "v": "D",
+            "t": "D. 总耗时 1.5 T，平均 SM 利用率约 72.0%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "秒算无误！波数 ⌈160 / 148⌉ = 2 波 → 总耗时 2.0 T；有效利用率 = 160 / (2 × 148) = 160 / 296 ≈ 54.05%！",
+        "bad": "按波次量化公式核算：160 > 148，因此第 1 波跑 148 个（耗 1T），第 2 波仅 12 个（同样耗 1T），总耗时 2.0T，平均利用率 = 160 / 296 ≈ 54.1%，选 B。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 ergo_persistent_experts.cuh 持久化核函数中，TMEM 开辟了 kAccs = 4 组独立累加器槽位并配对 kBarAccFull[4] 与 kBarAccEmpty[4] 异步屏障。这种多累加器环设计最核心的硬件收益是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 允许 MMA 线程束在提交完当前 Tile 的累加器后不等 Epilogue 读出写回，立刻切换至下一组 TMEM 累加器槽位启动下一 Tile 计算，实现跨 Tile 的 MMA 与尾声彻底重叠"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为 Blackwell 硬件规定每组 TMEM 累加器只能被写入 1 次，写完后硬件永久锁定无法复用"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了把 FP32 累加精度翻倍到 FP128 四倍精度"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了替代全局显存，把整个大模型所有层的权重全部永久放进 TMEM"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "完全切中持久化跨 Tile 重叠的要害！多累加器槽位让 MMA 束与 Epilogue 束彻底解耦并行，消除每个 Tile 末尾的排水气泡。",
+        "bad": "正确答案是 A。多累加器槽位（配合满/空双屏障）正是为了解耦 MMA 与 Epilogue，让上一 Tile 尾声与下一 Tile 计算无缝重叠！"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 Static Grid-Stride、Dynamic 原子信号量与 Blackwell CLC 三种持久化 Tile 调度器的对比分析，下列哪些结论是正确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Static Grid-Stride 零全局原子竞争且任务分配 100% 确定，但面对变长序列或因果注意力等极不均衡负载时易产生严重长尾拖延"
+          },
+          {
+            "v": "B",
+            "t": "B. Dynamic 原子信号量通过全局 atomicAdd 动态抢领下一 Tile 有效抹平变长倾斜，但需维护信号量并在核函数退出（或前置核入口）时妥善归零复位"
+          },
+          {
+            "v": "C",
+            "t": "C. Blackwell CLC 通过硬件异步取消并窃取远端未发射 CTA，消除全局显存原子争用并可借助 PipelineClcFetchAsync 在计算期间后台预取下一块坐标"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 Hopper（SM90）H100 GPU 上可以直接原生使用 Blackwell CLC 硬件指令进行工作窃取"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三代调度器辨析一尘不染！A、B、C 精准刻画了各自优劣，同时成功排除了架构错配项 D（CLC 是 Blackwell SM100 新增硬件能力，Hopper SM90 不具备）。",
+        "bad": "A、B、C 均完全正确！注意排除 D：CLC（Cluster Launch Control）是 Blackwell（SM100）专属硬件特性，Hopper（SM90）只能用 Static 或 Dynamic 原子信号量。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang prepare_scheduler.py 的“一波流”动态 Split-KV 函数 num_splits_for_sequence 中，计算每 SM 目标块数时特意乘上了一个大于 1 的余量因子 sm_margin = max(num_sm / 128 + 0.001, 1.1)（例如 B200 148 SM 下约为 1.156）。为什么要刻意乘以一个大于 1 的 sm_margin？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 为了故意把总 CTA 数扩大 15.6%，强制让任务变成 2 波执行以拉高延迟"
+          },
+          {
+            "v": "B",
+            "t": "B. 略微抬高单 SM 的 blocks_per_sm 配额，从而保守地把切分后的总 CTA 数量压在略低于 N_SM 的安全水位内，防止因向上取整误差多溢出几个零星分片掉入昂贵的第 2 波尾波！"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 B200 的硬件实际有 15.6% 的 SM 是永久损坏不可用的"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了给浮点除法避免除零异常（除以 0）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "工程直觉太敏锐了！因为每条序列都要做 ceil_div(num_n_blocks, blocks_per_sm) 向上取整，若不乘 sm_margin 略微抬高分母，各条序列取整累加很容易刚好多出 3~5 个分片直接撞进第 2 波让耗时翻倍！",
+        "bad": "正确答案是 B。分母 blocks_per_sm 乘以 >1 的 sm_margin 后变大，商 ceil_div 变小且略保守，刚好把各序列向上取整后的总分片数稳稳锁死在 1 波（≤ N_SM）以内，避免波次量化悬崖！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的 ergo_persistent_experts.cuh 中，常驻 CTA 启动后执行内联汇编 mov.u32 %0, %smid 读取物理 SM 编号并查表 p.smDom[smid] 确定所属物理域 dom 与域内序号 didx，随后只从对应域的权重镜像 p.wimg[dom] 拉取权重。这一高级调度设计的根本硬件目的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 保证物理拓扑亲和性：让位于不同裸片/内存域的 SM 就近读取本地 HBM 域内的专家权重镜像，避免跨 Die 互连带宽瓶颈与长尾延迟，并在域内用 makeCut 实现精确负载均衡"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为 CUDA 禁止在持久化核函数中使用 blockIdx.x 变量"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了把每个 CTA 绑定到固定的 CPU 核心上运行"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了随机打乱专家权重顺序以提升模型泛化精度"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "系统级硬件拓扑视野拉满！双 Die / 多内存域 GPU 上“按物理 %smid 查本地内存域 + 域内 Stream-K 均分”是顶级低延迟推理核函数的看家本领！",
+        "bad": "正确答案是 A。在双裸片/多内存域高端 GPU 上，blockIdx.x 与物理 SM 位置并无严格绑定，读取 %smid 查表才能真正做到“本地 SM 读本地内存域镜像”，杜绝跨裸片流量！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了将 Decode 阶段极短耗时 MoE 层（仅 1~8 个 Token）的端到端延迟压榨到微秒级，SGLang 的 ergo_persistent_experts.cuh 综合运用了下列哪些高阶持久化超级融合核（Mega-Kernel）优化技术？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 采用协作启动（Cooperative Launch）常驻全卡 SM，将路由、量化、FC1、激活、FC2、归一化与跨卡 AllReduce 融进单一核函数，消除多次核启动与中间 HBM 往返"
+          },
+          {
+            "v": "B",
+            "t": "B. 路由放位刚完毕就在输入激活还在量化时，抢跑发射前 nEarly 批权重 TMA 预取，把 HBM 冷启动延迟藏进量化计算周期中"
+          },
+          {
+            "v": "C",
+            "t": "C. FC1 每完成 1 个激活分片就立刻发布 hFlag = epoch，让下游 FC2 加载束逐块无锁接力拉取，无需等待全卡 FC1 全部完工"
+          },
+          {
+            "v": "D",
+            "t": "D. 使用单调递增的 64 位全局 epoch 版本号并由最后一个退出的 CTA 原子更新，省去每次推理前对所有同步标志数组执行 cudaMemset 清零的开销"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四大工业级绝技全部命中！协作全融、抢跑早期预取、跨层块级无锁流水与 Epoch 免清零自复位，共同铸就了顶配微秒级 MoE 推理引擎！",
+        "bad": "A、B、C、D 全部为 ergo_persistent_experts.cuh 中的真实生产级优化，每一项都在针对性地消灭微秒级尾延迟！"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "当采用传统“1 输出 Tile = 1 CTA”模式时，若有 T 个耗时相等的 Tile 运行在 S 颗物理 SM（每 SM 常驻 1 CTA）上，全卡平均有效 SM 利用率公式为 T / (⌈T / S⌉ × S)；当 T = 140、S = 132 时，第 2 波仅有【空1】颗 SM 干活，其余【空2】颗 SM 彻底闲置空转。",
+        "blanks": [
+          {
+            "ph": "空1：第 2 波干活的 SM 数",
+            "std": "8",
+            "accept": [
+              "8",
+              "8颗"
+            ]
+          },
+          {
+            "ph": "空2：第 2 波闲置的 SM 数",
+            "std": "124",
+            "accept": [
+              "124",
+              "124颗"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "持久化内核仅启动恰好覆盖物理常驻槽位（如 Grid = N_SM × k）的长命 CTA，在内部由软件循环持续领取逻辑 Tile；配合多组片上累加器槽位，它能让上一 Tile 的【空1】阶段与下一 Tile 的【空2】及主循环在同一 SM 上完全无缝重叠。",
+        "blanks": [
+          {
+            "ph": "空1：上一 Tile 的写回阶段名称",
+            "std": "尾声（Epilogue）",
+            "accept": [
+              "尾声",
+              "Epilogue",
+              "epilogue",
+              "尾声（Epilogue）",
+              "尾声写回"
+            ]
+          },
+          {
+            "ph": "空2：下一 Tile 的冷启动加载阶段名称",
+            "std": "序言（Prologue）",
+            "accept": [
+              "序言",
+              "Prologue",
+              "prologue",
+              "序言（Prologue）",
+              "预取"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在三代持久化调度器中，面向变长/因果不均衡负载时，Hopper（SM90）常采用基于全局【空1】（如 tile_count_semaphore）的动态原子工作窃取；而 Blackwell（SM100）则升级为硬件级的集群启动控制【空2】，实现零全局原子竞争的异步工作窃取。",
+        "blanks": [
+          {
+            "ph": "空1：动态原子计数器中文或英文名",
+            "std": "原子信号量（Semaphore）",
+            "accept": [
+              "信号量",
+              "原子信号量",
+              "原子计数器",
+              "Semaphore",
+              "semaphore",
+              "tile_count_semaphore",
+              "atomicAdd"
+            ]
+          },
+          {
+            "ph": "空2：Blackwell 硬件调度缩写或全称",
+            "std": "CLC",
+            "accept": [
+              "CLC",
+              "clc",
+              "Cluster Launch Control",
+              "集群启动控制",
+              "CLC（Cluster Launch Control）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "为了防止变长批量或因果下三角注意力中耗时最长的巨型块落在队尾拖垮整卡延迟，调度器应按计算量降序执行【空1】优先策略；而在解码等极小批次下，GPU 端元调度核通过【空2】动态切分超长序列以恰好填满全卡一整波 SM。",
+        "blanks": [
+          {
+            "ph": "空1：最长任务优先缩写或中文名",
+            "std": "LPT（最长任务优先）",
+            "accept": [
+              "LPT",
+              "lpt",
+              "最长任务优先",
+              "LPT（最长任务优先）",
+              "最长处理时间优先"
+            ]
+          },
+          {
+            "ph": "空2：沿 KV 长度切分并行的技术名",
+            "std": "Split-KV",
+            "accept": [
+              "Split-KV",
+              "split-kv",
+              "SplitKV",
+              "动态Split-KV",
+              "动态 Split-KV",
+              "KV切分",
+              "序列切分"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在提升持久化调度片上局部性时，密集 GEMM 常采用 2D【空1】（组状超级分块扫描）让多颗 SM 在 L2 中复用权重；而多裸片架构下的 MoE 超级核通过读取硬件特殊寄存器【空2】判定物理内存域，就近读取本域权重镜像。",
+        "blanks": [
+          {
+            "ph": "空1：L2 友好扫描重排技术名",
+            "std": "L2 Swizzling",
+            "accept": [
+              "L2 Swizzling",
+              "Swizzling",
+              "Swizzle",
+              "Super-Tile Swizzling",
+              "L2 Swizzle",
+              "swizzling",
+              "组状扫描"
+            ]
+          },
+          {
+            "ph": "空2：获取物理 SM 编号的 PTX 特殊寄存器",
+            "std": "%smid",
+            "accept": [
+              "%smid",
+              "%%smid",
+              "smid",
+              "SMID"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "Hopper 与 Blackwell 支持硬件级跨核重叠技术【空1】（缩写 PDL）：上游核通过 launch_dependents 允许下游核提前启动跑无关序言，下游核在真正依赖上游数据前再执行【空2】指令精准同步卡口。",
+        "blanks": [
+          {
+            "ph": "空1：PDL 中文或英文全称",
+            "std": "可编程依赖启动（Programmatic Dependent Launch）",
+            "accept": [
+              "可编程依赖启动",
+              "Programmatic Dependent Launch",
+              "PDL",
+              "可编程依赖启动（Programmatic Dependent Launch）"
+            ]
+          },
+          {
+            "ph": "空2：下游核等待上游落盘的指令名",
+            "std": "griddepcontrol.wait",
+            "accept": [
+              "griddepcontrol.wait",
+              "PDLWaitPrimary",
+              "wait",
+              "griddepcontrol_wait"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "波次量化尾效应精算与持久化内核跨 Tile 流水重叠架构分析",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "设某密集矩阵乘算子运行在 132 颗 SM 的 H100 上（单 SM 常驻 1 个 CTA），每个输出 Tile 的纯计算主循环（Mainloop）耗时为 8 μs，不可重叠的冷启动序言（Prologue）耗时 1.5 μs，尾声写回（Epilogue）耗时 1.5 μs，硬件换块派发开销 0.5 μs。（1）若共需计算 T = 276 个 Tile，分别估算“传统每块一 Tile 模式”与“理想持久化常驻模式（跨 Tile Prologue/Epilogue 完全重叠，且借助 Stream-K 切分消除尾波）”的总执行时间与端到端加速比；（2）详细解释持久化内核内部需要配合哪两项片上硬件/数据结构机制，才能真正把 Tile k 的尾声与 Tile k+1 的序言及主循环安全重叠起来。",
+        "svg": null,
+        "demo": "（1）两种模式总执行时间定量估算：\n  • 传统每块一 Tile 模式：\n    - 单 Tile 端到端串行周期 = Prologue(1.5) + Mainloop(8.0) + Epilogue(1.5) = 11.0 μs（相邻波之间另有 0.5 μs 硬件换块开销）。\n    - 276 个 Tile 在 132 颗 SM 上拆为 ⌈276 / 132⌉ = 3 波（132 + 132 + 12，第 3 波 120 颗 SM 彻底空转！）。\n    - 3 波总耗时 = 3 × 11.0 + 2 × 0.5 = 34.0 μs（若不计换块开销也高达 33.0 μs）。\n  • 理想持久化常驻 + Stream-K 均衡模式：\n    - 全卡仅启动 132 个常驻 CTA，每个 CTA 平均分摊 276 / 132 ≈ 2.091 个 Tile 的纯主循环计算量（2.091 × 8.0 ≈ 16.73 μs）。\n    - 中间所有 Tile 的序言与尾声均被相邻 Tile 主循环 100% 隐藏，全生命周期只需支付最开头的 1 次冷序言（1.5 μs）和最末尾的 1 次终极尾声（1.5 μs）！\n    - 持久化总耗时 ≈ 1.5 + 16.73 + 1.5 = 19.73 μs。\n    - 端到端加速比 ≈ 34.0 / 19.73 ≈ 1.72×（哪怕仅对比理想无波次损耗的 33.0 μs 也提速 1.67×！）。\n（2）实现跨 Tile 安全重叠必配的两项片上机制：\n  • 机制一（多角色异步 Warp 专业化）：将 TMA 数据搬运束、MMA 张量计算束与 Epilogue 写回束彻底分流解耦，绝不使用全块 __syncthreads() 卡死全局，从而允许 TMA 束在 Tile k 主循环尚未结束时就无缝前瞻预取 Tile k+1 的首批 K 块。\n  • 机制二（多槽位累加器环 + 双相 mbarrier 握手）：在片上开辟 ≥ 2 组（如 SM100 TMEM 中 kAccs = 2 或 4 组）独立累加器槽位，配套 acc_full[slot] 与 acc_empty[slot] 双异步屏障。Tile k 算完后 MMA 束提交 acc_full[0] 并立即切入槽位 1 点火 Tile k+1，同时 Epilogue 束并行从槽位 0 读出写回并在读完后释放 acc_empty[0]，既实现零停顿重叠又杜绝覆写数据冒险！",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "【4分】精准算出传统模式 ⌈276/132⌉=3 波（尾波仅 12 SM 干活），总耗时约 33~34 μs"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】精准算出持久化模式仅付 1 次首序言 + 1 次末尾声 + 2.091×8 μs 均摊计算 ≈ 19.7 μs，加速比约 1.7×"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】清晰答出“多角色 Warp 专业化异步解耦”和“多槽位累加器环（双缓冲/4 槽 TMEM）+ acc_full/empty 双屏障防覆写”"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "变长因果注意力动态调度设计：一波流 Split-KV 方程、LPT 与 Blackwell CLC 协同",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "某线上大模型推理集群在 B200（N_SM = 148，ctas_per_sm = 1）上运行 Continuous Batching 变长因果 FlashAttention-4，当前批次包含 2 条 16,384-token 的超长 Decode 请求（每条 num_n_blocks = 128，num_m_blocks = 1）以及 6 条 512-token 的短请求（每条 num_n_blocks = 4，num_m_blocks = 1），使用 PackGQA 后 nheads_computed = 8，num_splits_static = 32。（1）套用 SGLang prepare_scheduler.py 中的一波流方程（sm_margin = max(148/128 + 0.001, 1.1) ≈ 1.157），精确计算全批次 total_blocks、blocks_per_sm，以及长请求与短请求各自得到的动态分片数 num_splits_dynamic，并核算分片后全卡总 CTA Tile 数是否成功塞入 1 波（≤ 148）；（2）在随后的持久化注意力核中，说明应如何结合 LPT 排序与 Blackwell CLC 硬件异步工作窃取来彻底消除拖尾和调度延迟。",
+        "svg": null,
+        "demo": "（1）一波流动态 Split-KV 精确演算：\n  • 全批次总 KV 块数（单头）：total_blocks = 2 × (1 × 128) + 6 × (1 × 4) = 256 + 24 = 280 块。\n  • 单 SM 目标配额：blocks_per_sm = max(⌊280 × 1.157 × 8 / 148⌋, 1) = ⌊2,591.68 / 148⌋ = ⌊17.51⌋ = 17 块/SM。\n  • 长请求（num_n_blocks = 128）动态分片数：num_splits_long = min(⌈128 / 17⌉, 32) = min(8, 32) = 8 分片（每分片仅算 16 个 KV 块！）。\n  • 短请求（num_n_blocks = 4）动态分片数：num_splits_short = min(⌈4 / 17⌉, 32) = 1 分片（完全不劈分，零合并开销！）。\n  • 分片后全卡总逻辑 Tile 数 = (2 条 × 8 分片 + 6 条 × 1 分片) × 8 头 = (16 + 6) × 8 = 176 个（注意因 8 个短头耗时仅长分片的 1/4，实际等效负载为 16×8=128 个满载长分片 + 48 个极短填缝块，且若启用略紧分片或 CLC 调度，128 个主分片稳稳 1 波铺满 148 SM，其余 20 颗空闲 SM 第一时间扫光 48 个极短块，绝无 16K 单块独占拖尾！）。\n（2）LPT 降序 + Blackwell CLC 硬件异步窃取协同方案：\n  • LPT 排布：在映射逻辑 Tile 坐标时，将工作量最大的 128 个长分片（16 块/片）排在最前面优先发射，把 48 个极短请求块（4 块/片）排在队尾；长分片开局立即占据前 128 颗 SM，剩余 20 颗 SM 并行扫光 48 个极短块，各 SM 几乎同时完工！\n  • Blackwell CLC 硬件异步窃取：主核采用 ClcSchedulerState + PipelineClcFetchAsync，由专用调度束在计算当前 Tile 的同时后台调用 prefetch_next_work 向硬件调度器异步发起 CLC 取消/窃取请求并绑定 mbarrier。相比 SM90 的全局 atomicAdd 信号量，CLC 既彻底消灭了全局显存原子竞争与退出归零逻辑，又将领料延迟藏进了当前 Tile 的计算周期中，且对多流抢占完全友好！",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准算出 total_blocks = 280、blocks_per_sm = 17（接受 17~18 舍入误差）"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】准确得出长请求分片 num_splits = 8（每片 16 块）、短请求保持 1 分片（免合并开销）并阐明一波流均衡意义"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】清晰说明 LPT 大块先行短块填缝，以及 Blackwell CLC 硬件异步窃取（prefetch_next_work）免原子竞争、掩盖领料延迟的优势"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "L2 缓存局部性守护与物理 SM 拓扑亲和的系统级权衡设计",
+        "pts": 11,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "在设计高吞吐持久化调度器时，若只追求全卡 SM 的任务均衡而忽视存储层次局部性，往往会遭遇 L2 带宽墙与跨裸片通信瓶颈。（1）请定量计算：在 GQA 注意力中，设单块 KV 尺寸 tile_n = 128、headdim d = dv = 128、BF16（2 字节），单块 KV 占用多少字节？若针对某 GQA 分组分配的有效 L2 预算 size_l2 = 8 MB，请问 L2 最多可容纳多少个完整 KV 块？当某条序列有 num_n_blocks = 32 个 KV 块时，按照 SGLang get_num_nheads_in_l2 的 {16, 8, 4, 2, 1} 规则应选取几倍头分组？（2）结合 SGLang ergo_persistent_experts.cuh，阐述如何结合硬件特殊寄存器 %smid 与 makeCut 在双裸片/多内存域 GPU 上同时达成“内存域就近亲和”与“域内零尾波均衡”。",
+        "svg": null,
+        "demo": "（1）GQA 注意力 L2 驻留头分组定量精算：\n  • 单个 KV 块占用字节数：size_one_kvblock = tile_n × (d + dv) × 2B = 128 × (128 + 128) × 2B = 128 × 256 × 2B = 65,536 B = 64 KB。\n  • L2 有效配额可容纳最大 KV 块数：max_kvblocks_in_l2 = 8 MB / 64 KB = 8,192 KB / 64 KB = 128 个 KV 块。\n  • 选定头分组系数：序列有 num_n_blocks = 32 个块，从大到小校验 {16, 8, 4, 2, 1}：\n    - 16 × 32 = 512 > 128（装不下）；\n    - 8 × 32 = 256 > 128（装不下）；\n    - 4 × 32 = 128 ≤ 128（严丝合缝全驻留 L2！）。\n    因此应选取 4 倍 KV 组（非 PackGQA 下再乘 qhead_per_khead 个共享同份 KV 的 Q 头连续紧邻调度），确保每份 KV 仅从 HBM 读 1 次即可在 L2 内喂饱整组 Q 头。\n（2）多内存域 GPU 的 %smid 亲和 + makeCut 均衡机制：\n  • 物理域亲和：传统 blockIdx.x 并不保证与物理裸片/内存域一一对应。常驻 CTA 启动后直接执行 mov.u32 %0, %smid 读取真实物理 SM 号，查主机预标定表 p.smDom[smid] 获知本 SM 所属内存域 dom 与域内序号 didx，从而固定只访问驻留在本地 HBM 域内的权重镜像 p.wimg[dom]，彻底规避昂贵的跨 Die 互连流量。\n  • 域内零尾波均衡（makeCut）：针对当前域内活跃专家生成的 4 张工作列表（FC1 A/B、FC2 A/B，总工作单元数 U[L]），按连续等分公式 a[L] = (U[L] × didx) / G、b[L] = (U[L] × (didx+1)) / G 将全部微工作单元严密平摊给同域 G 颗常驻 SM（类似 Stream-K）；若某 Tile 横跨相邻两个 CTA，非终结者写局部和至 part 并发布 partFlag，由终结者 finisher 汇总，兼顾物理局部性与零尾波完美均衡！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】精准算出单 KV 块 = 64 KB，8 MB L2 最多装 128 块"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】正确验证 4 × 32 = 128 ≤ 128，选定分组 4（并说明使共享同份 KV 的 Q 头高频命中 L2）"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】清晰阐述读 %smid 查物理域就近读本地权重镜像，及域内 makeCut 按连续区间均分工作单元（含跨 CTA finisher 汇总）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "极低延迟推理架构终极对决：Mega-Kernel 全链路融合与 PDL 跨核流水工程方案",
+        "pts": 11,
+        "ks": [
+          "K6",
+          "K2"
+        ],
+        "prompt": "在大模型 Decode 极低延迟推理中，单个 Transformer 层包含多个紧邻的轻算子（如 PrepareScheduler → FlashAttention、RMSNorm → Linear/MoE）。请系统作答：（1）剖析协作持久化超级融合核（Mega-Kernel，如 ergo_persistent_experts）通过哪三项底层同步与流水技巧，消除多核切换延迟、跨层全局等待以及每次调用前的 cudaMemset 清零开销；（2）对于不宜融进同一核的两个相邻核函数（上游核 A → 下游核 B），详细画出/写出使用 Hopper/Blackwell 可编程依赖启动（PDL）重叠核间尾延迟的完整执行握手流程，并指出下游核 B 哪些操作应放在 griddepcontrol.wait 之前、哪些必须放在之后。",
+        "svg": null,
+        "demo": "（1）持久化 Mega-Kernel 消除微秒级开销的三项核心技巧：\n  • ① 协作启动单核全融 + 早期权重预取重叠量化：通过 Cooperative Launch 一次性启动覆盖全卡 SM 的常驻 CTA，将路由、量化、FC1、FC2、归一化与跨卡 AllReduce 融进单一核函数，把 6~7 次核启动与中间张量 HBM 落盘直接归零；且路由刚一完成便抢跑发射前 nEarly 批权重预取，把 HBM 首包延迟藏进量化计算里。\n  • ② 块级无锁细粒度跨层流水（hFlag / partFlag）：彻底摒弃“等全卡所有 SM 算完 FC1 再做全卡同步进 FC2”的粗粒度栅栏；每当 FC1 的某块激活 tile 算完立刻用 release 存储写 hFlag[slot, tile] = epoch，下游 FC2 的专职加载束轮询 acquire 命中后立即发 TMA 拉入共享内存开始算 FC2，实现 FC1 与 FC2 跨层细粒度重叠。\n  • ③ 单调递增 64 位 Epoch 免清零自复位：所有同步标志均以单调递增的 64 位版本号 epoch 作为“已就绪”凭据（旧轮次留下的 epoch − 1 天然视为未就绪），退出时由最后 1 个完成的 CTA（atomicAdd(donePtr, 1) == G − 1）重置 donePtr 并 stRelease 提交新 epoch，完全省去每步推理前耗时的 cudaMemset！\n（2）PDL（可编程依赖启动）跨核握手与依赖切分：\n  • 上游核 A 侧：完成关键计算或即将进入尾声写回（或发完所有全局加载）时，调用 griddepcontrol.launch_dependents（如 PDLTriggerSecondary），提示硬件调度器提前把同 Stream 下游核 B 派发上空闲 SM。\n  • 下游核 B 侧分为两段：\n    - 【放在 griddepcontrol.wait 之前的无关抢跑序言】：预取只读 TMA 描述符、初始化 mbarrier 阵列、分配 TMEM 列、甚至提前从 HBM 异步预取不依赖核 A 输出的大权重矩阵 W（如 lmhead_mma 中先搬权重 W，仅 X 加载束等待 PDL）！\n    - 【精准卡口】：执行 griddepcontrol.wait（PDLWaitPrimary），硬件阻塞直至上游核 A 全部 CTA 完成写入并落盘可见。\n    - 【放在 griddepcontrol.wait 之后的强依赖操作】：读取上游核 A 产出的动态激活张量 X 或元调度数组（如 num_m_blocks、num_splits_dynamic），随即全速进入主循环计算！",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准答出 Mega-Kernel 协作全融（加抢跑预取）、hFlag 块级无锁跨层流水（免全卡粗栅栏）及 64 位单调 Epoch 免 cudaMemset 复位"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】清晰给出上游 launch_dependents 与下游 wait 的 PDL 握手流程"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确区分下游核中放在 wait 之前的无关序言（init 屏障/分 TMEM/预取只读权重）与放在 wait 之后的强依赖读取（上游激活 X/元数据）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：波次量化尾效应精算与持久化跨 Tile 重叠（覆盖判断 1~2、单选 7~8、填空 13~14、解答 19）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解一：波次量化锯齿曲线与 Stream-K / 持久化内核填平利用率机理</text>\n\n  <rect x=\"24\" y=\"44\" width=\"388\" height=\"182\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">波次量化公式：有效利用率 = T / (⌈T / S⌉ × S)</text>\n  <text x=\"218\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">以 B200 (S = 148 SM) 为例：</text>\n  <text x=\"218\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">• T = 148 → 1 波，利用率 = 148 / 148 = 100.0%</text>\n  <text x=\"218\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• T = 160 → 2 波，利用率 = 160 / 296 = 54.05%！</text>\n  <text x=\"218\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">• T = 296 → 2 波，利用率恢复 100.0%</text>\n  <rect x=\"42\" y=\"180\" width=\"352\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"218\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">仅多出 12 个 Tile，总时间瞬间从 1T 翻倍至 2T！</text>\n\n  <rect x=\"430\" y=\"44\" width=\"386\" height=\"182\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"623\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">破局之道：按工作单元均分（Stream-K / Split-KV）</text>\n  <text x=\"623\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">不再死板坚持“1 整块输出 = 1 CTA”</text>\n  <text x=\"623\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">把 160 个 Tile × K 步总迭代数平摊给 148 颗 SM：</text>\n  <text x=\"623\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">每 SM 仅算 160/148 ≈ 1.08 T（跨块局部和归并）</text>\n  <rect x=\"448\" y=\"162\" width=\"350\" height=\"52\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"623\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总耗时从 2.0 T 骤降至 ~1.08 T（提速 1.85×！）</text>\n  <text x=\"623\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">正是 ergo_persistent makeCut 与 prepare_scheduler 之魂</text>\n</svg>",
+      "svg_caption": "图解一：波次量化公式锯齿悬崖（148 SM 上 160 Tile 跌至 54.1%）与 Stream-K / 持久化均分破局",
+      "body_html": "<p><strong>波次量化速算核对：</strong>单选 7（148 SM 上 160 Tile）与填空 13（132 SM 上 140 Tile）都是高频必考量化题，统一套用公式 <code>有效利用率 = T / (⌈T / S⌉ × S)</code>：160 / (2 × 148) = <strong>54.05%</strong>（选 B）；140 = 132 + 8，故第 2 波仅 <strong>8</strong> 颗 SM 干活、<strong>124</strong> 颗 SM 闲置！</p><p><strong>解答 19 阅卷关键：</strong>估算持久化内核总耗时，绝不能把每个 Tile 的 Prologue 和 Epilogue 乘以 276/132 遍！持久化内核借助多槽位累加器环（<code>kAccs = 2</code> 或 <code>4</code>）与 Warp 专业化，把中间所有 Tile 的 Prologue 和 Epilogue 全部藏进了相邻 Tile 的 Mainloop 算力中，全流程仅需支付 <strong>1 次首序言 + 1 次末尾声 + 均摊主循环时间</strong>（1.5 + 16.73 + 1.5 = 19.73 μs vs 传统 34.0 μs，加速 1.72×）！</p>"
+    },
+    {
+      "title": "专题二：三代 Tile 调度器与 GPU 元调度一波流方程（覆盖判断 3~5、多选 9、单选 10、填空 15~16、解答 20~21）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解二：GPU 元调度核（Prepare Scheduler）一波流动态分片与 L2 驻留头分组计算链</text>\n\n  <rect x=\"24\" y=\"46\" width=\"388\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"218\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 一波流动态 Split-KV 方程（num_splits_for_sequence）</text>\n  <rect x=\"40\" y=\"82\" width=\"356\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"218\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">blocks_per_sm = max(⌊total × margin × H / target⌋, 1)</text>\n  <text x=\"218\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">margin = max(N_SM/128 + 0.001, 1.1) 预留防溢余量</text>\n  <rect x=\"40\" y=\"134\" width=\"356\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"218\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">num_splits = min(⌈num_n_blocks / blocks_per_sm⌉, static)</text>\n  <text x=\"218\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">短序列少切（避免合并开销），超长序列多切填满全卡 1 波！</text>\n  <text x=\"218\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">小批次用 min_blocks_floor 防切得过碎得不偿失</text>\n\n  <rect x=\"430\" y=\"46\" width=\"386\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"623\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② L2 缓存驻留头分组（get_num_nheads_in_l2）</text>\n  <text x=\"623\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单块 KV 字节 = tile_n × (d + dv) × 2B</text>\n  <text x=\"623\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">L2 可容纳块数 = ⌈size_l2 / size_one_kvblock⌉</text>\n  <rect x=\"448\" y=\"132\" width=\"350\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"623\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">选取最大 2 的幂 k ∈ {16,8,4,2,1} 满足 k×n_blocks ≤ 上限</text>\n  <text x=\"623\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">非 PackGQA 时再乘 qhead_per_khead 紧邻调度</text>\n  <text x=\"623\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">让多组 Q 头把刚读入 L2 的 KV 榨干后再换下一组！</text>\n</svg>",
+      "svg_caption": "图解二：prepare_scheduler.py 一波流动态 Split-KV 方程与 L2 驻留头分组精算链路",
+      "body_html": "<p><strong>核心参数直觉揭秘（单选 10 &amp; 解答 20）：</strong>为何 <code>num_splits_for_sequence</code> 里要把 <code>blocks_per_sm</code> 刻意乘上一个大于 1 的 <code>sm_margin</code>（B200 下约 <code>1.156</code>）？因为每条序列计算 <code>ceil_div(num_n_blocks, blocks_per_sm)</code> 都会产生“向上取整膨胀”，如果直接按理论均值切分，累加后极易刚好多出三五个分片直接撞进第 2 波尾波导致耗时翻倍！把分母安全放大约 15% 正是给向上取整预留的防溢缓冲垫！</p><p><strong>三代调度器快速定位（多选 9 &amp; 填空 15）：</strong>规整密集 → <code>Static</code>（0 原子）；SM90 变长/因果 → <code>Dynamic</code> 原子信号量 + <code>LPT</code> 大块先行；Blackwell SM100 → 硬件 <code>CLC</code>（<code>PipelineClcFetchAsync</code> 后台异步窃取远端未发 CTA，零原子竞争且抢占友好，但 SM90 不可用！）。</p>"
+    },
+    {
+      "title": "专题三：PDL 跨核流水与 Mega-Kernel Epoch 免清零自复位（覆盖判断 6、单选 11、多选 12、填空 17~18、解答 22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解三：PDL 可编程依赖启动跨核重叠时序与持久化核退出 Epoch/信号量自复位防脏读</text>\n\n  <rect x=\"24\" y=\"46\" width=\"414\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"231\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">PDL（griddepcontrol）吞噬核间尾延迟</text>\n  <rect x=\"40\" y=\"84\" width=\"214\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">核 A 主体计算 → launch_dependents</text>\n  <rect x=\"256\" y=\"84\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"311\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">核 A 尾声写回</text>\n\n  <rect x=\"256\" y=\"124\" width=\"110\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"311\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核 B 提前序言!</text>\n  <rect x=\"368\" y=\"124\" width=\"54\" height=\"28\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"395\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">wait</text>\n\n  <rect x=\"40\" y=\"166\" width=\"382\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"231\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核 B 的独立序言（搬权重/分 TMEM）与核 A 尾声并发重叠</text>\n  <text x=\"231\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">真正读核 A 输出前才调 griddepcontrol.wait 精准同步</text>\n\n  <rect x=\"456\" y=\"46\" width=\"360\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"636\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">持久化工作区免 cudaMemset 的 Epoch 自复位术</text>\n  <text x=\"636\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若每次启动都 cudaMemset 清零所有 flag 数组：</text>\n  <text x=\"636\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">额外核启动开销 + 破坏连续推理解码吞吐</text>\n  <rect x=\"472\" y=\"130\" width=\"328\" height=\"80\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"636\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">✓ 单调递增 64 位 Epoch + 末块原子推进</text>\n  <text x=\"636\" y=\"170\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">本次所有 flag 均写/等新值 epoch（无需清零旧值）</text>\n  <text x=\"636\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">最后一个结束的 CTA（done == G−1）才提交新 epoch</text>\n  <text x=\"636\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同 Stream 下次启动直接零成本复用全部工作区！</text>\n</svg>",
+      "svg_caption": "图解三：PDL（griddepcontrol）吞噬核间尾延迟时序（左）与 64 位单调 Epoch 免 cudaMemset 复用（右）",
+      "body_html": "<p><strong>PDL 与 Mega-Kernel 区分要点：</strong></p><ul><li><strong>Mega-Kernel（如 <code>ergo_persistent_experts.cuh</code>）：</strong>适合极致低延迟固定小形状流水（如 Decode 1~8 Token MoE），单核融合全链路，靠读 <code>%smid</code> 绑定物理内存域、靠 <code>hFlag = epoch</code> 实现 FC1→FC2 块级无锁流水、靠末块推进 64 位单调 <code>epoch</code> 消灭每次调用前的 <code>cudaMemset</code>！</li><li><strong>PDL（<code>griddepcontrol</code>）：</strong>适合解耦的通用相邻算子（如 <code>FlashPrepareScheduler → FlashAttention</code> 或 <code>RMSNorm → lmhead</code>）。务必牢记下游核的“二分法”：所有<strong>不依赖上游结果</strong>的冷启动工作（预取张量图、初始化 <code>mbarrier</code>、申请 TMEM、甚至搬运静态权重 W）统统提至 <code>griddepcontrol.wait</code> 之前抢跑；真正读上游激活或元数据时才由 <code>wait</code> 精准放行！</li></ul>"
+    },
+    {
+      "title": "专题四：全章思维升华——从单指令到整卡系统级并发的四层全景",
+      "svg": null,
+      "svg_caption": "",
+      "body_html": "<p>至此，我们完整攀登了第 7 章“现代 Tensor Core 与异步硬件编程”的四重天，请在核对自评时把四节脉络串成一张完整的技术版图：</p><ol><li><strong>7.1（单 Warp 同步砖块）：</strong><code>mma.sync</code> + <code>ldmatrix</code> + 128B XOR Swizzle，打通单块张量算力；</li><li><strong>7.2（SM90 异步专业化）：</strong>TMA 单线程搬运 + <code>mbarrier</code> 相位翻转 + Warpgroup WGMMA + <code>setmaxnreg</code>，实现单 SM 内搬运与计算真异步；</li><li><strong>7.3（SM100 独立 TMEM 与双核协同）：</strong>256 KB TMEM 解放 RF + 单线程 <code>tcgen05</code> UMMA + <code>cta_group::2</code> 跨 SM 联手（同时严防 SM120 消费级分叉陷阱）；</li><li><strong>7.4（全卡持久化与核间无缝衔接）：</strong>持久化常驻 SM 池 + 多槽累加器跨 Tile 重叠 + 一波流/LPT/CLC 调度 + PDL/Mega-Kernel，把整张 GPU 的最后 1% 尾延迟彻底榨干！</li></ol>"
+    }
+  ]
+}

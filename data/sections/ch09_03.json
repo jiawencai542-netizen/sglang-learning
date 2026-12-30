@@ -1,0 +1,920 @@
+{
+  "id": "ch09_03",
+  "chapter": 9,
+  "section": "9.3",
+  "title": "Triton 工业级调优：num_warps、num_stages、Autotune 与 L2 分组",
+  "subtitle": "从“写对 Triton”跨越到“逼近硬件极限”：系统掌握 num_warps 与 num_stages 的资源帕累托权衡、L2 缓存分组重排（GROUP_SIZE_M）均值不等式推导、寄存器溢出排查与 32 位偏移压缩、动态形状分桶 Autotune，以及 Decode 小批次 Split-K 自适应派发与 Graph 安全工作区。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.4 占用率（Occupancy）资源短板方程与延迟隐藏权衡",
+    "2.1 GPU 多级存储层次全景与寄存器溢出（Local Spill）机理",
+    "6.5 瘦长矩阵与尾部优化：Split-K、Stream-K 与 L2 Swizzling",
+    "9.2 Triton 编译栈揭秘：AST → TTIR → TTGIR 自动布局/流水线 → SASS"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "num_warps 并发度与资源反噬平衡",
+      "summary": "理解单个程序块内线程束数（32×num_warps）如何同时影响 SM 四分区填满、单线程寄存器摊薄、跨束同步成本与 SM 驻留 CTA 数。"
+    },
+    {
+      "id": "K2",
+      "name": "num_stages 流水深度与 SMEM 悬崖权衡",
+      "summary": "掌握多级环形流水线隐藏 HBM 延迟与共享内存线性膨胀导致的驻留 CTA 悬崖权衡，及特定编译器下流水级数回退的工程排雷经验。"
+    },
+    {
+      "id": "K3",
+      "name": "Autotune 搜索空间裁剪与动态形状分桶",
+      "summary": "吃透自动调优器的首次实测缓存机制、无效配置帕累托剪枝、用 2 的幂次分桶稳住动态 key 消除 JIT 抖动风暴，以及原地累加核的缓冲重置防护。"
+    },
+    {
+      "id": "K4",
+      "name": "L2 缓存分组重排（GROUP_SIZE_M）数学推导",
+      "summary": "熟练运用均值不等式证明方阵发射波前将 L2 块读量从 1+P 压至 2√P 的机理，精通线性 pid 到分组坐标 (pid_m, pid_n) 的映射及末组截断保护。"
+    },
+    {
+      "id": "K5",
+      "name": "寄存器溢出（Local Spill）排查与减压手术刀",
+      "summary": "掌握利用编译元信息（n_regs、n_spills、shared）定位突破 255 寄存器硬顶的溢出，熟练运用缩块、调束数、32 位页偏移压缩与对齐提示消除溢出。"
+    },
+    {
+      "id": "K6",
+      "name": "小批次 Split-K 自适应派发与 Graph 安全工作区",
+      "summary": "透彻理解 Decode 小批次网格饥饿根因与 Split-K / 单遍融合切换阈值，掌握按 2 幂只增不缩扩容以保护 CUDA Graph 静态指针的工业设计。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、核心元参数帕累托权衡",
+      "title": "驾驭 Triton 两大核心旋钮：num_warps 与 num_stages 的资源短板博弈",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在 9.2 节我们揭开了 TTGIR 的面纱：Triton 编译器虽然自动接管了块内线程切分与软件流水线，但它并不会凭空猜中对当前硬件最完美的并发度与流水深度——这两把控制全局性能的命门钥匙，正是启动核函数时传入的两大核心元参数：<strong>线程束数量（<code>num_warps</code>）</strong>与<strong>软件流水线级数（<code>num_stages</code>）</strong>。调优的本质绝不是“参数越大越快”，而是在第 1 章学过的 <strong>SM 物理资源短板方程</strong>下寻找帕累托最优点。</p><p><strong>第一把钥匙：<code>num_warps</code>（单程序块内线程束数，每束 32 线程，常取 2、4、8、16）。</strong></p><ul><li><strong>为何不能太小（如 1 或 2）？</strong>现代 NVIDIA GPU 的每个流多处理器（SM）内部划分为 <strong>4 个独立的子核（Sub-Core / Warp Scheduler）</strong>。如果一个大程序块只配 2 个线程束，且单 SM 受共享内存限制只能驻留 1 个块，那么整个 SM 有一半的指令发射器与张量核心将永远处于空转！此外，对于固定的大块尺寸（如 128×128），线程束太少意味着每条线程要独自背负过多的块元素，极易撑破单线程 255 寄存器硬顶触发灾难性的寄存器溢出。因此对密集矩阵乘与大块融合核，<code>num_warps = 4</code> 或 <code>8</code> 往往是起跑甜点。</li><li><strong>为何不能盲目拉大（如 16 或 32）？</strong>当 <code>num_warps</code> 过大时，第一重反噬是<strong>单块总寄存器占用成倍膨胀</strong>（例如 16 束 = 512 线程，即使每线程仅用 96 个寄存器也吃掉 49,152 个，直接锁死单 SM 最多只能塞下 1 个块）；第二重反噬是<strong>块内通信与跨束同步代价飙升</strong>——在归约或跨束布局转换时，需要更多线程束经过共享内存中转并等待全体同步栅栏；第三重反噬则出现在小矩阵或 Decode 瘦块场景，每个线程分到的工作量太碎，指令开销反超有效算力。</li></ul><p><strong>第二把钥匙：<code>num_stages</code>（循环软件流水线级数，常取 2、3、4、5）。</strong></p><ul><li><strong>正向收益：</strong>对密集 GEMM 或规则 FlashAttention 等高算术强度循环，<code>num_stages = 3</code> 或 <code>4</code> 能让 TTGIR 同时维持 2~3 个在途异步加载块（如 <code>cp.async</code> 或 Hopper TMA），将四五百周期的高带宽显存延迟彻底藏在密集的张量核心矩阵乘背后。</li><li><strong>SMEM 驻留悬崖（Occupancy Cliff）反噬：</strong>每增加 1 级流水，主循环所需的共享内存环形槽位就线性增加 1 份！设某 GPU 每 SM 可用共享内存为 100 KB，单级需要 16 KB：当 <code>num_stages = 3</code> 时单块占 48 KB，单 SM 可同时驻留 <strong>2 个 CTA</strong>（跨块延迟隐藏翻倍）；若贪心将 <code>num_stages</code> 提高到 4，单块占 64 KB，单 SM 可驻留 CTA 数立刻从 2 骤降至 <strong>1 个</strong>——这就是著名的共享内存悬崖，并发度惨遭腰斩！一旦超过 100 KB 硬顶，更会直接引发资源超限（OutOfResources）启动失败。</li><li><strong>现实工程中的编译器调度避坑：</strong>在极其前沿的硬件与编译器迭代中，<code>num_stages</code> 甚至直接影响后端指令排布的正确性与稳定性。例如在 SGLang 真实生产代码 <code>dsa/triton_sparse_mla_decode.py</code> 中，针对特定 ROCm 架构（gfx950）与 Triton 3.9.x 版本，默认的 3 级流水会把两条异构矩阵乘指令排得过近而缺失硬件等待，工程师精准通过版本探测将该路径回退为 <code>PIPE_STAGES = 2</code>，巧妙改变循环排布化解了编译器缺陷。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 840 300\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"300\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Triton 工业调优三维制约空间：分块尺寸 × num_warps × num_stages 与硬件红线</text>\n\n  <!-- Axis 1: num_warps -->\n  <rect x=\"20\" y=\"44\" width=\"254\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"147\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">旋钮①：num_warps（块内束数）</text>\n  <rect x=\"34\" y=\"80\" width=\"226\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"147\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">适度增大（2 → 4 → 8）收益：</text>\n  <text x=\"147\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 填满 SM 4 个 Sub-Core 调度器</text>\n  <text x=\"147\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 摊薄单线程元素数，缓解溢出</text>\n  <rect x=\"34\" y=\"148\" width=\"226\" height=\"62\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"147\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">过度增大（16 / 32）反噬：</text>\n  <text x=\"147\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 跨束同步与归约 SMEM 开销剧增</text>\n  <text x=\"147\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 挤爆 65,536 寄存器池降驻留 CTA</text>\n\n  <!-- Axis 2: num_stages -->\n  <rect x=\"293\" y=\"44\" width=\"254\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"420\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">旋钮②：num_stages（流水深度）</text>\n  <rect x=\"307\" y=\"80\" width=\"226\" height=\"60\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"420\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">适度增大（2 → 3 → 4）收益：</text>\n  <text x=\"420\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 预取多块规则 K，掩盖 400+ 拍延迟</text>\n  <text x=\"420\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 喂饱 Hopper TMA / WGMMA 队列</text>\n  <rect x=\"307\" y=\"148\" width=\"226\" height=\"62\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"420\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">盲目拉高（5+ / 间址 Gather）反噬：</text>\n  <text x=\"420\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• SMEM 线性暴涨击穿驻留 CTA 悬崖</text>\n  <text x=\"420\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 在途寄存器膨胀诱发 Local Spill</text>\n\n  <!-- Axis 3: Register & SMEM Ceiling -->\n  <rect x=\"566\" y=\"44\" width=\"254\" height=\"178\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"693\" y=\"66\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">旋钮③：溢出治理与硬件硬顶</text>\n  <rect x=\"580\" y=\"80\" width=\"226\" height=\"60\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"693\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">两大绝对物理红线：</text>\n  <text x=\"693\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 单线程 ≤ 255 寄存器（超即 Spill）</text>\n  <text x=\"693\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 单 SM SMEM 硬顶（99~227 KB）</text>\n  <rect x=\"580\" y=\"148\" width=\"226\" height=\"62\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"693\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">四大外科减压手术刀：</text>\n  <text x=\"693\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 查 n_regs/n_spills 缩块或降级数</text>\n  <text x=\"693\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 64 位偏移改 32 位 + multiple_of</text>\n\n  <!-- Bottom rule bar -->\n  <rect x=\"20\" y=\"236\" width=\"800\" height=\"48\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"420\" y=\"257\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">调优铁律：先填满全卡 SM（小批次靠 Split-K）→ 再保 L2 复用（GROUP_SIZE_M）→ 再压零溢出与 SMEM 帕累托最优</text>\n  <text x=\"420\" y=\"275\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">最后用 2 的幂次分桶键锁死 Autotune 缓存与 CUDA Graph 只增工作区，实现零毛刺工业部署</text>\n</svg>",
+      "svg_caption": "图 1：num_warps、num_stages 与寄存器/共享内存物理红线的三维调优博弈全景"
+    },
+    {
+      "badge": "二、L2 缓存分组重排（Swizzling）",
+      "title": "均值不等式在 GPU 架构上的巅峰应用：GROUP_SIZE_M 彻底治愈 L2 缓存抖动",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>在密集矩阵乘法 <code>C[M, N] = A[M, K] × B[K, N]</code> 或大批量 Prefill 注意力中，即便你的单个程序块内部已经把张量核心与软件流水线优化到 100%，全卡实测性能往往依然会离硬件峰值差一大截——罪魁祸首通常是<strong>跨程序块的全局 L2 缓存抖动（L2 Cache Thrashing）</strong>。</p><p>我们来做一道极其震撼的定量推演。把输出矩阵 <code>C</code> 切分成 <code>num_pid_m</code> 行块 × <code>num_pid_n</code> 列块（例如 64×64 个输出块）。假设当前这一波在 GPU 全部 SM 上<strong>同时并发执行着 <code>P</code> 个程序块</strong>（例如 <code>P = 64</code>）：</p><ul><li><strong>朴素行主序发射（<code>GROUP_SIZE_M = 1</code>）：</strong>硬件调度器顺着第 0 行把 <code>PID 0, 1, 2, …, 63</code> 排成一条 <code>1 行 × 64 列</code> 的扁平长条派发到各个 SM 上。这 64 个并发块虽然共享了 A 的第 0 个行条带（只需从 HBM 读 <strong>1 份 A 块</strong>），但它们各自需要读取 <strong>64 份互不相同的 B 列条带</strong>！因此这一波并发块必须从高带宽显存拉取 <code>1 + 64 = 65</code> 份完整条带！更致命的是，因为 64 份 B 条带的总体积远超数十 MB 的 L2 缓存，当这一波算完轮到计算第 1 行输出块时，开头加载的 B₀、B₁ 早已被后面的 B 挤出淘汰，结果每一行输出都要把整个权重矩阵 B 重复从慢速 HBM 重读一遍，L2 命中率惨跌至 30% 以下！</li><li><strong>L2 缓存分组重排（<code>GROUP_SIZE_M = G</code>）：</strong>改变线性程序号 <code>pid</code> 到二维输出块坐标 <code>(pid_m, pid_n)</code> 的映射规则——不再一行扫到底，而是把连续的 <strong><code>G</code> 个 M 行捆绑成一个超级行组（Super-Group）</strong>，在超级行组内部改为<strong>沿 M 维垂直向下扫描完 G 行，再向右步进 1 列 N</strong>！此时同时在卡上活跃的 <code>P</code> 个并发块不再是扁长条，而是自然聚集成一个<strong>高 <code>G</code> 行 × 宽 <code>P / G</code> 列的紧凑矩形波前</strong>！这 <code>P</code> 个并发块总共只需读取 <code>G</code> 份 A 条带和 <code>P / G</code> 份 B 条带，总计仅需读取 <code>G + P / G</code> 份！</li></ul><div class='tb-callout tint-primary'><strong>L2 分组复用极值定理（均值不等式）：</strong><br/>对于同时并发的 <code>P</code> 个输出块，总访存条带数满足 <strong><code>F(G) = G + P / G ≥ 2√P</code></strong>，当且仅当 <strong><code>G = √P</code></strong>（形成近似正方形发射波前）时取得理论最小值！<br/>• 代入 <code>P = 9</code>：行主序需读 <code>1 + 9 = 10</code> 份，分组 <code>G = 3</code> 仅需 <code>3 + 3 = 6</code> 份（流量立降 <strong>40%</strong>）；<br/>• 代入 <code>P = 64</code>：行主序需读 <code>1 + 64 = 65</code> 份，分组 <code>G = 8</code> 仅需 <code>8 + 8 = 16</code> 份（HBM 重复读取暴降 <strong>75.4%</strong>，L2 命中率轻松飙升至 80% 以上！）。</div><p>在实际编写一维网格 <code>(num_pid_m × num_pid_n,)</code> 的坐标重排公式时，必须严防<strong>最后一组不足 G 行时的越界陷阱</strong>！正确的五步安全映射公式如下：</p><ol><li>计算每个完整超级组包含的程序块总数：<code>num_pid_in_group = GROUP_SIZE_M × num_pid_n</code>；</li><li>确定当前程序块落入第几个超级组：<code>group_id = pid // num_pid_in_group</code>；</li><li>定位该组的起始行块号：<code>first_pid_m = group_id × GROUP_SIZE_M</code>；</li><li><strong>尾部截断保护（关键考点）：</strong>若矩阵 M 维不是 <code>GROUP_SIZE_M</code> 的整数倍，最后一组实际行数不足 G，必须取 <code>group_size_m = min(num_pid_m − first_pid_m, GROUP_SIZE_M)</code>；</li><li>在组内按列优先还原真实坐标：组内偏移 <code>local = pid % num_pid_in_group</code>，行号 <code>pid_m = first_pid_m + (local % group_size_m)</code>，列号 <code>pid_n = local // group_size_m</code>。</li></ol><p>在现代多芯片粒（Multi-XCD，如 AMD MI300X/MI355X 的 8 个 XCD）架构上，工业级内核（如 SGLang 的 <code>tlx_mm.py</code>）还会在此公式之前再加一层 <strong>XCD 亲和重映射</strong>，确保相邻逻辑块被集中调度到共享同一块物理 L2 缓存分片的同一个 XCD 上，把物理缓存亲和性榨到极致。</p>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">L2 缓存分组重排（GROUP_SIZE_M）：以并发 9 个输出块为例定量对比 HBM 块读取量</text>\n\n  <!-- Left: Row-major (GROUP_SIZE_M = 1) -->\n  <rect x=\"20\" y=\"42\" width=\"388\" height=\"252\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"214\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 朴素行主发射（GROUP_SIZE_M = 1）</text>\n  <text x=\"214\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前 9 个 CTA 沿第 0 行水平铺开（1 × 9 长条波前）</text>\n\n  <!-- A strip (1 row highlighted) -->\n  <rect x=\"38\" y=\"96\" width=\"46\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"61\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">A0</text>\n  <rect x=\"38\" y=\"126\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"61\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">A1</text>\n  <rect x=\"38\" y=\"154\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"61\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">A2</text>\n\n  <!-- Output C grid 3x9 schematic (show 1 row of 9 active) -->\n  <rect x=\"102\" y=\"96\" width=\"286\" height=\"26\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"245\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">PID 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8</text>\n  <rect x=\"102\" y=\"126\" width=\"286\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"245\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">PID 9 .. 17（等 B0..B8 被 L2 挤出后重读）</text>\n  <rect x=\"102\" y=\"154\" width=\"286\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"245\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">PID 18 .. 26</text>\n\n  <!-- Stats box -->\n  <rect x=\"38\" y=\"190\" width=\"350\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"213\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">9 并发块需加载：1 块 A + 9 块 B = 10 块！</text>\n  <text x=\"213\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">一般化（P 并发块）：总读取 = 1 + P 块</text>\n  <text x=\"213\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">行末扫完 B0 已被淘汰 → 下一行爆发 L2 缓存抖动</text>\n  <text x=\"213\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">例 P=64：需读 1 + 64 = 65 块（严重浪费带宽）</text>\n\n  <!-- Right: Grouped Swizzle (GROUP_SIZE_M = 3) -->\n  <rect x=\"432\" y=\"42\" width=\"388\" height=\"252\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"626\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 分组重排发射（GROUP_SIZE_M = 3）</text>\n  <text x=\"626\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">前 9 个 CTA 聚成 3 × 3 紧凑方阵（组内列优先）</text>\n\n  <!-- A strip (3 rows highlighted) -->\n  <rect x=\"450\" y=\"96\" width=\"46\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"473\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">A0</text>\n  <rect x=\"450\" y=\"126\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"473\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">A1</text>\n  <rect x=\"450\" y=\"154\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"473\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">A2</text>\n\n  <!-- Output C 3x3 active square -->\n  <rect x=\"514\" y=\"96\" width=\"46\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"537\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P0</text>\n  <rect x=\"564\" y=\"96\" width=\"46\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"587\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P3</text>\n  <rect x=\"614\" y=\"96\" width=\"46\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"637\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P6</text>\n\n  <rect x=\"514\" y=\"126\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"537\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P1</text>\n  <rect x=\"564\" y=\"126\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"587\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P4</text>\n  <rect x=\"614\" y=\"126\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"637\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P7</text>\n\n  <rect x=\"514\" y=\"154\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"537\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P2</text>\n  <rect x=\"564\" y=\"154\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"587\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P5</text>\n  <rect x=\"614\" y=\"154\" width=\"46\" height=\"24\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"637\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">P8</text>\n\n  <rect x=\"668\" y=\"96\" width=\"134\" height=\"82\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"735\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">后续列 P9..P26</text>\n  <text x=\"735\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">持续命中 L2 A0..A2</text>\n\n  <!-- Stats box -->\n  <rect x=\"450\" y=\"190\" width=\"352\" height=\"88\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"211\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">9 并发块仅需：3 块 A + 3 块 B = 6 块（降 40%）</text>\n  <text x=\"626\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">均值不等式：G + P/G ≥ 2√P（G = √P 达极小）</text>\n  <text x=\"626\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">B0 被 P0/P1/P2 三次复用，A0 被 P0/P3/P6 三次复用</text>\n  <text x=\"626\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">例 P=64 (G=8)：仅读 8 + 8 = 16 块（流量锐减 75%）</text>\n</svg>",
+      "svg_caption": "图 2：朴素行主序（GROUP_SIZE_M=1）与 L2 分组重排（GROUP_SIZE_M=3）的并发波前与块读取量对比"
+    },
+    {
+      "badge": "三、寄存器溢出排查与减压手术刀",
+      "title": "透视 255 寄存器硬顶：如何诊断 Local Memory Spill 并用四把手术刀精准减压？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>很多工程师在调优 Triton 核函数时都曾撞见过一个百思不得其解的诡异现象：明明把分块从 64×64 放大到了 128×128，算术强度翻了一倍，结果实测耗时不仅没有变快，反而断崖式暴跌慢了 2~3 倍！打开性能剖析工具（NCU）一看，L1 局部内存流量赫然飙升到数百 GB/s——元凶正是第 2 章警示过的性能头号杀手：<strong>寄存器溢出（Register Spill / Local Memory Spill）</strong>。</p><p>从硬件第一性原理出发，NVIDIA GPU 的片上寄存器堆存在两道钢铁硬顶：</p><ul><li><strong>单线程绝对硬顶：255 个 32 位寄存器。</strong>不论你的 SM 剩余寄存器池有多宽裕，任何单条线程的指令编码位宽最多只能寻址 255 个物理寄存器（R0..R254）。一旦某个大块累加器（如 <code>acc[128, 128]</code> FP32 在仅 4 个 Warp 下每线程要独自持有 128 个 FP32 累加器！）再叠加上多级流水线的在途变量与 64 位地址指针，单线程活跃变量需求冲破 255，<code>ptxas</code> 别无选择，只能在热循环内部疯狂插入局部内存写（<code>STL</code>）与读（<code>LDL</code>）指令，把溢出变量反复倒腾进容量有限的 L1/L2 缓存，直接把片上算力流水线拖死。</li><li><strong>单 SM 总量硬顶：65,536 个 32 位寄存器（256 KB）。</strong>即使单线程刚好压在 255 以内未发生溢出，单 SM 同时驻留的最大线程数仍受 <code>⌊65536 / (每线程寄存器数 × 32)⌋ × 32</code> 强约束。例如每线程 128 寄存器、块大小 256 线程（8 Warp），单块吃掉 32,768 寄存器，单 SM 最多并发 2 个块；若不小心涨到 132 寄存器，单块需 33,792 寄存器，单 SM 驻留块数立刻从 2 跌到 1！</li></ul><p>在 Triton 工程实践中，诊断并根治寄存器溢出遵循一套立竿见影的<strong>“一查四治”标准化工作流</strong>：</p><ol><li><strong>零开销体检定位：</strong>直接打印 Triton 编译产物的元数据属性（<code>compiled.n_regs</code>、<code>compiled.n_spills</code> 与 <code>compiled.metadata.shared</code>），只要看到 <code>n_spills &gt; 0</code> 立刻亮起红灯，配合 NCU 核对局部加载/存储扇区数。</li><li><strong>手术刀一：调小分块或适度增加 <code>num_warps</code> 摊薄单线程负载。</strong>把 <code>128×128</code> 改用 <code>num_warps = 8</code>（256 线程），单线程累加器立刻从 128 减半至 64 个，立竿见影清零溢出。</li><li><strong>手术刀二：适度调低 <code>num_stages</code> 或限制 <code>maxnreg</code>。</strong>每降一级软件流水线都能砍掉一批长期跨迭代存活的预取寄存器；在 Hopper WGMMA 等大块场景，还可通过指定 <code>maxnreg</code> 引导 <code>ptxas</code> 稍微激进地复用寄存器以换取更高 SM 并发数（但须严密复测确保不会反向触发新溢出）。</li><li><strong>手术刀三：32 位偏移位宽压缩（SGLang 真实黑科技）。</strong>在 GPU 上一个 64 位整数（int64）要占据 <strong>2 个</strong> 32 位物理寄存器，且 64 位乘法需要多条 32 位指令模拟！SGLang 在 <code>dsa/triton_sparse_mla_decode.py</code> 中专门编写了编译期校验函数 <code>_page_offsets_fit_i32</code>：只要检查到当前 KV 缓存总字节偏移不超过 32 位有符号整数上限（2³¹ − 1），就果断将 <code>USE_I64_PAGE</code> 设为假，全程用 32 位整数算页地址，直接把地址寄存器消耗腰斩！</li><li><strong>手术刀四：向编译器喂入步长正值与对齐提示。</strong>利用 <code>tl.assume(stride &gt; 0)</code> 与 <code>tl.multiple_of(stride, 8)</code> 告知前端静态分析器步长必然为正且 8 元素对齐，避免编译器为防范负步长或非对齐尾部生成冗长保守的额外寄存器与分支指令。</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "四、Autotune 治理与小批次 Split-K 派发",
+      "title": "消除线上卡顿与小批次 GPU 饥饿：分桶 Autotune、自适应 Split-K 与 Graph 安全工作区",
+      "k_ids": [
+        "K3",
+        "K6"
+      ],
+      "body_html": "<p>单个核函数调优到极致后，把 Triton 算子真正放进每秒处理数千并发请求的生产级推理引擎（如 SGLang）时，还会面临两大系统级大考：<strong>自动调优的冷启动抖动</strong>与<strong>Decode 小批次的 GPU 严重欠饱和饥饿</strong>。</p><p><strong>第一关：工业级 Autotune 的剪枝与动态形状分桶（Bucketing）。</strong>Triton 提供的自动调优装饰器（<code>@triton.autotune</code>）极其方便：开发者只需给出一组候选配置列表和区分问题规模的键列表 <code>key</code>，系统在首次遇到某个 <code>key</code> 组合时会自动在真实 GPU 上对所有候选配置逐一预热、实测微基准耗时并把冠军缓存下来。然而在生产服务中，如果直接照搬教程代码会立刻踩中三大深坑：</p><ul><li><strong>坑 1（搜索空间爆炸）：</strong>把 4 种 BM × 4 种 BN × 3 种 BK × 3 种 warps × 3 种 stages 做全笛卡尔积会生成上百组配置，冷启动编译+测速耗时动辄数十秒！工业做法是先依据硬件 SMEM 上限与 Roofline 手动裁剪，每个算子只保留 <strong>3~12 组真正处于帕累托前沿的候选配置</strong>。</li><li><strong>坑 2（动态键抖动风暴）：</strong>大模型推理中批次 <code>total_tokens</code> 和稀疏长度 <code>topk</code> 几乎每次请求都在变。如果直接把原始动态值放进 <code>key</code>，哪怕从 131 变成 132 都会击穿调优缓存、在在线请求中突然卡死几十毫秒重测全部配置！标准解法是<strong>2 的幂次分桶（Power-of-Two Bucketing）</strong>——如 SGLang 中的 <code>topk_rounded = next_power_of_2(topk)</code> 与 <code>_bucket_total_tokens</code>，将任意动态范围压扁成区区几个稳定桶。</li><li><strong>坑 3（原地累加脏数据）：</strong>若核函数在内部用原子加向输出张量做原地累加，Autotune 连续试跑 10 组配置会把结果累加 10 倍！此时必须显式配置 <code>reset_to_zero</code> 列表让调优器在每次试跑前清零输出缓冲。</li></ul><p><strong>第二关：Decode 小批次饥饿治理——自适应 Split-K 与 CUDA Graph 安全工作区。</strong>大模型解码阶段一次仅处理 <code>B = 1 ~ 16</code> 个 Token。如果每个程序块承包一对 <code>(Token, 头组)</code>，总网格 CTA 数可能只有 <code>4 × 4 = 16</code> 个，放到拥有 132 个 SM 的 H100 或 188 个 SM 的 SM120 上，将近 <strong>90% 的计算单元都在干等发呆</strong>，实测带宽连峰值的五分之一都跑不到！</p><p>解决这一饥饿的王牌武器是我们在 6.5 节初识、在注意力解码中大放异彩的 <strong>Split-K（沿序列/归约维并行切分）两阶段架构</strong>：把长上下文的 <code>topk</code> 个 KV 槽均分为 <code>kv_splits</code> 份，让三维网格 <code>(B, 头块数, kv_splits)</code> 瞬间将总并发块数放大 <code>kv_splits</code> 倍，精准铺满全卡 1~2 波 SM/CU 并发拉满 HBM 带宽，各分片写出局部累加和与局部对数指数和（LSE），最后再由一个极轻量的归并核按 <code>exp2(lse_s − max_lse)</code> 精确合并成最终输出！</p><div class='tb-table-wrap'><table class='tb-table'><thead><tr><th>推理负载形态</th><th>基础网格 CTA 数</th><th>最优派发路径（SGLang 实测策略）</th><th>背后工程权衡</th></tr></thead><tbody><tr><td><strong>极小批次 / 投机验证</strong><br/>（如 <code>total_tokens ≤ 4~8</code>）</td><td>远小于 SM/CU 数量（严重饥饿）</td><td><strong>启用高分片融合 Split-K</strong>（如 4~16 分片，目标填满 1~2 波 CU）</td><td>并发带宽跃升 4~8 倍，远远盖过微秒级归并核开销</td></tr><tr><td><strong>中等批次 + 大 topk</strong><br/>（如 <code>h_q &gt; 64</code> 或 <code>topk ≥ 1024</code>）</td><td>半饱和（单波未满或 K 维过长）</td><td><strong>启用适度分片 Split-K</strong>（如 2~4 分片，兼顾单块长尾）</td><td>消除少数超长序列导致的尾部波次拖尾延迟</td></tr><tr><td><strong>大批次 / Extend 预填充</strong><br/>（如 <code>total_tokens &gt; 128~256</code>）</td><td>已远超 SM 数量（多波次满载）</td><td><strong>直接切换单遍无 Split-K 融合核</strong></td><td>网格本已打满全卡，省去中间 partial 显存读写与第二核启动</td></tr></tbody></table></div><p>最后还有一个极易被新手忽视、却在生产环境决定生死的关键工程细节——<strong>Split-K 中间工作区的 CUDA Graph 安全性</strong>。现代大模型推理为了消除 Python/CPU 启动开销，普遍在 Decode 阶段启用 <strong>CUDA Graph 静态图捕获与重放</strong>（详见第 13.4 节）。图一旦捕获，核函数参数里写死的工作区指针地址在后续每次重放时必须永久有效且绝不被释放复用！为此，SGLang 的 <code>_get_splitk_bufs</code> 采用了堪称教科书级的<strong>按 <code>(device, stream_id)</code> 隔离的“只增不缩 + 2 幂次扩容”常驻工作区池</strong>：需要空间时先倒序检索已有足够大的缓冲区直接切片复用；不够大时按 2 的幂次向上取整新分配一块并追加到列表尾部，<strong>坚决保留旧缓冲区永不提前回收</strong>！这样既确保历史上被 CUDA Graph 捕获的所有旧指针永远不悬空，又让整个服务生命周期内的总分配次数收敛到极小的对数级 <code>O(log R)</code>。</p>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "Triton 工业级内核五维调优诊断沙盘：从 GPU 饥饿、L2 抖动与溢出到帕累托满载",
+    "subtitle": "完整演绎真实生产调优闭环：饥饿诊断 → Split-K 填满全卡 → L2 分组重排 → 寄存器溢出与 32 位压缩减压 → 分桶 Autotune 与自适应双路派发",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "基线体检：小批次 Decode 严重饥饿（仅 12% SM 活跃）",
+        "desc": "以 DeepSeek V4 稀疏 MLA 解码（B=4, H=64, BLOCK_H=16, topk=2048）在 132-SM GPU 上裸跑单遍无 Split-K 内核为起点。总网格仅 B×4 = 16 个 CTA，超过 88% 的 SM 彻底闲置空转，实测 HBM 带宽跌至 0.42 TB/s。",
+        "metrics": [
+          {
+            "label": "总并发 CTA 数",
+            "value": "16 CTAs",
+            "tone": "warning"
+          },
+          {
+            "label": "全卡 SM 利用率",
+            "value": "12.1% (饥饿)",
+            "tone": "warning"
+          },
+          {
+            "label": "实测 HBM 带宽",
+            "value": "0.42 TB/s",
+            "tone": "warning"
+          },
+          {
+            "label": "核心症结",
+            "value": "网格并行度不足",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：全卡近九成 SM 处于饥饿休眠，此时微调 num_warps 或 num_stages 治标不治本。",
+        "points": [
+          "任何 GPU 调优的第一法则永远是先看总并发 CTA 数是否至少填满 1~2 波物理 SM/CU。",
+          "16 个 CTA 每块独自串行扫完 2048 个稀疏 KV 槽，单块拖尾延迟极长而绝大多数显存通道空置。",
+          "必须沿着最长归约维（topk 序列维）引入 Split-K 切分以制造充足的块间并行度。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步：基线诊断——小批次 Decode GPU 严重饥饿（仅 16 CTA 跑在 132 SM 上）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"446\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"247\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">GPU 全卡 132 个 SM 活跃分布（B=4, H_blocks=4, 无 Split-K）</text>\n  <rect x=\"40\" y=\"84\" width=\"64\" height=\"54\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"72\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">16 SM</text>\n  <text x=\"72\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">忙 (12%)</text>\n  <rect x=\"112\" y=\"84\" width=\"342\" height=\"54\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"283\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">116 个 SM 彻底闲置空转（88% 算力与显存总线休眠）</text>\n  <text x=\"283\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">每个活跃 CTA 独自串行扫描全部 topk=2048 个 KV 槽</text>\n  <text x=\"247\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">根因诊断：总网格 CTA 数 = 4 × 4 = 16 &lt;&lt; 132 SM</text>\n\n  <rect x=\"486\" y=\"46\" width=\"330\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"651\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">基线瓶颈读数（NCU 特征）</text>\n  <text x=\"651\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• SM 利用率极低：仅 12.1%</text>\n  <text x=\"651\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 实测 HBM 带宽：仅 0.42 TB/s</text>\n  <text x=\"651\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 此时调 num_warps/num_stages 无效</text>\n  <text x=\"651\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">首步处方：先沿 KV 维切分 Split-K！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "启用 Split-K 启发式（kv_splits=8）+ CUDA Graph 安全工作区",
+        "desc": "启发式派发器感知到 base_ctas=16 远低于 SM 数，自动沿 KV 维切为 8 片，发射 (4, 4, 8) = 128 个 CTA 瞬间铺满 97% 的 SM！各分片并发写入按 2 幂次只增不缩管理的常驻工作区，随后经轻量 LSE 归并核精确汇总，带宽飙升 5.6 倍至 2.35 TB/s。",
+        "metrics": [
+          {
+            "label": "Split-K 网格数",
+            "value": "128 CTAs (×8)",
+            "tone": "success"
+          },
+          {
+            "label": "全卡 SM 覆盖率",
+            "value": "97.0% (满波)",
+            "tone": "success"
+          },
+          {
+            "label": "实测 HBM 带宽",
+            "value": "2.35 TB/s",
+            "tone": "success"
+          },
+          {
+            "label": "Graph 指针安全",
+            "value": "只增不缩缓冲池",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：全卡 SM 瞬间饱和运转，仅付出微小归并核成本即换来 5.6× 真实带宽飞跃！",
+        "points": [
+          "每片只需串行扫 2048 / 8 = 256 个槽位，关键路径延迟骤缩至原来的八分之一。",
+          "归并核沿着 d_v 维按 64 切块并发归约，自身仅读写极小的 partial 缓冲，耗时占比不足 5%。",
+          "工作区池按 (device, stream_id) 缓存且扩容不释放旧缓冲，完美兼容 CUDA Graph 静态地址重放。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步：启用 Split-K 启发式（kv_splits = 8）+ Graph 安全工作区填满全卡 SM</text>\n\n  <rect x=\"24\" y=\"46\" width=\"464\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"256\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第一阶段：Split-K 网格 = (4, 4, 8) = 128 CTA 瞬时铺满全卡！</text>\n  <rect x=\"40\" y=\"84\" width=\"400\" height=\"48\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"240\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">128 / 132 个 SM 并行吞吐（每片仅扫 256 KV 槽）</text>\n  <text x=\"240\" y=\"123\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">并行写出部分和 acc_partial 与 lse_partial 到常驻工作区</text>\n  <rect x=\"444\" y=\"84\" width=\"28\" height=\"48\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"256\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">工作区按 2 幂次只增不缩扩容，永久保留旧地址兼容 CUDA Graph</text>\n\n  <line x1=\"490\" y1=\"116\" x2=\"522\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"526\" y=\"46\" width=\"290\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"671\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第二阶段：轻量 LSE 归并核</text>\n  <text x=\"671\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">网格 (B, H, d_v/64)</text>\n  <text x=\"671\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 exp2(lse_s − max_lse)</text>\n  <text x=\"671\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">精确加权合并 8 份部分结果</text>\n  <text x=\"671\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HBM 带宽飙升 5.6× → 2.35 TB/s</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "密集计算与大批次场景：引入 GROUP_SIZE_M=8 治愈 L2 缓存抖动",
+        "desc": "切换到密集 GEMM 场景（同时并发 P=64 个输出块）。将朴素行主序（GROUP_SIZE_M=1）改为 8 行一组的垂直蛇形重排（含末组 min 截断保护）。根据均值不等式，并发波前由 1×64 长条聚拢为 8×8 紧凑方阵，HBM 块拉取量从 65 块锐减至 16 块，L2 命中率从 31% 暴涨至 82%！",
+        "metrics": [
+          {
+            "label": "L2 分组参数 G",
+            "value": "GROUP_SIZE_M=8",
+            "tone": "primary"
+          },
+          {
+            "label": "64 块并发波前",
+            "value": "8 × 8 紧凑方阵",
+            "tone": "success"
+          },
+          {
+            "label": "L2 缓存命中率",
+            "value": "31% → 82%",
+            "tone": "success"
+          },
+          {
+            "label": "HBM 重复块拉取",
+            "value": "65 → 16 (-75%)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：仅改写 6 行 pid 坐标映射公式（零硬件成本），即彻底消除跨块 L2 抖动！",
+        "points": [
+          "均值不等式 G + P/G ≥ 2√P 决定了最优分组宽度近似等于并发块数的平方根（通常在 4~8 之间）。",
+          "切勿漏写末组截断保护 group_size_m = min(num_pid_m − first_pid_m, G)，否则 M 维非 G 整数倍时会映射错乱。",
+          "在多 XCD 架构上还可前置 XCD 亲和重映射，防止同一方阵波前被拆散到不同物理 L2 分片。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步：大矩阵场景引入 L2 分组重排（GROUP_SIZE_M = 8）压榨 L2 命中率</text>\n\n  <rect x=\"24\" y=\"46\" width=\"376\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">线性 pid → 分组坐标 (pid_m, pid_n) 重映射</text>\n  <text x=\"212\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">组宽 num_pid_in_group = G × num_pid_n</text>\n  <text x=\"212\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">组号 group_id = pid // num_pid_in_group</text>\n  <text x=\"212\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">尾组保护 g_m = min(num_pid_m − first_m, G)</text>\n  <text x=\"212\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">组内先垂直走 M 再水平走 N，形成方阵波前</text>\n\n  <line x1=\"402\" y1=\"116\" x2=\"438\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"442\" y=\"46\" width=\"374\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"629\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">L2 缓存实测收益（P=64 并发块对比）</text>\n  <rect x=\"460\" y=\"82\" width=\"338\" height=\"40\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"629\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">GROUP_SIZE_M=1：L2 命中 31%，需读 65 块</text>\n  <rect x=\"460\" y=\"132\" width=\"338\" height=\"40\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"629\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GROUP_SIZE_M=8：L2 命中 82%，仅读 16 块！</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "排查寄存器溢出（n_spills）并施以 32 位偏移压缩 + 流水线回退减压",
+        "desc": "尝试一味拉大分块与 num_stages=4 时，编译器元信息亮起红灯：n_regs=255 且 n_spills=96 字节，SMEM 暴涨至 128 KB 压低占用率，性能反跌 38%。通过回退合理流水级数、用 _page_offsets_fit_i32 验证后关闭 64 位页偏移（寄存器直接减半），溢出彻底清零（n_regs=118, n_spills=0），单 SM 驻留块数翻倍！",
+        "metrics": [
+          {
+            "label": "每线程寄存器",
+            "value": "255 → 118",
+            "tone": "success"
+          },
+          {
+            "label": "Local Spill 字节",
+            "value": "96 B → 0 B",
+            "tone": "success"
+          },
+          {
+            "label": "页偏移位宽优化",
+            "value": "int64 → int32",
+            "tone": "primary"
+          },
+          {
+            "label": "实测吞吐回升",
+            "value": "+65% (反超峰值)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：溢出警报彻底解除，SM 并发驻留块数翻倍，寄存器与 SMEM 达成完美平衡！",
+        "points": [
+          "每条 64 位整数地址占 2 个 32 位物理寄存器；只要 KV 缓冲未超 2 GB 范围，切回 32 位偏移是极高性价比的减压利器。",
+          "任何配置改动后必须养成检查 compiled.n_regs、n_spills 与 shared 的习惯，绝不盲猜。",
+          "同步加上 tl.assume(stride > 0) 与 tl.multiple_of 提示，进一步清除后端多余防御性标量代码。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步：排查 num_stages 过深与 64 位索引导致的寄存器溢出（Register Spill）</text>\n\n  <rect x=\"24\" y=\"46\" width=\"382\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">✗ 过贪配置警报（BLOCK_K=128, stages=4, i64）</text>\n  <text x=\"215\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 活跃变量突破 255 寄存器硬顶！</text>\n  <text x=\"215\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 编译器报告：n_regs=255, n_spills=96 B</text>\n  <text x=\"215\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">• SMEM 达 128 KB，SM 仅能驻留 1 CTA</text>\n  <text x=\"215\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">现象：LDL/STL 塞爆 L1 管线，吞吐反跌 38%</text>\n\n  <line x1=\"408\" y1=\"116\" x2=\"438\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"442\" y=\"46\" width=\"374\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"629\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">✓ 精准减压手术（stages=2/3 + i32 偏移）</text>\n  <text x=\"629\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 适度回退 num_stages 释放 SMEM 与在途变量</text>\n  <text x=\"629\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 校验页总偏移 &lt; 2³¹ 后启用 USE_I64_PAGE=False</text>\n  <text x=\"629\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 编译器报告：n_regs=118, n_spills=0 B！</text>\n  <text x=\"629\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">驻留 CTA 翻倍 + 零溢出，实测吞吐跃升 1.65×</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "Autotune 帕累托剪枝、2 幂分桶稳键与自适应双路派发上线",
+        "desc": "将经过硬件账本筛选出的 6 组帕累托有效配置放入 @triton.autotune，并以 2 的幂次分桶键稳住编译与调优缓存；宿主派发层按 (total_tokens, h_q, total_topk) 自动在小批次走低开销融合 Split-K、在大批次/Extend 切回单遍融合核，达成全负载区间零卡顿生产交付！",
+        "metrics": [
+          {
+            "label": "调优搜索空间",
+            "value": "6 组帕累托配置",
+            "tone": "success"
+          },
+          {
+            "label": "在线缓存命中率",
+            "value": "99.9% (分桶稳键)",
+            "tone": "success"
+          },
+          {
+            "label": "小/大批次派发",
+            "value": "Split-K ⇄ 单遍",
+            "tone": "primary"
+          },
+          {
+            "label": "端到端有效带宽",
+            "value": "达硬件峰值 88%+",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：全链路工业调优闭环大功告成，小批次不饥饿、大批次无冗余、线上零重编译毛刺！",
+        "points": [
+          "小批次与大批次的瓶颈截然不同：一套固定内核无法通吃，自适应阈值派发是 SGLang 等工业引擎的标准范式。",
+          "分桶键 + 启动预编译彻底根除了在线服务首个变长请求遭遇 Autotune 几十毫秒尖刺延迟的顽疾。",
+          "至此，你已掌握 Triton 调优的完整方法论：网格填满 → L2 复用 → 零溢出帕累托 → 分桶与双路派发。"
+        ],
+        "svg": "<svg viewBox=\"0 0 840 210\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步：Autotune 帕累托剪枝、2 幂次分桶稳键与生产级自适应双路派发</text>\n\n  <rect x=\"24\" y=\"46\" width=\"368\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"208\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Autotune 工业级收敛治理</text>\n  <text x=\"208\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 裁剪无效组合：128 候选 → 6 组帕累托配置</text>\n  <text x=\"208\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 2 幂分桶：total_tokens / topk 折叠至少量桶</text>\n  <text x=\"208\" y=\"140\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 添加 tl.assume &amp; tl.multiple_of 消除保守分支</text>\n  <text x=\"208\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">线上冷启动抖动清零，缓存命中率 99.9%</text>\n\n  <line x1=\"394\" y1=\"116\" x2=\"430\" y2=\"116\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"434\" y=\"46\" width=\"382\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"625\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">全负载区间自适应派发闭环（DSv4 实景）</text>\n  <rect x=\"452\" y=\"82\" width=\"346\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"625\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">小批次 (B≤32/128) → 低开销融合 Split-K（吃满 SM）</text>\n  <rect x=\"452\" y=\"132\" width=\"346\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"625\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">大批次 / Extend → 单遍无 Split-K（省去归并核）</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节的 Split-K 自适应阈值派发、多硬件 CU 填满启发式、CUDA Graph 安全工作区、编译器 Bug 感知的流水级数回退、32 位页偏移减压以及 GROUP_SIZE_M L2 分组重排，精准对照到 SGLang 生产仓库的三份核心源码中。",
+    "dictionary": [
+      {
+        "concept": "双作用域 Split-K 自适应派发决策",
+        "symbol": "_should_use_fused_splitk(total_tokens, h_q, total_topk)",
+        "file": "python/sglang/kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_optimized.py",
+        "note": "综合总 Token 数、查询头数与稀疏长度阈值，小批次选 Split-K 吃满 SM，大批次/Extend 切单遍省去归并核。"
+      },
+      {
+        "concept": "CUDA Graph 安全的 2 幂只增工作区池",
+        "symbol": "_get_splitk_bufs(bs, kv_splits, ...)",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py",
+        "note": "按 (device, stream_id) 隔离缓冲列表，不足时按 2 幂次追加新缓冲且绝不释放旧缓冲，保住已捕获 Graph 静态指针。"
+      },
+      {
+        "concept": "编译器版本感知的流水线级数回退",
+        "symbol": "_fp8_lengths_split_pipe_stages()",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py",
+        "note": "针对 gfx950 上 Triton 3.9.x 三级流水排布 Bug，精准回退 PIPE_STAGES=2 以改变指令间距保正确性。"
+      },
+      {
+        "concept": "32 位页偏移压缩降低寄存器压力",
+        "symbol": "USE_I64_PAGE = not (... and _page_offsets_fit_i32(...))",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py",
+        "note": "校验总偏移未越界 int32 后果断改用 32 位地址算术，直接将页偏移相关的物理寄存器消耗砍半。"
+      },
+      {
+        "concept": "L2 缓存分组坐标重排与尾组截断",
+        "symbol": "GROUP_SIZE_M / group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)",
+        "file": "python/sglang/kernels/ops/gemm/tlx_mm.py",
+        "note": "将一维 pid 映射为紧凑方阵波前 (pid_m, pid_n) 大幅提升 L2 命中率，同时防止末组不足 G 行时越界。"
+      },
+      {
+        "concept": "编译器步长正值假设与对齐提示",
+        "symbol": "tl.assume(stride > 0) / tl.multiple_of(stride, 8)",
+        "file": "python/sglang/kernels/ops/gemm/tlx_mm.py",
+        "note": "向 TTIR 静态分析器注入对齐与正值保证，清除保守标量回退分支并助推宽位向量加载指令生成。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：DSv4 稀疏解码 Split-K 自适应派发",
+        "title": "triton_mla_kernels_decode_optimized.py — 全融合路径与小/大批次 Split-K 切换决策树",
+        "file": "python/sglang/kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_optimized.py",
+        "lines": "L27-L159",
+        "explain_html": "<p><strong>解决的工程难题：</strong>DeepSeek V4 稀疏注意力支持主窗口（SWA）与额外长程缓存（Dual Scope）双作用域解码。在小批次 Decode 时若不做 Split-K，GPU 上绝大多数 SM 处于饥饿态；而到了大批次或 Extend 场景，网格本已铺满全卡，继续开启 Split-K 反而平白多出中间部分和的显存写回与归并核启动开销。</p><p><strong>核心派发逻辑：</strong>函数 <code>_should_use_fused_splitk</code> 基于实测性能拐点建立分段阈值表：极小批次（<code>total_tokens ≤ 4</code>）一律开启 Split-K；中低头数（<code>h_q ≤ 64</code>）根据 <code>total_topk</code> 在 128/256 Token 处切换；大头数（<code>h_q &gt; 64</code>）则在 32/128 Token 处提前切回单遍无 Split-K 融合核。且全路径统一使用融合 Gather+FP8 反量化+Attention 内核，彻底淘汰低效的两阶段落盘回退。</p>",
+        "code": "def _should_use_fused_splitk(total_tokens: int, h_q: int, total_topk: int) -> bool:\n    \"\"\"判定是否启用低开销融合 Split-K 内核（小批次填满 GPU，大批次切回单遍）\"\"\"\n    # 1. 极小批次（<=4 Token）：基础网格远小于 SM 数量，必开 Split-K 救活并行度\n    if total_tokens <= 4:\n        return True\n    # 2. 中低头数（h_q <= 64）：按总稀疏长度动态划定切换拐点（256 或 128 Token）\n    if h_q <= 64 and total_topk <= 800:\n        return total_tokens <= 256\n    if h_q <= 64 and total_topk >= 1024:\n        return total_tokens <= 128\n    # 3. 大头数（如 h_q=128）：单 Token 已提供较多头块，切换拐点更早收紧至 32/128\n    if h_q > 64:\n        if total_topk >= 400:\n            return total_tokens <= 32\n        else:\n            return total_tokens <= 128\n    return True\n\ndef _triton_sparse_attn_decode_dsv4(q, kv_scope, extra_kv_scope, sm_scale, d_v, attn_sink):\n    b, s_q, h_q, d_qk = q.shape\n    total_tokens = b * s_q\n    # ... 提取主/副两套分页 FP8 KV 缓存与稀疏索引 ...\n    topk_main = kv_scope.indices_in_kvcache.shape[-1]\n    topk_extra = extra_kv_scope.indices_in_kvcache.shape[-1]\n    total_topk = topk_main + topk_extra\n\n    # 4. 生产级自适应派发：小批次走低开销融合 Split-K，大批次/Extend 走单遍无 Split-K\n    if _should_use_fused_splitk(total_tokens, h_q, total_topk):\n        output, lse = fused_gather_attn_decode_dsv4_dual_scope_low_overhead(\n            q_reshaped, kv_quantized_main, indices_main, block_size_main,\n            extra_kv_scope.blocked_k_quantized, indices_extra, block_size_extra,\n            sm_scale, topk_length_main=kv_scope.topk_length,\n            topk_length_extra=extra_kv_scope.topk_length, attn_sink=attn_sink, s_q=s_q,\n        )\n    else:\n        output, lse = fused_gather_attn_decode_dsv4_dual_scope(\n            q_reshaped, kv_quantized_main, indices_main, block_size_main,\n            extra_kv_scope.blocked_k_quantized, indices_extra, block_size_extra,\n            sm_scale, topk_length_main=kv_scope.topk_length,\n            topk_length_extra=extra_kv_scope.topk_length, attn_sink=attn_sink, s_q=s_q,\n        )\n    return output.view(b, s_q, h_q, d_v), lse.view(b, s_q, h_q).transpose(1, 2)"
+      },
+      {
+        "tab_label": "卡片 2：Graph 安全工作区、流水回退与 i32 减压",
+        "title": "dsa/triton_sparse_mla_decode.py — 只增缓冲池、CU 波次启发式、PIPE_STAGES 与 USE_I64_PAGE",
+        "file": "python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py",
+        "lines": "L43-L106, L192-L276, L299-L357",
+        "explain_html": "<p><strong>工业级深度调优四重奏：</strong>这份生产级启动器集中展现了顶级算子工程的四大实战绝技：① <code>_fp8_lengths_split_pipe_stages</code> 针对 Triton 3.9.x 在特定硬件上 3 级流水排布过紧的缺陷，精准回退至 <code>PIPE_STAGES=2</code>；② <code>_get_splitk_bufs</code> 按 <code>(device, stream_id)</code> 维护只增不缩、按 2 幂次扩容的工作区列表，确保 CUDA Graph 捕获后的历史指针永不悬空；③ 当 <code>base_ctas ≤ num_cu // 16</code> 极度稀疏时将目标波次提升至 <code>2.0</code> 个工作组/CU 充分掩盖延迟；④ 校验页偏移不超 32 位上限后关闭 <code>USE_I64_PAGE</code>，直接把地址寄存器压力砍半！</p>",
+        "code": "@functools.lru_cache(maxsize=1)\ndef _fp8_lengths_split_pipe_stages() -> int:\n    # 1. 编译器缺陷感知的流水级数回退：gfx950 + Triton 3.9.x 下 3 级流水会排布过紧\n    if not is_gfx95_supported():\n        return 3\n    triton_version = Version(Version(triton.__version__).base_version)\n    return 2 if Version(\"3.9\") <= triton_version < Version(\"3.10\") else 3\n\ndef _get_splitk_bufs(bs, kv_splits, h_padded, d_v, device, workspace=None):\n    # 2. CUDA Graph 安全的只增不缩工作区缓冲池：按 (device, stream_id) 隔离\n    if workspace is None:\n        stream_id = int(torch.cuda.current_stream(device).cuda_stream)\n        workspace = _splitk_bufs.setdefault((device, stream_id), [])\n    needed_lse = bs * kv_splits * h_padded\n    needed_acc = needed_lse * d_v\n    for lse_buf, acc_buf in reversed(workspace):  # 优先倒序复用最大已有缓冲\n        if lse_buf.numel() >= needed_lse and acc_buf.numel() >= needed_acc:\n            return lse_buf[:needed_lse].view(bs, kv_splits, h_padded), \\\n                   acc_buf[:needed_acc].view(bs, kv_splits, h_padded, d_v)\n    # 保留旧分配绝不回收（保住已捕获 CUDA Graph 指针），按 2 幂次扩容控在 O(log R) 次\n    capacity_lse = _next_pow2(max(needed_lse, 2 * _cu_count(device) * 16))\n    lse_buf = torch.empty(capacity_lse, dtype=torch.float32, device=device)\n    acc_buf = torch.empty(capacity_lse * d_v, dtype=torch.bfloat16, device=device)\n    workspace.append((lse_buf, acc_buf))\n    return lse_buf[:needed_lse].view(bs, kv_splits, h_padded), \\\n           acc_buf[:needed_acc].view(bs, kv_splits, h_padded, d_v)\n\n# 3. 启动派发片段：极稀疏时瞄准 2 波/CU；单遍路径下用 32 位页偏移减半寄存器消耗\ntarget_wg_per_cu = 2.0 if (not use_fp8_dot and base_ctas <= max(1, num_cu // 16)) else 1.0\n# 单遍启动关键减压开关：确认总页偏移不越界 int32 后启用 32 位地址算术\nUSE_I64_PAGE = not (\n    optimize_gfx950_fp8 and fused_num_warps == 2\n    and topk >= 2048 and _page_offsets_fit_i32(kv.shape[0], kv_dim)\n)\n# Split-K 阶段：三维网格 (bs, n_head_blocks, kv_splits) + 紧随归并核 _sparse_mla_reduce_kernel"
+      },
+      {
+        "tab_label": "卡片 3：L2 分组重排与编译器对齐提示",
+        "title": "tlx_mm.py — GROUP_SIZE_M 方阵波前重排、XCD 亲和映射与 tl.assume / tl.multiple_of",
+        "file": "python/sglang/kernels/ops/gemm/tlx_mm.py",
+        "lines": "L20144-L20177",
+        "explain_html": "<p><strong>解决的硬件瓶颈：</strong>在大规模矩阵乘法中，直接按行主序发射程序块会导致并发 CTA 铺成扁长条，迅速冲刷 L2 缓存并引发权重矩阵 B 的反复重读；在多芯片粒（Multi-XCD）GPU 上还会出现相邻块跨物理 L2 域调度。</p><p><strong>工业级核心代码逻辑：</strong>首先当存在多个物理 XCD 时执行 XCD 亲和映射，把连续块集中在同一物理芯片粒；接着采用标准的 <code>GROUP_SIZE_M</code> 超级组坐标映射公式（特别包含 <code>min(num_pid_m - first_pid_m, GROUP_SIZE_M)</code> 防止末组行越界），使并发波前收敛为紧凑正方形大幅推高 L2 命中率；最后紧跟 <code>tl.assume(stride &gt; 0)</code> 与 <code>tl.multiple_of(..., 8)</code> 告知编译器正步长与 8 元素对齐，为宽位向量化与消除冗余标量分支扫清障碍！</p>",
+        "code": "    # 1. 计算 M 维与 N 维的逻辑输出块总数\n    num_pid_m = tl.cdiv(M, BLOCK_M)\n    num_pid_n = tl.cdiv(N, BLOCK_N)\n\n    # 2. 多芯片粒（Multi-XCD）GPU 专属亲和重映射：保证相邻块留在同一物理 L2 域\n    if NUM_XCDS != 1:\n        pids_per_xcd = (grid_mn + NUM_XCDS - 1) // NUM_XCDS\n        tall_xcds = grid_mn % NUM_XCDS\n        tall_xcds = NUM_XCDS if tall_xcds == 0 else tall_xcds\n        xcd = pid % NUM_XCDS\n        local_pid = pid // NUM_XCDS\n        if xcd < tall_xcds:\n            pid = xcd * pids_per_xcd + local_pid\n        else:\n            pid = (tall_xcds * pids_per_xcd + (xcd - tall_xcds) * (pids_per_xcd - 1) + local_pid)\n\n    # 3. 经典 L2 缓存分组重排（Swizzling）：G 行捆成一组，组内先垂直走 M 再走 N\n    if GROUP_SIZE_M == 1:\n        pid_m = pid // num_pid_n                    # 退化为朴素行主序发射\n        pid_n = pid % num_pid_n\n    else:\n        num_pid_in_group = GROUP_SIZE_M * num_pid_n # 每组包含的完整块数\n        group_id = pid // num_pid_in_group          # 归属超级行组号\n        first_pid_m = group_id * GROUP_SIZE_M       # 本组首行块号\n        # 关键防错：最后一组若不足 GROUP_SIZE_M 行，截断为实际剩余行数！\n        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)\n        pid_m = first_pid_m + (pid % num_pid_in_group) % group_size_m\n        pid_n = (pid % num_pid_in_group) // group_size_m\n\n    # 4. 喂给 TTIR 编译器的强假设与对齐提示：去保守分支、促宽位向量化加载\n    tl.assume(stride_am > 0);  tl.assume(stride_ak > 0)\n    tl.assume(stride_bn > 0);  tl.assume(stride_bk > 0)\n    if PIN_OFFSET_LAYOUT:\n        stride_am = tl.multiple_of(stride_am, 8)\n        stride_bn = tl.multiple_of(stride_bn, 8)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在调优 Triton 核函数时，只要把块内线程束数量 num_warps 无脑拉满到硬件上限 32（1024 线程），就一定能获得最高的计算吞吐量和最低的延迟。",
+        "ans": "F",
+        "ok": "避坑精准！过大的 num_warps 会急剧推高单块总寄存器占用（压缩 SM 驻留 CTA 数）并放大跨束归约与栅栏同步开销，密集矩阵乘与常规融合核的最优值通常落在 4 或 8。",
+        "bad": "典型反直觉误区！num_warps 并非越大越好：盲目拉到 32 会挤爆 SM 寄存器预算、放大跨束同步开销且让每个线程任务碎片化。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "增大 Triton 核函数的 num_stages 参数会近似线性增加主循环的共享内存占用，如果跨过“单 SM 共享内存总量的一半”这一临界线，会导致单 SM 可同时驻留的 CTA 数量从 2 骤降为 1（占用率悬崖）。",
+        "ans": "T",
+        "ok": "对 SMEM 占用率悬崖洞察入微！单 SM 100 KB 下，48 KB 可住 2 块，一旦加 1 级流水涨到 64 KB 就骤降为 1 块，跨块延迟隐藏腰斩。",
+        "bad": "完全正确！num_stages 增加带来的环形槽位线性扩张极易触碰 SM 共享内存驻留悬崖，必须与 SMEM 总量精算匹配。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "对于包含原地原子累加（如 Split-K atomicAdd 写输出）的 Triton 核函数，在使用 @triton.autotune 自动搜索最优配置时，如果不把输出张量加入 reset_to_zero 列表，候选配置轮流基准试跑会导致输出被错误累加多次。",
+        "ans": "T",
+        "ok": "工业排雷经验满分！Autotune 会对每组候选配置执行多轮预热与计时试跑，原地累加缓冲若不指定 reset_to_zero，不仅会污染最终数值还可能触发浮点溢出。",
+        "bad": "完全正确！带原地累加（in-place accumulate）的内核在 Autotune 中必须配置 reset_to_zero，否则多组候选轮番试跑会把输出叠加污染。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在矩阵乘法的 L2 缓存分组重排（GROUP_SIZE_M）公式中，如果输出矩阵的 M 维块数 num_pid_m 恰好不能被 GROUP_SIZE_M 整除，只需直接按固定宽度 GROUP_SIZE_M 取模和整除计算 (pid_m, pid_n) 即可，不会出现坐标错误。",
+        "ans": "F",
+        "ok": "防越界意识满分！末组剩余行数不足 GROUP_SIZE_M 时，若不用 group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M) 做截断，会算出越界行号 pid_m >= num_pid_m 且遗漏末组右半列块！",
+        "bad": "严重越界 Bug！必须用 group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M) 对末组行数做截断保护。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "当一个 Triton 内核的 KV 缓存总字节偏移确定不会超过 32 位有符号整数上限（约 2.14×10⁹）时，将 64 位整数页地址算术切换为 32 位整数（如 SGLang 的 USE_I64_PAGE=False），能够把与页偏移相关的物理寄存器消耗直接减半。",
+        "ans": "T",
+        "ok": "掌握了顶级减压黑科技！GPU 物理寄存器是 32 位宽的，1 个 int64 占 2 个寄存器且需多指令模拟乘法，安全降为 int32 立竿见影缓解寄存器溢出。",
+        "bad": "完全正确！这正是 SGLang dsa/triton_sparse_mla_decode.py 通过 _page_offsets_fit_i32 检查实现零溢出提速的真实工程手法。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在大模型推理的 Decode 阶段，哪怕批次大小很大、基础网格 CTA 数已经远超 GPU 物理 SM 数量，也依然应该始终开启高分片数（如 kv_splits=16）的 Split-K 以榨取更高性能。",
+        "ans": "F",
+        "ok": "系统权衡极其到位！网格已铺满多波 SM 时，开启 Split-K 不会带来更多有效硬件并发，反而白白多出 16 份部分和的显存读写与第二阶段归并核开销，应切换回单遍融合核！",
+        "bad": "适得其反！Split-K 是治疗“小批次 SM 饥饿”的良药；大批次下 SM 已满载，盲目开启 Split-K 只会平添部分和流量与归并核延迟。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NVIDIA 现代 GPU（每个 SM 内部包含 4 个独立的 Warp 调度子核 Sub-Core）上，若某大块密集矩阵乘受限于共享内存容量每 SM 仅能驻留 1 个 CTA，则其 `num_warps` 至少应设为多少才能避免 SM 内部调度子核长期空转？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1"
+          },
+          {
+            "v": "B",
+            "t": "B. 2"
+          },
+          {
+            "v": "C",
+            "t": "C. 4"
+          },
+          {
+            "v": "D",
+            "t": "D. 32"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "微架构直觉满分！每 SM 有 4 个独立 Sub-Core（各管 1 个 Warp 调度器与张量核心分区），单 SM 仅住 1 CTA 时至少需要 num_warps >= 4 才能让 4 个子核同时满载发射。",
+        "bad": "正确答案为 C（4）！若 num_warps 为 1 或 2，单 SM 驻留 1 CTA 时就会有 3/4 或 1/2 的子核与张量核心完全闲置空转。"
+      },
+      {
+        "id": "mc2",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在大模型推理线上服务中，某 Triton 核函数将高频变化的动态稀疏度 `topk` 直接放入了 `@triton.autotune(key=['topk'])`，结果上线后系统频繁出现几十毫秒的延迟尖刺。最有效的工业级治理方案是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 把 configs 数量从 6 组扩充到 100 组，让每个 topk 值都能测出更极致的微秒级收益"
+          },
+          {
+            "v": "B",
+            "t": "B. 对 topk 做 2 的幂次分桶（如 topk_rounded = next_power_of_2(topk)）作为 key，并配合服务启动期预热/裁剪配置空间"
+          },
+          {
+            "v": "C",
+            "t": "C. 将 topk 同时再标为 tl.constexpr 常量，强制为每一个整数值单独生成一份特化机器码"
+          },
+          {
+            "v": "D",
+            "t": "D. 彻底关闭 GPU 的 L2 缓存以消除动态缓存命中波动"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "线上稳定性治理满分！2 幂分桶把上千种动态长度折叠成不到 10 个稳定桶，配合帕累托裁剪与启动预热彻底消灭在线 JIT/Autotune 延迟尖刺。",
+        "bad": "正确答案为 B！A 和 C 都会让重编译与测速风暴雪上加霜；通过 2 幂分桶（topk_rounded）稳定 key 才是工业标准解法。"
+      },
+      {
+        "id": "mc3",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在大型密集矩阵乘法中，某 GPU 同一时刻恰有 P = 36 个输出块并发在卡执行。对比朴素行主序发射（GROUP_SIZE_M = 1）与最优 L2 分组重排（GROUP_SIZE_M = 6），两者在这一波并发执行期间总共需要从 HBM 拉取的 A/B 矩阵块总数分别是多少？流量节省了约多少？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 36 块 vs 18 块，节省 50.0%"
+          },
+          {
+            "v": "B",
+            "t": "B. 37 块 vs 12 块，节省约 67.6%"
+          },
+          {
+            "v": "C",
+            "t": "C. 72 块 vs 36 块，节省 50.0%"
+          },
+          {
+            "v": "D",
+            "t": "D. 37 块 vs 6 块，节省约 83.8%"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "均值不等式秒杀！行主序为 1×36 长条需读 1 + 36 = 37 块；分组 G=6 为 6×6 方阵仅需读 6 + 6 = 12 块，节省 (37 − 12) / 37 ≈ 67.6%！",
+        "bad": "套用核心公式 F(G) = G + P/G：G=1 时为 1 + 36 = 37 块；G=6 时为 6 + 36/6 = 12 块，节省 25/37 ≈ 67.6%，选 B！"
+      },
+      {
+        "id": "mc4",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "【看图诊断】观察下方某 Triton 核函数在单 SM（65,536 寄存器 · 100 KB 共享内存）上的 4 组候选配置编译体检表。综合寄存器溢出、SMEM 驻留 CTA 数量与流水延迟隐藏，哪一组配置最可能成为实测性能冠军？",
+        "svg": "<svg viewBox=\"0 0 840 185\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"185\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">某 Triton 核函数在单 SM（65,536 寄存器 · 100 KB SMEM）上 4 组候选配置的编译体检表</text>\n\n  <rect x=\"24\" y=\"38\" width=\"186\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"117\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">配置 ①</text>\n  <text x=\"117\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_warps = 2 (64T)</text>\n  <text x=\"117\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_stages = 2</text>\n  <text x=\"117\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">n_regs=255, spill=64B</text>\n  <text x=\"117\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">SMEM = 32 KB</text>\n\n  <rect x=\"226\" y=\"38\" width=\"186\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"319\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">配置 ②</text>\n  <text x=\"319\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">num_warps = 4 (128T)</text>\n  <text x=\"319\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">num_stages = 3</text>\n  <text x=\"319\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">n_regs=120, spill=0B</text>\n  <text x=\"319\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SMEM = 48 KB</text>\n\n  <rect x=\"428\" y=\"38\" width=\"186\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"521\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">配置 ③</text>\n  <text x=\"521\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_warps = 4 (128T)</text>\n  <text x=\"521\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_stages = 5</text>\n  <text x=\"521\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">n_regs=152, spill=0B</text>\n  <text x=\"521\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">SMEM = 80 KB</text>\n\n  <rect x=\"630\" y=\"38\" width=\"186\" height=\"130\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"723\" y=\"59\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">配置 ④</text>\n  <text x=\"723\" y=\"81\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_warps = 8 (256T)</text>\n  <text x=\"723\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">num_stages = 7</text>\n  <text x=\"723\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">n_regs=140, spill=0B</text>\n  <text x=\"723\" y=\"143\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">SMEM = 112 KB (超限)</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 配置 ①（SMEM 仅 32 KB，能塞进 3 个 CTA，局部溢出 64 B 影响微乎其微）"
+          },
+          {
+            "v": "B",
+            "t": "B. 配置 ②（0 溢出、填满 4 Sub-Core、SMEM 48 KB 恰好令单 SM 驻留 2 个 CTA 并具备 3 级流水）"
+          },
+          {
+            "v": "C",
+            "t": "C. 配置 ③（5 级流水最深，即使 SMEM 80 KB 只能驻留 1 个 CTA 也必然比 3 级更快）"
+          },
+          {
+            "v": "D",
+            "t": "D. 配置 ④（8 Warp + 7 级流水配置最豪华，单 SM 自动溢出共享内存到 L2 继续满速运行）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "体检判读一针见血！配置①爆发 64 B Local Spill 且仅 2 束未喂饱 4 子核；配置③跨越 50 KB 悬崖使驻留 CTA 腰斩；配置④ 112 KB 超出 100 KB 物理硬顶直接报错！配置② 0 溢出 + 驻留 2 CTA（2×48=96≤100 KB 且 2×128×120=30,720≤65,536）完美胜出！",
+        "bad": "正确答案为 B（配置②）！①有致命寄存器溢出，③因 80 KB 跌落驻留悬崖仅剩 1 CTA，④ 112 KB 直接超硬顶失败；②零溢出且恰好在 SMEM(96≤100KB) 与寄存器(30720≤65536) 内双双驻留 2 CTA！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】当你通过检查编译元数据发现某 Triton 核函数出现严重的寄存器溢出（`n_regs = 255, n_spills = 128`）时，下列哪些外科手术手段可以有效消除或缓解溢出？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 适当调小分块尺寸（如 BLOCK_M / BLOCK_N / BLOCK_K），直接削减单块活跃累加器与缓存张量大小"
+          },
+          {
+            "v": "B",
+            "t": "B. 适度增大 num_warps（如从 4 增至 8），将同尺寸输出块分摊给翻倍的线程以折半单线程寄存器需求"
+          },
+          {
+            "v": "C",
+            "t": "C. 适度调低 num_stages 减少在途异步预取活跃变量，并在安全范围内将 64 位偏移压缩为 32 位偏移"
+          },
+          {
+            "v": "D",
+            "t": "D. 继续把 num_stages 从 3 拉高到 6，寄希望于用更深的流水线去隐藏 Local Memory 溢出读写延迟"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "治溢组合拳全部精准命中！A/B/C 均直击减少单线程活跃寄存器总量的本质；D 属于火上浇油，拉高 num_stages 只会进一步增加跨迭代存活变量，令溢出更加惨烈！",
+        "bad": "正确答案为 A、B、C！排除 D：加大 num_stages 会增加更多同时存活的缓冲指针与预取寄存器，反而让溢出雪上加霜。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】结合 SGLang 的 `dsa/triton_sparse_mla_decode.py` 真实工业代码，关于 Split-K 工作区缓冲池 `_get_splitk_bufs` 的设计机理，下列叙述正确的有哪些？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 按 `(device, stream_id)` 隔离独立缓冲池列表，避免多卡或多异步并发流之间读写踩踏同一块工作区"
+          },
+          {
+            "v": "B",
+            "t": "B. 当新请求所需容量超过现有缓冲时，按 2 的幂次向上取整新分配并追加，使增长形状序列仅触发 O(log R) 次分配"
+          },
+          {
+            "v": "C",
+            "t": "C. 扩容时坚决保留旧缓冲区而不提前释放，确保已被 CUDA Graph 静态捕获的历史指针地址在重放时永不失效"
+          },
+          {
+            "v": "D",
+            "t": "D. 每次调用 Split-K 完毕后立刻释放工作区显存，以强制触发 PyTorch 分配器为下一次调用分配全新的随机地址"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "系统工程功底满分！A（多流隔离）、B（2 幂对数级扩容）、C（只增不缩护航 CUDA Graph 静态地址）三大设计相辅相成；D 不仅性能抖动更会直接炸毁 CUDA Graph！",
+        "bad": "正确答案为 A、B、C！排除 D：每次申请释放不仅引入分配开销，更会让 CUDA Graph 重放访问到悬空/被篡改的非法地址。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 NVIDIA GPU 上，每个 Triton 程序块（CTA）内部实际包含的物理线程总数为 [空1]（用 num_warps 表示）；而单 SM 物理寄存器池的硬顶总量为 [空2] 个 32 位寄存器（即 256 KB）。",
+        "blanks": [
+          {
+            "ph": "空1：单块物理线程数表达式",
+            "std": "32 * num_warps",
+            "accept": [
+              "32 * num_warps",
+              "32*num_warps",
+              "32×num_warps",
+              "num_warps*32",
+              "num_warps * 32"
+            ]
+          },
+          {
+            "ph": "空2：单 SM 32位寄存器总数",
+            "std": "65536",
+            "accept": [
+              "65536",
+              "65,536",
+              "64K",
+              "65536个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "当增大 num_stages 使单 CTA 共享内存占用刚巧越过单 SM 容量一半、导致每 SM 驻留 CTA 数从 2 骤降为 1 的现象称为 [空1]；在 SGLang 的 dsa/triton_sparse_mla_decode.py 中，针对特定编译器 3 级流水排布 Bug，工程上将流水级数精准回退至 [空2]。",
+        "blanks": [
+          {
+            "ph": "空1：并发块骤降现象名",
+            "std": "占用率悬崖（Occupancy Cliff）",
+            "accept": [
+              "占用率悬崖",
+              "SMEM悬崖",
+              "共享内存悬崖",
+              "Occupancy Cliff",
+              "驻留悬崖",
+              "占用率悬崖（Occupancy Cliff）"
+            ]
+          },
+          {
+            "ph": "空2：回退后的安全流水级数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2级",
+              "PIPE_STAGES=2"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "为避免变长动态输入反复击穿 @triton.autotune 缓存引发在线卡顿风暴，工业上常对动态维度施加 [空1] 处理以压缩键值空间；同时可通过向编译器提供 `tl.multiple_of` 与 [空2]（声明步长严格为正）提示，协助清除保守边界检查指令。",
+        "blanks": [
+          {
+            "ph": "空1：压缩动态键值空间策略",
+            "std": "2 的幂次分桶（Bucketing）",
+            "accept": [
+              "2的幂次分桶",
+              "2 的幂次分桶",
+              "分桶",
+              "Bucketing",
+              "向上取2的幂",
+              "2幂分桶"
+            ]
+          },
+          {
+            "ph": "空2：步长正值编译器提示原语",
+            "std": "tl.assume",
+            "accept": [
+              "tl.assume",
+              "assume",
+              "tl.assume(stride > 0)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "已知某 GEMM 输出块网格为 num_pid_m = 10 行 × num_pid_n = 8 列，设定 L2 分组宽度 GROUP_SIZE_M = 4。则最后一个超级行组（group_id = 2）经尾部截断保护后的实际行数 group_size_m 等于 [空1]；该组内第 1 个块（全局线性 pid = 64）与第 3 个块（全局线性 pid = 66）对应的坐标 (pid_m, pid_n) 分别为 (8, 0) 和 [空2]。",
+        "blanks": [
+          {
+            "ph": "空1：最后一组截断后实际行数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2行"
+            ]
+          },
+          {
+            "ph": "空2：pid=66 的分组坐标",
+            "std": "(8, 1)",
+            "accept": [
+              "(8, 1)",
+              "(8,1)",
+              "8, 1",
+              "8,1"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "NVIDIA GPU 单条线程可寻址的物理 32 位寄存器绝对硬顶是 [空1] 个；当活跃变量超过该硬顶时，ptxas 会把多余变量溢出至经由 L1/L2 路由的 [空2]（填写英文或中文术语），导致访存管线拥堵与性能骤降。",
+        "blanks": [
+          {
+            "ph": "空1：单线程物理寄存器硬顶",
+            "std": "255",
+            "accept": [
+              "255",
+              "255个"
+            ]
+          },
+          {
+            "ph": "空2：溢出落脚内存空间名",
+            "std": "局部内存（Local Memory）",
+            "accept": [
+              "局部内存",
+              "Local Memory",
+              "local memory",
+              "局部内存（Local Memory）",
+              "Local Spill"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在小批次稀疏解码启用 Split-K 两阶段架构时，第一阶段三维网格 `(B, n_head_blocks, kv_splits)` 写出各分片的部分输出累加和与 [空1]（填写英文缩写或中文全称），第二阶段归并核利用它按在线 Softmax 权重精确合并；而当批次足够大铺满全卡 SM 后，应切回 [空2] 核省去额外开销。",
+        "blanks": [
+          {
+            "ph": "空1：跨分片归并关键标量",
+            "std": "LSE（对数指数和）",
+            "accept": [
+              "LSE",
+              "lse",
+              "对数指数和",
+              "LogSumExp",
+              "LSE（对数指数和）"
+            ]
+          },
+          {
+            "ph": "空2：大批次免切分融合模式",
+            "std": "单遍融合（无 Split-K）",
+            "accept": [
+              "单遍融合",
+              "无Split-K",
+              "单遍",
+              "单遍无Split-K",
+              "单遍融合（无 Split-K）",
+              "no-splitk"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "L2 Swizzling 均值不等式推导与全坐标边界精算",
+        "pts": 10,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "设某 BF16 矩阵乘输出块网格为 num_pid_m = 11 行 × num_pid_n = 16 列，单块分块 BM = 128, BN = 128，K = 4096（每块 A 条带或 B 条带体积均为 128 × 4096 × 2 B = 1 MB）。假设 GPU 同一时刻恰并发执行 P = 16 个输出块。\n请定量推导与计算：\n（1）写出并发 P 个块在分组宽度 GROUP_SIZE_M = G 下的总条带拉取量公式 F(G)，并用均值不等式证明何时取极小值；\n（2）分别计算 G = 1（朴素行主序）与最优 G = 4 时，这一波 16 个并发块总共需要从 HBM 拉取多少 MB 的 A/B 条带？L2 缓存重复拉取流量减少了多少百分比？\n（3）在 G = 4 时，求线性程序编号 pid = 131 与 pid = 134 各自映射到的真实二维块坐标 (pid_m, pid_n)（请完整展示尾组截断步骤）。",
+        "svg": null,
+        "demo": "（1）总条带拉取量公式与均值不等式极值证明：\n• 按 GROUP_SIZE_M = G 垂直分组发射时，并发活跃的 P 个输出块构成高 G 行、宽 P/G 列的紧凑矩形，需拉取 G 份 A 行条带与 P/G 份 B 列条带。\n• 总拉取条带数 F(G) = G + P / G。\n• 由均值不等式：G + P / G ≥ 2√(G · P/G) = 2√P，当且仅当 G = P / G 即 G = √P 时取理论最小值 2√P。\n\n（2）P = 16 时的定量 MB 流量对比：\n• 朴素行主序（G = 1）：F(1) = 1 + 16 = 17 份条带，需拉取 17 × 1 MB = 17 MB。\n• 最优方阵分组（G = √16 = 4）：F(4) = 4 + 16/4 = 8 份条带，仅需拉取 8 × 1 MB = 8 MB。\n• HBM 流量减少比例 = (17 − 8) / 17 = 9 / 17 ≈ 52.94%（不到一半流量即可喂饱同等算力！）。\n\n（3）G = 4 时 pid = 131 与 pid = 134 的精确坐标映射：\n• 每完整超级组含块数 num_pid_in_group = 4 × 16 = 64 块（组 0 为 pid 0..63 覆盖行 0..3；组 1 为 pid 64..127 覆盖行 4..7；组 2 从 pid = 128 起）。\n• 对 pid = 131：\n  - group_id = 131 // 64 = 2，first_pid_m = 2 × 4 = 8；\n  - 尾组截断保护：group_size_m = min(11 − 8, 4) = 3（本末组仅有行 8, 9, 10 共 3 行！）；\n  - 组内偏移 local = 131 % 64 = 3；\n  - pid_m = 8 + (3 % 3) = 8，pid_n = 3 // 3 = 1 → 坐标为 (8, 1)。\n• 对 pid = 134：\n  - 同属 group_id = 2，group_size_m = 3，组内偏移 local = 134 % 64 = 6；\n  - pid_m = 8 + (6 % 3) = 8，pid_n = 6 // 3 = 2 → 坐标为 (8, 2)。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】正确列出 F(G) = G + P/G 并用均值不等式严格证出 G = √P 取极小值 2√P"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】准确算出 G=1 需 17 MB、G=4 仅需 8 MB，流量锐减约 52.9%"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】展示尾组截断 group_size_m = min(11−8, 4) = 3，并精准算出 pid=131→(8,1) 与 pid=134→(8,2)"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "SM 占用率短板核算、SMEM 悬崖与寄存器溢出联合诊断",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K5"
+        ],
+        "prompt": "某 GPU 单 SM 硬件规格为：最大活跃线程 2048 条（64 Warp）、寄存器池 65,536 个 32 位寄存器（单线程硬顶 255）、最大共享内存 164 KB、最大并发块数 16 CTA。现有一个 BF16 GEMM Triton 内核，分块为 BM=128, BN=128, BK=64（单级流水 A+B 共占 32 KB 共享内存，FP32 累加器 C 共 128×128 = 16,384 个 FP32 寄存器元素）。\n请定量分析两组配置：\n• 配置甲：num_warps = 4（128 线程），num_stages = 3\n• 配置乙：num_warps = 8（256 线程），num_stages = 4\n（1）仅考虑 FP32 累加器，配置甲与配置乙平均每条线程各需持有多少个 32 位寄存器？叠加约 90 个用于指针、掩码与在途预取的辅助寄存器后，哪组配置会逼近甚至踩破 255 硬顶引发 Local Spill？\n（2）核算配置乙的共享内存占用与寄存器总占用，求出它在单 SM 上最多能并发驻留几个 CTA？若将配置乙的 num_stages 从 4 降回 2（单块 SMEM 降至 64 KB），单 SM 驻留 CTA 数会发生什么跃变？",
+        "svg": null,
+        "demo": "（1）单线程寄存器压力与溢出判定：\n• 累加器总量 = 128 × 128 = 16,384 个 32 位 FP32 寄存器。\n• 配置甲（4 Warp = 128 线程）：仅累加器每线程就占 16,384 / 128 = 128 个寄存器；叠加约 90 个辅助寄存器后达 218 个（极其逼近 255 硬顶，稍加额外循环变量或 64 位索引就会击穿 255 爆发 Local Memory Spill！）。\n• 配置乙（8 Warp = 256 线程）：累加器被均摊减半至每线程 16,384 / 256 = 64 个寄存器；叠加约 90 个辅助寄存器后仅约 154 个（距离 255 硬顶有超 100 个安全余量，稳健 0 溢出！）。\n\n（2）配置乙的 SM 资源账本与 SMEM 悬崖跃变：\n• 配置乙（num_stages = 4）：\n  - 共享内存限制：单块占 4 × 32 KB = 128 KB，单 SM 最大并发 = ⌊164 / 128⌋ = 1 个 CTA；\n  - 寄存器限制：单块占 256 × 154 = 39,424 个寄存器（按块粒对齐后亦超 32,768），单 SM 最大并发 = ⌊65,536 / 39,424⌋ = 1 个 CTA；\n  - 综合短板：单 SM 仅驻留 1 个 CTA（8 Warp = 256 线程，理论线程占用率 12.5%）。\n• 若仅把 num_stages 从 4 降到 2（SMEM 降至 2×32 = 64 KB）：\n  - 共享内存上限放宽至 ⌊164 / 64⌋ = 2 个 CTA！\n  - 此时必须同步检查寄存器短板：因 2 级流水大幅削减在途变量（且可配合 32 位偏移或略控寄存器数将每线程压至 ≤ 128），单块寄存器降至 ≤ 256×128 = 32,768，即可顺畅跨越双短板实现单 SM 并发驻留 2 个 CTA（16 Warp = 512 线程），驻留翻倍！若未压低单线程寄存器到 128 以下，则会卡死在寄存器短板上仍停留在 1 个 CTA。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】精准算出配置甲单线程 128 累加器（+90≈218 逼近溢出）与配置乙摊薄至 64 累加器（+90≈154 安全）"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确核算配置乙 stages=4 时 SMEM 占 128 KB（⌊164/128⌋=1 CTA）与寄存器约 39,424（同样受限于 1 CTA）"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】指出降回 stages=2 虽释放 SMEM 至可住 2 CTA，但必须同步将单线程寄存器压至 ≤128（≤32,768/CTA）才能真正突破寄存器短板达成 2 CTA 跃变"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "Decode 小批次 Split-K 派发定量建模与 CUDA Graph 安全工作区核算",
+        "pts": 14,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "某大模型推理节点采用 128 个 SM 的 GPU 运行稀疏 MLA 解码（H = 64 个查询头，BLOCK_H = 16 即每 Token 占 n_head_blocks = 4 个头块，d_v = 512，候选稀疏槽 topk = 2048，每块吞吐 BLOCK_K = 64）。\n请结合 SGLang 的 dsa/triton_sparse_mla_decode.py 与 dsv4 调优思想定量解答：\n（1）当在线解码处于小批次 B = 2 时，不启用 Split-K 的基础网格 CTA 数是多少？为了至少填满全卡 1 波（128 个 CTA）且不超过最大合理切分上限 max_kv_splits = topk / BLOCK_K，应将 kv_splits 设为多少？切分后每个分片只需处理多少个 KV 槽？\n（2）当扩展到线上大批次 B = 64 时，基础网格 CTA 数变为多少？此时为什么应立即关闭 Split-K（令 kv_splits = 1）切换为单遍融合核？\n（3）在 B = 2、kv_splits = 16 时，计算第一阶段写出的 lse_partial（FP32，shape [B, kv_splits, H]）与 acc_partial（BF16，shape [B, kv_splits, H, d_v]）各自体积多少字节？若推理过程中批次动态变化（B 依次经历 1, 2, 4, 8, 16, 32），详述 _get_splitk_bufs 如何保证 CUDA Graph 安全与 O(log R) 扩容？",
+        "svg": null,
+        "demo": "（1）小批次 B = 2 时的 Split-K 满波计算：\n• 基础网格 CTA 数 = B × n_head_blocks = 2 × (64 / 16) = 8 个 CTA（仅利用 8 / 128 = 6.25% 的 SM，严重饥饿）。\n• 最大允许分片数 max_kv_splits = 2048 / 64 = 32。\n• 为填满至少 1 波 128 SM，需 kv_splits = ceil(128 / 8) = 16（满足 16 ≤ 32 合法且为 2 的幂次；若非常稀疏瞄准 2 波则可取 32）。\n• 切分 kv_splits = 16 后，总网格 (2, 4, 16) = 128 CTA 恰好 100% 铺满 1 波 SM，每个分片仅需扫描 2048 / 16 = 128 个 KV 槽（仅 2 个 BLOCK_K 迭代），延迟骤降！\n\n（2）大批次 B = 64 时切回单遍融合的机理：\n• 基础网格 CTA 数 = 64 × 4 = 256 个 CTA，已经自然填满全卡 256 / 128 = 2 整波 SM！\n• 此时继续开启 Split-K 已无法换取更多硬件并行度，反而会凭空多出：中间 partial 缓冲的全局显存写回 + 再次读回流量、以及第二阶段 _sparse_mla_reduce_kernel 的额外启动开销与同步气泡。因此应立刻令 kv_splits = 1 切回单遍融合核。\n\n（3）中间工作区体积核算与 Graph 安全只增池机制：\n• lse_partial（FP32，4B）：2 × 16 × 64 × 4 B = 8,192 B = 8 KB。\n• acc_partial（BF16，2B）：2 × 16 × 64 × 512 × 2 B = 2,097,152 B = 2 MB（可见与读完 2048 槽全量 KV 相比代价极低）。\n• CUDA Graph 安全与 O(log R) 扩容机制：\n  ① 按 (device, stream_id) 隔离独立工作区列表，杜绝多流数据竞争；\n  ② 每次请求倒序查找能容纳所需元素数的已有缓冲区，直接切片 view 复用（0 分配开销）；\n  ③ 当 B 递增冲破现有容量时，把所需长度向上取 2 的幂次（_next_pow2）分配一块更大的新缓冲追加到列表尾部，且坚决不释放旧缓冲——因此历史批次（如 B=1, 2, 4）已被 CUDA Graph 捕获写死的旧设备指针永久合法不悬空，同时形状增长 32 倍全过程至多触发 O(log R) 次分配！",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】精准算出 B=2 基础仅 8 CTA（6.25% 饥饿），max_kv_splits=32，取 kv_splits=16 填满 1 波 SM 且每片仅扫 128 槽"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】算出 B=64 基础已有 256 CTA（2 整波满载），阐明此时关 Split-K 省去 partial 显存流量与归并核启动延迟"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "【3分】精确算出 lse_partial = 8 KB、acc_partial = 2 MB"
+          },
+          {
+            "id": "es3_r4",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】完整答出按 (device, stream) 隔离、2 幂次扩容达 O(log R) 分配、以及永不释放旧缓冲保护 CUDA Graph 捕获指针"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "工业级 Triton 算子完整性能排查与调优方案设计",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3",
+          "K5"
+        ],
+        "prompt": "某团队上线了一个自研 Triton 融合量化矩阵乘核函数后，收到两项线上告警：（甲）在吞吐压测时，算力只跑到硬件峰值的 45%，NCU 报告显示“L2 命中率仅 35%、Local Memory Spill 112 字节、单 SM 仅驻留 1 个 CTA”；（乙）在线上处理真实变长用户输入时，P99 首字延迟（TTFT）隔几秒就突然飙升 150 毫秒。\n请作为首席算子调优专家，分别针对告警（甲）和告警（乙）给出根因链条分析与一套可落地的完整调优处方。",
+        "svg": null,
+        "demo": "【告警（甲）根因链条与三联处方（将算力从 45% 推向 85%+）】\n1. 根因一（Local Memory Spill 112 B 拖垮管线）：分块尺寸过大、num_warps 偏小或 num_stages 过深叠加 64 位索引，导致单线程活跃变量冲破 255 寄存器硬顶，溢出读写塞爆 L1。\n   → 处方：检查 compiled.n_regs 与 n_spills；适度缩小分块或将 num_warps 从 4 提至 8 摊薄累加器，回退过高的 num_stages，并在偏移安全前提下将 int64 索引压缩为 int32，同步加 tl.assume / tl.multiple_of 提示，先把 n_spills 彻底清零！\n2. 根因二（单 SM 仅驻留 1 CTA）：过高的 num_stages 或单块寄存器消耗跨过了 SMEM/寄存器占用率悬崖。\n   → 处方：在清零溢出的基础上核算单块 SMEM 与寄存器占用，微调 num_stages 使单块 SMEM 压至 SM 容量一半以内、单块寄存器压至 32,768 以内，实现单 SM 并发 2 CTA 延迟隐藏翻倍。\n3. 根因三（L2 命中率仅 35%）：矩阵乘网格采用朴素行主序（GROUP_SIZE_M=1）发射，导致大权重矩阵在 L2 中反复抖动淘汰。\n   → 处方：引入 L2 缓存分组重排（GROUP_SIZE_M = 4 或 8，配末组截断保护），将并发波前聚拢为方阵，将 L2 命中率拉升至 75%~85%。\n\n【告警（乙）根因链条与两步处方（根除 150 ms P99 毛刺）】\n1. 根因：将真实变长输入维度（如动态 M/seq_len）直接写入了 @triton.autotune 的 key 或标为了 tl.constexpr，同时候选配置列表过于臃肿，导致线上每出现一个没见过的新长度就现场触发 JIT 重编译 + 全候选测速卡顿。\n2. 处方：\n   ① 动态形状 2 幂次分桶（如 _bucket_total_tokens）替代原始维度作为 Autotune key，并将动态维度设为运行期标量（必要时加 do_not_specialize），同时按帕累托法则将候选配置裁剪至 4~8 组。\n   ② 在服务启动预热阶段（Warmup）对全部有限分桶预先完成编译与最优配置缓存固化，做到线上推理 100% 缓存命中、零重编译毛刺。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "【3分】精准定位 Local Spill 112B 根因并给出清零溢出处方（查 n_spills、调块/增 warps/降 stages/i32 压缩）"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】结合 SMEM 与寄存器短板给出跨回单 SM 并发 2 CTA 的调优方案，以及引入 GROUP_SIZE_M 治 L2 命中率 35%"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】完整串通三项指标（溢出、驻留悬崖、L2 抖动）协同拖垮吞吐的硬件机理"
+          },
+          {
+            "id": "es4_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】一针见血定位 150ms P99 毛刺为动态 key 引发的 JIT/Autotune 风暴，给出 2 幂分桶 + 裁剪配置 + 启动预热固化方案"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：L2 分组重排（GROUP_SIZE_M）与均值不等式定量核算（覆盖 tf4、mc3、fl4、es1）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：L2 Swizzle 分组尺寸 G 与 HBM 读取块数曲线（以同时活跃 P=64 个输出块为例）</text>\n\n  <!-- Bars comparing G=1, G=2, G=4, G=8, G=16 -->\n  <rect x=\"40\" y=\"52\" width=\"760\" height=\"140\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n\n  <!-- G=1: 65 blocks -->\n  <text x=\"58\" y=\"82\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">G = 1 (行主)</text>\n  <rect x=\"160\" y=\"66\" width=\"520\" height=\"22\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.22\" stroke=\"var(--error)\"/>\n  <text x=\"692\" y=\"82\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1 + 64 = 65 块</text>\n\n  <!-- G=2: 34 blocks -->\n  <text x=\"58\" y=\"112\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">G = 2</text>\n  <rect x=\"160\" y=\"96\" width=\"272\" height=\"22\" rx=\"4\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"444\" y=\"112\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2 + 32 = 34 块 (-48%)</text>\n\n  <!-- G=4: 20 blocks -->\n  <text x=\"58\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">G = 4</text>\n  <rect x=\"160\" y=\"126\" width=\"160\" height=\"22\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"332\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">4 + 16 = 20 块 (-69%)</text>\n\n  <!-- G=8: 16 blocks (Optimum) -->\n  <text x=\"58\" y=\"172\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">G = 8 (√64)</text>\n  <rect x=\"160\" y=\"156\" width=\"128\" height=\"22\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.25\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"300\" y=\"172\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">8 + 8 = 16 块（理论极小，直降 75.4%！）</text>\n\n  <rect x=\"40\" y=\"202\" width=\"760\" height=\"30\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"420\" y=\"222\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">边界截断铁律：末组若不足 G 行，须取 group_size_m = min(num_pid_m − first_pid_m, G)，防止列索引映射越界！</text>\n</svg>",
+      "svg_caption": "图解 1：并发 P=64 输出块下不同 GROUP_SIZE_M 的总拉取块数陡降曲线（G=8 直降 75.4%）",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf4（F）&amp; mc3（B）：</strong>牢记均值不等式 <code>F(G) = G + P/G ≥ 2√P</code>。对 <code>P=36</code>，<code>G=1</code> 需读 <code>1+36=37</code> 块，最优 <code>G=6</code> 仅需读 <code>6+6=12</code> 块，节省 <code>25/37 ≈ 67.6%</code>。对比图解 1，<code>P=64</code> 时流量更是直降 75.4%！</li><li><strong>fl4（2 / (8, 1)）：</strong><code>num_pid_m=10, num_pid_n=8, G=4</code> 时，每完整组 <code>4×8=32</code> 块（组 0: 0..31，组 1: 32..63，组 2 起于 64）。末组 <code>first_pid_m=8</code>，截断得 <code>group_size_m = min(10−8, 4) = 2</code>（仅有行 8、9）。故 <code>pid=64→(8,0)</code>、<code>pid=65→(9,0)</code>、<code>pid=66→(8,1)</code>！若忘写截断，<code>pid=66</code> 会被误算成越界行 10！</li></ul><p><strong>二、解答题 es1（10 分）核对：</strong><code>P=16</code> 时行主序 17 MB vs 最优 <code>G=4</code> 的 8 MB（省 52.94%）；末组 <code>group_size_m = min(11−8, 4) = 3</code>，<code>pid=131</code> 组内偏移 3 → <code>(8, 1)</code>，<code>pid=134</code> 组内偏移 6 → <code>(8, 2)</code>。</p>"
+    },
+    {
+      "title": "专题二：num_warps、num_stages、SMEM 悬崖与寄存器溢出治理（覆盖 tf1~tf2、tf5、mc1、mc4~mc5、fl1~fl2、fl5、es2）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：单 SM 驻留 CTA 悬崖与寄存器溢出（Spill）双红线诊断图（对应 mc4）</text>\n\n  <rect x=\"20\" y=\"44\" width=\"190\" height=\"178\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"115\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">配置①：束少致溢出</text>\n  <text x=\"115\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅 2 Warp (64T)</text>\n  <text x=\"115\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单线程背负过多数据</text>\n  <text x=\"115\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">击穿 255 寄存器硬顶</text>\n  <text x=\"115\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">spill = 64 B → L1 瘫痪</text>\n  <text x=\"115\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">且未填满 4 Sub-Core</text>\n\n  <rect x=\"224\" y=\"44\" width=\"190\" height=\"178\" rx=\"7\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"319\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">配置②：帕累托最优 ✓</text>\n  <text x=\"319\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">4 Warp × 120 reg</text>\n  <text x=\"319\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">= 15,360 reg / CTA</text>\n  <text x=\"319\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SMEM = 48 KB / CTA</text>\n  <text x=\"319\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">驻留 2 CTA (256T)！</text>\n  <text x=\"319\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">0 溢出 + 3 级流水双倍并发</text>\n\n  <rect x=\"428\" y=\"44\" width=\"190\" height=\"178\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"523\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">配置③：跨过 SMEM 悬崖</text>\n  <text x=\"523\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">stages=5 致 SMEM=80 KB</text>\n  <text x=\"523\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">⌊100 / 80⌋ = 1 CTA</text>\n  <text x=\"523\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">并发 CTA 惨遭腰斩！</text>\n  <text x=\"523\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅 4 Warp 驻留 SM</text>\n  <text x=\"523\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">SMEM 空间浪费 20 KB</text>\n\n  <rect x=\"632\" y=\"44\" width=\"188\" height=\"178\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"726\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">配置④：越界不可运行</text>\n  <text x=\"726\" y=\"92\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">stages=7 致 SMEM=112 KB</text>\n  <text x=\"726\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">112 KB &gt; 100 KB 硬顶</text>\n  <text x=\"726\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">直接触发启动/编译失败</text>\n  <text x=\"726\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">应在 Autotune 裁剪掉</text>\n  <text x=\"726\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">OutOfResources 异常</text>\n</svg>",
+      "svg_caption": "图解 2：单 SM 65,536 寄存器与 100 KB SMEM 双红线下四组候选配置的逐项体检拆解",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf1（F）&amp; mc1（C）&amp; fl1（32 * num_warps / 65536）：</strong>SM 含 4 个 Sub-Core，单块驻留时至少 <code>num_warps ≥ 4</code> 才不空转；过高（如 32）反而挤爆 65,536 寄存器池并放大跨束同步代价。</li><li><strong>tf2（T）&amp; mc4（B）&amp; fl2（占用率悬崖 / 2）：</strong>对照图解 2，配置① 2 束爆发 64 B Spill，配置③ 80 KB 跨过 50 KB 悬崖仅留 1 CTA，配置④ 112 KB 超硬顶直接失败；配置② 0 溢出且在 SMEM(96≤100 KB) 与寄存器(30,720≤65,536) 内双双稳驻 2 CTA，稳拿冠军！</li><li><strong>tf5（T）&amp; mc5（ABC）&amp; fl5（255 / 局部内存 Local Memory）：</strong>牢记单线程 255 物理寄存器红线与 Local Spill 杀伤力，治溢绝不拉高 <code>num_stages</code>，而应缩块、增 warps 摊薄、降 stages 并活用 32 位页偏移压缩。</li></ul><p><strong>二、解答题 es2（10 分）核对：</strong>配置甲仅累加器每线程就占 128 个寄存器（+90≈218 逼近溢出），配置乙 8 束摊薄至 64 个（+90≈154 安全）；降回 <code>stages=2</code> 解放 SMEM 至 64 KB（可住 2 CTA）后，必须点明同步压低单线程寄存器至 ≤128 才能真正突破寄存器短板达成 2 CTA 跃变。</p>"
+    },
+    {
+      "title": "专题三：Autotune 分桶、Split-K 自适应派发与 Graph 安全池（覆盖 tf3、tf6、mc2、mc6、fl3、fl6、es3~es4）",
+      "svg": "<svg viewBox=\"0 0 840 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：Decode 小批次 Split-K 派发阈值与 CUDA Graph 只增工作区生命周期</text>\n\n  <rect x=\"20\" y=\"46\" width=\"388\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Split-K vs 单遍融合自适应切换边界</text>\n  <rect x=\"36\" y=\"82\" width=\"356\" height=\"56\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"214\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">小批次 Decode（如 B≤32 或 base_ctas &lt;&lt; SM 数）</text>\n  <text x=\"214\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切分 KV 维填满 1~2 波 SM，并行收益远超归并核开销</text>\n  <rect x=\"36\" y=\"148\" width=\"356\" height=\"56\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"214\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">大批次 / Extend（网格本身已铺满多波 SM）</text>\n  <text x=\"214\" y=\"188\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切回单遍融合核，省掉中间 partial 读写与第二核启动</text>\n\n  <rect x=\"432\" y=\"46\" width=\"388\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA Graph 安全工作区（_get_splitk_bufs）</text>\n  <rect x=\"448\" y=\"82\" width=\"356\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"626\" y=\"105\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 按 (device, stream_id) 隔离独立缓冲池列表</text>\n  <rect x=\"448\" y=\"124\" width=\"356\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"626\" y=\"147\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">② 容量不足时按 2 幂扩容追加，绝不释放旧缓冲</text>\n  <rect x=\"448\" y=\"166\" width=\"356\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"626\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">已捕获 Graph 的旧指针永久有效 + 仅 O(log R) 分配</text>\n</svg>",
+      "svg_caption": "图解 3：Split-K 自适应切换边界与 _get_splitk_bufs 只增不缩 Graph 安全工作区池",
+      "body_html": "<p><strong>一、客观题逐题核对：</strong></p><ul><li><strong>tf3（T）&amp; mc2（B）&amp; fl3（2 的幂次分桶 / tl.assume）：</strong>Autotune 调优原地累加核务必设 <code>reset_to_zero</code>；治理线上变长延迟尖刺必须用 2 幂分桶稳住 <code>key</code> + 裁剪配置空间 + 启动预热。</li><li><strong>tf6（F）&amp; mc6（ABC）&amp; fl6（LSE / 单遍融合）：</strong>对照图解 3，Split-K 专治小批次 SM 饥饿，大批次填满全卡后必须立刻切换回单遍融合核；工作区缓冲池通过按流隔离、2 幂扩容与永不释放旧缓冲，完美护航 CUDA Graph 静态指针。</li></ul><p><strong>二、综合解答题 es3 &amp; es4 阅卷要点：</strong>es3 须算准 B=2 基础仅 8 CTA、取 <code>kv_splits=16</code> 填满 128 SM（每片 128 槽）、B=64 已 256 CTA 关 Split-K，以及工作区 8 KB (LSE) + 2 MB (Acc) 与 Graph 指针安全机制；es4 须把告警（甲）的三联根因（Spill / 驻留悬崖 / L2 抖动）与告警（乙）的动态 key 重编译风暴逐一闭环拆解即可满分。</p>"
+    }
+  ]
+}

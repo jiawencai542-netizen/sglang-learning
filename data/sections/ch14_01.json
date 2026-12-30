@@ -1,0 +1,917 @@
+{
+  "id": "ch14_01",
+  "chapter": 14,
+  "section": "14.1",
+  "title": "系统级与微架构剖析实战：Nsight Systems 与 Nsight Compute（NCU）",
+  "subtitle": "告别“凭感觉盲改代码”的低效调优：系统掌握自顶向下的两级性能剖析方法论——用 Nsight Systems 锁定系统时间线气泡与热核，用 Nsight Compute 读穿 SOL 屋顶线、扇区合并与 Warp 停顿谱系，并建立工业级冷 L2 微基准计时与核内事件追踪闭环。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.3 Roofline 屋顶线模型：算术强度、计算受限与访存受限",
+    "1.4 占用率（Occupancy）资源短板方程与延迟隐藏权衡",
+    "2.2 全局内存合并访存（Memory Coalescing）与扇区事务精算",
+    "13.4 CUDA Stream 并发队列、Host 启动开销与 CUDA Graph 算子设计约束"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "两级性能剖析方法论与工具职责边界",
+      "summary": "明确 Nsight Systems（宏观系统时间线）与 Nsight Compute（微观单核硬件计数器）的分工边界与串行调优闭环，理解为何切忌跳过系统扫描直接钻入单核微调，且不可将 NCU 重放开销混同为真实端到端延迟。"
+    },
+    {
+      "id": "K2",
+      "name": "Nsight Systems（Nsys）时间线瓶颈诊断",
+      "summary": "掌握通过 Nsys 轨迹图识别 CPU 发射延迟气泡、隐式设备硬同步阻塞、小核风暴（Kernel Launch Bound）、H2D/D2H 同步拷贝串行化以及多流并发与 CUDA Graph 的定量消泡效果。"
+    },
+    {
+      "id": "K3",
+      "name": "NCU Speed-of-Light（SOL）与 Roofline 四象限判读",
+      "summary": "精通 NCU 核心体检指标 Compute (SM) Throughput 与 Memory Throughput 百分比，掌握“算力受限、访存受限、双高均衡、双低延迟受限”四象限诊断策略与 Roofline 屋顶线精确定位。"
+    },
+    {
+      "id": "K4",
+      "name": "NCU Memory Workload 扇区合并与 Bank 冲突剖析",
+      "summary": "学会从全局内存每请求扇区数（Sectors/Request）、有效字节利用率、L1/L2 命中率以及共享内存 Wavefront 膨胀倍数中，精准反推非合并跨步访存、缓存抖动与 N-Way Bank 冲突。"
+    },
+    {
+      "id": "K5",
+      "name": "NCU Warp State Statistics 停顿谱系与对症优化",
+      "summary": "吃透每周期活跃 Warp 的 Selected / Not Selected / Stalled 状态含义，精准区分 Long Scoreboard、Short Scoreboard、Barrier、LG/MIO Throttle、Math Pipe Throttle 与 Wait 六大高频停顿根因并开出工程处方。"
+    },
+    {
+      "id": "K6",
+      "name": "高精度 GPU 微基准计时与核内事件追踪（IKET / %clock）",
+      "summary": "掌握 GPU 异步计时陷阱及 CUDA Event、充分预热、只读 L2 Cache 冲洗、CUDA Graph 缓冲轮转的工业微基准范式，并深入理解 SGLang 核内事件追踪在长持久化核与流水线阶段切分中的独特价值。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "一、自顶向下的黄金剖析闭环",
+      "title": "为什么高手从不盲猜瓶颈？Nsys 宏观排雷与 NCU 微观手术的严格分工",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在全书前十三章中，我们已经掌握了从合并访存、共享内存无冲突布局、张量核心异步流水线到跨卡通信融合的全套算子优化武器库。然而在真实大模型推理系统（如 SGLang、vLLM、TensorRT-LLM）落地时，新手工程师最常犯的致命错误是<strong>“未测量先优化”</strong>：耗时一周把一个在端到端推理中仅占 <code>1.2%</code> 时间的轻量辅助核优化提速了 <code>3×</code>，最终整体吞吐却连 <code>1%</code> 都没涨；或者把明明卡在 CPU 调度发射气泡上的 Decode 链路，误当成 GPU 显存带宽不足去疯狂重构核函数。</p><p>工业界高性能算子调优严格遵循<strong>“自顶向下（Top-Down）两级剖析铁律”</strong>，由 NVIDIA 官方双剑客 <strong>Nsight Systems（简称 Nsys）</strong> 与 <strong>Nsight Compute（简称 NCU）</strong> 接力完成：</p><ol><li><strong>第一级：Nsight Systems（系统级宏观时间线剖析器）——抓全局时间占比与跨硬件气泡。</strong>Nsys 以极低运行时开销（通常低于 <code>2%~5%</code>）同时采集主机端（Host）CPU 线程活动、操作系统线程切换、Python/C++ 驱动层调用、PCIe/NVLink 数据搬运以及 GPU 各个计算流（Stream）上的核函数执行起止时刻，将其绘制在一张统一对齐的纳秒级全景时间轴上。在 Nsys 视图中，工程师首要排查四类系统级元凶：<ul><li><strong>CPU 发射受限与小核风暴（Kernel Launch Bound）：</strong>当单个算子在 GPU 上仅耗时 <code>3~8 us</code>，而 CPU 侧 Python 框架解析与 CUDA 驱动入队却需 <code>10~20 us</code> 时，GPU 时间线上会出现大量“短脉冲核函数 + 漫长空白间隙”，GPU 实际忙碌率暴跌至不足 <code>40%</code>。处方是<strong>垂直算子融合</strong>与 <strong>CUDA Graph 整图重放</strong>（将数十上百次主机发射压缩为 1 次）。</li><li><strong>隐式硬同步阻塞（Synchronization Stall）：</strong>推理循环中若不小心夹杂了将设备端单个标量搬回主机做条件分支判断的操作，或者调用了阻塞式同步接口，会强制抽干整个 GPU 命令队列，在时间线上切出一道宽达数十至数百微秒的断崖式空洞。</li><li><strong>主机-设备搬运未重叠（Unoverlapped H2D/D2H）：</strong>使用可分页主机内存（Pageable Memory）发起拷贝会导致驱动退化为同步阻塞搬运；只有锁定页内存（Pinned Memory）配合独立异步拷贝流，才能让 PCIe 传输与 SM 计算在时间线上上下平行重叠。</li><li><strong>多卡通信与计算串行化与核耗时排序（Top-K Hotspot）：</strong>迅速识别跨卡 AllReduce/All-to-All 是否存在某张卡迟到的“慢节点木桶效应”，并统计出端到端占比最高的前 3~5 个热点核函数，把它们交给第二级工具做深度微架构体检。</li></ul></li><li><strong>第二级：Nsight Compute（单核微架构级深度剖析器）——钻进 SM 内部数清每一拍停顿。</strong>针对 Nsys 锁定的单个热点核函数，NCU 会逐项采集上百组硬件性能监控单元（PMU）底层计数器。必须牢记一个关键机理：由于单颗 SM 上同时开启的硬件计数器通道有限，NCU 为了采集完整的内存工作负载、缓存命中与 Warp 停顿谱系，默认采用<strong>“内核重放（Kernel Replay）”</strong>机制——先把该核函数涉及的显存输入快照保存下来，再反复自动重跑同一个核函数十余次乃至数十次，每次切换不同组的硬件计数器！正因如此，<strong>NCU 运行极慢（可拖慢程序数十至数百倍），绝不能用来评估端到端系统吞吐或并发多流重叠，而只能用来解剖单个热核内部的微架构极限与效率黑洞！</strong></li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"340\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">自顶向下两级剖析工作流：Nsight Systems（宏观时间线）→ Nsight Compute（微观 SOL 四象限）</text>\n\n  <!-- Top half: Nsight Systems Timeline -->\n  <rect x=\"18\" y=\"38\" width=\"804\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"57\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第一级 · Nsight Systems（Nsys）系统级全景时间线：先扫除 CPU 调度气泡、同步墙与小核风暴</text>\n\n  <!-- CPU row -->\n  <text x=\"32\" y=\"84\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">CPU 线程</text>\n  <rect x=\"108\" y=\"68\" width=\"76\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"146\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Launch K1</text>\n  <rect x=\"188\" y=\"68\" width=\"86\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"231\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Python 调度</text>\n  <rect x=\"278\" y=\"68\" width=\"76\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Launch K2</text>\n  <rect x=\"358\" y=\"68\" width=\"110\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"413\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">设备硬同步阻塞</text>\n  <rect x=\"476\" y=\"68\" width=\"90\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"521\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Graph Replay</text>\n  <text x=\"692\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">一次发射驱动多核无缝衔接</text>\n\n  <!-- GPU row -->\n  <text x=\"32\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">GPU 主流</text>\n  <rect x=\"116\" y=\"106\" width=\"52\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">K1</text>\n  <rect x=\"172\" y=\"106\" width=\"114\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4,3\"/>\n  <text x=\"229\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">GPU 空闲气泡</text>\n  <rect x=\"290\" y=\"106\" width=\"44\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"312\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">K2</text>\n  <rect x=\"338\" y=\"106\" width=\"134\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4,3\"/>\n  <text x=\"405\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">同步停顿气泡</text>\n  <!-- Graph packed kernels -->\n  <rect x=\"486\" y=\"106\" width=\"66\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"519\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">K1</text>\n  <rect x=\"554\" y=\"106\" width=\"66\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"587\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">K2</text>\n  <rect x=\"622\" y=\"106\" width=\"82\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"663\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Fused K3</text>\n  <rect x=\"706\" y=\"106\" width=\"96\" height=\"22\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"754\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">K4（零气泡）</text>\n\n  <text x=\"420\" y=\"147\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原则：先通过 Nsys 把高占比热核挑出来并消除系统气泡，绝不在只占 1% 端到端时间的微核上盲目深挖 NCU！</text>\n\n  <!-- Arrow down -->\n  <line x1=\"420\" y1=\"156\" x2=\"420\" y2=\"176\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Bottom half: Nsight Compute SOL 4 Quadrants -->\n  <rect x=\"18\" y=\"180\" width=\"804\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"32\" y=\"199\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第二级 · Nsight Compute（NCU）单核 Speed-of-Light（SOL）四象限微架构体检</text>\n\n  <!-- Q1 -->\n  <rect x=\"30\" y=\"210\" width=\"186\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"123\" y=\"229\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① 算力受限（理想计算核）</text>\n  <text x=\"123\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SM SOL &gt; 60%~80%</text>\n  <text x=\"123\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Mem SOL 较低或居中</text>\n  <text x=\"123\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">对策：切 Tensor Core /</text>\n  <text x=\"123\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">低比特量化 / 降指令数</text>\n\n  <!-- Q2 -->\n  <rect x=\"228\" y=\"210\" width=\"186\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"321\" y=\"229\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 访存受限（理想带宽核）</text>\n  <text x=\"321\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Mem SOL &gt; 60%~85%</text>\n  <text x=\"321\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">SM SOL 较低</text>\n  <text x=\"321\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">对策：垂直算子融合 /</text>\n  <text x=\"321\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">量化降字节 / 复用缓存</text>\n\n  <!-- Q3 -->\n  <rect x=\"426\" y=\"210\" width=\"186\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"519\" y=\"229\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 双高均衡（Roofline 拐点）</text>\n  <text x=\"519\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SM &gt; 60% 且 Mem &gt; 60%</text>\n  <text x=\"519\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">紧贴计算与访存交汇脊线</text>\n  <text x=\"519\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">状态：已近硬件极限，</text>\n  <text x=\"519\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">仅需微调流水线重叠</text>\n\n  <!-- Q4 -->\n  <rect x=\"624\" y=\"210\" width=\"186\" height=\"106\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"717\" y=\"229\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">④ 双低延迟受限（头号病灶）</text>\n  <text x=\"717\" y=\"248\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SM &lt; 40% 且 Mem &lt; 40%</text>\n  <text x=\"717\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">大量周期浪费在停顿与低效</text>\n  <text x=\"717\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">速查：占用率 / 波次尾部 /</text>\n  <text x=\"717\" y=\"303\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">Warp 停顿与扇区放大！</text>\n</svg>",
+      "svg_caption": "图 1：自顶向下两级性能剖析工作流——Nsys 先消除系统级调度与同步气泡，NCU 再对热点单核执行 SOL 四象限微架构体检"
+    },
+    {
+      "badge": "二、NCU Speed-of-Light 与 Roofline 四象限定位",
+      "title": "拿到 NCU 报告先看哪两行？Speed-of-Light 百分比与屋顶线定量拆解",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>打开一份信息量庞杂的 Nsight Compute 报告，切忌一头扎进几百个细碎指标里迷失方向。顶部的 <strong>GPU Speed Of Light Throughput（简称 SOL，光速达成率）</strong> 板块是全报告的总纲，它以当前 GPU 硬件规格的理论物理峰值作为 <code>100%</code> 基准，给出两项最核心的汇总读数：<strong>Compute (SM) Throughput（流多处理器综合计算吞吐达成率）</strong> 与 <strong>Memory Throughput（存储子系统综合带宽达成率）</strong>。注意，这两项指标并不是单一路径的读数，而是其下辖所有子管线（例如计算侧的张量核心流水线、FP32 流水线、指令发射流水线；存储侧的显存 HBM、L2 缓存、L1/共享内存吞吐）中的<strong>最高达成率（Max Sub-unit Throughput）</strong>。</p><p>将这两个百分比构成二维坐标，任何 GPU 算子都会清晰落入四个诊断象限之一，从而一步锁定后续优化主攻方向：</p><table class=\"tb-table\"><thead><tr><th>SOL 象限分类</th><th>典型读数特征</th><th>物理本质与 Roofline 位置</th><th>首要工程优化处方</th></tr></thead><tbody><tr><td><strong>① 算力受限（Compute-Bound）</strong></td><td>SM SOL &gt; 60%~80%，Memory SOL 较低</td><td>高算术强度算子（大尺寸 Prefill GEMM、长序列注意力），紧贴 Roofline 水平算力屋顶</td><td>核查是否跑在最宽张量核心流水线（而非标量核心）；改用更低比特格式（FP8/NVFP4）；削减冗余地址与循环控制指令。</td></tr><tr><td><strong>② 访存受限（Memory-Bound）</strong></td><td>Memory SOL &gt; 60%~85%，SM SOL 较低</td><td>低算术强度算子（RMSNorm、激活、Decode GEMV/Attention），紧贴 Roofline 左侧带宽斜坡</td><td>减少总字节搬运量是唯一出路：实施<strong>垂直算子融合</strong>消除中间张量回写、采用权重量化（W4A16/FP8）压缩体积、提高 L2 缓存复用率。</td></tr><tr><td><strong>③ 双高均衡（Balanced）</strong></td><td>SM SOL &gt; 60% 且 Memory SOL &gt; 60%</td><td>恰好落在算力屋顶与带宽斜坡交汇的拐点（Ridge Point）附近，软硬件协同极为出色</td><td>单核已逼近硬件理论极限，只需微调异步双缓冲阶段数掩盖残余边角延迟，随后可将精力转向算法级稀疏化或系统级批处理调优。</td></tr><tr><td><strong>④ 双低延迟受限（Latency / Efficiency Bound）</strong></td><td>SM SOL &lt; 40% 且 Memory SOL &lt; 40%</td><td>远低于 Roofline 包络线下方——硬件既没算饱也没读饱，大量周期白白空转！</td><td><strong>最高价值优化区！</strong>立即向下深查四项指标：① 理论与实测占用率（Occupancy）；② 网格规模是否过小导致 SM 空闲或波次尾效应（Tail Effect）；③ 扇区非合并与 Bank 冲突；④ Warp 停顿原因分布。</td></tr></tbody></table><p>在使用 SOL 指标时还有一个极其隐蔽的<strong>“假繁荣陷阱”</strong>必须警惕：假如某算子报告 <code>Memory Throughput = 72%</code>，切不可草率庆祝“访存已接近饱和”！因为 NCU 的 <code>Memory Throughput</code> 取的是 HBM、L2、L1/共享内存三者中的<strong>最大值</strong>。如果一个核函数存在惨烈的 <code>16-Way</code> 共享内存 Bank 冲突或非合并访存，其 <strong>L1/TEX 内部事务吞吐</strong> 会因海量重放而虚高到 <code>75%</code>，直接把顶部的 <code>Memory Throughput</code> 撑成 <code>72%</code>，而下方真正的 <strong>DRAM（HBM）有效带宽</strong> 可能连 <code>20%</code> 都不到！因此，凡看 SOL 必须同时核对明细栏中的 <strong>DRAM Throughput</strong> 与 <strong>Roofline 散点图</strong> 中实测点距屋顶线的垂直距离。</p>",
+      "svg": null,
+      "svg_caption": ""
+    },
+    {
+      "badge": "三、Memory Workload 深度体检与 Warp 停顿谱系",
+      "title": "穿透缓存与发射器：从扇区放大倍数、Bank 冲突到六大 Warp 停顿根因",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "<p>当 SOL 指示算子处于“双低迷”或“L1 虚高而 DRAM 低迷”时，需要立刻向下展开 NCU 报告中最具杀伤力的两大微架构剖析面板：<strong>Memory Workload Analysis（存储负载分析）</strong> 与 <strong>Warp State Statistics（线程束状态统计）</strong>。</p><p><strong>一、Memory Workload Analysis：定量捉拿每一字节的隐形浪费。</strong>NCU 会绘制一张从核函数指令经由 L1/TEX 缓存、共享内存、L2 缓存直达片外显存（DRAM）的流量拓扑图，核心核查四个定量指标：</p><ul><li><strong>全局访存扇区放大（Sectors per Request 与有效字节率）：</strong>现代 GPU 缓存与显存按 <strong><code>32 字节</code> 扇区（Sector）</strong> 作为最小事务粒度。当一个 32 线程的线程束执行单条 4 字节标量加载指令时，总共请求 <code>32 × 4 B = 128 B</code>，若地址连续且对齐，恰好触发 <strong><code>4</code> 个 32B 扇区</strong>（有效率 <code>100%</code>）；若按步长 8 元素跨步访问，32 条线程会散落到 <strong><code>32</code> 个独立扇区</strong>（实际搬运 <code>1,024 B</code>），导致 <code>Sectors/Request</code> 飙升至 <code>32</code>，<strong><code>87.5%</code> 的总线流量被彻底白费</strong>！NCU 会在 Source 页面直接用高亮黄标指出产生超额扇区（Excessive Sectors）的具体代码行。</li><li><strong>共享内存 Bank 冲突与 Wavefront 膨胀：</strong>共享内存划分为 32 个 4 字节宽的存储体（Bank）。一次无冲突的线程束共享内存读写只需 <strong><code>1</code> 个传输波前（Wavefront）</strong> 即可一拍完成；如果 <code>N</code> 条线程同时撞击同一 Bank 的不同地址，硬件加载/存储单元（LSU）不得不将单条指令串行拆分为 <code>N</code> 个 Wavefront 逐拍重放。在 NCU 中，只需比对 <strong>实测 Wavefronts 与理想 Wavefronts 的比值</strong>，就能精确读出平均冲突度（例如比值为 <code>8.0</code> 即存在严重的 8-Way Bank 冲突），立即通过共享内存行尾填充（Padding）或异或交错布局（XOR Swizzle）根治。</li><li><strong>L1 与 L2 缓存命中率（Hit Rate）及本地内存流量（Local Memory）：</strong>如果 L2 命中率低且同一权重矩阵被多个线程块反复读取，说明缺乏 <strong>L2 块调度重排（Block Swizzling）</strong>；而一旦在存储拓扑表中看到 <strong>Local Memory（本地内存）读/写扇区数大于零</strong>，几乎可以断定核函数发生了灾难性的<strong>寄存器溢出（Register Spill）</strong>，必须马上转入下一节结合编译器诊断压降寄存器用量。</li></ul><p><strong>二、Warp State Statistics：听诊线程束发射器的真实脉搏。</strong>SM 内部每个子分区拥有独立的 Warp 调度器，每个时钟周期从所有驻留的活跃 Warp 中挑选一个<strong>“已就绪（Eligible）”</strong>的 Warp 发射下一条指令。NCU 将所有活跃 Warp 在每个周期的状态分为三大类：<strong>Selected（被选中发射）</strong>、<strong>Not Selected（已就绪但本拍让给其他就绪 Warp，这是延迟隐藏充足的健康信号！）</strong>，以及 <strong>Stalled（因未就绪而被迫停顿）</strong>。统计每条指令平均耗费的停顿周期（Stall Cycles per Instruction），六大头号元凶的物理含义与工程处方如下：</p><ol><li><strong>Long Scoreboard（长记分牌停顿）：</strong>线程束的下一条指令依赖尚未返回的<strong>高延迟异步访存操作</strong>（全局内存、L2、本地内存或纹理加载）。这是访存密集型算子最常见的头号停顿。对症处方：采用 <code>128-bit</code> 向量化加载拉满单次事务吞吐、引入<strong>软件双缓冲与异步拷贝（将加载提前至上一轮计算期）</strong>、提高占用率增加可切换的活跃 Warp 数量，或检查是否存在隐蔽的本地内存寄存器溢出。</li><li><strong>Short Scoreboard（短记分牌停顿）：</strong>线程束在等待<strong>中短延迟可变周期单元</strong>返回结果，典型来源是共享内存读取、特殊函数单元（如指数/倒数平方根）以及线程束内洗牌指令。对症处方：消除共享内存 Bank 冲突缩短访问延迟、将共享内存加载到寄存器的指令提前预取并与独立乘加计算交错排布（提升指令级并行 ILP）。</li><li><strong>Barrier（同步栅栏停顿）：</strong>已经抵达块内同步栅栏的 Warp 陷入干等，直到同一线程块内最慢的那个 Warp 也到达栅栏才一起放行。常见于分支发散导致的线程束负载不均（如少数 Warp 承担全部标量归约或边界清零），或是循环体内塞入了不必要的全块同步。对症处方：重平衡各 Warp 计算量、能用寄存器洗牌解决的绝不走共享内存加全块同步，或在 Hopper+ 架构下改用生产者/消费者细粒度异步栅栏解耦等待。</li><li><strong>LG Throttle 与 MIO Throttle（访存/片上指令队列拥堵）：</strong>并非在等数据回来，而是连<strong>把新指令塞进硬件指令队列的入口都已经排满堵死</strong>！<code>LG Throttle</code> 对应全局/本地内存指令队列满载，通常是因为大量窄位宽（如 1B/2B）碎裂访存指令塞爆了发射队列，改为 <code>128-bit</code> 宽位向量指令即可让指令条数直降 <code>4~8×</code>；<code>MIO Throttle</code> 对应共享内存、特殊函数单元与常量缓存共享的片上 I/O 队列拥堵，常由共享内存重度 Bank 冲突重放或密集的超越函数调用引起。</li><li><strong>Math Pipe Throttle（算术管线满载）：</strong>需要发射的算术指令所对应的计算单元（如张量核心或 FP32 乘加单元）正处于满载忙碌状态。注意：<strong>这往往是算力密集型算子调优成功的“幸福烦恼”！</strong>它证明前端喂数足够快，算力管线已被彻底喂饱；想再提速，只能切换吞吐更高的硬件指令（如从标量乘加升级为张量核心，或从 BF16 量化至 FP8/FP4）。</li><li><strong>Stall Wait（固定周期执行依赖停顿）：</strong>普通定长延迟算术指令（例如一条 FP32 乘加耗时 4 个时钟周期）尚未完成写回，紧随其后的下一条指令却立刻读取同一个目标寄存器，且调度器手头没有其他就绪 Warp 可切换。对症处方：对内层循环执行 <strong>2×~4× 展开并声明多路独立累加器</strong>，打破紧密的真数据依赖链，让指令流水线满负荷滚动。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 840 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"315\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">NCU Warp State Statistics 核心停顿原因（Stall Reasons）诊断与工程开方图谱</text>\n\n  <!-- Left column: Warp Scheduler -->\n  <rect x=\"20\" y=\"44\" width=\"170\" height=\"252\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"105\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">每周期发射裁决</text>\n  <rect x=\"34\" y=\"84\" width=\"142\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"105\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Selected（已选中）</text>\n  <text x=\"105\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">真正派发指令执行</text>\n\n  <rect x=\"34\" y=\"156\" width=\"142\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"105\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Not Selected（就绪等待）</text>\n  <text x=\"105\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">健康信号：隐藏充足</text>\n\n  <rect x=\"34\" y=\"228\" width=\"142\" height=\"54\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"105\" y=\"250\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Stalled（受阻停顿）</text>\n  <text x=\"105\" y=\"269\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">展开右侧五大根因 →</text>\n\n  <!-- Right 5 stall rows -->\n  <!-- Row 1 -->\n  <line x1=\"190\" y1=\"74\" x2=\"218\" y2=\"74\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"224\" y=\"46\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"329\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Long Scoreboard（长记分牌）</text>\n  <text x=\"329\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等待全局显存 / L2 / 本地内存返回</text>\n  <line x1=\"434\" y1=\"68\" x2=\"462\" y2=\"68\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"468\" y=\"46\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"644\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">对症：128-bit 向量化、双缓冲异步拷贝、提高占用率</text>\n  <text x=\"644\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">或排查寄存器溢出（Local Spill）导致的隐蔽访存</text>\n\n  <!-- Row 2 -->\n  <line x1=\"190\" y1=\"126\" x2=\"218\" y2=\"126\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"224\" y=\"98\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"329\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Short Scoreboard（短记分牌）</text>\n  <text x=\"329\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">等待共享内存 / 特殊函数 / 洗牌结果</text>\n  <line x1=\"434\" y1=\"120\" x2=\"462\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"468\" y=\"98\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"644\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">对症：消除 Bank 冲突（Swizzle/Padding）+ 寄存器预取</text>\n  <text x=\"644\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">拉长加载指令与消费指令间距，提升指令级并行（ILP）</text>\n\n  <!-- Row 3 -->\n  <line x1=\"190\" y1=\"178\" x2=\"218\" y2=\"178\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"224\" y=\"150\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"329\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Barrier（栅栏同步停顿）</text>\n  <text x=\"329\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">部分 Warp 抵达同步点苦等慢速 Warp</text>\n  <line x1=\"434\" y1=\"172\" x2=\"462\" y2=\"172\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"468\" y=\"150\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"644\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">对症：均衡各 Warp 负载、减少无谓全块同步</text>\n  <text x=\"644\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">改用 Warp 级洗牌通信或异步细粒度命名栅栏（mbarrier）</text>\n\n  <!-- Row 4 -->\n  <line x1=\"190\" y1=\"230\" x2=\"218\" y2=\"230\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"224\" y=\"202\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"329\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">LG / MIO Throttle（队列拥堵）</text>\n  <text x=\"329\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全局/本地访存或 SMEM/SFU 入口满载</text>\n  <line x1=\"434\" y1=\"224\" x2=\"462\" y2=\"224\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"468\" y=\"202\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"644\" y=\"221\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">对症：用宽位向量化合并指令条数、削减非对齐与 Bank 冲突</text>\n  <text x=\"644\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">用快速多项式近似替代表查/重度特殊函数单元（SFU）</text>\n\n  <!-- Row 5 -->\n  <line x1=\"190\" y1=\"282\" x2=\"218\" y2=\"282\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"224\" y=\"254\" width=\"210\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"329\" y=\"273\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Math Pipe Throttle / Wait</text>\n  <text x=\"329\" y=\"290\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">算术流水线满载 / 固定周期指令依赖</text>\n  <line x1=\"434\" y1=\"276\" x2=\"462\" y2=\"276\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"468\" y=\"254\" width=\"352\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"644\" y=\"273\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算力已吃满信号！进一步提速需换更强硬件单元或低精度</text>\n  <text x=\"644\" y=\"290\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">针对 Stall Wait：循环展开交错独立算链打破数据相关</text>\n</svg>",
+      "svg_caption": "图 2：NCU Warp State Statistics 状态拆解与六大高频停顿根因的硬件机理及对症优化路径"
+    },
+    {
+      "badge": "四、防失真的 GPU 微基准计时与核内微架构追踪",
+      "title": "为什么你的 benchmark 总是虚高 3 倍？冷 L2 冲洗、缓冲轮转与核内单周期打点",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>在做完每一轮 NCU 诊断与内核改写后，都需要通过微基准测试（Microbenchmark）准确验收真实加速比。然而在 GPU 上测准微秒级耗时暗藏重重陷阱，哪怕漏掉其中一环，都可能测出与真实生产部署大相径庭的“假性能”：</p><ol><li><strong>异步发射陷阱与主机时钟失真：</strong>GPU 核函数启动对 CPU 而言是纯异步的——若直接用主机壁钟时间夹住一次核函数调用而不做设备同步，测到的只是几微秒的驱动入队时间；反过来，若每次迭代都执行主机侧全卡同步再读壁钟，又会把微秒级同步通知延迟与操作系统调度抖动混入结果。规范做法是使用 <strong>GPU 硬件时间戳事件（CUDA Event）</strong> 在同一计算流内紧贴核函数前后打点，待流完成后直接读取设备端硬件时钟差值，并统计中位数（p50）剔除偶发操作系统毛刺。</li><li><strong>冷启动、动态睿频与充分预热（Warmup）：</strong>前几次核函数调用常夹杂驱动上下文初始化、运行时 JIT 编译或显存分配，且 GPU 在空闲态处于低频节能挡位，需要连续执行 <code>10~25</code> 轮预热迭代让核心主频稳定爬升至工作频率后再开启正式采样。</li><li><strong>L2 缓存虚高假象与“只读 5×L2 冲洗 + 缓冲轮转”工业范式：</strong>这是访存算子基准中最致命的失真源！现代 Hopper/Blackwell GPU 配备高达 <code>50~128 MB</code> 的片上 L2 缓存，其带宽高达片外 HBM 带宽的 <code>2~3 倍</code>。如果在测试一个 <code>8 MB</code> 输入张量的 RMSNorm 核时，反复对同一块显存地址连续运行 1,000 次，从第 2 次开始数据将 <code>100%</code> 驻留在 L2 中，测出的实测带宽可能高达 <code>7 TB/s</code>（远超 HBM 3.35 TB/s 的物理上限），完全掩盖了真实生产推理中张量从片外冷加载的瓶颈！<br/>为了还原真实“冷 L2（Cold L2）”工况，工业基准库（如 SGLang 的 <code>timing.py</code> 与 FlashInfer）采用两项精妙设计：<ul><li><strong>超额只读 L2 冲洗（Read-Only L2 Flush）：</strong>由于硬件 L2 缓存采用组相联与近似最近最少使用（LRU）淘汰策略，仅扫描 <code>1×</code> L2 大小的缓冲区并不能保证彻底驱逐全部缓存行；因此工程上分配高达 <strong><code>5 倍</code> L2 物理容量</strong>（例如 H100 上 <code>5 × 50 MB = 250 MB</code>）的冲洗张量。更关键的是，冲洗操作采用<strong>纯只读归约（求和）而非写零填充</strong>——因为向 250 MB 显存执行海量写入会在 L2 中留下大量脏缓存行，当下一刻被测核函数立即启动时，后台仍在途（In-flight）的脏行写回（Writeback）会持续争抢显存控制器通道，严重污染被测核耗时！</li><li><strong>CUDA Graph 内的多副本缓冲轮转（Buffer Rotation）：</strong>对于仅有几微秒的极短核函数，即使在两轮之间清空 L2，若每次单独发射也会被主机发射开销淹没。因此需将多轮调用录制进 <strong>CUDA Graph</strong> 连续重放再除以循环次数摊薄主机开销；但在单次 Graph 重放内部无法插入外部冲洗，于是按 <code>ceil(5 × L2容量 / 输入字节数) + 1</code> 预先深度克隆多份独立物理地址的输入副本（并严格保留原始非致密张量步长，防止 TMA 填充布局被普通克隆操作压扁变形），在图内轮流投喂不同副本，确保同一个物理地址两次被访问之间已扫过远超 L2 容量的其它数据！</li></ul></li><li><strong>超越 NCU 均值的核内微架构事件追踪（In-Kernel Event Tracing）：</strong>NCU 给出的是整个核函数从开始到结束的全局平均计数，但对于现代大模型中广泛采用的<strong>持久化内核（Persistent Kernel）</strong>和<strong>Warp 专业化异步流水线（如 FA-3/FA-4）</strong>，不同 Warp 分别扮演生产者与消费者，我们急需看清“单个 Warp 内部到底有多少周期花在等 TMA 搬运、多少周期花在算 Softmax、又有多少尾拖不均衡”。此时，可在调试构建中启用<strong>核内时间轨追踪</strong>（如 SGLang 的 <code>trace.cuh</code> 与 <code>trace.py</code>）：在 Hopper 及以上架构通过轻量级硬件占位符接入 NVIDIA IKET（32 ns 全局时钟），或在全架构上利用片上单周期寄存器计数器（<code>%clock</code>）与全局时间戳锚点，由每个 Warp 选举唯一活跃通道向环形显存槽写入极轻量的 8 字节事件记录，事后反推每 SM 真实主频并导出为 Perfetto 可视化时间轨，精确量化核内每一个软件阶段的微秒/周期占比！</li></ol>",
+      "svg": null,
+      "svg_caption": ""
+    }
+  ],
+  "sandbox": {
+    "title": "工业级性能剖析实战沙盘：从 145 us 卡顿链路到 17.2 us（87% HBM 带宽）的五步手术",
+    "subtitle": "完整演绎一个融合归一化量化算子依次经由 Nsys 排雷、NCU SOL 初诊、Memory Workload 深挖、Warp 停顿消除与冷 L2 基准验收的全闭环",
+    "steps": [
+      {
+        "badge": "第 1 步",
+        "title": "Nsys 宏观时间线排雷：揪出 60% GPU 空闲气泡与小核风暴",
+        "desc": "未测量先看微观往往南辕北辙。用 Nsight Systems 采集推理热路径时间线，发现残差加、RMSNorm 与 FP8 量化被拆成 3 个独立微核逐一发射，期间还夹杂主机侧隐式同步，导致端到端耗时 145 us 中有 87 us 是纯空白气泡！通过算子融合与 CUDA Graph 录制重放，彻底消灭主机调度气泡，将瓶颈收敛到唯一的 48 us 融合热核。",
+        "metrics": [
+          {
+            "label": "端到端耗时",
+            "value": "145 → 48 us",
+            "tone": "warning"
+          },
+          {
+            "label": "GPU 空闲气泡占比",
+            "value": "60% → ~0%",
+            "tone": "success"
+          },
+          {
+            "label": "当前阶段定位",
+            "value": "系统气泡已清零",
+            "tone": "primary"
+          },
+          {
+            "label": "下一步工具",
+            "value": "切换 NCU 体检单核",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "第一阶段完成：Nsys 证明系统调度已无冗余气泡，48 us 融合主核成为唯一值得动刀的热点",
+        "points": [
+          "当单核耗时仅数微秒且小于主机发射开销时，优化单核本身收益微乎其微，必须优先融合并接入 CUDA Graph。",
+          "绝不在 NCU 模式下评估端到端并发性能，因为 NCU 的多轮重放机制会成百倍拉长整体墙钟时间。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 1 步 · Nsys 宏观时间线抓获“小核风暴 + 同步气泡”</text>\n\n  <rect x=\"18\" y=\"38\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"30\" y=\"56\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">现状：未融合 3 个微核 + CPU 逐核发射（端到端 145 us，GPU 实际忙碌仅 58 us）</text>\n  <rect x=\"30\" y=\"68\" width=\"54\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"57\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Add</text>\n  <rect x=\"88\" y=\"68\" width=\"84\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4,3\"/>\n  <text x=\"130\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">气泡 28 us</text>\n  <rect x=\"176\" y=\"68\" width=\"76\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">RMSNorm</text>\n  <rect x=\"256\" y=\"68\" width=\"110\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-dasharray=\"4,3\"/>\n  <text x=\"311\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">同步+气泡 59 us</text>\n  <rect x=\"370\" y=\"68\" width=\"56\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"398\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Quant</text>\n  <text x=\"524\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">GPU 空闲率 60%！</text>\n  <text x=\"30\" y=\"112\" font-size=\"12\" fill=\"var(--muted-foreground)\">问题根因：CPU 侧 Python 胶水与隐式张量标量读取触发流同步，单核执行时间短于 15 us 启动开销。</text>\n\n  <line x1=\"320\" y1=\"124\" x2=\"320\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"18\" y=\"150\" width=\"604\" height=\"80\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"30\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">动作：融合为单一主核 + 录进 CUDA Graph（消除主机调度气泡，定位唯一热核）</text>\n  <rect x=\"30\" y=\"182\" width=\"218\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"139\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Fused Add+RMSNorm+Quant（48 us）</text>\n  <rect x=\"254\" y=\"182\" width=\"218\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"363\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">紧邻下一算子（零间隙衔接）</text>\n  <text x=\"546\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">气泡趋近 0%</text>\n  <text x=\"30\" y=\"223\" font-size=\"12\" fill=\"var(--muted-foreground)\">此时 48 us 融合核已成绝对热点，具备进入 NCU 单核微架构手术的条件！</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步",
+        "title": "NCU Speed-of-Light（SOL）初诊：识破“双低迷 + L1 虚高”假繁荣",
+        "desc": "将 48 us 融合主核送入 Nsight Compute，首先查看顶部 SOL 摘要：SM Compute 仅 18.2%，DRAM 带宽仅 31.0%，典型落入“双低延迟/低效受限”象限！更反常的是，L1/TEX 内部吞吐竟飙升至 69.5%——这强烈预示片上访存路径发生了严重的事务放大或重放拥堵，绝不能被偏高的 L1 读数误导。",
+        "metrics": [
+          {
+            "label": "SM Compute SOL",
+            "value": "18.2%（过低）",
+            "tone": "warning"
+          },
+          {
+            "label": "DRAM 有效带宽",
+            "value": "31.0%（过低）",
+            "tone": "warning"
+          },
+          {
+            "label": "L1/TEX 吞吐",
+            "value": "69.5%（异常虚高）",
+            "tone": "warning"
+          },
+          {
+            "label": "SOL 象限判别",
+            "value": "④ 双低结构病灶",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "第二阶段诊断：低算术强度归约核 DRAM 远未打满却把 L1 塞满，立即展开 Memory Workload 查案",
+        "points": [
+          "NCU 顶部 Memory SOL 取 HBM、L2、L1/SMEM 三者最大值，必须核查明细中的真实 DRAM Throughput 才能避免被 L1 重放虚高欺骗。",
+          "对于访存受限型融合归一化算子，健康目标应是 DRAM 带宽突破 80% 贴紧 Roofline 带宽斜坡。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 2 步 · NCU Speed-of-Light（SOL）初诊：双低迷陷入“延迟/低效象限”</text>\n\n  <!-- Bar chart for SOL -->\n  <rect x=\"22\" y=\"42\" width=\"356\" height=\"184\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"38\" y=\"64\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Speed-of-Light 实测达成率（初版融合核 48 us）</text>\n\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">Compute (SM) SOL</text>\n  <rect x=\"176\" y=\"82\" width=\"184\" height=\"18\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"82\" width=\"33\" height=\"18\" rx=\"4\" fill=\"var(--error)\"/>\n  <text x=\"218\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">18.2%</text>\n\n  <text x=\"38\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">Memory (DRAM) SOL</text>\n  <rect x=\"176\" y=\"118\" width=\"184\" height=\"18\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"118\" width=\"57\" height=\"18\" rx=\"4\" fill=\"var(--warning)\"/>\n  <text x=\"242\" y=\"132\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">31.0%</text>\n\n  <text x=\"38\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">L1/TEX Cache SOL</text>\n  <rect x=\"176\" y=\"154\" width=\"184\" height=\"18\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"176\" y=\"154\" width=\"128\" height=\"18\" rx=\"4\" fill=\"var(--error)\"/>\n  <text x=\"312\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">69.5% 异常高！</text>\n\n  <text x=\"38\" y=\"206\" font-size=\"12\" fill=\"var(--muted-foreground)\">理论预期：逐行归约属低算术强度算子，DRAM 应达 80%+</text>\n\n  <!-- Right diagnosis card -->\n  <rect x=\"392\" y=\"42\" width=\"228\" height=\"184\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"506\" y=\"64\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">关键异常交叉印证</text>\n  <text x=\"406\" y=\"92\" font-size=\"12\" fill=\"var(--foreground)\">• SM 18% 且 DRAM 仅 31%</text>\n  <text x=\"406\" y=\"112\" font-size=\"12\" fill=\"var(--error)\">  典型“双低”结构病灶！</text>\n  <text x=\"406\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• L1/TEX 吞吐反而飙到 69%</text>\n  <text x=\"406\" y=\"160\" font-size=\"12\" fill=\"var(--warning)\">  强烈暗示：存在严重的非合并</text>\n  <text x=\"406\" y=\"178\" font-size=\"12\" fill=\"var(--warning)\">  访存扇区放大或共享内存</text>\n  <text x=\"406\" y=\"196\" font-size=\"12\" fill=\"var(--warning)\">  Bank 冲突重放（Replay）！</text>\n  <text x=\"406\" y=\"218\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">→ 立即展开 Memory Workload</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步",
+        "title": "Memory Workload 精准抓凶：修复 16 扇区跨步读与 8-Way Bank 冲突",
+        "desc": "展开 Memory Workload 流量明细表与源码高亮页，两处致命伤瞬间原形毕露：① 全局内存读取按非连续跨步映射，每条 64 字节线程束标量请求竟触发 16 个 32B 扇区（有效字节率仅 12.5%，87.5% 流量纯属白运）；② 块内归约使用步长为 8 的共享内存数组，造成 8-Way Bank 冲突，Wavefront 膨胀 8 倍直接塞爆 L1/SMEM 通道！重排连续列映射 + 128-bit 向量加载并改用寄存器洗牌归约后，耗时直接腰斩至 24 us！",
+        "metrics": [
+          {
+            "label": "全局有效字节率",
+            "value": "12.5% → 100%",
+            "tone": "success"
+          },
+          {
+            "label": "共享内存 Wavefront",
+            "value": "8× → 1×（零冲突）",
+            "tone": "success"
+          },
+          {
+            "label": "核函数实测耗时",
+            "value": "48 → 24 us (-50%)",
+            "tone": "success"
+          },
+          {
+            "label": "DRAM 有效带宽",
+            "value": "31% → 62%",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "第三阶段手术：消除扇区浪费与 Bank 重放后耗时立减半，但 62% DRAM 距 85%+ 极限尚有空间",
+        "points": [
+          "32B 扇区是全局访存的硬件刚性粒度，通过连续列线程映射与 128-bit 向量宽位加载可同时消除扇区浪费与指令条数膨胀。",
+          "线程束内归约优先使用寄存器直连洗牌指令，彻底绕开共享内存 Bank 冲突与 L1/MIO 队列压力。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 3 步 · Memory Workload 深挖：揭开扇区放大与 8-Way Bank 冲突真相</text>\n\n  <!-- Left: Global Coalescing defect -->\n  <rect x=\"18\" y=\"40\" width=\"296\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"166\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">病灶 A：全局内存非合并跨步读</text>\n  <rect x=\"32\" y=\"74\" width=\"268\" height=\"46\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"166\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每条 2B BF16 标量请求分散落入 16 个扇区</text>\n  <text x=\"166\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Sectors/Req = 16（理想合并仅需 2 个 32B 扇区）</text>\n\n  <rect x=\"32\" y=\"130\" width=\"268\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"166\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">有效字节利用率：64 B / 512 B = 12.5%</text>\n  <text x=\"166\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">87.5% 显存总线搬运的是无用邻近字节！</text>\n\n  <text x=\"166\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">处方：按连续列维排布线程 + 128-bit 宽位加载</text>\n  <text x=\"166\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">每 Warp 单指令满载 16 扇区（512 B，100% 有效）</text>\n\n  <!-- Right: SMEM Bank Conflict -->\n  <rect x=\"326\" y=\"40\" width=\"296\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"474\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">病灶 B：共享内存 8-Way Bank 冲突</text>\n  <rect x=\"340\" y=\"74\" width=\"268\" height=\"46\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"474\" y=\"93\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">跨 Warp 归约数组步长恰为 8（32B 对齐）</text>\n  <text x=\"474\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Wavefronts Shared = 8 × 理想值（重放 8 拍）</text>\n\n  <rect x=\"340\" y=\"130\" width=\"268\" height=\"40\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"474\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">L1/SMEM 管线被重放事务堵死 → MIO 拥堵</text>\n  <text x=\"474\" y=\"164\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">解释了为何第 2 步 L1/TEX 吞吐虚高至 69%</text>\n\n  <text x=\"474\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">处方：改为 Warp 洗牌蝶形归约 + 共享内存错位</text>\n  <text x=\"474\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">冲突降至 1-Way（零重放），释放 L1 管线</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步",
+        "title": "Warp State Statistics 根除残余停顿：双缓冲预取压碎 Long Scoreboard",
+        "desc": "对 24 us 版本复测 NCU，展开 Warp State Statistics 发现：高达 58% 的周期卡在 Long Scoreboard（等片外显存返回），另有 18% 卡在 Barrier（循环内多余全块同步）。原因在于单块寄存器偏高限制了活跃 Warp 驻留数，且数据刚加载完毕就立刻做平方运算，缺乏延迟隐藏距离。通过寄存器双缓冲预取（本轮计算与下轮宽位加载并行）、去除多余同步并微调每块线程数提升占用率，Long Scoreboard 骤降至 28%，DRAM SOL 跃升至 87.4%，耗时压至 17.2 us！",
+        "metrics": [
+          {
+            "label": "Long Scoreboard",
+            "value": "58% → 28%",
+            "tone": "success"
+          },
+          {
+            "label": "Barrier 停顿占比",
+            "value": "18% → 4%",
+            "tone": "success"
+          },
+          {
+            "label": "DRAM 有效带宽",
+            "value": "62% → 87.4%",
+            "tone": "success"
+          },
+          {
+            "label": "单核执行耗时",
+            "value": "24 → 17.2 us",
+            "tone": "success"
+          }
+        ],
+        "status_line": "第四阶段跃迁：紧贴 Roofline 带宽斜坡 87.4%，从双低迷蜕变为接近物理光速的教科书级带宽核",
+        "points": [
+          "Not Selected 比例上升并非坏事，它表明调度器每拍都有多个就绪 Warp 可供无缝切换，延迟隐藏充分。",
+          "Long Scoreboard 偏高时，联合发力“宽位向量预取 + 提升活跃 Warp 占用率”是最直接的降停顿组合拳。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 4 步 · Warp State Statistics 停顿剖析：击溃 Long Scoreboard 与 Barrier</text>\n\n  <!-- Before stalls -->\n  <rect x=\"18\" y=\"40\" width=\"290\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"163\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">修复合并后残余停顿（当前 24 us）</text>\n\n  <text x=\"30\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">Long Scoreboard</text>\n  <rect x=\"150\" y=\"75\" width=\"144\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"150\" y=\"75\" width=\"84\" height=\"15\" rx=\"3\" fill=\"var(--error)\"/>\n  <text x=\"240\" y=\"87\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">58%</text>\n\n  <text x=\"30\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">Barrier</text>\n  <rect x=\"150\" y=\"103\" width=\"144\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"150\" y=\"103\" width=\"26\" height=\"15\" rx=\"3\" fill=\"var(--warning)\"/>\n  <text x=\"184\" y=\"115\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">18%</text>\n\n  <text x=\"30\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">Selected + NotSel</text>\n  <rect x=\"150\" y=\"131\" width=\"144\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"150\" y=\"131\" width=\"23\" height=\"15\" rx=\"3\" fill=\"var(--success)\"/>\n  <text x=\"180\" y=\"143\" font-size=\"12\" fill=\"var(--success)\">16%</text>\n\n  <text x=\"30\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">根因：每行仅开 2 个驻留块，读取与</text>\n  <text x=\"30\" y=\"196\" font-size=\"12\" fill=\"var(--muted-foreground)\">平方求和紧挨，访存延迟无人掩盖；</text>\n  <text x=\"30\" y=\"214\" font-size=\"12\" fill=\"var(--muted-foreground)\">循环内含多余全块栅栏同步。</text>\n\n  <line x1=\"310\" y1=\"132\" x2=\"334\" y2=\"132\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- After optimization -->\n  <rect x=\"340\" y=\"40\" width=\"282\" height=\"188\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"481\" y=\"60\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">双缓冲预取 + 去栅栏后（17.2 us）</text>\n\n  <text x=\"352\" y=\"88\" font-size=\"12\" fill=\"var(--foreground)\">Long Scoreboard</text>\n  <rect x=\"470\" y=\"75\" width=\"138\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"470\" y=\"75\" width=\"38\" height=\"15\" rx=\"3\" fill=\"var(--primary)\"/>\n  <text x=\"516\" y=\"87\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">28%</text>\n\n  <text x=\"352\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">Barrier</text>\n  <rect x=\"470\" y=\"103\" width=\"138\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"470\" y=\"103\" width=\"6\" height=\"15\" rx=\"3\" fill=\"var(--success)\"/>\n  <text x=\"484\" y=\"115\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4%</text>\n\n  <text x=\"352\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">Selected + NotSel</text>\n  <rect x=\"470\" y=\"131\" width=\"138\" height=\"15\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"470\" y=\"131\" width=\"77\" height=\"15\" rx=\"3\" fill=\"var(--success)\"/>\n  <text x=\"554\" y=\"143\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">56%</text>\n\n  <text x=\"352\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">✓ 向量预取解耦 Load 与 FMA</text>\n  <text x=\"352\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">✓ 缩减寄存器提升活跃 Warp 数</text>\n  <text x=\"352\" y=\"214\" font-size=\"12\" fill=\"var(--success)\">✓ DRAM SOL 跃升至 87.4%！</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步",
+        "title": "工业级冷 L2 基准与核内事件追踪验收：确认无假繁荣与阶段均衡",
+        "desc": "最后一步严格验收：接入 SGLang 微基准框架，先充分预热 20 次稳频，再用 5×L2 容量的纯只读求和清空缓存（杜绝脏写回噪声），在 CUDA Graph 内按保留步长克隆多份输入缓冲轮转投喂并用硬件 Event 取中位数，坐实冷 L2 真实耗时 17.2 us（实测有效带宽 2.93 TB/s）。同时用核内单周期追踪器导出各 Warp 的阶段时间轨，确认加载、洗牌与量化写回三大阶段无明显尾拖，正式交付合入主干！",
+        "metrics": [
+          {
+            "label": "总端到端加速比",
+            "value": "8.4× (145→17.2 us)",
+            "tone": "success"
+          },
+          {
+            "label": "冷 L2 实测有效带宽",
+            "value": "2.93 TB/s (87.4%)",
+            "tone": "success"
+          },
+          {
+            "label": "L2 冲洗与轮转策略",
+            "value": "5×L2 只读 + 步长克隆",
+            "tone": "primary"
+          },
+          {
+            "label": "核内 Warp 均衡度",
+            "value": "p90/p50 = 1.03（优良）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "全链路闭环达成：宏观 Nsys + 微观 NCU + 冷 L2 基准 + 核内追踪四重互证，数据无水分！",
+        "points": [
+          "只读冲洗 L2 可防止大量未完成脏行写回与被测核并发争抢显存控制器，保证微秒级基准读数极低方差。",
+          "对于多阶段或持久化复杂内核，核内单周期追踪能弥补 NCU 均值盲区，直视每个 Warp 内部各子阶段耗时占比。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"640\" height=\"245\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"320\" y=\"22\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">第 5 步 · 冷 L2 高精度基准校验 + 核内事件追踪（Trace）闭环验收</text>\n\n  <!-- Benchmark pipeline -->\n  <rect x=\"18\" y=\"40\" width=\"604\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"30\" y=\"59\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">工业级微基准防失真流水线（timing.py 范式）</text>\n\n  <rect x=\"30\" y=\"70\" width=\"104\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"82\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 预热 20 次</text>\n  <text x=\"82\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">稳频 + JIT 就绪</text>\n  <line x1=\"134\" y1=\"91\" x2=\"152\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"156\" y=\"70\" width=\"136\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"224\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 5×L2 只读冲洗</text>\n  <text x=\"224\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免写回在途噪声</text>\n  <line x1=\"292\" y1=\"91\" x2=\"310\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"314\" y=\"70\" width=\"144\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"386\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 缓冲轮转 + Graph</text>\n  <text x=\"386\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保留步长防命中 L2</text>\n  <line x1=\"458\" y1=\"91\" x2=\"476\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"480\" y=\"70\" width=\"130\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"545\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ Event 计中位数</text>\n  <text x=\"545\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">17.2 us · 2.93 TB/s</text>\n\n  <!-- In-kernel trace view -->\n  <rect x=\"18\" y=\"136\" width=\"604\" height=\"94\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"30\" y=\"155\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核内 Warp 级时间轨验收（IKET / %clock 周期打点 → Perfetto 视图）</text>\n\n  <text x=\"30\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">SM0 Warp0</text>\n  <rect x=\"108\" y=\"168\" width=\"140\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"178\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Load+Sum (42%)</text>\n  <rect x=\"250\" y=\"168\" width=\"46\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"273\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Shfl</text>\n  <rect x=\"298\" y=\"168\" width=\"136\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"366\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Norm+Quant+Store</text>\n\n  <text x=\"30\" y=\"212\" font-size=\"12\" fill=\"var(--foreground)\">SM0 Warp1</text>\n  <rect x=\"114\" y=\"198\" width=\"138\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"183\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Load+Sum (43%)</text>\n  <rect x=\"254\" y=\"198\" width=\"44\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"276\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">Shfl</text>\n  <rect x=\"300\" y=\"198\" width=\"134\" height=\"20\" rx=\"3\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"367\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Norm+Quant+Store</text>\n\n  <text x=\"530\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">阶段均衡，无尾拖！</text>\n  <text x=\"530\" y=\"212\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">总提速 8.4×（145→17.2 us）</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "原理已经完全吃透！下面把本节学到的冷 L2 高精度微基准计时与核内微架构追踪原理，直接映射到 SGLang 生产级内核工具箱中的三份核心源码文件。",
+    "dictionary": [
+      {
+        "concept": "超额只读 L2 缓存冲洗缓冲",
+        "symbol": "_L2FlushBuffer.flush_l2_cache()",
+        "file": "python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "note": "分配 5 倍 L2 容量的 int64 张量并仅执行 sum() 只读扫描，彻底驱逐缓存行同时避免写回在途噪声"
+      },
+      {
+        "concept": "保留步长缓冲轮转克隆",
+        "symbol": "_clone_strided() / _calculate_rotation_count()",
+        "file": "python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "note": "在 CUDA Graph 内部轮转多份独立拷贝以防重复命中 L2，并用 as_strided 保持 TMA 填充等非致密步长布局不变"
+      },
+      {
+        "concept": "CUDA Graph + Event 精准计时",
+        "symbol": "_do_bench_internal_graph() / do_bench()",
+        "file": "python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "note": "集成独立基准流、预热、多卡设备侧同步、图内多轮摊薄发射开销以及硬件 Event 毫秒/微秒计时"
+      },
+      {
+        "concept": "IKET 硬件占位符核内追踪",
+        "symbol": "sglang::device::trace::iket::emit()",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/debug/trace.cuh",
+        "note": "在 Hopper+ CUBIN 中嵌入元数据表与 globaltimer_lo + pmevent.mask 占位符，由 libiket_injection 二进制改写记录"
+      },
+      {
+        "concept": "全架构单周期核内追踪器",
+        "symbol": "KernelGuard / record() / SGL_TRACE_SYNC()",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/debug/trace.cuh",
+        "note": "借助 elect.sync 选举单通道写 %clock，借 redux.sync.max.u32 同步分叉游标，debug 模式用 red.global.add 检测覆写"
+      },
+      {
+        "concept": "多 Warp 主频反推与 Perfetto 导出",
+        "symbol": "_NaiveDecoder.decode() / Trace.save_chrome_trace()",
+        "file": "python/sglang/kernels/jit/debug/trace.py",
+        "note": "跨所有追踪 Warp 汇总总周期/总纳秒反推精确 SM 主频，输出分位数汇总并生成 Perfetto 可视化时间轨 JSON"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1：冷 L2 冲洗与 Graph 轮转计时",
+        "title": "工业级防失真微基准框架：只读 5×L2 清空、保留步长克隆与 CUDA Graph 轮转",
+        "file": "python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "lines": "L24-L189",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>小尺寸张量在循环 benchmark 中极易 100% 命中片上 L2 缓存导致测出虚假带宽；而用写零（memset）清 L2 又会留下在途脏行写回干扰后续核函数；若直接用 PyTorch 普通 <code>clone()</code> 拷贝轮转副本，还会把带对齐空隙（如 TMA 填充步长）的视图压扁为致密布局，改变被测核的实际访存模式！</p><p><strong>核心执行机制：</strong><code>_L2FlushBuffer</code> 依据当前架构真实 L2 容量乘以安全系数 <code>5</code> 分配只读缓冲区，每次只调用 <code>sum()</code> 驱逐缓存；<code>_clone_strided</code> 通过计算底层跨度 <code>span</code> 原样复制并恢复原始 <code>stride</code>；<code>_do_bench_internal_graph</code> 计算所需轮转副本数并在单次 CUDA Graph 中循环投喂不同物理副本，前后用 <code>torch.cuda.Event(enable_timing=True)</code> 计时并除以 <code>loop_count</code> 摊薄主机发射开销。</p>",
+        "code": "# 安全系数 5×：覆盖硬件 L2 组相联与渐进式 LRU 淘汰余量，确保彻底驱逐残留缓存行\n_L2_SAFE_RATIO = 5\n\ndef _clone_strided(t: torch.Tensor) -> torch.Tensor:\n    # 关键细节：普通 clone() 会把带对齐空隙（如 TMA 填充步长）的张量致密化，\n    # 导致被测核看到错误的内存布局；这里先按原始跨度 span 整段克隆，再还原精确 stride\n    if t.numel() == 0:\n        return t.clone()\n    span = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))\n    return torch.as_strided(t, (span,), (1,)).clone().as_strided(t.shape, t.stride())\n\nclass _L2FlushBuffer:\n    def __init__(self) -> None:\n        device = torch.device(f\"cuda:{torch.cuda.current_device()}\")\n        # 动态查询当前 GPU 架构的真实 L2 字节数（如 H100 为 50 MB），放大 5 倍\n        l2_size = current_arch().l2_cache_bytes\n        safe_size = int(l2_size * _L2_SAFE_RATIO)\n        self.buffer = torch.empty(safe_size // 8, device=device, dtype=torch.int64)\n\n    def flush_l2_cache(self) -> None:\n        # 核心工程洞察：海量写入会残留仍在途（inflight）的脏行写回，污染下个核函数耗时；\n        # 因此仅执行只读归约 sum()，干净驱逐 L2 而不引入写回流量噪声！\n        self.buffer.sum()\n\ndef _calculate_rotation_count(nbytes: int, min_rotations: int = 2) -> int:\n    # 计算 CUDA Graph 内部需要轮转多少份输入副本，保证同一地址两次访问间隔超过 5×L2\n    l2_size = current_arch().l2_cache_bytes\n    safe_cache_threshold = l2_size * _L2_SAFE_RATIO\n    if nbytes <= 0 or nbytes >= safe_cache_threshold:\n        return 1  # 输入本身已远超 L2 安全阈值，无需轮转\n    num_rotations = math.ceil(safe_cache_threshold / nbytes) + 1\n    return max(min_rotations, num_rotations)\n\ndef _do_bench_internal_graph(fn, replay_iters, input_args, input_kwargs, ...):\n    buffer = _L2FlushBuffer()\n    # 统计被标记需要防 L2 缓存的只读输入张量总字节数，算出轮转数并向上凑齐至少 100 轮\n    rotate_count = min(_calculate_rotation_count(nbytes), 100)\n    loop_count = math.ceil(100 / rotate_count) * rotate_count\n    # ... 克隆 rotate_count 份保留 stride 的输入副本后录制成单个 CUDA Graph ...\n    with torch.cuda.graph(graph, stream=stream):\n        for i in range(loop_count):\n            args = input_args_list[i % rotate_count]\n            kwargs = input_kwargs_list[i % rotate_count]\n            fn(*args, **kwargs)\n    graph.replay()  # 图预热 1 次\n    tic = torch.cuda.Event(enable_timing=True)\n    toc = torch.cuda.Event(enable_timing=True)\n    for _ in range(max(replay_iters // loop_count, 10)):\n        buffer.flush_l2_cache()      # 每批图重放前执行 5×L2 只读冲洗\n        sync_multigpu_fn()           # 多卡基准在 GPU 侧对齐起跑线\n        tic.record(stream)           # 硬件流事件打起点\n        graph.replay()               # 一次性发射 loop_count 轮消除主机调度气泡\n        toc.record(stream)           # 硬件流事件打终点\n        stream.synchronize()\n        result.append(tic.elapsed_time(toc) / loop_count)  # 摊薄求单次真实冷 L2 耗时\n    return result"
+      },
+      {
+        "tab_label": "卡片 2：核内单周期打点与防覆写（C++/PTX）",
+        "title": "核内事件追踪设备端核心：IKET 占位符与 Naive 单周期 %clock 选举/游标同步",
+        "file": "python/sglang/kernels/jit/include/sgl_kernel/debug/trace.cuh",
+        "lines": "L187-L458",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>NCU 只能看到整个核函数的全局均值，无法解剖持久化核或 Warp 专业化流水线内部各个子阶段的精确周期分布与跨 Warp 尾拖；而如果让 Warp 内 32 条线程都往显存写日志，不仅带宽爆炸，分支发散时还会把每线程的写入游标撕裂导致覆盖错乱！</p><p><strong>核心执行机制：</strong><code>trace.cuh</code> 生产构建默认零开销展开为空；调试时提供两套后端：① Hopper+ 的 <code>iket</code> 后端通过内联 PTX 读取 <code>%globaltimer_lo</code> 与 <code>pmevent.mask</code> 生成占位符，供外部驱动二进制改写；② 全架构通用的 <code>naive</code> 后端通过 <code>elect.sync</code>（Hopper+）或 <code>activemask.b32</code> 仅选出 <strong>1 条活跃通道</strong>向显存写入 8 字节 <code>{%clock, tag}</code>，且“开启区间先算地址最后读 <code>%clock</code>、关闭区间最先读 <code>%clock</code>”以扣除插桩簿记开销；分叉汇合处用 <code>redux.sync.max.u32</code> 统一全 Warp 游标，<code>naive-debug</code> 更巧用无等待全局原子加 <code>red.global.add.u64</code> 检测覆写（<code>writers &gt;= 2</code>）！</p>",
+        "code": "// ---- 1. IKET 后端占位符（SM90+）：由 libiket_injection.so 按 pmevent.mask 定位并改写 ----\ntemplate <uint32_t kId>\n__device__ __forceinline__ void emit() {\n  // 读取 32 ns 滴答的全局时钟低 32 位，将事件 ID 打包进低 5 位，向保留共享地址写出占位符\n  asm volatile(\"{ .reg .b32 %%r, %%t; mov.u32 %%t, %%globaltimer_lo; or.b32 %%t, %%t, %0; \"\n               SGL_TRACE_IMPL_ADDR\n               \"st.weak.shared.u32 [%%r], %%t; pmevent.mask %0; }\" ::\"n\"(kId) : \"memory\");\n}\n\n// ---- 2. Naive 后端（全架构通用）：单通道选举 + 精确周期边界 + 防覆写检测 ----\n// SM90+ 直接用硬件 elect.sync 选出活跃掩码中的唯一代表通道，零分叉写日志\n#define SGL_TRACE_IMPL_ELECT \"activemask.b32 %%m; elect.sync _|%%p, %%m; \"\n\n// naive-debug 模式下改用免等待原子加 red.global.add.u64：正常 writers=1，若发生槽位覆写则累加为 >=2\n#if defined(SGL_TRACE_NAIVE_DEBUG)\n#define SGL_TRACE_IMPL_WRITE \\\n  \"mov.b64 %%r, {%%c, %1}; @%%p red.global.add.u64 [%%a], %%r; add.u32 %%sgl_off, %%sgl_off, 8; }\"\n#else\n#define SGL_TRACE_IMPL_WRITE \"@%%p st.global.v2.b32 [%%a], {%%c, %1}; add.u32 %%sgl_off, %%sgl_off, 8; }\"\n#endif\n\ntemplate <uint32_t kTag, bool kOpens>\n__device__ __forceinline__ void record(uint64_t base) {\n  if constexpr (kOpens) {\n    // 开启测量区间：先把选举、边界判断与地址计算全部做完，最后一步才读 %clock，避免把簿记耗时算入区间\n    asm volatile(SGL_TRACE_IMPL_REGS SGL_TRACE_IMPL_PREP \"mov.u32 %%c, %%clock; \" SGL_TRACE_IMPL_WRITE\n                 ::\"l\"(base), \"n\"(kTag | kOneWriter) : \"memory\");\n  } else {\n    // 结束测量区间或点事件：第一步立刻抓拍 %clock，然后再做选举与写回，极大降低插桩误差\n    asm volatile(SGL_TRACE_IMPL_REGS \"mov.u32 %%c, %%clock; \" SGL_TRACE_IMPL_PREP SGL_TRACE_IMPL_WRITE\n                 ::\"l\"(base), \"n\"(kTag | kOneWriter) : \"memory\");\n  }\n}\n\n// 当 Warp 在分支发散区内仅有部分通道打了点，汇合后调用本宏，借 redux.sync.max 统一全 Warp 写入游标\n#define SGL_TRACE_SYNC() \\\n  asm volatile(\"{ .reg .b32 %m; activemask.b32 %m; redux.sync.max.u32 %sgl_off, %sgl_off, %m; }\" ::: \"memory\")"
+      },
+      {
+        "tab_label": "卡片 3：跨 Warp 主频校准与 Perfetto 解码",
+        "title": "主机端核内追踪解码器：跨 Warp 精确反推 SM 主频、诊断竞争错误并导出 Perfetto 轨道",
+        "file": "python/sglang/kernels/jit/debug/trace.py",
+        "lines": "L299-L567",
+        "explain_html": "<p><strong>解决的工程痛点：</strong>单个 Warp 内直接读取 <code>%globaltimer</code> 存在 32 ns（部分显卡甚至更粗）的量化阶跃，无法分辨几十个周期的精细阶段差异；而 <code>%clock</code> 虽精确到单周期，换算成纳秒时又需要准确的实时 SM 频率（动态睿频下并非固定标称值）。</p><p><strong>核心执行机制：</strong><code>_NaiveDecoder.decode</code> 先跨全部参与记录的 Warp 汇总总周期差与总纳秒差，取比值 <code>ghz = cycles.sum() / spans.sum()</code> 统计出高信噪比的实时 SM 主频，并用 <code>gcd</code> 检查 <code>%globaltimer</code> 实际滴答粒度；随后逐条解码 <code>writers</code> 字段，一旦发现 <code>writers != 1</code> 立即在报告顶部报错提示漏加同步或双分支冲突；最终由 <code>Trace.summary()</code> 计算每 SM 平均驻留 Warp 数与各阶段 p50/p90 耗时占比，并可通过 <code>save_chrome_trace()</code> 生成以“每 SM 一进程、每 Warp 一轨道”组织的 Perfetto JSON 时间线。</p>",
+        "code": "# 1. 汇总全部活跃 Warp 的起止周期差（处理 32 位回绕）与全局时间戳差，反推精确实时主频\ncycles = (header[\"clock_end\"][used].astype(np.int64) - header[\"clock_begin\"][used]) % (1 << 32)\nspans = header[\"ns_end_delta\"][used].astype(np.int64)\n# 单个 Warp 的 32 ns 滴答太粗糙，跨全量 Warp 聚合求比值即可得到极高精度的实际 GHz\nghz = cycles.sum() / max(int(spans.sum()), 1)\nlaunch[\"clockGHz\"] = float(ghz)\n\n# 2. 解析每条 8 字节记录：低 32 位为 %clock，高 32 位打包了 writers / event_id / kind\nfor index, value in enumerate(records[slot, : min(count, self.capacity)].tolist()):\n    clock, tag = value & 0xFFFFFFFF, value >> 32\n    writers, kind, event_id = (\n        tag >> 26,\n        _KINDS[tag & 7] if tag & 7 < 5 else \"?\",\n        (tag & 0xFFFFFF) >> 3,\n    )\n    # 若 writers != 1，说明发生并发槽位覆写（漏调 SGL_TRACE_SYNC、双分支同时打点或重复启动）\n    if writers != 1:\n        problems.append(\n            f\"{where}: record {index} has {writers} writers (missing SGL_TRACE_SYNC, \"\n            \"marks on both sides of a divergent branch, or a second launch in this capture)\"\n        )\n        continue\n    # ... 匹配 push/pop 或 start/end 压栈配对，按实时主频换算纳秒并保留精确 cycle 数 ...\n\n# 3. 导出为 Chrome Trace / Perfetto 格式：每颗 SM 作为独立 pid，每个 (CTA, Warp) 作为独立 tid\n@staticmethod\ndef _event(name: str, start: int, end: Optional[int], origin: int, loc: Dict) -> Dict:\n    event = {\n        \"name\": name,\n        \"ts\": (start - origin) / 1e3,               # 转为微秒时间戳对齐起点\n        \"pid\": f\"SM {loc['smId']}\",                 # 纵向按物理 SM 分组，一眼看出跨 SM 负载不均\n        \"tid\": f\"CTA {tuple(loc['ctaId'])} warp {loc['warpId']}\",\n    }\n    if end is None:\n        event.update(ph=\"i\", s=\"t\")                 # 瞬时点标记（mark）\n    else:\n        event.update(ph=\"X\", dur=(end - start) / 1e3)  # 完整区间耗时块（range/span）\n    return event"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "因为 Nsight Compute（NCU）能够采集最底层的硬件性能计数器，所以它同样适合用来评估多流并发重叠度以及整个推理引擎的端到端每秒吞吐量（Tokens/s）。",
+        "ans": "F",
+        "ok": "精准划清工具边界！NCU 通过串行保存显存并反复多次重放（Replay）单个核函数来收集多组硬件计数器，会成十上百倍拖慢执行且破坏真实并发时序，多流重叠与端到端吞吐必须交给低开销的 Nsight Systems！",
+        "bad": "严重工具误用！NCU 的 Kernel Replay 机制会串行化并重复执行核函数数十次，绝对不能用于衡量端到端吞吐或多流并发重叠，那是 Nsight Systems 的专属职责。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 Nsight Systems 时间线上，如果发现 GPU 轨道呈密集的短脉冲且相邻核函数间存在明显空白间隙，而 CPU 轨道正忙于 Python 调度与驱动入队，说明此时瓶颈在于主机侧启动开销（Kernel Launch Bound），优先应考虑算子融合或 CUDA Graph 而非先微调单核指令。",
+        "ans": "T",
+        "ok": "自顶向下诊断极其到位！当单核 GPU 执行时间短于主机发射开销时，盲目抠单核指令几乎无益，必须先用融合与 CUDA Graph 消灭调度气泡。",
+        "bad": "完全正确！这种“短核脉冲 + 漫长间隙”正是典型的小核风暴（Launch Bound），优先通过融合和 CUDA Graph 扫除主机瓶颈才能释放 GPU 算力。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 Nsight Compute 报告中，只要顶部的 Memory Throughput（SOL）高达 75%，就可以放心地断定该算子已经吃满了片外 HBM（DRAM）显存带宽的 75%，不存在访存结构浪费。",
+        "ans": "F",
+        "ok": "成功识破 NCU 经典假繁荣陷阱！顶部 Memory SOL 取的是 DRAM、L2、L1/共享内存中的最大值；严重的共享内存 Bank 冲突重放或非合并访存会把 L1/TEX 吞吐虚高推至 75%，而真实的 DRAM 有效带宽可能惨不忍睹！",
+        "bad": "高频踩坑点！Memory SOL 是各级存储子单元达成率的最大值而非专指 HBM。必须进一步核查 DRAM Throughput 与有效扇区率，排除 L1/共享内存冲突导致的虚高。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "当一个 32 线程的线程束向全局内存发起单条 4 字节（FP32）加载指令时，若 32 条线程访问的地址连续且 128 字节对齐，则总共恰好触发 4 个 32 字节扇区事务，有效字节利用率为 100%。",
+        "ans": "T",
+        "ok": "扇区事务精算满分！32 × 4 B = 128 B，128 B / 32 B = 4 个连续扇区，零冗余搬运，有效率正好 100%。",
+        "bad": "完全正确！现代 GPU 全局访存以 32 B 扇区为最小传输单位，32 线程连续读 4 B 恰好占满 4 个 32 B 扇区（128 B）。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 NCU 的 Warp State Statistics 中，Not Selected（已就绪但未被选中发射）占比较高说明 SM 存在严重的硬件故障或数据依赖堵塞，应当设法把 Not Selected 降到 0%。",
+        "ans": "F",
+        "ok": "概念极其清醒！Not Selected 意味着同一周期内有多个线程束均已准备就绪、排着队等发射器挑选——这是延迟隐藏极其充分的健康信号！真正需要消灭的是各类 Stalled 停顿。",
+        "bad": "恰恰相反！Not Selected 表示线程束已经没有数据依赖障碍、随时可执行，只是本拍调度器选了另一个同样就绪的 Warp。这反而是 SM 延迟隐藏优良的标志！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在微基准测试中为了获得真实的冷 L2 显存带宽，使用一个 5 倍 L2 容量的缓冲区执行纯只读归约（如求和），通常比执行大规模显存写零（memset）来冲洗 L2 更干净、方差更小。",
+        "ans": "T",
+        "ok": "直击 SGLang timing.py 的精髓工程洞见！大规模写零会制造海量脏缓存行，在被测核启动时后台写回（Writeback）仍在途争抢显存总线；只读扫描则可干干净净驱逐旧行而无脏写回尾巴！",
+        "bad": "完全正确！大量写操作会产生仍在途的 L2 脏行回写（Writeback），与紧随其后的被测核函数争抢 DRAM 通道并引入计时噪声，因此工业界偏好纯只读扫描冲洗 L2。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "团队新上线的大模型 Decode 推理服务吞吐比预期低 40%，你准备展开系统性性能排查。以下哪一项工作顺序最符合工业界自顶向下的黄金剖析法则？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 直接用 NCU 对模型里的每一个核函数全量采集所有计数器，再逐一按字节调优"
+          },
+          {
+            "v": "B",
+            "t": "B. 先用 Nsys 采集端到端时间线，排查 CPU 调度气泡/同步阻塞并排序出 Top 热核，再针对高占比热核使用 NCU 做微架构诊断"
+          },
+          {
+            "v": "C",
+            "t": "C. 不运行任何剖析工具，直接凭经验把全部算子的线程块大小统一改成 1024 后重新测吞吐"
+          },
+          {
+            "v": "D",
+            "t": "D. 先把模型降级为 CPU 单线程运行以确认算子逻辑，再用主机壁钟时间分别测每个 GPU 核的异步发射耗时"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "教科书级标准流程！先宏观 Nsys 排气泡、找占比大头，再微观 NCU 精准手术，把每一小时研发投入花在刀刃上。",
+        "bad": "A 会因为全量重放卡死且忽略系统级气泡；C 属于盲猜调参；D 测异步发射时间严重失真。唯有 B 遵循先宏观后微观的黄金工作流。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 Nsight Systems 时间线视图中观察一个大模型推理步（Step），下列哪些现象属于典型的系统级性能瓶颈，应当在深入单核 NCU 优化之前优先治理？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每层解码结束后主机代码调用了将单个 Token ID 同步拷回 CPU 的操作，在 GPU 流上切出长达 80 us 的连续空白停顿"
+          },
+          {
+            "v": "B",
+            "t": "B. CPU 侧逐个启动 60 个耗时仅 3 us 的细碎小核，相邻核之间存在 10 us 的驱动发射气泡"
+          },
+          {
+            "v": "C",
+            "t": "C. 使用可分页（Pageable）主机内存做权重/采样表 H2D 传输，导致计算流被阻塞等待搬运结束"
+          },
+          {
+            "v": "D",
+            "t": "D. 某核心大尺寸 GEMM 算子连续霸占 GPU 长达 1.2 ms 且前后与相邻核无缝衔接，无任何流空闲间隙"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "A（隐式硬同步空洞）、B（小核发射风暴）、C（可分页内存阻塞搬运）全都是系统级头号气泡元凶；而 D 恰恰说明系统调度极其紧凑，该 GEMM 适合进入 NCU 做单核内部优化！",
+        "bad": "正确答案是 A、B、C。D 呈现的是无缝紧凑执行的大热点核，属于健康的系统时间线表现（下一步应送入 NCU 分析其单核内部效率）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "你在 H100 上使用 NCU 体检一个自研融合激活算子，报告显示：Compute (SM) Throughput = 19%，DRAM Throughput = 24%，L1/TEX Throughput = 28%，且网格仅启动了 32 个线程块（H100 共有 132 颗 SM）。该算子处于哪个 SOL 象限，首要病因是什么？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 算力受限象限；需要立刻将 FP16 改为 FP8 以突破计算屋顶"
+          },
+          {
+            "v": "B",
+            "t": "B. 访存受限象限；说明已经跑满显存带宽，无法继续单核优化"
+          },
+          {
+            "v": "C",
+            "t": "C. 双高均衡象限；已位于 Roofline 拐点附近无需改动"
+          },
+          {
+            "v": "D",
+            "t": "D. 双低延迟/并行度受限象限；仅启动 32 个块导致超过 75% 的 SM 彻底闲置，需细化任务切分（如 Split-K / 拆块）喂满全部 132 颗 SM"
+          }
+        ],
+        "ans": [
+          "D"
+        ],
+        "ok": "一针见血！SM 19% 且 DRAM 24% 属于典型“双低”象限，且 32 / 132 ≈ 24.2% 的 SM 占用比例恰与 24% 带宽严丝合缝——整张卡四分之三的 SM 根本没领到活干！",
+        "bad": "SM 与 DRAM 双双低于 30%，落入典型“双低延迟/低并行度受限”象限；32 个线程块在 132 颗 SM 的 H100 上直接造成 100 颗 SM 彻底空转（32/132 ≈ 24%），首要是扩张并行切分喂满全卡。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "NCU Memory Workload 报告显示，某核函数的共享内存读取指令平均每条需要执行 8 个 Wavefront（理想值为 1），同时全局内存某行 FP16（2 字节）标量加载每请求消耗 16 个 32B 扇区（理想合并为 2 个扇区）。关于这两项异常，以下解读完全准确的是？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 共享内存存在 8-Way Bank 冲突，且该全局加载的有效字节利用率仅 12.5%（浪费了 87.5% 显存事务流量）"
+          },
+          {
+            "v": "B",
+            "t": "B. 共享内存完全无冲突，8 个 Wavefront 说明实现了 8 倍向量化带宽加速"
+          },
+          {
+            "v": "C",
+            "t": "C. 16 个 32B 扇区说明合并度极佳，每条 FP16 标量加载有效字节利用率达 100%"
+          },
+          {
+            "v": "D",
+            "t": "D. 这两项指标都属于正常硬件预取现象，只需要调大 L2 缓存持久化额度即可自动消除"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "两个核心定量关系全部秒杀！Wavefront 实测/理想 = 8/1 即 8-Way Bank 冲突；32 线程×2B = 64B，实搬 16×32B = 512B，有效率 = 64/512 = 12.5%！",
+        "bad": "正确答案为 A。Wavefront 膨胀 8 倍代表 8-Way Bank 冲突重放 8 拍；全局 32 线程读 2B 共需 64B（理想 2 扇区），实际搬运 16×32B = 512B，有效利用率仅 64/512 = 12.5%。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】结合 NCU Warp State Statistics 的停顿根因与对症优化关系，下列哪些配对是科学准确的？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Long Scoreboard 占比极高 → 采用 128-bit 向量化、异步拷贝双缓冲预取或排查本地内存寄存器溢出"
+          },
+          {
+            "v": "B",
+            "t": "B. Short Scoreboard + MIO Throttle 同时偏高 → 排查共享内存 Bank 冲突（应用 Swizzle/Padding）并拉长加载与消费指令间距"
+          },
+          {
+            "v": "C",
+            "t": "C. LG Throttle 占比突出 → 存在过多细碎窄位宽全局访存指令堵塞队列，应合并为宽位向量指令削减指令条数"
+          },
+          {
+            "v": "D",
+            "t": "D. Math Pipe Throttle 占比高达 65% 且 SM SOL 达 86% → 说明发生了严重的全局显存未对齐合并失败，应立刻把计算指令全部替换成原子加"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "对症开方炉火纯青！A、B、C 三组“症状 → 硬件机制 → 工程药方”精准无误；D 中的 Math Pipe Throttle 高占比 + 高 SM SOL 恰恰证明算术流水线已被喂饱，是算力吃满的健康信号而非访存合并失败！",
+        "bad": "正确选项为 A、B、C。D 颠倒了黑白：Math Pipe Throttle 高占比且 SM SOL 达 86% 意味着算术计算单元满负荷运转，想再提速应换用更强指令或更低精度，绝非改用原子加。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 SGLang 的核内微架构追踪器（trace.cuh / trace.py）中，为何在记录一个测量区间（range/span）时，开启区间（kOpens=true）要求“最后一步读取 %clock”，而关闭区间（kOpens=false）要求“第一步立刻读取 %clock”？",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为硬件规定 %clock 寄存器在每个线程束内只能倒序读取，否则会触发非法指令异常"
+          },
+          {
+            "v": "B",
+            "t": "B. 为了把通道选举、槽位边界校验和显存地址计算等插桩簿记开销全部排斥在起止时间戳之外，最大限度降低对被测代码段周期数的污染"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了故意放大区间的统计周期，给编译器留出安全冗余时间"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅出于代码排版对称美观考虑，对实际测得的周期数没有任何影响"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "对微架构测量精度的细节洞察满分！起点推迟到最后拍读时钟、终点提前到第一拍读时钟，就能将插桩自身的选举与地址计算完美剥离出被测区间！",
+        "bad": "正确答案是 B。核内区间常常只有几十到几百周期，若把通道选举、越界判断、64 位地址加法留在区间内部会严重扭曲耗时，因此起点后置读时钟、终点前置读时钟以剔除簿记噪声。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "工业界自顶向下的 GPU 性能剖析由双工具接力：先用 （空1） 在宏观全景时间线上定位 CPU 调度气泡、同步阻塞与热核占比，再用 （空2） 对单个热点核函数实施基于硬件计数器的微架构体检。",
+        "blanks": [
+          {
+            "ph": "空1：宏观时间线工具",
+            "std": "Nsight Systems（Nsys）",
+            "accept": [
+              "Nsight Systems",
+              "Nsys",
+              "nsys",
+              "Nsight Systems（Nsys）",
+              "Nsight Systems (Nsys)"
+            ]
+          },
+          {
+            "ph": "空2：单核微架构工具",
+            "std": "Nsight Compute（NCU）",
+            "accept": [
+              "Nsight Compute",
+              "NCU",
+              "ncu",
+              "Nsight Compute（NCU）",
+              "Nsight Compute (NCU)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "当 Nsys 时间线暴露出“数十个微秒级小核依次启动且核间充满 CPU 发射气泡”的 （空1） 瓶颈时，最有效的两项系统级消泡手段是垂直算子融合与将多核序列录制为 （空2） 一次性重放。",
+        "blanks": [
+          {
+            "ph": "空1：小核启动瓶颈名",
+            "std": "小核风暴（Kernel Launch Bound）",
+            "accept": [
+              "小核风暴",
+              "Launch Bound",
+              "Kernel Launch Bound",
+              "主机启动开销",
+              "CPU发射受限",
+              "启动受限",
+              "小核风暴（Kernel Launch Bound）"
+            ]
+          },
+          {
+            "ph": "空2：整图重放机制",
+            "std": "CUDA Graph",
+            "accept": [
+              "CUDA Graph",
+              "CUDAGraph",
+              "CUDA图",
+              "cuda graph",
+              "计算图"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 NCU 报告顶部的 Speed-of-Light 面板中，当 Compute (SM) Throughput 与 Memory Throughput 双双低于 40% 时，说明核函数落入了最具优化潜力的 （空1） 象限；为防止被共享内存重放造成的 L1 虚高所迷惑，核查片外真实带宽时必须重点对照 （空2） 吞吐指标。",
+        "blanks": [
+          {
+            "ph": "空1：双低象限名称",
+            "std": "双低延迟受限（Latency Bound）",
+            "accept": [
+              "双低延迟受限",
+              "延迟受限",
+              "Latency Bound",
+              "双低延迟受限（Latency Bound）",
+              "双低",
+              "低效延迟受限"
+            ]
+          },
+          {
+            "ph": "空2：片外真实带宽指标",
+            "std": "DRAM Throughput",
+            "accept": [
+              "DRAM",
+              "DRAM Throughput",
+              "HBM",
+              "DRAM吞吐",
+              "DRAM带宽",
+              "HBM带宽"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "全局内存硬件按 （空1） 字节的扇区粒度执行缓存行传输；在共享内存性能分析中，若 NCU 报告某指令实测产生了 4 个 Wavefront（理想值为 1），则说明该共享内存访问存在 （空2） 冲突。",
+        "blanks": [
+          {
+            "ph": "空1：扇区字节数",
+            "std": "32",
+            "accept": [
+              "32",
+              "32B",
+              "32 B",
+              "32字节"
+            ]
+          },
+          {
+            "ph": "空2：Bank 冲突倍数",
+            "std": "4-Way Bank",
+            "accept": [
+              "4-Way Bank",
+              "4-way Bank",
+              "4路Bank",
+              "4路 Bank",
+              "4-Way",
+              "4-way",
+              "4路",
+              "四路Bank"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 NCU 的 Warp State Statistics 停顿谱系中，等待高延迟全局显存或本地内存返回导致的停顿称为 （空1）；等待片上共享内存、洗牌或特殊函数单元返回结果导致的停顿则称为 （空2）。",
+        "blanks": [
+          {
+            "ph": "空1：等待片外访存停顿名",
+            "std": "Long Scoreboard",
+            "accept": [
+              "Long Scoreboard",
+              "长记分牌",
+              "Stall Long Scoreboard",
+              "long scoreboard",
+              "长记分牌停顿"
+            ]
+          },
+          {
+            "ph": "空2：等待片上单元停顿名",
+            "std": "Short Scoreboard",
+            "accept": [
+              "Short Scoreboard",
+              "短记分牌",
+              "Stall Short Scoreboard",
+              "short scoreboard",
+              "短记分牌停顿"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 SGLang 的微基准框架 timing.py 中，为了在 CUDA Graph 内部避免同一份小输入张量反复命中片上缓存，会基于 5 倍 L2 安全阈值克隆多份独立副本进行 （空1），且克隆时必须保持原始张量的 （空2） 不被致密化破坏，同时使用硬件 CUDA Event 完成精确计时。",
+        "blanks": [
+          {
+            "ph": "空1：多副本轮换技术名",
+            "std": "缓冲轮转（Buffer Rotation）",
+            "accept": [
+              "缓冲轮转",
+              "Buffer Rotation",
+              "轮转",
+              "缓冲区轮转",
+              "多副本轮转",
+              "缓冲轮转（Buffer Rotation）"
+            ]
+          },
+          {
+            "ph": "空2：须保留的布局属性",
+            "std": "步长（Stride）",
+            "accept": [
+              "步长",
+              "stride",
+              "Stride",
+              "步长（Stride）",
+              "步长布局"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "Nsys 系统时间线气泡与小核风暴定量诊断",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某大模型 Decode 单步包含 50 个连续执行的轻量逐元素与归一化小核，每个小核在 GPU 上纯计算耗时仅 4 us，但主机侧每次 Python 调用与驱动发射耗时 12 us，且第 25 个核后因一次主机标量检查引发了 60 us 的设备硬同步阻塞。请定量计算：(1) 当前单步总端到端耗时与 GPU 真实忙碌利用率；(2) 若通过算子融合把 50 个核合并为 10 个核并消除隐式硬同步（假设 GPU 纯计算因免去中间读写由 200 us 降至 90 us），再全部录制进单个 CUDA Graph（整图发射耗时 15 us，核间固件切换可忽略），端到端耗时与加速比各为多少？(3) 简述为何这一步必须先用 Nsys 而不是 NCU 来发现。",
+        "svg": null,
+        "demo": "(1) 未优化前：50 个核在 CPU 侧逐一发射（每次 12 us 均大于单核 4 us，故 CPU 完全主导发射节奏，前 49 个核各产生 12 us 周期，末核发射 12 us + 执行 4 us ≈ 604 us，工程近似取 50 × 12 = 600 us），叠加 60 us 硬同步阻塞，端到端总耗时约 660~664 us；而 GPU 纯工作时间仅为 50 × 4 = 200 us，GPU 真实忙碌利用率仅约 200 / 660 ≈ 30.3%（近 70% 时间完全空转）。\n(2) 消除隐式同步 + 融合为 10 核 + 录制进 CUDA Graph 后：整图仅需 1 次 15 us 发射，随后 GPU 无缝执行 90 us，总耗时 ≈ 15 + 90 = 105 us（若流水连续重放，主机 15 us 甚至可隐藏在上一步 GPU 执行中，稳态接近 90 us）。端到端加速比达到 660 / 105 ≈ 6.3×（稳态高达 7.3×）。\n(3) 原因：NCU 是单核离线重放剖析器，会逐个重跑孤立核函数，根本看不到 CPU 发射气泡、跨核空隙以及主机隐式硬同步断崖；只有 Nsys 能在低开销下把 Host 线程与 GPU 流绘制在统一时间轴上，一眼识破系统级空转元凶。",
+        "rubric": [
+          {
+            "id": "es1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "【4分】准确算出未优化前总耗时（约 660~664 us）与 GPU 真实利用率（约 30%），点明 CPU 发射耗时大于 GPU 执行耗时形成 Launch Bound。"
+          },
+          {
+            "id": "es1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "【3分】准确核算去同步 + 融合 + CUDA Graph 后耗时（约 105 us，稳态 90 us）与 6.3×~7.3× 加速比。"
+          },
+          {
+            "id": "es1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "【3分】阐明 Nsys（全景低开销时间线）与 NCU（单核重放计数器）的职责分工，解释为何 NCU 无法观测主机发射气泡与同步墙。"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "NCU Memory Workload 扇区合并与 L1 虚高陷阱精算",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "在 H100（HBM 峰值带宽 3,350 GB/s）上剖析一个 FP32 矩阵转置核函数。NCU 报告显示：顶部 Memory Throughput = 76%，但明细中 DRAM Throughput 仅为 22%，且全局写出指令的 Sectors/Request = 32（每条线程束写出 32 个 FP32 元素，按列跨步 32 字节写入），同时共享内存读写平均产生 8 个 Wavefront。(1) 定量计算该全局写出指令的理想扇区数、实际搬运字节数与有效字节利用率；(2) 解释为何顶部 Memory Throughput 读数高达 76% 而 DRAM 仅 22%；(3) 给出同时根治这两处病灶的工程改造方案。",
+        "svg": null,
+        "demo": "(1) 全局写出精算：每个 Warp 32 条线程各写 4 B（FP32），有效载荷为 32 × 4 B = 128 B，若连续对齐写入只需 128 / 32 = 4 个 32B 扇区（理想 Sectors/Request = 4）。实际因跨步 32 B 落入 32 个独立扇区，硬件被迫搬运 32 × 32 B = 1,024 B，有效字节利用率 = 128 / 1,024 = 12.5%（高达 87.5% 流量纯属浪费）。\n(2) 顶部 76% 假繁荣成因：NCU 顶部的 Memory Throughput 取 DRAM、L2、L1/共享内存所有子单元达成率的最大值。本核在共享内存中存在 8-Way Bank 冲突（8 个 Wavefront 重放）叠加全局写出的 8 倍扇区膨胀，导致 L1/TEX 片上通道被海量重放事务堵满至 76%，从而把顶部汇总指标撑高，掩盖了片外 HBM 实际有效吞吐严重不足的真相。\n(3) 根治方案：① 利用共享内存做二维分块中转（如 32×32），让全局读与全局写均沿各自连续行维执行（合并为 4 扇区，有效率拉回 100%），在片上完成转置；② 对共享内存二维分块施加行尾 +1 列 Padding（如 32×33）或 XOR Swizzle 交错重排，将 8-Way Bank 冲突彻底压平为 1-Way（1 个 Wavefront）。",
+        "rubric": [
+          {
+            "id": "es2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "【4分】精准算出理想扇区数 = 4、实际搬运 = 1,024 B、有效字节利用率 = 12.5%（浪费 87.5%）。"
+          },
+          {
+            "id": "es2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "【3分】准确剖析 NCU Memory SOL 取各级存储子单元最大值的机理，指出 8-Way Bank 冲突重放与扇区放大推高了 L1/TEX 吞吐造成假繁荣。"
+          },
+          {
+            "id": "es2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "【3分】给出共享内存分块中转实现双端合并访问，并用 Padding 或 XOR Swizzle 消除 8-Way Bank 冲突的完整方案。"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "NCU Warp 停顿谱系综合病例会诊",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K5"
+        ],
+        "prompt": "以下给出三个不同算子在 NCU 中的核心体检画像，请分别判断各自所属的瓶颈类型、剖析其底层微架构根因，并开出至少两条针对性工程优化方案：\n• 病例甲：SM SOL = 22%，DRAM SOL = 35%；Warp 停顿中 Long Scoreboard 占 64%，LG Throttle 占 19%，每线程束逐元素读取 BF16（2 字节），Local Memory 扇区数为 0。\n• 病例乙：SM SOL = 34%，DRAM SOL = 29%；Warp 停顿中 Short Scoreboard 占 31%，MIO Throttle 占 26%，Barrier 占 22%。\n• 病例丙：SM SOL = 89%，DRAM SOL = 38%；Warp 停顿中 Math Pipe Throttle 占 62%，Not Selected 占 18%。",
+        "svg": null,
+        "demo": "• 病例甲（双低延迟与访存发射受限）：Long Scoreboard 达 64% 且 LG Throttle 达 19%，说明片外显存访存延迟未能掩盖，且大量窄位宽（2 B）碎裂加载指令塞爆了全局访存指令队列（Local Memory 为 0 排除了寄存器溢出）。优化方案：① 改用 128-bit（8 个 BF16）向量宽位加载，将全局访存指令数直降 8 倍，立解 LG Throttle；② 引入双缓冲异步预取拉长 Load 到消费的距离，并适度控制寄存器用量提高活跃 Warp 占用率掩盖剩余延迟。\n• 病例乙（双低片上冲突与同步失衡受限）：Short Scoreboard + MIO Throttle 双高直接指向共享内存重度 Bank 冲突或密集特殊函数单元（SFU）拥堵；叠加 22% Barrier 停顿说明线程块内各 Warp 负载不均或同步过频。优化方案：① 对共享内存施加 XOR Swizzle 或 Padding 消除 Bank 冲突，降低 MIO 重放压力；用多项式近似替代密集超越函数；② 将块内轻归约改用 Warp 洗牌减少全块栅栏次数，并均衡各 Warp 任务量（或改用异步细粒度命名栅栏）。\n• 病例丙（健康算力受限）：SM SOL 高达 89%、Math Pipe Throttle 占 62% 且 Not Selected 占 18%，证明数据供给与延迟隐藏极为出色，算术流水线已被彻底喂饱！优化方案：已无需再折腾访存合并或提高占用率；若想突破当前屋顶，必须从硬件指令与算法降级入手——① 将标量乘加升级为张量核心指令（或从旧 MMA 升至 Hopper WGMMA / Blackwell tcgen05）；② 采用 FP8 / NVFP4 低精度量化或稀疏计算直接抬升理论算力上限。",
+        "rubric": [
+          {
+            "id": "es3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确诊断病例甲（全局访存延迟未掩盖 + 窄位指令塞爆 LG 队列），给出 128-bit 向量化、双缓冲预取/提占用率等有效处方。"
+          },
+          {
+            "id": "es3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "【4分】准确诊断病例乙（共享内存 Bank 冲突/SFU 致 MIO 拥堵 + 同步负载失衡），给出 Swizzle/Padding、洗牌去栅栏/均衡负载方案。"
+          },
+          {
+            "id": "es3_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "【4分】准确识破病例丙为健康算力吃满状态（Not Selected 与 Math Pipe Throttle 为正面信号），指出需靠张量核心升级或低比特量化抬高算力屋顶。"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "高精度冷 L2 微基准与核内事件追踪工程设计",
+        "pts": 14,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "你需要为 H100（L2 缓存 50 MB，HBM 带宽 3,350 GB/s）上一款单次执行仅 6 us、总读写输入输出仅 10 MB 的 TMA-padded 融合核函数编写验收微基准，同时对其内部三阶段流水线做细粒度阶段耗时剖析。请系统回答：(1) 为什么不能直接用普通循环 + CPU 时间戳测量？(2) 请参照 SGLang timing.py 的设计，推算在 CUDA Graph 内实现冷 L2 测量至少需要克隆多少份轮转副本（取安全倍数 5），并说明为何克隆必须保留原始 stride 以及为何 L2 冲洗选用只读求和而非写零；(3) 若用 NCU 无法分辨持久化核内部各 Warp 阶段尾拖，结合 trace.cuh / trace.py 说明单周期核内追踪如何同时解决“多线程写爆显存”“分叉游标撕裂”与“32 ns 全局时钟粗糙度”三大工程难题。",
+        "svg": null,
+        "demo": "(1) 直接用普通循环 + CPU 时间戳有三重失真：① 核函数耗时 6 us 小于 CPU 启动发射开销（10~15 us），若不进 CUDA Graph 会测成主机发射速度；② 异步发射若不同步测的是入队时间，若逐次主机同步又混入同步通知开销，必须改用流内硬件 CUDA Event 计时；③ 输入仅 10 MB 远小于 H100 50 MB L2，若直接原地址循环，第 2 轮起 100% 命中 L2 测出虚假的片上缓存带宽。\n(2) 轮转副本计算与防失真细节：安全 L2 冲洗阈值 = 5 × 50 MB = 250 MB。对于 10 MB 读写输入，轮转副本数 = ceil(250 / 10) + 1 = 26 份（保证同一物理地址两次被访问之间已扫过 ≥250 MB 其它数据，彻底驱逐组相联/LRU 残留）。克隆必须通过按底层跨度复制并还原原始 stride，因为普通 clone() 会把带 TMA 对齐空隙的非致密视图压扁，改变硬件对齐与合并行为。L2 冲洗选用 250 MB 只读归约（sum）而非写零，是因为大规模写操作会残留海量在途脏行回写（Writeback），与紧接着启动的被测核并发争抢 DRAM 通道造成严重计时抖动。\n(3) 核内单周期追踪三大工程破局：① 防写爆：每条事件仅 8 字节，且每个 Warp 通过 elect.sync / activemask 仅选举 1 条活跃通道执行显存写出（所有活跃通道同步递增游标），流量压缩 32 倍；② 防游标撕裂与竞争：分支发散区仅允许单路径打点，汇合处调用 Warp 级 redux.sync.max 统一全 Warp 游标；且调试模式改用免等待原子加（red.global.add）累加 writers 字段，若发生槽位覆写 writers≥2 立刻在解码期报警；③ 破解 32 ns 粗糙度：区间起止全部记录单周期精确的 %clock，同时在核首尾读取 %globaltimer 锚点，主机解码时跨全部追踪 Warp 聚合总周期差与总纳秒差求比值反推出高精度实时 SM 主频，将周期无损换算为微秒并导出 Perfetto 轨道。",
+        "rubric": [
+          {
+            "id": "es4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "【4分】清晰指出普通循环的三大失真源（主机发射气泡、异步/同步时钟失真、10 MB 小张量常驻 50 MB L2 假象）并给出 CUDA Graph + Event 正解。"
+          },
+          {
+            "id": "es4_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "【5分】正确算出 5×50 MB = 250 MB 阈值及 ceil(250/10)+1 = 26 份轮转副本；阐明保留原始 stride 防止 TMA 布局变形与只读冲洗避免写回噪声的机理。"
+          },
+          {
+            "id": "es4_r3",
+            "k": "K6",
+            "pts": 5,
+            "label": "【5分】完整答出核内追踪三大设计（单通道选举压缩流量、分叉汇合 max 归约+原子加 writers 检测覆写、全 Warp 聚合反推精确主频破解 32 ns 滴答粗糙度）。"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：自顶向下剖析铁律、Nsys 系统气泡与冷 L2 微基准防失真（对应 Q1, Q2, Q6, Q7, Q8, Q12, Q13, Q14, Q18, Q19, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：Nsys 系统时间线气泡拆解与冷 L2 微基准测量防失真机制对比</text>\n\n  <!-- Left: Nsys bubble math -->\n  <rect x=\"18\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"215\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Nsys 小核风暴定量诊断（每微核 4 us vs 发射开销 12 us）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"366\" height=\"46\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"215\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">未用 CUDA Graph：CPU 成为绝对瓶颈</text>\n  <text x=\"215\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">50 个微核耗时 = 50 × 12 us = 600 us（GPU 仅忙 200 us，利用率 33%）</text>\n\n  <line x1=\"215\" y1=\"122\" x2=\"215\" y2=\"142\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"32\" y=\"146\" width=\"366\" height=\"68\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"215\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">算子融合 + CUDA Graph 重放</text>\n  <text x=\"215\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">整图仅 1 次发射（~15 us）+ 核间固件接力（&lt;1 us）</text>\n  <text x=\"215\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">实测降至 ~220 us（若先融合省中间访存则可直降 80 us 以下）</text>\n\n  <!-- Right: Benchmark L2 trap -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"625\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">微基准常见三大假象与 timing.py 正解</text>\n\n  <rect x=\"442\" y=\"76\" width=\"366\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"625\" y=\"94\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">陷阱 ① 同一张小张量循环 1000 次不清 L2</text>\n  <text x=\"625\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">测出的是 8 TB/s 虚高 L2 带宽，而非真实 3.35 TB/s HBM 带宽</text>\n\n  <rect x=\"442\" y=\"124\" width=\"366\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"625\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">陷阱 ② 用写零（memset）清空 L2 缓存</text>\n  <text x=\"625\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">在途脏行回写（Writeback）与被测核并发争抢总线，引入抖动</text>\n\n  <rect x=\"442\" y=\"172\" width=\"366\" height=\"42\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正解：5×L2 缓冲只读求与 + 保留步长轮转克隆 + Event</text>\n  <text x=\"625\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">既彻底驱逐 LRU/组相联残留，又消除脏写噪声与主机时钟误差</text>\n</svg>",
+      "svg_caption": "图解 1：Nsys 小核风暴定量算账与冷 L2 高精度微基准防失真三步法",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q1(F)、Q2(T)、Q6(T)；单选/多选 Q7(B)、Q8(A,B,C)、Q12(B)；填空 Q13(Nsight Systems / Nsight Compute)、Q14(小核风暴 / CUDA Graph)、Q18(缓冲轮转 / 步长)。</p><p><strong>高频易错点与阅卷讲评：</strong></p><ul><li><strong>工具边界不可越界（Q1 / Q7 / Q19）：</strong>NCU 为了在不增加硬件计数器面积的前提下采齐上百个指标，默认采用 Kernel Replay 反复重跑同一个核函数，因此其耗时绝对不能拿来算系统吞吐，也观察不到多流重叠和 CPU 发射气泡。拿到任何性能工单，第一条命令永远是 <code>nsys profile</code>。</li><li><strong>小核风暴算账逻辑（Q19）：</strong>当 CPU 发射单核需 <code>12 us</code> 而 GPU 执行仅需 <code>4 us</code> 时，GPU 每次干完 4 us 就得白等 8 us 才接到下一个任务，整个流水线被 CPU 节拍牢牢锁死在 <code>12 us/核</code>。只有通过算子融合 + CUDA Graph 把发射成本摊薄到整图一次，才能让 GPU 真正连续跑满。</li><li><strong>冷 L2 冲洗与轮转公式（Q6 / Q18 / Q22）：</strong>H100 的 L2 达 50 MB，SGLang <code>timing.py</code> 采用 <code>5 × L2 = 250 MB</code> 阈值来覆盖硬件组相联与渐进 LRU 效应。阅卷时，是否答出“只读求和避免脏写回（Writeback）在途干扰”以及“按跨度克隆还原 stride 防止破坏 TMA 填充布局”，是区分普通玩家与资深算子工程师的关键采分点！</li></ul>"
+    },
+    {
+      "title": "专题二：NCU Speed-of-Light 四象限、扇区合并与 Bank 冲突定量精算（对应 Q3, Q4, Q9, Q10, Q15, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：NCU Memory Workload 扇区合并率与 Roofline 定量核算示例</text>\n\n  <!-- Left: Sector math -->\n  <rect x=\"18\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"215\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">32B 扇区合并效率核算（以 32 线程各读 4B FP32 为例）</text>\n\n  <rect x=\"32\" y=\"76\" width=\"366\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"215\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">连续对齐访问（步长 = 1 元素 = 4 B）</text>\n  <text x=\"215\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">总需 32 × 4 B = 128 B → 恰好命中 4 个连续 32B 扇区</text>\n  <text x=\"215\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Sectors/Request = 4，有效利用率 = 128 / 128 = 100%</text>\n\n  <rect x=\"32\" y=\"148\" width=\"366\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"215\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">跨步访问（步长 = 8 元素 = 32 B）</text>\n  <text x=\"215\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">32 条线程分别落入 32 个互不重叠的 32B 扇区！</text>\n  <text x=\"215\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Sectors/Request = 32，有效利用率 = 128 / 1024 = 12.5%（浪费 8×）</text>\n\n  <!-- Right: Roofline positioning -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"625\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">NCU Roofline 与 SOL 联合定位（H100 3.35 TB/s 示例）</text>\n\n  <!-- Axes -->\n  <line x1=\"468\" y1=\"196\" x2=\"796\" y2=\"196\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"468\" y1=\"196\" x2=\"468\" y2=\"82\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <!-- Roofline polyline -->\n  <polyline points=\"468,188 618,96 786,96\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"530\" y=\"128\" font-size=\"12\" fill=\"var(--primary)\" font-weight=\"700\">带宽斜坡</text>\n  <text x=\"706\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\" font-weight=\"700\">峰值算力屋顶</text>\n\n  <!-- Point A: Low efficient -->\n  <circle cx=\"520\" cy=\"180\" r=\"6\" fill=\"var(--error)\"/>\n  <text x=\"532\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">A(双低：30% 带宽)</text>\n\n  <!-- Point B: Optimized memory bound -->\n  <circle cx=\"520\" cy=\"156\" r=\"6\" fill=\"var(--success)\"/>\n  <text x=\"532\" y=\"159\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">B(贴坡：88% 带宽)</text>\n  <line x1=\"520\" y1=\"174\" x2=\"520\" y2=\"163\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Point C: Compute bound -->\n  <circle cx=\"716\" cy=\"108\" r=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"716\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">C(贴顶：85% 算力)</text>\n\n  <text x=\"632\" y=\"216\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">算术强度 AI (FLOPs/Byte) →</text>\n</svg>",
+      "svg_caption": "图解 2：全局 32B 扇区合并效率对比（100% vs 12.5%）与 NCU Roofline 定位坐标",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q3(F)、Q4(T)；单选 Q9(D)、Q10(A)；填空 Q15(双低延迟受限 / DRAM Throughput)、Q16(32 / 4-Way Bank)。</p><p><strong>定量核算与防坑指南：</strong></p><ul><li><strong>破除顶部 Memory SOL 虚高迷雾（Q3 / Q20）：</strong>顶部 Memory Throughput 反映的是片外 DRAM、L2、L1/共享内存中的最高占比。一旦共享内存爆发 8-Way Bank 冲突或全局访存发生 8 倍扇区膨胀，L1/TEX 内部管线瞬间过载飙至 75%+，给人“已经访存受限”的错觉；拆开明细表看 <code>DRAM Throughput</code> 往往只有 20% 出头！</li><li><strong>32B 扇区有效率万能公式（Q4 / Q10 / Q20）：</strong><code>有效字节利用率 = (32 × 单线程请求字节数) / (实测 Sectors/Request × 32 B)</code>。对于 Q10（FP16 2B，16 扇区）：<code>(32×2) / (16×32) = 64 / 512 = 12.5%</code>；对于 Q20（FP32 4B，32 扇区）：<code>(32×4) / (32×32) = 128 / 1024 = 12.5%</code>。只要发现该值远低于 100%，立刻检查线程连续维度映射与向量化对齐！</li><li><strong>并行度饥饿一票否决（Q9）：</strong>H100 拥有 132 颗 SM，若只启动 32 个线程块，无论单块内代码写得多精妙，物理上最多只能用掉 <code>32 / 132 = 24.2%</code> 的全卡带宽与算力，必须优先沿归约维或批次维拆块（如 Split-K / Split-KV）喂满全卡。</li></ul>"
+    },
+    {
+      "title": "专题三：Warp State Statistics 六大停顿会诊与核内单周期追踪机制（对应 Q5, Q11, Q12, Q17, Q21, Q22）",
+      "svg": "<svg viewBox=\"0 0 840 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"245\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\"/>\n  <text x=\"420\" y=\"24\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：核内事件追踪（trace.cuh）双后端对比与防覆写竞争校验机理</text>\n\n  <!-- Left: IKET vs Naive -->\n  <rect x=\"18\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"215\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SGLang 核内微架构追踪双后端架构</text>\n\n  <rect x=\"32\" y=\"76\" width=\"366\" height=\"64\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"215\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">IKET 后端（Hopper+ / 32 ns 全局时钟）</text>\n  <text x=\"215\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">CUBIN 写入元数据与占位符 → libiket_injection 二进制改写</text>\n  <text x=\"215\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">支持 lifetime_only 基线对照组量化插桩扰动！</text>\n\n  <rect x=\"32\" y=\"148\" width=\"366\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"215\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Naive 后端（全架构通用 / 单周期 %clock 精度）</text>\n  <text x=\"215\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单 Warp 选举 1 条活跃通道写入 8B {clock, tag}，其余推进游标</text>\n  <text x=\"215\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">聚合全 Warp (Δclock)/(Δns) 反推精确主频，规避 32 ns 量化粗糙度</text>\n\n  <!-- Right: Divergence & Writer count detection -->\n  <rect x=\"428\" y=\"42\" width=\"394\" height=\"186\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"625\" y=\"62\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">分支发散游标撕裂与 naive-debug 零等待覆写侦测</text>\n\n  <rect x=\"442\" y=\"76\" width=\"366\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"625\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">事故场景：分支内仅半数通道打点且漏调同步</text>\n  <text x=\"625\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">半数通道游标 +8，另一半仍停留在旧偏移 → 下次写入撞槽！</text>\n  <text x=\"625\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">naive-debug 用免等待原子加：writers 字段由 1 累加为 2，解码器当场报警</text>\n\n  <rect x=\"442\" y=\"148\" width=\"366\" height=\"66\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"625\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正解与低扰动计时边界原则</text>\n  <text x=\"625\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 分支汇合处调用 Warp 级 max 归约统一游标</text>\n  <text x=\"625\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 区间起点最后读时钟、终点最先读时钟，剔除插桩地址计算开销</text>\n</svg>",
+      "svg_caption": "图解 3：SGLang trace.cuh 双后端追踪机理、单通道选举与 naive-debug 覆写侦测流程",
+      "body_html": "<p><strong>核对答案：</strong>判断 Q5(F)；多选 Q11(A,B,C)；单选 Q12(B)；填空 Q17(Long Scoreboard / Short Scoreboard)。</p><p><strong>高频病例鉴别要点：</strong></p><ul><li><strong>区分“好指标”与“坏指标”（Q5 / Q11 / Q21 病例丙）：</strong><code>Not Selected</code> 说明同一周期有多个就绪 Warp 随时待命，延迟隐藏游刃有余；<code>Math Pipe Throttle</code> 搭配高 <code>SM SOL</code> 说明算术单元被源源不断喂满。把这两个健康信号当成故障去盲改，是初学者最常踩的逻辑陷阱。</li><li><strong>Long vs Short Scoreboard 与 LG vs MIO Throttle 精准配对（Q11 / Q17 / Q21）：</strong>片外大延迟（Global/L2/Local）对应 <code>Long Scoreboard</code> 与 <code>LG Throttle</code>；片上中短延迟（SMEM/SFU/Shuffle）对应 <code>Short Scoreboard</code> 与 <code>MIO Throttle</code>。遇到 <code>LG Throttle</code> 先把窄访存合成 128-bit 向量加载砍掉 4~8× 指令数；遇到 <code>MIO Throttle</code> 先查共享内存 Wavefront 冲突倍数和 SFU 密度。</li><li><strong>核内事件追踪的极致严谨性（Q12 / Q22）：</strong>阅读 <code>trace.cuh</code> 与 <code>trace.py</code> 可以学到极高水准的 GPU 底层测量纪律——起点最后拍读 <code>%clock</code>、终点第一拍读 <code>%clock</code> 剥离插桩簿记；<code>elect.sync</code> 单通道写出降 32× 流量；分支汇合 <code>redux.sync.max</code> 弥合游标撕裂；<code>naive-debug</code> 用免等待原子加让覆写自曝（<code>writers &gt;= 2</code>）；最后跨全量 Warp 聚合 <code>Δclock / Δns</code> 反推出超越 32 ns 滴答限制的精确实时主频！</li></ul>"
+    }
+  ]
+}
