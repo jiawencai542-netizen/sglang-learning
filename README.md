@@ -1,18 +1,23 @@
 # 大模型推理系统、GPU 算子与异构运行时全栈中文交互教材库
 
-本仓库收录三套面向中文母语者、零基础起步、严格循序渐进的离线交互式 HTML 教材（对标《五年高考三年模拟》×《张宇高数讲义》×《王道计算机考研》体例），通过 **3 个完全独立的 Git 分支**隔离维护，互不污染；`main` 分支作为全库总导航索引。
+本仓库收录三套面向中文母语者、零基础起步、严格循序渐进的**离线交互式 HTML 教材 + 出版级矢量 PDF 完整版**（对标《五年高考三年模拟》×《张宇高数讲义》×《王道计算机考研》体例），通过 **3 个完全独立的 Git 分支**隔离维护，互不污染；`main` 分支作为全库总导航索引。
 
 ---
 
-## 一、三套独立分支教材总览
+## 一、三套独立分支教材总览（HTML 交互版 + 完整矢量 PDF 版）
 
-| 独立分支 | 教材名称 | 章节与课时 | 考试试卷 | HTML 总页数 | 题库规模 / SVG 图解 | 真实开源源码锚定 | 浏览器存储键 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
-| **[`sglang`](https://github.com/jiawencai542-netizen/sglang-learning/tree/sglang)** | 《SGLang 大模型推理系统原理与源码精讲》 | 16 章 · 59 节 | 16 章测 + 期中/期末 (18 卷) | 79 页 | 1,692 题 / 769 张 | `sglang` 主干推理引擎全栈源码 | `sglang_tb_*` |
-| **[`cuda-kernel`](https://github.com/jiawencai542-netizen/sglang-learning/tree/cuda-kernel)** | 《CUDA 与大模型 GPU 算子开发原理与源码精讲》 | 15 章 · 61 节 | 15 章测 + 期中/期末 (17 卷) | 80 页 | 1,717 题 / 764 张 | `sglang/python/sglang/kernels/` 生产级 CUDA/PTX/CuTe/Triton 算子库 | `cuda_tb_*` |
-| **[`cuda-ascend-runtime`](https://github.com/jiawencai542-netizen/sglang-learning/tree/cuda-ascend-runtime)** | 《CUDA 与昇腾（Ascend）运行时与任务调度原理与源码精讲》 | 15 章 · 60 节 | 15 章测 + 期中/期末 (17 卷) | 79 页 | 1,695 题 / 707 张 | NVIDIA 开源驱动 + 华为开源 `cann/runtime` + PyTorch `c10/cuda` + `torch_npu` + `sglang` | `runtime_tb_*` |
+| 独立分支 | 教材名称 | 章节与课时 | 考试试卷 | HTML 总页数 | 题库规模 / SVG 图解 | 完整矢量 PDF（分分支存放） |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **[`sglang`](https://github.com/jiawencai542-netizen/sglang-learning/tree/sglang)** | 《SGLang 大模型推理系统原理与源码精讲》 | 16 章 · 59 节 | 16 章测 + 期中/期末 (18 卷) | 79 页 | 1,692 题 / 769 张 | [PDF 下载（1,315 页 · 25.7 MB · 97 书签）](https://github.com/jiawencai542-netizen/sglang-learning/blob/sglang/pdf/SGLang%E5%A4%A7%E6%A8%A1%E5%9E%8B%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F%E5%8E%9F%E7%90%86%E4%B8%8E%E6%BA%90%E7%A0%81%E7%B2%BE%E8%AE%B2.pdf) |
+| **[`cuda-kernel`](https://github.com/jiawencai542-netizen/sglang-learning/tree/cuda-kernel)** | 《CUDA 与大模型 GPU 算子开发原理与源码精讲》 | 15 章 · 61 节 | 15 章测 + 期中/期末 (17 卷) | 80 页 | 1,717 题 / 764 张 | [PDF 下载（1,297 页 · 27.1 MB · 97 书签）](https://github.com/jiawencai542-netizen/sglang-learning/blob/cuda-kernel/pdf/CUDA%E4%B8%8E%E5%A4%A7%E6%A8%A1%E5%9E%8BGPU%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E5%8E%9F%E7%90%86%E4%B8%8E%E6%BA%90%E7%A0%81%E7%B2%BE%E8%AE%B2.pdf) |
+| **[`cuda-ascend-runtime`](https://github.com/jiawencai542-netizen/sglang-learning/tree/cuda-ascend-runtime)** | 《CUDA 与昇腾（Ascend）运行时与任务调度原理与源码精讲》 | 15 章 · 60 节 | 15 章测 + 期中/期末 (17 卷) | 79 页 | 1,695 题 / 707 张 | [PDF 下载（1,203 页 · 26.7 MB · 96 书签）](https://github.com/jiawencai542-netizen/sglang-learning/blob/cuda-ascend-runtime/pdf/CUDA%E4%B8%8E%E6%98%87%E8%85%BE%E8%BF%90%E8%A1%8C%E6%97%B6%E4%B8%8E%E4%BB%BB%E5%8A%A1%E8%B0%83%E5%BA%A6%E5%8E%9F%E7%90%86%E4%B8%8E%E6%BA%90%E7%A0%81%E7%B2%BE%E8%AE%B2.pdf) |
 
-**三套教材合计**：**46 章 · 180 节交互精讲 · 52 套全真试卷 · 238 个离线静态 HTML 页面 · 5,104 道全题型精编习题 · 2,240 张原生响应式 SVG 图解**。
+- **三套教材合计**：**46 章 · 180 节精讲 · 52 套全真试卷 · 238 个离线交互 HTML 页面 · 3,815 页出版级 A4 矢量 PDF · 5,104 道全题型习题 · 2,240 张原生矢量 SVG 图解**。
+- **三套完整矢量 PDF 特性**：100% 矢量字体与原生 SVG 渲染（任意放大不失真）、自动展开三级 PDF 侧边书签目录（卷 → 章 → 节 / 章测 / 期中期末）、页内可点击总目录、连续全局页码与页眉页脚，完整收录每节原理精讲、分步沙盘图解、先释义后见码真实源码对照、全题型同步练习与图文详解及全部试卷解析，适合平板批注、电脑精读与离线打印。
+- **真实开源源码锚定**：
+  - `sglang`：`sglang` 主干推理引擎全栈源码（浏览器存储键 `sglang_tb_*`）
+  - `cuda-kernel`：`sglang/python/sglang/kernels/` 生产级 CUDA / PTX / CuTe / Triton 算子库（浏览器存储键 `cuda_tb_*`）
+  - `cuda-ascend-runtime`：NVIDIA 开源驱动 `open-gpu-kernel-modules` + 华为开源 `cann/runtime` + PyTorch `c10/cuda` + `torch_npu` + `sglang`（浏览器存储键 `runtime_tb_*`）
 
 ---
 
@@ -24,7 +29,7 @@
 3. **三、进阶源码对照（先释义后见码）**：先建立中英概念词典，再按“中文设计逻辑说明 → 逐行中文注释真实开源源码”顺序呈现。
 4. **四、全覆盖同步习题与图文详解**：涵盖判断、单选、多选、双空填空与采分点自评解答，每个核心考点至少考察 3~4 遍；交卷自动判分、生成考点掌握度诊断条、解锁定制图文详解 SVG，并将失分题自动归档至本地高三错题本（连续重做正确 2 次自动销号）。
 
-所有页面 **零外部 CDN 依赖**，支持亮色纸张 / 护眼暗色主题切换，下载后可 100% 离线学习。
+所有页面 **零外部 CDN 依赖**，支持亮色纸张 / 护眼暗色主题切换，下载后可 100% 离线学习；亦可在各分支 `pdf/` 目录下直接获取对应完整版 PDF。
 
 ---
 
