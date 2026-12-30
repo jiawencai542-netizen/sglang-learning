@@ -1,0 +1,889 @@
+{
+  "id": "ch12_04",
+  "chapter": 12,
+  "section": "12.4",
+  "title": "图模式流资源上限与避坑指南：Piecewise 触发 207008 / EL0009 定量核算与降级策略",
+  "subtitle": "从开源 CANN 芯片硬规格、设备 SQ/CQ 资源池与错误码映射出发，推导 Piecewise/Breakable 流资源乘数爆炸精确公式，逐一拆解环境参数、事件池、嵌套条件图内存与流泄漏陷阱，形成生产级防 EL0009 治理与降级体系",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "8.2 昇腾逻辑流（Stream）与硬件 SQ 资源池、流复用与 EL0009 流资源耗尽根因",
+    "12.1 图捕获与重放底层对照：CUDA Graph DAG vs 开源 ACLGraph（capture_model / model_ri）",
+    "12.3 免编译分段捕获范式：Breakable ACLGraph / CUDA Graph 与 CANN Super-Kernel 融合"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "昇腾物理流/SQ 硬上限与 207008 / EL0009 四层错误码溯源",
+      "summary": "掌握 Ascend 910B/910C 物理流上限（2038）、软件 SQ 动态池上限（1024）等芯片真实配额，贯通驱动到 AscendCL（207008）与 DFX（EL0009）的全链路映射。"
+    },
+    {
+      "id": "K2",
+      "name": "Piecewise / Breakable 流资源乘数爆炸定量核算公式",
+      "summary": "掌握“基线常驻流 + 桶数 × 每桶分段数 × 分叉流系数 × 满深级联倍率”的精准计算模型，能够反推任意深层大模型的安全分桶上限。"
+    },
+    {
+      "id": "K3",
+      "name": "软件 SQ 抖动暗礁与姊妹资源枯竭（207007 Event / 207009 Notify / 207010 Model）",
+      "summary": "理解软件 SQ 活跃集超 1024 引发 Thrashing 的根因，并辨析内存事件池缓解 207007、图尾 Notify 3000 次重试回收缓解 EL0010/207009 的底层机制。"
+    },
+    {
+      "id": "K4",
+      "name": "ACLGraph 高发环境配置与 API 禁令排障（TASK_QUEUE / pin_memory / EE1006 / 107027）",
+      "summary": "全面排查 TASK_QUEUE_ENABLE=2、pin_memory_expandable_segments 脏回收、入口参数校验（EE1006/EE1011）及嵌套条件子图复用轮转流池撞 107027 的避坑要点。"
+    },
+    {
+      "id": "K5",
+      "name": "嵌套条件捕获树与祖先释放法则（NPUGraphMemory::CaptureTracker）",
+      "summary": "掌握 CaptureTracker 维护捕获树与流别名复用的机制，严守“子体可释己、祖先可释子、子体禁释祖先与兄弟”的内存释放红线。"
+    },
+    {
+      "id": "K6",
+      "name": "防 207008 / EL0009 生产级六大治理与优雅降级策略",
+      "summary": "掌握单全图替代分段、稀疏黄金分桶、大 Batch 优雅退回 Eager、Super-Kernel 消级联流、显式 reset 与启动预检核算等全套生产止血方案。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 硬件红线与错误码溯源",
+      "title": "经典生产噩梦 207008 / EL0009 从何而来？昇腾硬件流配额真相大起底",
+      "k_ids": [
+        "K1",
+        "K3"
+      ],
+      "body_html": "\n<p>在将大模型推理服务从 NVIDIA GPU 平滑迁移到华为昇腾 NPU 的生产实践中，几乎每一位基础设施工程师都曾在启动大规模 Piecewise 或多桶图捕获时，撞上过那行令人心惊肉跳的红色报错：<strong><code>ACL error 207008</code></strong> 以及紧随其后的 DFX 错误码 <strong><code>EL0009: The stream resources are insufficient（流资源不足）</code></strong>！</p>\n<p>为什么同样一套配置在 NVIDIA H100/B200 上跑得风生水起，到了昇腾 910B/910C 上却在启动阶段就地“爆流”？答案深藏在开源 <code>cann-runtime</code> 的芯片设备属性注册表与资源池源码中：</p>\n<ul>\n  <li><strong>第一道硬红线——单卡物理流与硬件 SQ 总量上限：</strong>在昇腾芯片的 Stars 硬件调度器中，每条活跃的常规物理流或下沉模型内部捕获流，最终都必须映射到芯片片上极其宝贵的<strong>物理提交队列与完成队列（SQ/CQ）控制块</strong>。查阅开源芯片配置表可知：<strong>Ascend 910B / 910C 芯片单卡可分配的最大物理流数量硬顶为 2038 条</strong>（芯片物理总量 2048 扣除系统核心预留槽位），Ascend 950 为 2016 条，而边缘/推理小卡甚至只有数百条！一旦驱动层 <code>NormalSqCqAllocate</code> 分配失败，便自底向上穿透四层软件栈：驱动返回无流资源 → Runtime 内部错误码 <code>0x0702001A</code> → AscendCL 与 <code>torch_npu</code> 抛出错误码 <strong><code>207008</code></strong> → CANN DFX 错误管理器统一报出经典诊断码 <strong><code>EL0009</code></strong>。</li>\n  <li><strong>第二道暗礁——软件 SQ 动态绑定池上限（1024）与抖动毛刺：</strong>即便芯片与驱动开启了软件 SQ 虚拟化（使逻辑可分配流数上限放宽至 32,768 条，暂时躲过了捕获阶段的立刻崩溃），但在真正重放执行期，设备级动态 SQ/CQ 资源池的硬容量上限仍然被常量锁定在 <strong><code>1024</code> 条</strong>！如果活跃工作集（同时轮番被线上流量命中的热点图段总流数）超过 1024，运行时就会被迫高频触发空闲模型的解绑与再绑定回收，引发严重的 <strong>SQ 抖动（Thrashing）</strong>尾延迟尖刺；而如果并发在途执行（引用计数均大于 0）的流数超限或单张巨图本身流数超过 1024，照样会彻底失败！</li>\n  <li><strong>三枚同源“姊妹”资源枯竭定时炸弹：</strong>除了 <code>207008 / EL0009</code>（流/SQ 不足）之外，过度分段捕获还会连带逼近另外三个片上硬件槽位池：① <strong><code>207007</code>（Event 事件资源不足）</strong>——好在 12.1 节剖析过，开源 ACLGraph 捕获期已采用 8 位可扩展内存事件池虚拟化，彻底化解了捕获期的硬事件表枯竭危机；② <strong><code>207009 / EL0010</code>（Notify 通知资源不足）</strong>——每张捕获模型在封图结尾（<code>ModelEndGraph</code>）及存在显式添加流时都必须消耗片上稀缺的硬件 Notify 通知号（尽管开源代码专门内置了最多重试 3000 次回收空闲模型 Notify 的求生循环，但数千个分段模型依然可能将其压垮）；③ <strong><code>207010</code>（Model 模型句柄资源不足）</strong>——每个 Piecewise 子图段在底层都是一个独立的 <code>ModelRI / CaptureModel</code>，切分过细会同步吃光单卡可同时驻留的模型总数配额！</li>\n</ul>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块二 · 乘数爆炸定量核算模型",
+      "title": "精确到个位数的定量核算：为何 64 层大模型开启 Piecewise × 32 桶必然击穿 2038 红线？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "\n<p>面对昇腾硬件队列配额约束，靠“拍脑袋试错”去调参是最危险的运维方式。合格的系统架构师必须熟练掌握一套<strong>精确到个位数的图模式流资源定量核算公式</strong>，在敲下启动命令之前就把生死线算得明明白白：</p>\n<p><strong>单卡静态图总流需求公式：</strong>总流需求量等于<strong>进程基线常驻流</strong>，加上<strong>捕获分桶数</strong>乘以<strong>单桶静态分段数</strong>，再乘以<strong>每段跨流分叉系数</strong>以及<strong>单段满深级联扩展倍率</strong>，即：<code>N_total = N_base + B × S × (1 + K_fork) × M_cascade</code>。</p>\n<ul>\n  <li><strong>基线常驻流（<code>N_base</code>）：</strong>尚未开启任何图模式前，系统就已经固定占用的物理流，包括上下文默认流、常规计算流、异步数据拷贝/预上传流、分布式 TP/EP/DP 集合通信（HCCL）流以及性能监控/日志流。在 8 卡或 16 卡分布式大模型集群中，<code>N_base</code> 通常介于 <strong>32 ~ 128 条</strong>之间。</li>\n  <li><strong>捕获分桶数（<code>B</code>）：</strong>为了适配动态并发批次或 Prefill Token 长度而预捕获的离散形状桶总数。很多 CUDA 推理服务习惯配 32 个甚至 50 个极密分桶。</li>\n  <li><strong>单桶静态分段数（<code>S</code>）：</strong>单全图模式（Full Graph + UpdatableGraph 或设备自治）下 <code>S = 1</code>；而一旦开启 Piecewise 或 Breakable 分段，若在每层 Transformer 的注意力算子处切 1 刀，则 <code>L</code> 层模型将瞬间裂变为 <strong><code>S = L + 1</code></strong> 个独立捕获段（若每层在注意力和 MoE 处切 2 刀，更是飙升至 <code>S = 2L + 1</code>）！</li>\n  <li><strong>跨流分叉系数（<code>1 + K_fork</code>）与满深级联倍率（<code>M_cascade</code>）：</strong>每段内若通过事件分叉出 <code>K_fork</code> 条并发辅助流（如通信计算重叠辅流），流数直接乘以 <code>1 + K_fork</code>；而如果单条捕获流内录制的单 SQE 任务数超过了芯片有效深度（Ascend 910B/910C 为 2013），则会按向上取整 <code>ceil(任务数 / 2013)</code> 触发满深级联扩展，单流变多流！</li>\n</ul>\n<p><strong>经典生产血案现场代入验算：</strong>假设在 Ascend 910B 上部署一个 64 层大模型，基线流 <code>N_base = 60</code>，沿用 CUDA 习惯开启 Piecewise（每层切 1 刀得 <code>S = 65</code> 段）并配置 <code>B = 32</code> 个 Batch 分桶（暂不考虑多流分叉与级联，二者均取 1）。代入公式立即算出：<code>N_total = 60 + 32 × 65 × 1 × 1 = 2,140 条</code>！对照 910B 物理流硬上限 <strong>2,038 条</strong>，结果一目了然：在未开软件 SQ 时，系统撑不到第 31 个桶的第 29 段就会瞬间撞墙，当场抛出 <strong><code>207008 / EL0009</code></strong> 崩溃！如果该模型还带 1 条并发通信辅助流（乘以 2），总需求直接飙上 4,220 条，不到一半桶数就会腰斩！由此我们可以立刻反推出<strong>最大安全分桶数公式</strong>：<code>B_max = floor( (N_limit - N_base) / (S × (1 + K_fork) × M_cascade) )</code>——若以 1024 作为软件 SQ 零抖动热池红线，64 层单流分段模型最多仅能稳态容纳 <code>floor((1024 - 60) / 65) = 14</code> 个热桶！</p>\n",
+      "svg": "<svg viewBox=\"0 0 880 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"332\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">昇腾 910B/910C 流配额水位线与 Piecewise 乘数爆炸触发 207008 / EL0009 定量图解</text>\n\n  <!-- Formula Banner -->\n  <rect x=\"20\" y=\"44\" width=\"840\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"71\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">总流需求核算公式：N_total = N_base + B(桶数) × S(每桶分段数) × (1 + K_fork) × M_cascade(级联倍率)</text>\n\n  <!-- Horizontal Bar Chart Area -->\n  <rect x=\"20\" y=\"102\" width=\"840\" height=\"218\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n\n  <!-- Waterline 1: Software SQ Pool 1024 -->\n  <line x1=\"440\" y1=\"112\" x2=\"440\" y2=\"306\" stroke=\"var(--warning)\" stroke-width=\"1.6\" stroke-dasharray=\"5 3\"/>\n  <text x=\"440\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">软件 SQ 动态池上限: 1024</text>\n\n  <!-- Waterline 2: Physical Stream Max 2038 -->\n  <line x1=\"720\" y1=\"112\" x2=\"720\" y2=\"306\" stroke=\"var(--error)\" stroke-width=\"2\" stroke-dasharray=\"6 3\"/>\n  <text x=\"720\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">910B/C 物理流红线: 2038</text>\n\n  <!-- Bar 1: Full + UpdatableGraph -->\n  <text x=\"34\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① 单全图 Updatable</text>\n  <text x=\"34\" y=\"185\" font-size=\"12\" fill=\"var(--muted-foreground)\">32桶 × 1段 × 2级联 + 60</text>\n  <rect x=\"210\" y=\"154\" width=\"56\" height=\"28\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"276\" y=\"173\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">124 条流（安全裕度 93.9% ✓）</text>\n\n  <!-- Bar 2: Breakable Sparse Buckets -->\n  <text x=\"34\" y=\"220\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② Breakable 稀疏桶</text>\n  <text x=\"34\" y=\"237\" font-size=\"12\" fill=\"var(--muted-foreground)\">10桶 × 65段 + 60基线</text>\n  <rect x=\"210\" y=\"206\" width=\"166\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"386\" y=\"225\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">710 条流（低于 1024 零抖动 ✓）</text>\n\n  <!-- Bar 3: Piecewise 32 Buckets (Explodes!) -->\n  <text x=\"34\" y=\"272\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ Piecewise 64层×32桶</text>\n  <text x=\"34\" y=\"289\" font-size=\"12\" fill=\"var(--muted-foreground)\">32桶 × 65段 + 60基线</text>\n  <rect x=\"210\" y=\"258\" width=\"548\" height=\"28\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.22\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"484\" y=\"277\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">2,140 条流 → 击穿 2038 物理上限，当场报 207008 / EL0009 崩溃!</text>\n</svg>",
+      "svg_caption": "图 12.4-1：昇腾 910B/910C 物理流红线（2038）与软件 SQ 活跃池上限（1024）对比三种图模式流需求定量核算"
+    },
+    {
+      "badge": "模块三 · 环境、API 与捕获树避坑全景",
+      "title": "避开生产级四大隐蔽雷区：环境变量冲突、API 红线、流池撞车与捕获树祖先释放法则",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "\n<p>除了声势浩大的 <code>EL0009</code> 流配额爆炸之外，真实生产环境部署昇腾 ACLGraph（以及 <code>torch_npu</code> 高级特性如条件图分支）还潜伏着四颗极其隐蔽的“踩坑暗雷”，每一颗在开源源码中都写着血泪教训：</p>\n<ol>\n  <li><strong>暗雷一——二级异步任务队列 <code>TASK_QUEUE_ENABLE=2</code> 与可扩展锁页内存冲突：</strong>在 <code>torch_npu</code> 的捕获入口（<code>NPUGraph::capture_begin</code>）中，高悬着两条强制拦截检查：① <strong>严禁在 <code>TASK_QUEUE_ENABLE=2</code> 下开启 ACLGraph 捕获</strong>，必须通过环境变量降回 <code>1</code> 或 <code>0</code>（因二级异步队列会打乱捕获态状态查询与任务拦截边界）；② <strong>严禁在开启 <code>pin_memory_expandable_segments=True</code> 时进行图捕获</strong>！因为昇腾可扩展主机锁页内存分配器覆写了分配与回收流程，尚未接入基础主机缓存分配器的图私有内存池机制，会导致捕获期申请的主机锁页块在捕获后被错误回收复写，进而在图重放执行主机到设备拷贝时制造极难排查的静默数据损坏！</li>\n  <li><strong>暗雷二——ACLGraph 入口状态与流属性错误码（<code>EE1006 / EE1011</code>）：</strong>开源 <code>api_error_aclgraph.cc</code> 构筑了严格的入口防护网：若传入不支持图捕获的特殊流属性，立即抛出 <code>EE1011</code>；若在捕获态流上误调任务更新接口、在非捕获流上误调开启任务组、或试图向非 ACLGraph 传统离线模型添加捕获流，全部立刻拦截抛出 <code>EE1006</code>；而对已绑定其他模型的流调用更新流接口则会直接报 <code>RT_ERROR_STREAM_MODEL</code>。</li>\n  <li><strong>暗雷三——嵌套条件子图复用轮转流池引发 <code>107027</code> 撞车与子流泄漏：</strong>在支持设备侧条件节点（IF / WHILE 子图）的高阶 ACLGraph 中，每进入一层嵌套条件体就需要一条独立的子捕获流。如果直接从框架有限大小的共享轮转流池里捞流，一旦条件分支嵌套较深，流池回绕就会不幸捞回<strong>正处于外层捕获活跃态的根流</strong>，导致底层捕获接口当场撞出错误码 <strong><code>107027</code></strong>！为此，<code>torch_npu</code> 专门采用自建并由 RAII 包装类托管的独立底层流（<code>OwnedNPUStream</code>）：进入条件体时现建流，退出条件体、遭遇异常展开或调用图重置（<code>reset</code>）时由析构函数无条件调用强制销毁流接口归还驱动，既杜绝了 <code>107027</code> 撞车，又严防异常退出导致子流永久泄漏逐步累积成 <code>EL0009</code>！</li>\n  <li><strong>暗雷四——嵌套捕获树内存释放的“祖先法则”（<code>CaptureTracker</code>）：</strong>当外层主图与内层 IF/WHILE 条件子图共享同一个私有图内存池时，动态分支里可能会出现“在条件分支外申请的张量，却在条件分支内部被释放”的危险写法！想想重放时的后果：如果某拍条件判断为假（分支根本没执行），该块内存就没被释放；或者分支为真时提前释放了外层分支后面还要读的内存，必然踩爆显存！为此，<code>NPUGraphMemory.cpp</code> 中的 <strong>捕获追踪器（<code>CaptureTracker</code>）</strong> 构建了一棵严格的捕获树，为每一块池内分配的显存精准记账其归属捕获编号，并在释放时严格审计<strong>祖先释放法则</strong>：① 子体释放自己内部新分配的块——<strong>合法</strong>；② 子体正常结束时，尚未释放的存活块所有权自动上移归属父捕获，随后由父/祖先捕获释放——<strong>合法</strong>；③ <strong>子条件体试图释放祖先捕获或兄弟条件体分配的块——绝对非法</strong>！一旦抓到违规释放，追踪器递增非法释放计数，封图瞬间立即触发 <code>reset()</code> 销毁整个 <code>ModelRI</code> 与私有池并报错拒收，把悬空指针扼杀在摇篮之中！</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块四 · 六大生产治理与优雅降级策略",
+      "title": "彻底根治 207008 / EL0009：生产级六大定量治理手段与优雅降级决策树",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n<p>掌握了配额核算公式与全栈排障地图后，我们在大规模昇腾推理集群上线前，即可通过以下<strong>六大系统工程组合拳</strong>彻底封死 <code>207008 / EL0009</code> 爆发路径，做到既不牺牲性能、又永不崩溃：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>治理策略维度</th>\n        <th>核心工程动作</th>\n        <th>流/SQ 配额削减量化效果与权衡</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>① 架构降维（首选治本）</strong></td>\n        <td>Decode 阶段坚决用单全图（Full + UpdatableGraph 或 DSA/V4/QSA 设备自治）替代 Piecewise 分段</td>\n        <td>单桶分段数 <code>S</code> 由 <code>L+1</code>（如 65/81）骤降至 <strong>1</strong>，流配额与 Model/Notify 消耗立降 <strong>65~80 倍</strong>！</td>\n      </tr>\n      <tr>\n        <td><strong>② 稀疏黄金分桶 + 大批降级</strong></td>\n        <td>摒弃 32~50 个密桶，按生产请求分布与 2 的幂次精选 10~16 个黄金桶；超过阈值（如 BS &gt; 64/128）的大批次直接回退常规 Eager</td>\n        <td>大模型在超大 Batch 下本就进入计算受限区（Compute Bound），回退 Eager 几乎零性能损失，却省下过半流配额与巨额私池显存</td>\n      </tr>\n      <tr>\n        <td><strong>③ 软件 SQ 池化 + 热集控流</strong></td>\n        <td>确认芯片、TS 固件与驱动开启软件 SQ 动态绑定，同时用反推公式将高频热工作集流数严控在 <strong>1024 以内</strong></td>\n        <td>放宽静态逻辑流上限至 32,768 防启动崩，控热集 ≤ 1024 彻底消除高频换入换出导致的 SQ 抖动毛刺</td>\n      </tr>\n      <tr>\n        <td><strong>④ Super-Kernel 消除满深级联</strong></td>\n        <td>对接近或略超 2013 任务深度的巨图启用 CANN Super-Kernel 超核融合，压减总 SQE 并自动销毁空级联流</td>\n        <td>既消核间 HBM 访存提速，又将满深级联倍率 <code>M_cascade</code> 由 2~3 压回 1~2，隐性释放成倍硬件 SQ</td>\n      </tr>\n      <tr>\n        <td><strong>⑤ 及时显式 <code>reset()</code> 杜绝泄漏</strong></td>\n        <td>在图模式热更新、捕获异常回滚及禁用 Python 循环 GC（<code>freeze_gc</code>）场景下，主动遍历全部段图调用 <code>reset()</code></td>\n        <td>因冻结 GC 会阻止循环引用图对象析构，必须显式释放 <code>ModelRI</code>、物理 SQ、Notify 与 <code>OwnedNPUStream</code></td>\n      </tr>\n      <tr>\n        <td><strong>⑥ 启动期配额预检与动态缩桶</strong></td>\n        <td>捕获会话开始前先调用 Runtime 查询接口获取单卡当前真实可用流余量，按核算公式自动校验并按需裁剪尾部大桶或降级为非分段</td>\n        <td>把不可预测的运行期 <code>207008 / EL0009</code> 崩溃转化为确定、可观测、可兜底的启动期优雅降级</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": "<svg viewBox=\"0 0 880 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"307\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">ACLGraph 生产级异常排查与防 207008 / EL0009 优雅降级决策树</text>\n\n  <!-- Root -->\n  <rect x=\"256\" y=\"46\" width=\"368\" height=\"44\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"65\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">昇腾 ACLGraph 启动捕获或重放异常告警</text>\n  <text x=\"440\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按错误码分流定界：207008/009/010 vs EE1006/1011 vs 107027/Mem</text>\n\n  <!-- Three Branches -->\n  <line x1=\"330\" y1=\"90\" x2=\"150\" y2=\"122\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"440\" y1=\"90\" x2=\"440\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"550\" y1=\"90\" x2=\"730\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Branch 1: Resource Exhaustion -->\n  <rect x=\"20\" y=\"128\" width=\"268\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"154\" y=\"150\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">分支 A：207008 / EL0009 / 207009</text>\n  <text x=\"34\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• 根因：流/SQ、Notify 或 Model 耗尽</text>\n  <text x=\"34\" y=\"196\" font-size=\"12\" fill=\"var(--foreground)\">① Decode 换单全图+Updatable</text>\n  <text x=\"34\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">② 缩减分桶数 B，大桶降级 Eager</text>\n  <text x=\"34\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">③ 开启软件 SQ 并控热集 &lt;= 1024</text>\n  <text x=\"34\" y=\"262\" font-size=\"12\" fill=\"var(--foreground)\">④ Super-Kernel 压缩级联流</text>\n  <text x=\"34\" y=\"284\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">⑤ 弃图及时显式调用 reset() 回收</text>\n\n  <!-- Branch 2: Env & API Violations -->\n  <rect x=\"306\" y=\"128\" width=\"268\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"440\" y=\"150\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">分支 B：配置与 API 禁令（EE1006）</text>\n  <text x=\"320\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• TASK_QUEUE_ENABLE=2 → 报错</text>\n  <text x=\"320\" y=\"194\" font-size=\"12\" fill=\"var(--warning)\">  改设 TASK_QUEUE_ENABLE=1 或 0</text>\n  <text x=\"320\" y=\"216\" font-size=\"12\" fill=\"var(--foreground)\">• pin_memory_expandable 冲突</text>\n  <text x=\"320\" y=\"236\" font-size=\"12\" fill=\"var(--warning)\">  须从 ALLOC_CONF 中移除</text>\n  <text x=\"320\" y=\"258\" font-size=\"12\" fill=\"var(--foreground)\">• 禁默认流 / 禁捕获态调更新</text>\n  <text x=\"320\" y=\"282\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">• 嵌套条件子图自建独立流防 107027</text>\n\n  <!-- Branch 3: Memory & Conditional Scope -->\n  <rect x=\"592\" y=\"128\" width=\"268\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"726\" y=\"150\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">分支 C：捕获树内存非法释放</text>\n  <text x=\"606\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• CaptureTracker 严守祖先法则：</text>\n  <text x=\"606\" y=\"196\" font-size=\"12\" fill=\"var(--success)\">  ✓ 子体可释放子体自分配内存</text>\n  <text x=\"606\" y=\"218\" font-size=\"12\" fill=\"var(--success)\">  ✓ 祖先可释放子体上移存活块</text>\n  <text x=\"606\" y=\"240\" font-size=\"12\" fill=\"var(--error)\">  ✗ 严禁子体释放祖先或兄弟块</text>\n  <text x=\"606\" y=\"262\" font-size=\"12\" fill=\"var(--foreground)\">• 违规计数 &gt; 0 立即 reset 拒图</text>\n  <text x=\"606\" y=\"284\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">• 条件子图内亦禁止带状态 RNG</text>\n</svg>",
+      "svg_caption": "图 12.4-2：昇腾 ACLGraph 全栈报错快速定界与防 207008 / EL0009 生产级优雅降级决策树"
+    }
+  ],
+  "sandbox": {
+    "title": "Piecewise 触发 207008 / EL0009 爆流事故重演与生产级六步排障调优沙盘",
+    "subtitle": "5 步交互演化：从 Ascend 910B/910C 硬件基线盘点，到照搬 CUDA 64 层 × 32 桶 Piecewise 引爆 EL0009，再到深挖软件 SQ/环境/捕获树暗礁与架构改造满血验收",
+    "steps": [
+      {
+        "badge": "步骤 1 · 硬件配额基线盘点",
+        "title": "核定 Ascend 910B/910C 物理流红线（2038）与进程常驻基线流",
+        "desc": "启动 8 卡 TP/EP 推理服务前先摸清家底：Ascend 910B/910C 芯片单卡最大物理流上限为 2,038 条，软件 SQ 动态池上限为 1,024 条，单流有效深度 2,013。扣除默认流、常规计算流与 HCCL 分布式通信流等基线 N_base ≈ 60 条后，留给图模式的物理流净额为 1,978 条。",
+        "metrics": [
+          {
+            "label": "芯片物理流硬上限",
+            "value": "2,038 条 (910B/C)",
+            "tone": "primary"
+          },
+          {
+            "label": "软 SQ 活跃热池上限",
+            "value": "1,024 条",
+            "tone": "warning"
+          },
+          {
+            "label": "进程基线常驻流 N_base",
+            "value": "60 条 (含 HCCL)",
+            "tone": "primary"
+          },
+          {
+            "label": "图模式物理流净余量",
+            "value": "1,978 条",
+            "tone": "success"
+          }
+        ],
+        "status_line": "家底已清：在任何分段捕获启动前，所有图段流总和绝不可盲目越过净配额防线。",
+        "points": [
+          "多卡分布式部署（TP/EP/DP）会额外消耗数十条 HCCL 集合通信物理流，切忌把 2038 当成全归图模式独享。",
+          "Ascend 950 物理流上限为 2016，边缘/端侧芯片仅数十至数百条，上线前务必通过 GetMaxStreamAndTask 查询实机规格。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：服务冷启动基线盘点 —— 核定 Ascend 910B/910C 物理流硬上限与系统常驻流</text>\n\n  <rect x=\"24\" y=\"54\" width=\"254\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"151\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">芯片底层硬件规格（910B/C）</text>\n  <text x=\"38\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 物理流上限: 2,038 条</text>\n  <text x=\"38\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 软件 SQ 池上限: 1,024 条</text>\n  <text x=\"38\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 单流有效深度: 2,013 任务</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 软件逻辑流上限: 32,768 条</text>\n\n  <line x1=\"278\" y1=\"114\" x2=\"314\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"320\" y=\"54\" width=\"268\" height=\"120\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"454\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">进程基线常驻流（N_base ≈ 60）</text>\n  <text x=\"334\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 默认流 + 常规计算/拷贝流: ~16</text>\n  <text x=\"334\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• HCCL TP/EP/DP 集合通信流: ~32</text>\n  <text x=\"334\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 日志、监控与辅助上传流: ~12</text>\n  <text x=\"334\" y=\"164\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">• 均长期占用物理 SQ 不释放</text>\n\n  <line x1=\"588\" y1=\"114\" x2=\"624\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"630\" y=\"54\" width=\"226\" height=\"120\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"743\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">图模式可用净配额</text>\n  <text x=\"743\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">1,978 条物理流</text>\n  <text x=\"743\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">软 SQ 活跃热池上限 1,024</text>\n  <text x=\"743\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">捕获前可调接口先查余量</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">上线第一步：永远先扣除基线通信与系统流 N_base，再核算图模式的真实可用净预算！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 照搬密桶引发爆流",
+        "title": "64 层 Piecewise（65 段）× 32 桶 = 2,140 流，第 31 桶当场报 207008 / EL0009！",
+        "desc": "工程师直接照搬 CUDA H100 的启动参数：64 层大模型开启 Piecewise（每层注意力切 1 刀得 S=65 段）并捕获 B=32 个 Batch 桶。在未开启软件 SQ 时，总需求 60 + 32 × 65 = 2,140 > 2,038！系统刚录到第 31 桶第 29 段，物理流配额归零，驱动层逐级抛爆 207008 / EL0009！",
+        "metrics": [
+          {
+            "label": "总流需求核算结果",
+            "value": "2,140 条 (&gt;2038!)",
+            "tone": "warning"
+          },
+          {
+            "label": "爆流触发位置",
+            "value": "第 31 桶第 29 段",
+            "tone": "warning"
+          },
+          {
+            "label": "AscendCL 返回错误码",
+            "value": "207008",
+            "tone": "warning"
+          },
+          {
+            "label": "DFX 错误管理码",
+            "value": "EL0009 (流不足)",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "经典事故复现：若段内还有跨流通信辅流（×2），甚至在第 16 桶就提前阵亡！",
+        "points": [
+          "乘数爆炸公式 N_total = N_base + B × S × (1 + K_fork) × M_cascade 是排查昇腾图模式爆流的第一黄金利器。",
+          "驱动 NO_STREAM_RESOURCES → Runtime 0x0702001A → ACL 207008 → DFX EL0009 是一条完整的四层穿透链路。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：照搬 CUDA 密分桶分段配置 —— 64 层 Piecewise × 32 桶引发流数乘数爆炸</text>\n\n  <rect x=\"24\" y=\"54\" width=\"268\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"158\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">未经适配的 CUDA 迁移配置</text>\n  <text x=\"38\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 模型深度：64 层 Transformer</text>\n  <text x=\"38\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• Piecewise 切图：S = 65 段/桶</text>\n  <text x=\"38\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获 Batch 分桶：B = 32 个桶</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">• 尚不含多流分叉（按 1 计算）</text>\n\n  <line x1=\"292\" y1=\"114\" x2=\"328\" y2=\"114\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"334\" y=\"54\" width=\"272\" height=\"120\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"470\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">乘数爆炸：32 × 65 = 2,080 段！</text>\n  <text x=\"348\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 第 1 ~ 30 桶累计捕获 1,950 段</text>\n  <text x=\"348\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 加上基线 60 条 = 2,010 条物理流</text>\n  <text x=\"348\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 捕获到第 31 桶第 29 段时：</text>\n  <text x=\"348\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">  累计 2,039 &gt; 2,038 直接撞墙！</text>\n\n  <line x1=\"606\" y1=\"114\" x2=\"642\" y2=\"114\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"648\" y=\"54\" width=\"208\" height=\"120\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.20\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"752\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">当场抛出致命崩溃</text>\n  <text x=\"752\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">ACL 错误码 207008</text>\n  <text x=\"752\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">DFX 告警码 EL0009</text>\n  <text x=\"752\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Insufficient Stream</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">警钟长鸣：若段内还有 1 条分叉辅流（×2），甚至在第 16 个桶就会腰斩崩溃！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 深挖隐蔽暗礁与红线",
+        "title": "排查软 SQ 抖动、207009 Notify 枯竭、环境冲突与捕获树祖先释放红线",
+        "desc": "仅打开软件 SQ 虽把逻辑流顶限抬到 32,768 躲过了启动崩，但 2,080 个分段热切仍远超 1,024 动态池引发严重 SQ 抖动，同时逼近 Notify（207009/EL0010）与 Model（207010）配额！此外还必须逐一排查 TASK_QUEUE_ENABLE=2、pin_memory_expandable 冲突、条件子图流撞 107027 与 CaptureTracker 非法跨层释放。",
+        "metrics": [
+          {
+            "label": "软 SQ 活跃热切压力",
+            "value": "2,080 vs 1,024 池",
+            "tone": "warning"
+          },
+          {
+            "label": "姊妹资源枯竭告警",
+            "value": "207009/207010 风险",
+            "tone": "warning"
+          },
+          {
+            "label": "环境红线排查项",
+            "value": "TASK_QUEUE != 2",
+            "tone": "primary"
+          },
+          {
+            "label": "内存捕获树准则",
+            "value": "禁子释祖先/兄弟块",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "全栈排雷完成：软件 SQ 是弹性安全垫而非无限灵丹，必须从架构根源压减总流数！",
+        "points": [
+          "Notify 枯竭（207009/EL0010）虽有 BuildSqCq 最多 3000 次尝试回收空闲模型 Notify 的兜底，但数千个常驻模型依然危险。",
+          "嵌套条件图若误从固定轮转流池借流，嵌套回绕撞上正捕获的根流即报 107027，必须自建 OwnedNPUStream 离场即毁。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：排查隐蔽连锁踩坑 —— 软件 SQ 抖动、Notify 枯竭（207009）与环境/内存红线</text>\n\n  <rect x=\"22\" y=\"52\" width=\"268\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"156\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">暗礁 ①：软 SQ 抖动与 Notify 耗尽</text>\n  <text x=\"36\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 开软件 SQ 虽允许 32,768 逻辑流</text>\n  <text x=\"36\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 但重放活跃池上限仍锁死 1,024</text>\n  <text x=\"36\" y=\"140\" font-size=\"12\" fill=\"var(--warning)\">• 2,080 段热切换必发 SQ 抖动毛刺</text>\n  <text x=\"36\" y=\"162\" font-size=\"12\" fill=\"var(--error)\">• 还可同步引爆 207009(EL0010) Notify!</text>\n\n  <rect x=\"306\" y=\"52\" width=\"268\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"440\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">暗礁 ②：环境参数与轮转流撞车</text>\n  <text x=\"320\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• TASK_QUEUE_ENABLE=2 → 禁捕</text>\n  <text x=\"320\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• pin_memory_expandable → 脏回收</text>\n  <text x=\"320\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 条件图复用公共流池 → 撞 107027</text>\n  <text x=\"320\" y=\"162\" font-size=\"12\" fill=\"var(--primary)\">• 须自建 OwnedNPUStream 离场即毁</text>\n\n  <rect x=\"590\" y=\"52\" width=\"268\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"724\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">暗礁 ③：嵌套条件捕获树非法释放</text>\n  <text x=\"604\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• CaptureTracker 跟踪每块归属层</text>\n  <text x=\"604\" y=\"120\" font-size=\"12\" fill=\"var(--error)\">• 子条件体误释祖先或兄弟块：</text>\n  <text x=\"604\" y=\"140\" font-size=\"12\" fill=\"var(--error)\">  invalid_capture_free_count &gt; 0</text>\n  <text x=\"604\" y=\"162\" font-size=\"12\" fill=\"var(--primary)\">• 封图立即 reset 拒收以绝悬空指针</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">软件 SQ 只是弹性安全垫而非无限灵丹：必须治本压减总模型与总捕获流数量！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 六大策略架构止血",
+        "title": "单全图降维 + 16 黄金稀疏桶 + Super-Kernel 消级联 + 预检与显式 reset",
+        "desc": "实施系统级架构治本：① Decode 彻底弃用 Piecewise，切回单全图 + UpdatableGraph（S 从 65 暴降至 1！）；② 精选 16 个黄金分桶，BS > 128 大批次本已计算受限直接优雅降级走 Eager；③ 启用 Super-Kernel 压缩 SQE 控制级联倍率；④ 启动期先查配额余量，冻结 GC 时确保异常路径显式调用 reset() 零泄漏。",
+        "metrics": [
+          {
+            "label": "单桶分段数 S 降维",
+            "value": "65 段 → 1 段 (÷65)",
+            "tone": "success"
+          },
+          {
+            "label": "精选黄金分桶数 B",
+            "value": "32 桶 → 16 桶",
+            "tone": "success"
+          },
+          {
+            "label": "大 Batch 降级策略",
+            "value": "BS &gt; 128 走 Eager",
+            "tone": "primary"
+          },
+          {
+            "label": "热更新/异常防泄漏",
+            "value": "显式调用 reset()",
+            "tone": "success"
+          }
+        ],
+        "status_line": "治理方案生效：流资源需求被压缩至原有方案的不到二十分之一，安全裕度极其充裕！",
+        "points": [
+          "大 Batch（如 BS > 128）算子执行时间远超 CPU 发射时间，早已处于 Compute Bound 区，回退 Eager 几乎零性能折损。",
+          "若服务启用了 freeze_gc() 防止捕获抖动，销毁图时必须主动显式遍历调用 reset()，否则循环引用会让底层 ModelRI 和流永久泄漏！"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：架构治本改造 —— 单全图替代分段、稀疏分桶表、Super-Kernel 与预检优雅降级</text>\n\n  <rect x=\"22\" y=\"54\" width=\"200\" height=\"120\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"122\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">策略 1：单全图代分段</text>\n  <text x=\"34\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• Decode 停用 Piecewise</text>\n  <text x=\"34\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 改单全图+Updatable</text>\n  <text x=\"34\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 分段数 S: 65 → 1！</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 瞬间降流 65 倍</text>\n\n  <rect x=\"236\" y=\"54\" width=\"200\" height=\"120\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"336\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">策略 2：稀疏黄金分桶</text>\n  <text x=\"248\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 弃用 50 个密桶</text>\n  <text x=\"248\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 精选 12~16 个黄金桶</text>\n  <text x=\"248\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 特大 Batch 降级 Eager</text>\n  <text x=\"248\" y=\"164\" font-size=\"12\" fill=\"var(--primary)\">• 本已计算受限零损失</text>\n\n  <rect x=\"450\" y=\"54\" width=\"198\" height=\"120\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"549\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">策略 3：超核+软件 SQ</text>\n  <text x=\"462\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• Super-Kernel 减 SQE</text>\n  <text x=\"462\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 压低级联倍率 M_cascade</text>\n  <text x=\"462\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 开启软件 SQ 动态池化</text>\n  <text x=\"462\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">• 严格控热集 &lt;= 1024</text>\n\n  <rect x=\"662\" y=\"54\" width=\"196\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"760\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">策略 4：预检与显式清理</text>\n  <text x=\"674\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 启动先查可用流配额</text>\n  <text x=\"674\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 超预算自动裁剪高桶</text>\n  <text x=\"674\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 冻 GC 时必手动 reset</text>\n  <text x=\"674\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 零流/Notify 泄漏</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">四箭齐发：既保住了图模式极速发射红利，又把系统流占用牢牢钉死在安全绿区内</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 生产上线满血验收",
+        "title": "总流占用从 2,140 骤降至 92 条（占比 4.5%），彻底告别 EL0009 与尾延迟抖动",
+        "desc": "调优版服务重登 Ascend 910B/910C 压测：60 基线 + 16 桶 × 1 段 × 2 级联 = 92 条流（仅占 2038 物理上限 4.5%，远低于 1024 软件 SQ 零抖动水位）。全部 16 个热桶永久命中 BuildSqCq 缓存快路径，零 EL0009、零 Notify 告警、零 SQ 抖动毛刺！",
+        "metrics": [
+          {
+            "label": "最终单卡总流占用",
+            "value": "92 条 (仅占 4.5%!)",
+            "tone": "success"
+          },
+          {
+            "label": "热桶快路径命中率",
+            "value": "100% (零 SQ 抖动)",
+            "tone": "success"
+          },
+          {
+            "label": "207008 / EL0009 告警",
+            "value": "0 次 (彻底根绝)",
+            "tone": "success"
+          },
+          {
+            "label": "Decode P99 尾延迟",
+            "value": "极度平稳低抖动",
+            "tone": "success"
+          }
+        ],
+        "status_line": "圆满闭环：跨平台图模式治理不仅要会写代码，更要会算清硬件队列账本与异常边界！",
+        "points": [
+          "在 Prefill 必须使用 Breakable 分段时，套用 B_max 反推公式严控 Prefill 桶数（如 6~10 桶）同样可稳守 1024 零抖动安全线。",
+          "把配额核算自动化前置到引擎启动校验脚本中，是大规模昇腾推理集群高可用的最佳实践。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：生产调优验收 —— 全卡流资源占用骤降 92%，P99 尾延迟平稳如线</text>\n\n  <rect x=\"24\" y=\"54\" width=\"384\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"216\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">改造前（Piecewise 64层 × 32桶）</text>\n  <text x=\"40\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 静态捕获总流数：2,140 条（硬顶 2,038 必爆！）</text>\n  <text x=\"40\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 独立 ModelRI 模型数：2,080 个（逼近模型/Notify 上限）</text>\n  <text x=\"40\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 即使勉强开软 SQ：活跃热切频繁触发 Thrashing 抖动</text>\n  <text x=\"40\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 结论：服务启动即崩（207008 / EL0009）</text>\n\n  <line x1=\"408\" y1=\"114\" x2=\"454\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"431\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">调优</text>\n\n  <rect x=\"460\" y=\"54\" width=\"396\" height=\"120\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"658\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">改造后（16 黄金桶单全图 + 超核融合 + 预检）</text>\n  <text x=\"476\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 静态捕获总流数：60 + 16 × 1 × 2 = 92 条（仅占 4.5%！）</text>\n  <text x=\"476\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 独立 ModelRI 模型数：仅 16 个（远低于池与 Notify 顶限）</text>\n  <text x=\"476\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 所有 16 桶永久命中 BuildSqCq 快路径，零回收重绑毛刺</text>\n  <text x=\"476\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 结论：零 EL0009、Decode 吞吐满血且 P99 极度平滑 ✓</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">终极铁律：在昇腾平台上设计图模式，流与硬件 SQ 配额的定量预算必须前置到架构评审阶段！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "dictionary": [
+      {
+        "concept": "捕获期 8 位内存事件池虚拟化（防 207007 事件枯竭）",
+        "symbol": "Event::CaptureEventProcess / CaptureWaitProcess / CaptureResetProcess",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/event_capture.cc",
+        "note": "从可扩展内存池申请 8 位地址构造 MemWriteValue/MemWaitValue 与清零复位任务，避免多图常驻耗尽片上硬事件表。"
+      },
+      {
+        "concept": "ACLGraph 入口状态与流属性红线守门员",
+        "symbol": "ApiErrorDecorator::StreamBeginCapture / StreamBeginTaskUpdate / StreamBeginTaskGrp",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/api_error_aclgraph.cc",
+        "note": "前置拦截不支持图捕获的流属性（EE1011）、捕获态误调更新流/非捕获态开任务组（EE1006）及绑模流误用。"
+      },
+      {
+        "concept": "嵌套条件捕获树与祖先释放法则审计器",
+        "symbol": "CaptureTracker::captureBegin / captureEnd / recordFree / isFreeInAllocationCaptureOrAncestor",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUGraphMemory.cpp",
+        "note": "维护根/子条件捕获树与块归属表，检测子条件体非法释放祖先或兄弟块并计数，封图时自动拒收防悬空指针。"
+      },
+      {
+        "concept": "软件 SQ 动态绑定硬件池容量硬顶常量",
+        "symbol": "RT_DEVICE_SQCQ_RES_MAX_NUM (1024U) / DeviceSqCqPool::BatchAllocSqCq",
+        "file": "cann-runtime/src/runtime/core/src/device/device_sq_cq_pool.cc",
+        "note": "限定设备级动态 SQ/CQ 池最大容纳 1024 条物理 SQ/CQ，超限时返回池满错误触发空闲模型回收或报错。"
+      },
+      {
+        "concept": "空闲捕获模型物理 SQ 与 Notify 动态回收器",
+        "symbol": "Context::TryRecycleCaptureModelResource",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/context_standard_soc_aclgraph.cc",
+        "note": "遍历上下文内所有软件 SQ 捕获模型，尝试加锁回收空闲模型（refCount_==0）的 SQ/CQ 与图尾 Notify ID。"
+      },
+      {
+        "concept": "昇腾资源枯竭四联错误码官方字典",
+        "symbol": "207007 / 207008 (EL0009) / 207009 (EL0010) / 207010",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUErrorCodes.h",
+        "note": "完整定义事件、流（SQ）、Notify 与模型四大片上控制面硬件槽位枯竭的 AscendCL 错误码及排障指引。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · 内存事件池防 207007",
+        "title": "event_capture.cc：8 位可扩展内存事件池绕过硬件 Event 上限与自动清零",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/event_capture.cc",
+        "lines": "L20-L122",
+        "explain_html": "<p><strong>为何 Piecewise 极易爆流（207008）却不易爆事件（207007）：</strong>这份真实源码给出了完美答案！如果 ACLGraph 捕获多流分叉时直接占片上有限的硬件事件号，几十张多流图很快就会触发 <code>207007</code> 事件耗尽。开源 CANN Runtime 在捕获期彻底绕开了硬件事件表：<code>CaptureEventProcess</code> 调用 <code>AllocExpandingPoolEvent</code> 从可扩展内存事件池申请 1 字节（8-bit）设备内存地址，封装成 Stars <strong><code>MemWriteValue(1)</code></strong> 任务；<code>CaptureWaitProcess</code> 对同一地址封装 <strong><code>MemWaitValue(1)</code></strong> 任务；封图时再由 <code>CaptureResetProcess</code> 封装 <strong><code>MemWriteValue(0)</code></strong> 自动清零复位，配合 <code>ScopeGuard</code> 异常回滚，既彻底化解 207007 风险，又保证重复重放零竞态。</p>",
+        "code": "// 捕获期事件记录：不占用片上稀缺硬事件号，改从可扩展内存池申领 8-bit 标志位写 1\nrtError_t Event::CaptureEventProcess(Stream * const stm)\n{\n    void *eventAddr = nullptr;\n    rtError_t errorReason;\n    int32_t newEventId = INVALID_EVENT_ID;\n    Device * const dev = stm->Device_();\n    TaskInfo submitTask = {};\n    // 向当前捕获流分配持久化任务槽（可能触发满深级联扩展）\n    TaskInfo *tsk = stm->AllocTask(&submitTask, TS_TASK_TYPE_EVENT_RECORD, errorReason);\n    COND_RETURN_ERROR_MSG_INNER((tsk == nullptr), errorReason, \"Failed to alloc task.\");\n    ScopeGuard tskErrRecycle([&dev, &tsk]() { (void)dev->GetTaskFactory()->Recycle(tsk); });\n\n    // 核心防 207007 秘诀：从可扩展内存事件池申请 8 位设备内存地址，突破硬件事件表上限！\n    rtError_t error = dev->AllocExpandingPoolEvent(&eventAddr, &newEventId);\n    ERROR_RETURN_MSG_INNER(error, \"Capture addr error, retCode=%#x.\", error);\n    eventAddr_ = eventAddr;\n    eventId_ = newEventId;\n\n    // 封装为 Stars 硬件 8-bit 内存写值（写 1）任务提交入捕获模型\n    (void)MemWriteValueTaskInit(tsk, eventAddr, static_cast<uint64_t>(1U));\n    tsk->type = TS_TASK_TYPE_CAPTURE_RECORD;\n    tsk->u.memWriteValueTask.awSize = RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT;\n    error = dev->SubmitTask(tsk);\n    ERROR_RETURN_MSG_INNER(error, \"Failed to submit capture task.\");\n    tskErrRecycle.ReleaseGuard();                              // 提交成功解除异常回收守卫\n    SetRecord(true);\n    return error;\n}\n\n// 捕获期事件等待：读取同一 8-bit 内存地址，封装为 Stars 硬件内存等值（等 1）任务\nrtError_t Event::CaptureWaitProcess(Stream * const stm)\n{\n    Device * const dev = stm->Device_();\n    TaskInfo submitTask = {};\n    rtError_t errorReason;\n    TaskInfo *tsk = stm->AllocTask(&submitTask, TS_TASK_TYPE_STREAM_WAIT_EVENT, errorReason, MEM_WAIT_SQE_NUM);\n    void *eventAddr = this->GetEventAddr();                    // 取出 Record 阶段分配的内存标志地址\n    COND_RETURN_ERROR_MSG_INNER(eventAddr == nullptr, RT_ERROR_EVENT_RECORDER_NULL, \"eventAddr is null.\");\n\n    tsk->type = TS_TASK_TYPE_CAPTURE_WAIT;\n    // Stars 硬件原地等待该 8-bit 设备内存变为 1（不耗 Host CPU，不占硬事件表）\n    rtError_t error = MemWaitValueTaskInit(tsk, eventAddr, 1, 0x0);\n    tsk->u.memWaitValueTask.awSize = RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT;\n    return dev->SubmitTask(tsk);\n}\n\n// 封图尾部事件清零复位：自动向同一 8-bit 地址写 0，杜绝二次重放读取残留 1 抢跑踩踏\nrtError_t Event::CaptureResetProcess(Stream * const stm)\n{\n    void *eventAddr = this->GetEventAddr();\n    rtError_t errorReason;\n    TaskInfo submitTask = {};\n    TaskInfo *tsk = stm->AllocTask(&submitTask, TS_TASK_TYPE_EVENT_RESET, errorReason);\n    (void)MemWriteValueTaskInit(tsk, eventAddr, static_cast<uint64_t>(0)); // 写 0 清零归位\n    tsk->type = TS_TASK_TYPE_MEM_WRITE_VALUE;\n    tsk->u.memWriteValueTask.awSize = RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT;\n    return stm->Device_()->SubmitTask(tsk);\n}"
+      },
+      {
+        "tab_label": "卡 2 · API 入口禁令防线",
+        "title": "api_error_aclgraph.cc：捕获流属性、任务组与更新流状态红线装饰器校验",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/api_error_aclgraph.cc",
+        "lines": "L17-L75, L99-L137",
+        "explain_html": "<p><strong>排障必懂的装饰器防线（<code>EE1006 / EE1011</code>）：</strong>CANN Runtime 采用经典的装饰器模式，在真正进入 <code>ApiImpl</code> 之前先经由 <code>ApiErrorDecorator</code> 把所有非法参数与非法状态挡在门外，避免污染底层硬件队列。精读这段源码能让你一秒看懂线上日志里的 <code>EE1011</code> 和 <code>EE1006</code>：① <code>StreamBeginCapture</code> / <code>StreamEndCapture</code> / <code>StreamAddToModel</code> 均强制检查 <code>StreamFlagIsSupportCapture</code>，不合规流属性直接报 <code>EE1011</code>；② <code>StreamBeginTaskUpdate</code> / <code>EndTaskUpdate</code> 严禁流处于捕获态（否则报 <code>EE1006</code>）且严禁已绑模型的流（报 <code>RT_ERROR_STREAM_MODEL</code>）；③ <code>StreamBeginTaskGrp</code> / <code>EndTaskGrp</code> 则反向要求流<strong>必须</strong>正处于捕获态，否则同样报 <code>EE1006</code> 拦截！</p>",
+        "code": "// 入口守卫 ①：开启流捕获前，强核验捕获模式合法范围与流属性是否支持 ACLGraph\nrtError_t ApiErrorDecorator::StreamBeginCapture(Stream * const stm, const rtStreamCaptureMode mode)\n{\n    NULL_PTR_RETURN_MSG_OUTER(stm, RT_ERROR_INVALID_VALUE);\n    COND_RETURN_AND_MSG_OUTER_WITH_PARAM(((mode >= RT_STREAM_CAPTURE_MODE_MAX) || (mode < RT_STREAM_CAPTURE_MODE_GLOBAL)),\n        RT_ERROR_INVALID_VALUE, mode, \"mode out of range\");\n    // 流标志位不支持图捕获（如受限流）立即拒收，向外报告 DFX 错误码 EE1011\n    COND_RETURN_AND_MSG_OUTER(!StreamFlagIsSupportCapture(stm->Flags()), RT_ERROR_STREAM_INVALID, ErrorCode::EE1011, __func__,\n        StreamFlagsToString(stm->Flags()), \"stream flag\", \"Stream does not support the ACL Graph\");\n    return impl_->StreamBeginCapture(stm, mode);\n}\n\n// 入口守卫 ②：开启 TaskGroup 原位更新前，严禁使用捕获态流或已绑模型的非单算子流\nrtError_t ApiErrorDecorator::StreamBeginTaskUpdate(Stream * const stm, TaskGroup * handle)\n{\n    NULL_PTR_RETURN_MSG_OUTER(stm, RT_ERROR_INVALID_VALUE);\n    NULL_PTR_RETURN_MSG_OUTER(handle, RT_ERROR_INVALID_VALUE);\n    // 处于捕获阶段的流绝不能同时充当更新流，命中即报 EE1006\n    COND_RETURN_AND_MSG_OUTER((stm->IsCapturing()), RT_ERROR_STREAM_CAPTURED, ErrorCode::EE1006,\n        __func__, \"stream during the capture stage\");\n    // 仅允许常规单算子流作为专用更新流，已绑定模型的流直接拒绝\n    COND_RETURN_OUT_ERROR_MSG_CALL(stm->GetModelNum() != 0, RT_ERROR_STREAM_MODEL,\n        \"only support single operator stream.\");\n    return impl_->StreamBeginTaskUpdate(stm, handle);\n}\n\n// 入口守卫 ③：捕获期开启可更新任务组，反向要求目标流必须正处于活跃捕获态\nrtError_t ApiErrorDecorator::StreamBeginTaskGrp(Stream * const stm)\n{\n    NULL_PTR_RETURN_MSG_OUTER(stm, RT_ERROR_INVALID_VALUE);\n    // 未进入流捕获就尝试划定 TaskGroup 立即拦截并报告 EE1006\n    COND_RETURN_AND_MSG_OUTER((!stm->IsCapturing()), RT_ERROR_STREAM_NOT_CAPTURED, ErrorCode::EE1006,\n        __func__, \"stream is not in the capture stage\");\n    return impl_->StreamBeginTaskGrp(stm);\n}"
+      },
+      {
+        "tab_label": "卡 3 · 捕获树祖先释放审计",
+        "title": "NPUGraphMemory.cpp：CaptureTracker 嵌套条件图捕获树与祖先释放法则实现",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUGraphMemory.cpp",
+        "lines": "L13-L69, L98-L134",
+        "explain_html": "<p><strong>彻底杜绝条件子图显存野指针崩溃：</strong>随着 <code>torch_npu</code> 引入与 CUDA Graph 对齐的设备侧 IF/WHILE 条件节点，多层级嵌套图共享同一个私有图内存池成为常态。<code>NPUGraphMemory::CaptureTracker</code> 在分配器层构建了严密的捕获树审计系统：</p><p><strong>三大精妙机制：</strong>① <code>captureBegin</code> 登记父子捕获层级关系，并将子条件体的主捕获流别名为父依赖流（<code>reuse_stream_aliases_</code>），确保分配器安全复用显存；② <code>captureEnd</code> 在子条件体收口时，把子体内分配但尚未释放的存活块所有权<strong>整体上移交给 <code>parent_capture_id</code></strong>，同时把子体累积的非法释放计数向上汇总；③ <code>recordFree</code> 在每次释放块时调用 <code>isFreeInAllocationCaptureOrAncestor</code> 沿父指针一路上溯核验——如果发现某块显存的分配层级不是当前释放层级或其后代（即<strong>子体非法释放了祖先或兄弟条件体的块</strong>），立即递增 <code>invalid_capture_free_count</code>，外层 <code>NPUGraph::capture_end</code> 检测到非零计数立刻调用 <code>reset()</code> 销毁整图并抛错拒收！</p>",
+        "code": "// 子条件捕获结束收口：将子体内仍存活的显存块所有权上移给父捕获，并汇总非法释放计数\nsize_t CaptureTracker::captureEnd(CaptureId_t capture_id) {\n  auto capture_it = capture_tree_.find(capture_id);\n  TORCH_INTERNAL_ASSERT(capture_it != capture_tree_.end(), \"Capture is not registered or has already ended\");\n  const CaptureTreeNode ended_capture = capture_it->second;\n\n  if (ended_capture.parent_capture_id.has_value()) {           // 嵌套条件子图收口分支\n    auto parent_it = capture_tree_.find(*ended_capture.parent_capture_id);\n    // 关键所有权上移：子体退出后仍存活的显存块归属外层父捕获，父捕获此后可合法释放它们\n    for (auto& [_, allocation_capture_id] : block_allocation_captures_) {\n      if (allocation_capture_id == capture_id) {\n        allocation_capture_id = *ended_capture.parent_capture_id;\n      }\n    }\n    parent_it->second.invalid_capture_free_count += ended_capture.invalid_capture_free_count; // 向上传播违规计数\n    reuse_stream_aliases_.erase(ended_capture.primary_stream); // 清理流复用别名\n    capture_tree_.erase(capture_it);\n    captureEnd();\n  } else {                                                     // 根捕获收口：整棵捕获树彻底清理\n    const int erased_active_captures = eraseCaptureTree(ended_capture.root_capture_id);\n    active_captures_ -= erased_active_captures;\n  }\n  return ended_capture.invalid_capture_free_count;             // 返回总违规数，非零将导致 NPUGraph::capture_end 拒图！\n}\n\n// 显存释放审计钩子：核查跨层级释放是否违反“祖先释放法则”\nvoid CaptureTracker::recordFree(const void* block, aclrtStream free_stream) {\n  auto allocation_it = block_allocation_captures_.find(block);\n  if (allocation_it == block_allocation_captures_.end()) { return; }\n\n  const AllocationContext free_context = allocationContext(free_stream);\n  if (free_context.tracked_capture_id.has_value()) {\n    const auto allocation_capture_it = capture_tree_.find(allocation_it->second);\n    const auto free_capture_it = capture_tree_.find(*free_context.tracked_capture_id);\n    // 同属一棵根捕获树，但释放点既不是原分配层级也不是其祖先（即子体误释祖先或兄弟块）→ 记录违规！\n    if (allocation_capture_it != capture_tree_.end() && free_capture_it != capture_tree_.end() &&\n        allocation_capture_it->second.root_capture_id == free_capture_it->second.root_capture_id &&\n        !isFreeInAllocationCaptureOrAncestor(allocation_it->second, *free_context.tracked_capture_id)) {\n      ++free_capture_it->second.invalid_capture_free_count;\n    }\n  }\n  block_allocation_captures_.erase(allocation_it);\n}\n\n// 沿父指针上溯：判断 free_capture_id 是否等于 allocation_capture_id 或为其合法祖先\nbool CaptureTracker::isFreeInAllocationCaptureOrAncestor(CaptureId_t allocation_capture_id, CaptureId_t free_capture_id) const {\n  while (true) {\n    if (allocation_capture_id == free_capture_id) { return true; } // 同层或已上溯命中祖先 → 合法\n    auto it = capture_tree_.find(allocation_capture_id);\n    if (it == capture_tree_.end() || !it->second.parent_capture_id.has_value()) {\n      return false;                                            // 到达根仍未命中 → 属于子释祖先或跨兄弟非法释放！\n    }\n    allocation_capture_id = *it->second.parent_capture_id;     // 继续向父捕获节点上溯\n  }\n}"
+      }
+    ],
+    "intro": "本节源码对照锚定 cann-runtime 的 Ascend 910B/910C 硬件配额配置（dev_info_reg.cc）、软件 SQ 动态池（device_sq_cq_pool.cc）、ACLGraph 错误处理与事件捕获（api_error_aclgraph.cc / event_capture.cc）以及 torch_npu 的 NPUGraphMemory.cpp，从源码层面定量还原 207008 / EL0009 流资源枯竭机理与优雅降级策略。"
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在华为昇腾平台上，当应用程序抛出 AscendCL 错误码 `207008` 以及 DFX 错误码 `EL0009 (Insufficient_Stream_Resources)` 时，表明芯片的物理流或硬件 SQ 提交队列配额已被耗尽。",
+        "ans": "T",
+        "ok": "错误码穿透链路准确无误！DRV_ERROR_NO_STREAM_RESOURCES → Runtime 0x0702001A → ACL 207008 → DFX EL0009，直指硬件流/SQ 配额耗尽。",
+        "bad": "正确！207008 与 EL0009 正是昇腾平台最经典的流/硬件 SQ 资源不足报错对。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 Ascend 910B（单卡物理流硬上限 2038，未开启软件 SQ）上部署一个 64 层大模型：若进程基线常驻流为 60 条，采用每层切 1 刀的 Piecewise 分段（每桶 65 段，纯单流不级联）并预捕获 32 个 Batch 桶，总共仅需 2010 条流，不会触发 `EL0009` 报错。",
+        "ans": "F",
+        "ok": "口算精算快准狠！60 + 32 × 65 = 60 + 2080 = 2140 > 2038，不仅超限，而且在第 31 个桶就地爆流抛 207008 / EL0009！",
+        "bad": "算错了！代入公式：N_total = 60 + 32 × 65 = 2140 条，已明显超过 910B 单卡 2038 物理流红线，必然触发 EL0009！"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "只要在昇腾 910B/910C 上开启了软件 SQ 动态绑定模式（逻辑流上限放宽至 32768），就可以毫无顾忌地创建 3000 个高频轮番重放的热点 Piecewise 子图段，且完全不会产生任何尾延迟抖动或 Notify 资源紧张风险。",
+        "ans": "F",
+        "ok": "系统全局观拉满！软件 SQ 设备池硬顶为 RT_DEVICE_SQCQ_RES_MAX_NUM = 1024，3000 个热点段轮番切换必发严重 SQ 抖动（Thrashing），还会逼近 207009/EL0010（Notify）与 207010（Model）配额！",
+        "bad": "极其危险的误解！软件 SQ 活跃物理池上限仅为 1024，超限热切会产生剧烈重绑抖动，同时每个分段模型还要消耗 Model 与 Notify 槽位。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 `torch_npu` 的 `NPUGraph::capture_begin` 中，出于正确性与内存安全考虑，强制禁止在环境变量 `TASK_QUEUE_ENABLE=2` 或 `PYTORCH_NPU_ALLOC_CONF` 含 `pin_memory_expandable_segments=True` 时启动 ACLGraph 捕获。",
+        "ans": "T",
+        "ok": "生产避坑手册烂熟于心！这两条硬断言位于 NPUGraph.cpp 第 238-253 行，前者防二级队列破坏捕获边界，后者防可扩展锁页分配器误回收捕获期主机块导致重放数据损坏！",
+        "bad": "正确！使用 ACLGraph 时必须确保 TASK_QUEUE_ENABLE 为 1 或 0，且关闭 pin_memory_expandable_segments。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "根据 `torch_npu` 中 `NPUGraphMemory::CaptureTracker` 的捕获树内存释放规则，如果外层根捕获分配了一块显存张量 A，内层的 IF 条件分支子体可以直接释放张量 A，系统认为这是合法的内存复用行为。",
+        "ans": "F",
+        "ok": "祖先释放法则铁面无私！子条件体绝不允许释放祖先（或兄弟）分配的显存块（若重放时条件为假该分支根本不跑会破坏内存一致性），违规必被 CaptureTracker 记账并在 capture_end 直接 reset 拒图！",
+        "bad": "绝对非法！CaptureTracker 严守“子可释己、祖先可释子、子禁释祖先与兄弟”法则，内层释放外层块会立刻导致捕获被拒收。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在大模型 Decode 生产调优中，对于超大 Batch（如 BS > 128）请求，由于芯片本身早已进入计算受限区（Compute Bound），将其优雅降级回常规 Eager 执行而不强行纳入分桶捕获，既几乎不损失端到端吞吐，又能大幅节约昇腾流/SQ 配额与图私池显存。",
+        "ans": "T",
+        "ok": "一线推理工程金律！小 Batch 靠图模式砸碎 Host Bound 发射墙，超大 Batch 让位常规 Eager 省配额省显存，是最具性价比的生产治理策略。",
+        "bad": "正确！超大 Batch 算子执行时间远大于 CPU 发射耗时，放弃捕获大桶对吞吐几乎零影响，却能极大缓解 EL0009 与显存压力。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "查阅开源 `cann-runtime/src/runtime/config/910_B_93/dev_info_reg.cc` 与 `device_sq_cq_pool.cc`，华为 Ascend 910B/910C 芯片单卡的物理流上限（`maxPhysicalStreamNum`）以及软件 SQ 动态绑定设备池上限（`RT_DEVICE_SQCQ_RES_MAX_NUM`）分别是多少？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 物理流上限 65,536；软件 SQ 池上限 16,384"
+          },
+          {
+            "v": "B",
+            "t": "B. 物理流上限 2,038；软件 SQ 池上限 1,024"
+          },
+          {
+            "v": "C",
+            "t": "C. 物理流上限 256；软件 SQ 池上限 64"
+          },
+          {
+            "v": "D",
+            "t": "D. 昇腾硬件流与物理 SQ 没有任何数量上限限制"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "开源真源码硬数字精准无误！910B/910C 单卡 maxPhysicalStreamNum = 2038U，单流最大有效任务数 2013U，软件 SQ 池 RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U！",
+        "bad": "正确答案为 B。牢记 910B/910C 的两条黄金水位线：2038 物理流上限与 1024 软件 SQ 动态池上限。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "某 80 层大模型在 Ascend 910B 上运行分段图捕获（每层切 1 刀得 81 段，纯单流且每段未超 2013 任务）。已知进程基线常驻流 `N_base = 64`。若希望开启软件 SQ 模式下所有热点分桶常驻物理池实现**零 SQ 抖动**（严守 1024 动态热池上限），请问最多允许配置多少个热点捕获分桶？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 最多 11 个热桶"
+          },
+          {
+            "v": "B",
+            "t": "B. 最多 24 个热桶"
+          },
+          {
+            "v": "C",
+            "t": "C. 最多 32 个热桶"
+          },
+          {
+            "v": "D",
+            "t": "D. 最多 64 个热桶"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "反推公式一招秒杀！B_max = floor((1024 - 64) / 81) = floor(960 / 81) = 11 个桶（11 × 81 + 64 = 955 <= 1024；12 桶达 1036 已超 1024 触发抖动）！",
+        "bad": "正确答案为 A。按反推公式 floor((1024 - 64) / 81) = floor(960 / 81) = 11 个桶。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在华为昇腾 ACLGraph 大规模部署排障中，下列关于资源枯竭四联错误码（`207007`、`207008`、`207009`、`207010`）及其底层应对机制的描述，哪些是正确的？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 207007 代表 Event 资源不足；开源 ACLGraph 在捕获期改用 8 位可扩展内存事件池，极大避免了多图常驻触发该报错"
+          },
+          {
+            "v": "B",
+            "t": "B. 207008（对应 EL0009）代表 Stream/SQ 资源不足，是 Piecewise 多层多桶配置最常撞上的致命瓶颈"
+          },
+          {
+            "v": "C",
+            "t": "C. 207009（对应 EL0010）代表 Notify 资源不足；CaptureModel::BuildSqCq 遇到该错时会尝试循环回收空闲模型的图尾 Notify（最多重试 3000 次）"
+          },
+          {
+            "v": "D",
+            "t": "D. 207010 代表单卡可驻留的 Model 模型句柄配额不足，数千个细碎分段 ModelRI 同样可能将其耗尽"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "昇腾 DFX 排障全科状元！四条错误码及其对应的开源 CANN Runtime 源码救灾机制 100% 真实精确，全选无误！",
+        "bad": "正确答案为 A、B、C、D。四个选项精准对应 NPUErrorCodes.h 与 cann-runtime 的四联硬件槽位枯竭机制。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "查阅 `torch_npu/torch_npu/csrc/core/npu/NPUGraph.cpp`（第 757-765 行），在进入嵌套条件节点子图捕获时，为何 `torch_npu` 坚决不从公共共享轮转流池取流，而是专门用 `OwnedNPUStream` 自行创建一条全新底层流并在退出条件体或 `reset()` 时立刻强制销毁？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为共享轮转流池容量有限，条件嵌套过深会回绕取到正在捕获的外层根流导致报 107027 冲突；而 RAII 离场即毁可防止子流永久泄漏耗尽流配额"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为共享轮转流池里的流全部都是只读的，无法发射任何核函数"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 Ascend 芯片禁止在同一进程里使用超过 1 条公共流"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅为了故意增加每次条件分支捕获时的流创建开销以测试驱动稳定性"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "源码注释级掌控！NPUGraph.cpp 第 757-760 行白纸黑字指出：有限轮转池在深层嵌套时会回绕撞上正处于捕获态的根流导致 AclmdlRICaptureToModelRIBegin 报 107027，且 OwnedNPUStream 析构必调 AclrtDestroyStreamForce 防流泄漏！",
+        "bad": "正确答案为 A。深层嵌套回绕撞根流报 107027 + RAII 及时销毁防流泄漏是自建 OwnedNPUStream 的双重核心动机。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 `torch_npu` 嵌套条件图捕获中：根捕获（Root）分配了块 A；随后进入 IF 条件子体（Child）并分配了块 B 与块 C；在 Child 结束前释放了块 B，块 C 保持存活；退出 Child 回到 Root 后，Root 释放了块 C 与块 A。请问 `NPUGraphMemory::CaptureTracker` 对这次捕获的内存释放合法性判定结果是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 非法：因为 Child 不允许释放自己分配的块 B"
+          },
+          {
+            "v": "B",
+            "t": "B. 非法：因为 Root 不允许释放 Child 分配并存活带出的块 C"
+          },
+          {
+            "v": "C",
+            "t": "C. 完全合法：Child 释放自属块 B 合法；Child 结束时存活块 C 所有权自动上移归属 Root，此后 Root 释放 C 与 A 均满足祖先释放法则"
+          },
+          {
+            "v": "D",
+            "t": "D. 非法：因为图捕获期间严禁释放任何一块池内显存"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "祖先释放法则逻辑推演满分！Child 释 B（同层合法）→ Child 结束时存活块 C 上移归 Root → Root 释 C 与 A（均属同层/祖先合法）→ invalid_capture_free_count == 0 顺利通过！",
+        "bad": "正确答案为 C。严禁的是“子体释放祖先或兄弟分配的块”；子释己、子移交后祖先释子均完全合法。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】某昇腾 910C 推理服务在线上出现 `207008 / EL0009` 流资源耗尽及热更新后流缓慢泄漏问题，以下哪些整改措施组合能够从根源彻底治本并实现优雅降级？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将 Decode 路径由 65 段 Piecewise 改造为单全图 + UpdatableGraph（或设备自治免刷新），瞬间削减数十倍流占用"
+          },
+          {
+            "v": "B",
+            "t": "B. 稀疏化分桶表，并对处于 Compute Bound 区的超大 Batch 直接降级回常规 Eager 执行"
+          },
+          {
+            "v": "C",
+            "t": "C. 在启用了 freeze_gc() 的服务热更新与异常回滚路径中，显式遍历全部已捕获段图调用 graph.reset() 释放 ModelRI 与硬件流"
+          },
+          {
+            "v": "D",
+            "t": "D. 强行设置环境变量 TASK_QUEUE_ENABLE=2 并把分桶数翻倍至 100 个以“稀释”每桶负载"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "架构止血三连击满分！A 治本降维、B 稀疏降级、C 堵死冻 GC 下的显式析构泄漏；D 项两脚踩爆双红线（TASK_QUEUE_ENABLE=2 禁捕 + 100 桶加速爆流）！",
+        "bad": "正确答案为 A、B、C。D 项会立刻触发不支持报错并使流耗尽雪上加霜。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在华为昇腾平台上，驱动层物理流与硬件 SQ 配额耗尽向上透传至 AscendCL 的经典数字错误码为【空1】，对应的 DFX 错误管理器告警编号为【空2】（英文提示 Insufficient_Stream_Resources）。",
+        "blanks": [
+          {
+            "ph": "空1：六位数字错误码",
+            "std": "207008",
+            "accept": [
+              "207008",
+              "ACL_ERROR_RT_NO_STREAM_RESOURCE"
+            ]
+          },
+          {
+            "ph": "空2：DFX 告警码",
+            "std": "EL0009",
+            "accept": [
+              "EL0009",
+              "el0009"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在昇腾图模式流资源定量核算模型 `N_total = N_base + B × S × (1 + K_fork) × M_cascade` 中，若对 64 层模型采用每层切 1 刀的分段策略则每桶分段数 `S =`【空1】；而决定是否触发满深级联倍率 `M_cascade > 1` 的 Ascend 910B/910C 单流最大有效任务数上限约为【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：数字",
+            "std": "65",
+            "accept": [
+              "65",
+              "65段"
+            ]
+          },
+          {
+            "ph": "空2：单流有效任务上限数字",
+            "std": "2013（或 2048 物理深度）",
+            "accept": [
+              "2013",
+              "2048",
+              "2013U",
+              "2048U"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "开启软件 SQ 动态绑定后，昇腾设备级 SQ/CQ 动态池硬件容量硬顶为【空1】条，活跃工作集超出该值会引发频繁解绑重绑的 SQ 抖动；同时，若数千个分段模型耗尽图尾硬件通知号，则会触发 AscendCL 错误码 `207009`（对应 DFX 码【空2】）。",
+        "blanks": [
+          {
+            "ph": "空1：池上限数字",
+            "std": "1024",
+            "accept": [
+              "1024",
+              "1024U",
+              "1024条"
+            ]
+          },
+          {
+            "ph": "空2：Notify 不足 DFX 码",
+            "std": "EL0010",
+            "accept": [
+              "EL0010",
+              "el0010"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "根据 `torch_npu/NPUGraph.cpp` 前置红线，开启 ACLGraph 捕获前必须保证环境变量 `TASK_QUEUE_ENABLE` 不能设为【空1】，且必须关闭会导致锁页主机块被错误回收的【空2】配置项。",
+        "blanks": [
+          {
+            "ph": "空1：禁用等级数字",
+            "std": "2",
+            "accept": [
+              "2",
+              "二",
+              "二级"
+            ]
+          },
+          {
+            "ph": "空2：冲突配置项英文名",
+            "std": "pin_memory_expandable_segments",
+            "accept": [
+              "pin_memory_expandable_segments",
+              "pinmemoryexpandablesegments",
+              "可扩展锁页内存"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 `torch_npu` 嵌套条件图捕获中，`NPUGraphMemory` 通过【空1】类维护根与子条件捕获树；当子条件体非法释放【空2】或兄弟条件体分配的池内显存块时，违规计数大于 0 会在封图瞬间立刻调用 `reset()` 拒收整张图。",
+        "blanks": [
+          {
+            "ph": "空1：追踪器类名",
+            "std": "CaptureTracker",
+            "accept": [
+              "CaptureTracker",
+              "capturetracker",
+              "捕获追踪器"
+            ]
+          },
+          {
+            "ph": "空2：父/祖先层级",
+            "std": "祖先（父捕获 / 外层捕获）",
+            "accept": [
+              "祖先",
+              "父",
+              "父捕获",
+              "父级",
+              "外层",
+              "外层捕获",
+              "ancestor"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在大模型推理生产中，为防冻结 Python 循环垃圾回收（`freeze_gc`）导致弃用的分段图永久霸占底层 `ModelRI` 与硬件流，热更新或异常清理时必须主动显式调用每段图的【空1】方法；同时对于超大 Batch（早已进入【空2】受限区），应果断优雅降级回常规 Eager 以节约流配额。",
+        "blanks": [
+          {
+            "ph": "空1：显式清理方法名",
+            "std": "reset（graph.reset()）",
+            "accept": [
+              "reset",
+              "reset()",
+              "graph.reset",
+              "graph.reset()"
+            ]
+          },
+          {
+            "ph": "空2：计算/算力受限",
+            "std": "计算受限（Compute Bound）",
+            "accept": [
+              "计算",
+              "计算受限",
+              "算力",
+              "算力受限",
+              "ComputeBound",
+              "compute_bound"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "精准流配额审计实战：从 207008 / EL0009 事故现场反推安全分桶与降级方案",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某团队在 Ascend 910B（单卡物理流上限 2038、软件 SQ 动态池上限 1024、单流有效任务上限 2013）上部署一个 48 层混合大模型，进程基线常驻流（含 HCCL 通信流）为 `N_base = 78` 条。当前 Prefill 服务采用 Breakable 分段捕获（每层在注意力处切 1 刀，得 49 段），且每段内部为做通信与计算重叠额外经事件分叉出了 1 条辅助流（即 `K_fork = 1`），每段单流任务数均远小于 2013（`M_cascade = 1`）。（1）如果该团队按原计划预捕获 24 个 Prefill Token 长度分桶，请定量核算总流需求量，并判断是否会在未开软件 SQ 时触发 `207008 / EL0009`？（2）若开启软件 SQ 模式，为了保证所有热点桶 100% 命中快路径（总活跃流数不超过 1024 硬件热池上限，零 SQ 抖动），最多可保留多少个热桶？写出详细推导过程。",
+        "svg": null,
+        "demo": "（1）原计划 24 桶总流需求定量核算：\n- 代入核心公式 `N_total = N_base + B × S × (1 + K_fork) × M_cascade`：\n  - `N_base = 78`\n  - `B = 24`（分桶数）\n  - `S = 48 + 1 = 49`（每桶分段数）\n  - `1 + K_fork = 1 + 1 = 2`（原点捕获流 + 1 条分叉辅助流）\n  - `M_cascade = 1`（每段任务数 < 2013 无级联）\n- `N_total = 78 + 24 × 49 × 2 × 1 = 78 + 2352 = 2,430 条`。\n- 判定结论：2,430 远超 Ascend 910B 单卡物理流硬上限 **2,038 条**（超出 392 条），在未开启软件 SQ 模式下**必然触发 `207008 / EL0009` 流资源不足崩溃**（大约捕获到第 20 个桶时即会撞墙中断）！\n（2）软件 SQ 零抖动最大热桶数反推：\n- 要确保全部热桶活跃流加上常驻基线流均稳妥落入 1024 动态池（或严格按纯图动态池容量 1024 留足安全余量，两种工业口径均给出精确算式）：\n  - 严格保守口径（扣除基线 `N_base = 78`）：`B_max = floor((1024 - 78) / (49 × 2)) = floor(946 / 98) = 9 个热桶`（占流 `78 + 9 × 98 = 960 <= 1024`）；\n  - 若仅按设备动态池独享 1024 核算图流：`B_max = floor(1024 / 98) = 10 个热桶`（占池 `980 <= 1024`，但 11 桶即达 1078 必发 SQ 抖动！）。\n- 工程建议：实际生产推荐严格留 10% 余量按 **9 个黄金热桶**配置（或者先评估能否消除段内非必要辅流分叉使 `K_fork = 0`，立即可把安全零抖动热桶容量翻倍至 19 个桶！）。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "准确套用公式算出 78 + 24 × 49 × 2 × 1 = 2430 条流（特别要算对 48层→49段 与 1+K_fork=2）（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "精准对照 Ascend 910B 物理流上限 2038 判定必然触发 207008 / EL0009 崩溃（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "利用 1024 零抖动水位准确反推出安全热桶上限（扣基线为 9 桶，纯图池为 10 桶）并指出消辅流分叉可使容桶翻倍（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "资源枯竭全栈溯源：事件池为何免爆 207007，而 Notify（207009）与 Model（207010）为何依然告急？",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K1"
+        ],
+        "prompt": "某大规模昇腾多租户分段图服务在开启软件 SQ 后，躲过了启动期 `207008 / EL0009` 崩溃，但在连续压测多桶并发切换时，先是出现了显著的 P99 尾延迟毛刺，随后甚至偶发抛出了 `207009 / EL0010`（Notify 资源不足）与 `207010`（Model 资源不足），却始终没有见过 `207007`（Event 资源不足）。（1）请结合 `cann-runtime` 源码深度解释为何唯独没有触发 `207007`，却会爆发 SQ 抖动与 `207009 / 207010`？（2）简述 `CaptureModel::BuildSqCq` 在遭遇 `RT_ERROR_DRV_NO_NOTIFY_RESOURCES` 时的内置求生机制及其物理极限。",
+        "svg": null,
+        "demo": "（1）三大现象底层源码溯源：\n- **为何没有触发 `207007`（Event 不足）**：开源 `event_capture.cc` 在捕获期对所有跨流事件实施了内存虚拟化——调用 `AllocExpandingPoolEvent` 从可扩展设备内存池分配 8-bit 标志位，将 Record/Wait/Reset 翻译为 Stars 的 `MemWriteValue` 与 `MemWaitValue` 任务，几乎不消耗芯片固定数量的硬事件表槽位，从而彻底规避了多图常驻引发的 207007。\n- **为何出现 P99 尾延迟毛刺（SQ 抖动）**：开启软件 SQ 虽然把逻辑流上限放宽到了 32,768，但设备级动态 SQ/CQ 池硬容量仍为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024`。当分段 × 多桶的热点工作集总流数超出 1024 时，每切到一个冷桶都会被迫进入 `BuildSqCq` 慢路径，触发 `TryRecycleCaptureModelResource` 解绑旧模型物理 SQ、重新 `SqSwitchStreamBatch` 绑定新流并重推 SQE，制造剧烈的毫秒级尾延迟毛刺。\n- **为何连带引爆 `207009 (EL0010)` 与 `207010`**：每一个 Piecewise 分段在底层都是一个独立的 `CaptureModel / ModelRI` 对象，数千个常驻模型直接逼近单卡硬件 Model ID 上限（`207010`）；同时每个模型封图末尾的 `ModelEndGraph` 以及存在显式添加流时都需要分配片上稀缺硬件 `Notify` 通知号，数千模型同时常驻极易耗光 Notify 池触发 `207009 / EL0010`。\n（2）`BuildSqCq` 面对 Notify 枯竭的求生机制与极限：\n- 在 `capture_model.cc` 第 494-503 行，当 `ModelEndGraph` 返回 `RT_ERROR_DRV_NO_NOTIFY_RESOURCES` 时，运行时不会立刻崩溃，而是启动一个最多执行 **3000 次（每次退避 1ms，最长约 3 秒）** 的重试循环，持续调用 `TryRecycleCaptureModelResource(0U, 1U, this)` 尝试从其他空闲（`refCount_ == 0`）的软件 SQ 捕获模型中回收释放图尾 `EndGraph` Notify ID（并给被回收模型打上 `isNeedUpdateEndGraph_ = true` 标记待下次重放再重申请）。\n- **物理极限**：如果 3000 次重试（约 3 秒）后所有持有 Notify 的模型均仍在运行（`refCount_ > 0`）或被非软件 SQ 静态图/通信流锁死无法回收，循环退出即正式向上抛出 `207009 / EL0010` 错误！",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确解释 event_capture.cc 8位内存事件池化解 207007，而软 SQ 池上限 1024 引发 Thrashing 抖动（4分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "精准阐明每个分段均为独立 ModelRI，过度分段同时逼近 Model 配额（207010）与片上硬件 Notify 配额（207009/EL0010）（3分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "还原 BuildSqCq 遇 Notify 不足时最多 3000 次 1ms 退避循环调用 TryRecycleCaptureModelResource 回收空闲模型 Notify 及超时崩溃边界（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "复杂线上故障联合会诊：环境配置、条件流撞车 107027 与捕获树非法释放排查",
+        "pts": 14,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "某团队在将带有动态早退控制流（IF 条件图节点）的新模型上线至 `torch_npu` ACLGraph 时，连续遇到四起截然不同的异常报错：① 启动刚调用 `capture_begin` 就报 `NOT_SUPPORT`，运维日志显示环境里配了 `TASK_QUEUE_ENABLE=2` 且 `PYTORCH_NPU_ALLOC_CONF=pin_memory_expandable_segments:True`；② 修正环境后，多层嵌套 IF 子图在捕获第 5 层时底层抛出 `107027` 异常（早先自研原型是直接调用常规流池获取子流）；③ 某段代码在捕获期间误把捕获流传给了 `graph_task_update_begin`，触发 `EE1006`；④ 终于进入条件体内部后，开发者为了“省显存”在 IF 子体内部提前 `del` 了外层主干分配且后续还可能用到的张量 `x`，结果 `capture_end` 直接报错拒绝生成图！请逐一破案这四起事故的底层源码机理并给出精确修复方案。",
+        "svg": null,
+        "demo": "（1）事故① 破案（环境双红线冲突）：\n- 根因：`NPUGraph.cpp` 第 238-253 行明令禁止两项配置——`TASK_QUEUE_ENABLE=2` 的二级异步任务队列会打破 ACLGraph 捕获状态边界；`pin_memory_expandable_segments=True` 对应的可扩展主机分配器未接入基础 `CachingHostAllocator` 的图私有池机制，会导致捕获期分配的主机锁页块被误回收，重放时读到踩脏数据。\n- 修复：设置 `export TASK_QUEUE_ENABLE=1`（或 `0`），并从 `PYTORCH_NPU_ALLOC_CONF` 中移除 `pin_memory_expandable_segments`。\n（2）事故② 破案（条件子图复用共享流池撞 107027）：\n- 根因：框架的公共轮转流池容量有限，且根捕获流本身就来自该池。深层嵌套 IF 子图若直接从该池轮转借流，绕回时就会借到正处于外层活跃捕获态的根流，调用 `AclmdlRICaptureToModelRIBegin` 立刻报 `107027` 流捕获状态冲突！\n- 修复：参照 `NPUGraph.cpp` L757-765，条件子图流必须绕开公共池，直接调用 `AclrtCreateStreamWithConfig` 独立新建并用 RAII `OwnedNPUStream` 托管，在退出条件体或 `reset()` 时由析构函数立即调用 `AclrtDestroyStreamForce` 销毁归还，既避 107027 又防流泄漏。\n（3）事故③ 破案（`EE1006` 状态违禁）：\n- 根因：`api_error_aclgraph.cc` 中 `ApiErrorDecorator::StreamBeginTaskUpdate` 明确检查 `stm->IsCapturing()`，捕获流绝不允许在捕获期间充当更新流，命中即报 `EE1006`。\n- 修复：任务刷新必须在封图完毕后，在一条独立的非捕获态常规单算子流上执行。\n（4）事故④ 破案（违反 `CaptureTracker` 祖先释放法则）：\n- 根因：张量 `x` 归属外层根捕获。条件 IF 子体在重放时可能因条件为假而跳过执行，若允许子体提前释放外层祖先块 `x`，会打破静态私有图内存池确定性的显存生命周期复用假设，埋下致命野指针！`NPUGraphMemory::CaptureTracker::recordFree` 经 `isFreeInAllocationCaptureOrAncestor` 查出子体释放祖先块后，递增 `invalid_capture_free_count`，`NPUGraph::capture_end` 检测到计数 > 0 立刻调用 `reset()` 销毁 `model_ri_` 与私池并抛错拒收。\n- 修复：延长外层张量 `x` 的存活作用域直至离开条件子体回到外层祖先作用域后再释放（允许“子释己”与“祖先释子”，严禁“子释祖先/兄弟”）。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确破案事故①（TASK_QUEUE_ENABLE=2 与 pin_memory_expandable_segments 脏回收风险）并给出正确环境配置（4分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "精准破案事故②（有限流池深嵌套回绕撞根流报 107027，改独立 OwnedNPUStream 离场即毁）及事故③（捕获态禁调更新流报 EE1006）（4分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 6,
+            "label": "深入阐明事故④触发 CaptureTracker::isFreeInAllocationCaptureOrAncestor 拦截子释祖先块，封图即刻 reset 拒图的机理及延长外层生命周期的修复方案（6分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "高可用昇腾推理引擎架构设计：防 EL0009 自动化预检与多阶段全栈治理方案",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K2"
+        ],
+        "prompt": "你受命为公司自研的昇腾大模型推理引擎设计一套**“永不因图模式触发 207008 / EL0009 崩溃”的高可用运行时治理模块**。请从以下三个方面提交完整工程设计方案：（1）启动期自动预算核算与优雅降级状态机（如何探测实机配额、如何套用公式决策保留哪些分桶以及大 Batch 为何可放心回退 Eager）；（2）运行期与热更新期流/模型/Notify 零泄漏保障（特别针对 `freeze_gc()` 冻结垃圾回收场景）；（3）针对 64 层以上的超深模型，如何联合运用前 3 节所学技术（单全图 UpdatableGraph、Super-Kernel 与稀疏 Breakable）把流占用压榨至最低？",
+        "svg": null,
+        "demo": "（1）启动期自动化配额预检与优雅降级状态机：\n- **实机配额探测**：引擎初始化完成分布式通信（HCCL）建链后、进入图捕获前，调用 Runtime 查询接口（如 `GetMaxStreamAndTask` / `GetAvailStreamNum`）获取当前卡实际剩余可用物理流数，并结合芯片是否开启软件 SQ 确定两档水位线：安全硬红线 `L_hard = floor(avail_phys × 0.85)` 与软件 SQ 零抖动红线 `L_soft = 1024 - N_base`。\n- **公式预检与渐进裁剪**：代入核算公式计算待捕获配置总需求 `N_need = B × S × (1 + K_fork) × M_cascade`。若超标，状态机自动按优先级执行降级：① 首先裁剪高序号大 Batch 分桶（如 BS > 64/128 的桶），因为大 Batch 下算子执行耗时远大于 CPU 发射耗时，已处于 **Compute Bound** 区，回退常规 Eager 吞吐几乎零损失，却立省大量流与显存；② 若仍超标，进一步对中小桶稀疏合并（如按 2 的幂次保留 1, 2, 4, 8, 16, 32）；③ 若极端小卡连最小桶集都容不下，自动日志告警并无痛降级至非分段单全图或纯 Eager，确保服务 100% 拉起成功。\n（2）运行期与热更新期零泄漏保障（应对 `freeze_gc`）：\n- 推理引擎捕获图期间常开启 `freeze_gc()` 消除 Python GC 停顿，但这会导致含循环引用的图包装对象脱离作用域后永远不被自动析构，底层 `ModelRI`、物理 SQ 与 Notify 缓慢泄漏最终累积触发 `EL0009`！\n- 治理规范：所有图容器（如 `BreakableGraph` / 分桶注册表）必须实现确定性的 `cleanup() / reset()` 方法，在模型热更新、捕获会话异常回滚以及服务退出时，显式遍历每个分段图调用 `seg.reset()`（触发底层 `AclmdlRIDestroy` 与 `releasePool`），同时嵌套条件子图流强制使用 RAII `OwnedNPUStream` 析构即毁。\n（3）超深模型（64+ 层）三剑客压流架构：\n- **Decode 路径**：坚决放弃 Piecewise，改用单全图（`S = 1`）+ 昇腾 `UpdatableGraph`（或 DSA/V4/QSA 设备端免刷新），直接削减 65 倍以上流占用；\n- **Prefill / 混合架构路径**：采用免编译 `BreakableNPUGraphBackend` + 稀疏黄金分桶（按 `B_max` 公式反推严控热桶数 ≤ 零抖动水位）；\n- **单图深度压缩**：在捕获后调用 CANN `super_kernel_optimize` 合并连续访存受限微核，把超过 2013 有效深度的超长算子链压回单流之内，触发 `CaptureModel::Update` 自动裁剪销毁空级联流，从源头降低 `M_cascade` 倍率！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "设计出启动期查实机余量 → 套公式验算 → 优先裁高序号大 Batch 桶回退 Eager（并阐明 Compute Bound 零损原理）→ 稀疏合并的完整降级状态机（4分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "直击 freeze_gc 阻塞循环引用回收导致隐性流泄漏痛点，给出显式遍历 reset() 与 OwnedNPUStream RAII 零泄漏保障（4分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "融会贯通全章三剑客：Decode 单全图降 S→1、Prefill 稀疏 Breakable 控 B <= B_max、Super-Kernel 消空级联流降 M_cascade（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：207008 / EL0009 四层穿透映射、硬件规格与流资源乘数核算（覆盖 Q1, Q2, Q3, Q7, Q8, Q9, Q13, Q14, Q15, Q19, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】207008 / EL0009 四层错误码穿透映射与姊妹资源枯竭码速查</text>\n\n  <rect x=\"24\" y=\"50\" width=\"184\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"116\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">驱动内核层 (Driver)</text>\n  <text x=\"116\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NO_STREAM_RESOURCES</text>\n\n  <line x1=\"208\" y1=\"86\" x2=\"238\" y2=\"86\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"244\" y=\"50\" width=\"184\" height=\"72\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"336\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Runtime 核心层</text>\n  <text x=\"336\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0x0702001A</text>\n\n  <line x1=\"428\" y1=\"86\" x2=\"458\" y2=\"86\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"464\" y=\"50\" width=\"180\" height=\"72\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"554\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">AscendCL / PTA 报错</text>\n  <text x=\"554\" y=\"100\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">207008</text>\n\n  <line x1=\"644\" y1=\"86\" x2=\"674\" y2=\"86\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"680\" y=\"50\" width=\"176\" height=\"72\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.20\" stroke=\"var(--error)\"/>\n  <text x=\"768\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">DFX 错误管理码</text>\n  <text x=\"768\" y=\"100\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">EL0009</text>\n\n  <!-- Sister Error Codes -->\n  <rect x=\"24\" y=\"140\" width=\"832\" height=\"58\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同源硬件槽位枯竭四联错误码速查（torch_npu NPUErrorCodes.h + cann-runtime error_code.json）</text>\n  <text x=\"440\" y=\"185\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">207007: Event 不足（已靠内存事件池化解） ｜ 207008/EL0009: Stream/SQ 不足 ｜ 207009/EL0010: Notify 不足 ｜ 207010: Model 槽位不足</text>\n</svg>",
+      "svg_caption": "图 12.4-解1：207008 / EL0009 四层错误码穿透路径与昇腾控制面硬件槽位四联枯竭码速查表",
+      "body_html": "\n<p><strong>硬核数字与定量计算全复盘：</strong></p>\n<ul>\n  <li><strong>Q1 (T)、Q7 (B)、Q13 (207008 / EL0009)：</strong>牢记 Ascend 910B/910C 的真实开源源码硬规格——物理流硬上限 <strong>2,038</strong>、单流有效任务深度 <strong>2,013</strong>、软件 SQ 动态设备池上限 <strong>1,024</strong>！驱动无流资源穿透至 AscendCL 报错 <code>207008</code>，DFX 报错 <code>EL0009</code>。</li>\n  <li><strong>Q2 (F)、Q8 (A)、Q14 (65 / 2013)：</strong>务必滚瓜烂熟黄金核算公式 <code>N_total = N_base + B × S × (1 + K_fork) × M_cascade</code>！64 层每层切 1 刀是 <strong>65 段</strong>（不是 64 段！因为切 N 刀产生 N+1 段），<code>60 + 32 × 65 = 2140 &gt; 2038</code> 必崩；80 层（81 段）按 1024 零抖动红线扣 64 基线得 <code>floor(960 / 81) = 11</code> 个热桶！</li>\n  <li><strong>Q3 (F)、Q9 (A,B,C,D)、Q15 (1024 / EL0010)：</strong>看清四联枯竭码全貌——<code>207007</code> 靠内存事件池化解；<code>207008/EL0009</code> 与软件 SQ 1024 池抖动是头号劲敌；<code>207009/EL0010</code>（Notify 不足，内置 3000 次重试回收）与 <code>207010</code>（Model 槽不足）同样受过度分段拖累！</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：环境禁令、API 装饰器校验、条件子流撞 107027 与捕获树祖先释放法则（覆盖 Q4, Q5, Q10, Q11, Q16, Q17, Q21）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】NPUGraphMemory::CaptureTracker 捕获树祖先释放合法性判定图解</text>\n\n  <!-- Root Node -->\n  <rect x=\"330\" y=\"48\" width=\"220\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"67\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Root 根捕获（分配块 A）</text>\n  <text x=\"440\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">capture_id = 0（可合法释放 A/B/C）</text>\n\n  <line x1=\"380\" y1=\"92\" x2=\"220\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"500\" y1=\"92\" x2=\"660\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Child 1 -->\n  <rect x=\"52\" y=\"132\" width=\"336\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"220\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">条件子体 Child 1（IF 分支 · 分配块 B）</text>\n  <text x=\"68\" y=\"175\" font-size=\"12\" fill=\"var(--success)\">✓ 释放块 B 合法；结束时存活块 B 所有权上移给 Root</text>\n  <text x=\"68\" y=\"193\" font-size=\"12\" fill=\"var(--error)\">✗ 严禁在 Child 1 内释放祖先块 A 或兄弟块 C!</text>\n\n  <!-- Child 2 -->\n  <rect x=\"492\" y=\"132\" width=\"336\" height=\"68\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"660\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">条件子体 Child 2（WHILE 分支 · 分配块 C）</text>\n  <text x=\"508\" y=\"175\" font-size=\"12\" fill=\"var(--foreground)\">• 须用 OwnedNPUStream 独立建流防撞 107027</text>\n  <text x=\"508\" y=\"193\" font-size=\"12\" fill=\"var(--error)\">• 违规释放计数 &gt; 0 时 capture_end 立即 reset 拒图</text>\n</svg>",
+      "svg_caption": "图 12.4-解2：NPUGraphMemory::CaptureTracker 嵌套条件捕获树与祖先释放法则合法/非法操作对照",
+      "body_html": "\n<p><strong>隐蔽生产雷区逐一排雷：</strong></p>\n<ul>\n  <li><strong>Q4 (T)、Q10 (A)、Q16 (2 / pin_memory_expandable_segments)：</strong>启动 ACLGraph 前双查环境——<code>TASK_QUEUE_ENABLE</code> 绝不能为 <code>2</code>，<code>pin_memory_expandable_segments</code> 必须关闭防主机锁页块被误回收脏写！同时牢记条件子图必须用 <code>OwnedNPUStream</code> 独立建流离场即毁，彻底绕开公共流池深嵌套回绕撞 <code>107027</code> 及异常流泄漏！</li>\n  <li><strong>Q5 (F)、Q11 (C)、Q17 (CaptureTracker / 祖先)：</strong>精透 <code>NPUGraphMemory.cpp</code> 的<strong>祖先释放法则</strong>：同层自释合法、子体结束存活块上移归父后由祖先释合法、唯独<strong>子体释放祖先或兄弟块绝对非法</strong>（<code>isFreeInAllocationCaptureOrAncestor</code> 返回 false 触发违规计数，封图即刻 <code>reset()</code> 拒图）。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：防 EL0009 反推上限公式与六大生产优雅降级治理体系（覆盖 Q6, Q12, Q18, Q22）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】生产环境分桶上限反推公式与四步降级止血 SOP</text>\n\n  <rect x=\"24\" y=\"50\" width=\"406\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"227\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">最大安全分桶数 B_max 精确反推公式</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">B_max = floor( (N_limit - N_base) / (S × (1+K_fork) × M_cas) )</text>\n  <text x=\"38\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 硬绑定防崩溃水位：N_limit = 2038（910B/C）× 0.9</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">• 软 SQ 零抖动水位：N_limit = 1024（动态热池上限）</text>\n  <text x=\"38\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• 例：80层 Piecewise(S=81) 欲保零抖动且 N_base=64：</text>\n  <text x=\"38\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">  B_max = floor((1024 - 64) / 81) = 11 个桶！</text>\n\n  <rect x=\"450\" y=\"50\" width=\"406\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"653\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">四步渐进式降级止血 SOP</text>\n  <text x=\"464\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">① 架构降维：Decode 优先由 Piecewise 迁回单全图（S→1）</text>\n  <text x=\"464\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">② 裁剪高桶：大 Batch 本已 Compute Bound，直接回退 Eager</text>\n  <text x=\"464\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">③ 压缩单图：关无谓侧流分叉、用 Super-Kernel 消级联流</text>\n  <text x=\"464\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">④ 生命周期：确保异常/热更新路径全量显式调用 reset()</text>\n  <text x=\"464\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心心法：小 Batch 保图破发射墙，大 Batch 让位 Eager 省配额</text>\n</svg>",
+      "svg_caption": "图 12.4-解3：安全热桶数 B_max 反推公式与四步渐进式优雅降级止血 SOP",
+      "body_html": "\n<p><strong>生产高可用治理总决断：</strong></p>\n<ul>\n  <li><strong>Q6 (T)、Q12 (A,B,C)、Q18 (reset / 计算受限)：</strong>真正成熟的系统工程师从不追求“把一切 Batch 和一切层全塞进分段图”——① Decode 优先用单全图把 <code>S</code> 降为 1；② 超过阈值的超大 Batch 早就是 <strong>Compute Bound</strong>，果断让位给常规 Eager 省配额省显存；③ 启用 <code>freeze_gc()</code> 的生产服务务必在热更新与回滚路径主动遍历显式调用 <code>reset()</code> 堵死隐性流泄漏！</li>\n  <li><strong>Q22 高分秘籍：</strong>将全章四节融为一体作答——预检探测 + 大批降级 Eager + 冻 GC 显式 <code>reset()</code> + 三剑客（单全图 Updatable 降 <code>S</code>、稀疏 Breakable 控 <code>B</code>、Super-Kernel 裁空级联流降 <code>M_cascade</code>），即可交出满分架构方案！</li>\n</ul>\n"
+    }
+  ]
+}

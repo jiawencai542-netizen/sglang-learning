@@ -1,0 +1,904 @@
+{
+  "id": "ch13_01",
+  "chapter": 13,
+  "section": "13.1",
+  "title": "框架发射架构分野：PyTorch c10/cuda 直发 vs torch_npu Host 异步队列（NPUQueue）",
+  "subtitle": "拆解 AI 框架控制面发射最后一公里：对比 CUDA 主线程直发与昇腾二级异步任务队列的动机、无锁环形推进、三路事件唤醒、同步清队气泡及异步滞后排障闭环。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.3 无锁环形队列与双环范式",
+    "2.2 Pushbuffer/GPFIFO 用户态敲门",
+    "8.2 昇腾逻辑流与 SQ 资源池",
+    "9.2 Stars SQ/CQ 任务封装与派发"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "PyTorch c10/cuda 轻量化直发与 StreamId 编码",
+      "summary": "理解 CUDA 运行时用户态下发路径极短、PyTorch 通过 64 位位域 StreamId 与线程局部当前流数组零锁查表直发，无需额外框架后台线程的原因。"
+    },
+    {
+      "id": "K2",
+      "name": "torch_npu 二级异步流水线动因与队列拓扑",
+      "summary": "掌握 torch_npu 在主线程与 CANN ACL 之间架设 NPUQueue 的宿主 CPU 掩盖机理，区分默认单设备队列、每流独立队列、同步直发流池及新一代芯片直发演进。"
+    },
+    {
+      "id": "K3",
+      "name": "4096 环形任务队列与三路 eventfd 双检协议",
+      "summary": "掌握固定容量 4096 槽位的位掩码回绕、空满判别、Release/Acquire 内存序发布、seq_cst 屏障防唤醒丢失、2 级模式 1ms 自旋轮询与 ReleaseQueue 卸载。"
+    },
+    {
+      "id": "K4",
+      "name": "同步清队（MakeSureQueueEmpty）代价与取流陷阱",
+      "summary": "理解为何获取原生流句柄或设备同步必须先排空 Host 任务队列、如何引入流水线气泡，以及首任务状态切换与不等待排空快路径的工程权衡。"
+    },
+    {
+      "id": "K5",
+      "name": "异步异常滞后报错与同步阻塞排障闭环",
+      "summary": "阐明后台消费线程出错导致主线程调用栈错位的根因、硬件细粒度错误状态收敛逻辑，以及 ASCEND_LAUNCH_BLOCKING 强制同步排障与性能回退代价。"
+    },
+    {
+      "id": "K6",
+      "name": "追踪循环缓冲 RingBuffer 与任务队列辨析",
+      "summary": "准确区分面向内存事件快照的覆盖写互斥循环缓冲区与面向算子发射的阻塞背压生产者-消费者环形队列在并发模型、溢出策略和生命周期上的本质差异。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "第一性原理 · 控制面发射墙",
+      "title": "一、为何 PyTorch c10/cuda 主线程直发足够快，而 torch_npu 要多架一层 Host 异步队列？",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p>在现代大语言模型与深度学习训练推理中，加速器（GPU/NPU）算力以每秒数百万亿次浮点运算计，单次小算子在设备上的实际计算时间往往只有数微秒至数十微秒。此时，整个系统的吞吐上限往往不再取决于矩阵乘法单元有多快，而是取决于<strong>宿主 CPU（Host）侧发射一个算子所需的控制面耗时</strong>。一旦宿主侧准备单个算子的时间超过设备执行时间，加速器就会反复陷入空转等待，即工程界常说的<strong>宿主瓶颈（Host Bound）</strong>。</p>\n<p>针对同一个宿主瓶颈，NVIDIA CUDA 生态的 PyTorch 核心层与华为昇腾生态的 <strong>torch_npu</strong> 在发射架构上走出了一条截然不同的分水岭：</p>\n<p><strong>1. PyTorch CUDA 侧的“单级直发”极简哲学</strong>：在 NVIDIA 硬件与软件栈中，用户态 CUDA 运行时与驱动已经高度轻量化——主线程只需要把简短的核函数参数表打包进用户态命令推入缓冲区（Pushbuffer），更新通用命令队列（GPFIFO）指针，再通过内存映射输入输出（MMIO）直接敲响硬件门铃寄存器，整个发射动作在用户态仅需数微秒即可返回，无需陷入操作系统内核，也不必在发射现场执行复杂的分块（Tiling）计算。因此，PyTorch 的 CUDA 核心层只需做好三件极简工作：在每个线程的线程局部存储（TLS）中维护各设备当前活动流的 64 位整型流标识（StreamId）；将默认流、外部流与按优先级划分的固定 32 条池内非阻塞流全部压缩进这 64 位位域中（最低位 1 标识内部池流、第 1~4 位标识优先级类别、第 5~9 位标识 0~31 槽位索引；非零偶数则直接承载外部对齐流指针；全零表示默认流），实现 <strong>O(1) 零锁查表</strong>；随后主线程直接调用底层 CUDA 运行时异步发射，<strong>完全不需要在框架层额外维护一条后台发射线程</strong>。</p>\n<p><strong>2. torch_npu 侧的“二级 Host 异步流水线”破局思路</strong>：相比之下，在昇腾 CANN 软件栈（尤其是早期与主流的 Ascend 910B/910C 时期，涵盖单算子编译接口与高抽象级动态形状算子接口）中，一次算子从框架侧递交到硬件提交队列（SQ）之间，宿主 CPU 往往需要承担较重的元数据组装、动态形状推导、工作空间（Workspace）查询、达芬奇分块参数（Tiling）计算以及描述符构造等工作，单算子 Host 耗时可达数十微秒。如果让 Python 主线程原地同步做完所有这些工作再返回执行下一行 Python 字节码，主线程就会被牢牢钉死在 C++ 下发链路中，Python 解释器调度、反向传播构图与 CANN 算子下发变成严格的<strong>串行累加关系</strong>。</p>\n<p>为此，torch_npu 在 Python 主线程与底层 AscendCL（ACL）接口之间专门架设了一层独立的宿主侧异步任务队列（<strong>NPUQueue</strong>，具体实现类为任务仓库队列）。主线程在执行算子分发时，不再直接调用 CANN 接口，而是仅将轻量化的算子类型与参数结构体快速拷贝进内存环形队列后<strong>立即返回</strong>，转身继续执行后续 Python 逻辑与张量形状推导；与此同时，一条在初始化阶段拉起的独立后台消费线程（命名为 <strong>acl_thread</strong>）不断从环形队列尾部取出任务，专职完成耗时的 Tiling 计算、ACL 接口调用及向 Stars 硬件提交队列写入任务描述符（SQE）。如此一来，原本“Python 调度 + CANN 下发 + NPU 硬件执行”的三段串行链路，被解耦成了<strong>三级并行流水线</strong>：主线程生产任务、后台消费线程下发任务、NPU 硬件执行任务三者时间完全重叠，从而将宿主侧感知的发射开销压低了一个数量级。</p>\n<p><strong>3. 队列拓扑与硬件代际演进</strong>：默认情况下，为了保证跨流事件与算子提交的全局顺序确定性，同时避免创建过多后台线程争抢宿主 CPU 核心，torch_npu 在每张 NPU 卡上仅为默认流初始化<strong>唯一一个</strong>共享任务队列仓库，该卡上所有普通池流、辅助流的异步任务都带着各自的目标硬件流句柄统一进入这个默认仓库排队，由单条后台消费线程按入队顺序分发到各自对应的硬件流上。仅当用户显式开启<strong>每流独立队列开关（PER_STREAM_QUEUE）</strong>时，系统才会在各流首次入队时懒惰初始化专属仓库与消费线程。此外，随着昇腾新一代算子下发链路持续极致轻量化，torch_npu 也在源码中为 <strong>Ascend 960 及后续架构</strong>将任务队列开关默认调整为 0（开启低开销直发），并专门提供了容量为 4 条流的<strong>同步直发流池（SYNCLAUNCH）</strong>供特定低延迟通信或控制路径直接绕过队列直达硬件。</p>\n",
+      "svg": "<svg viewBox=\"0 0 920 330\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <!-- Top Track: PyTorch c10/cuda Direct Launch -->\n  <rect x=\"16\" y=\"14\" width=\"888\" height=\"132\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <rect x=\"30\" y=\"24\" width=\"320\" height=\"26\" rx=\"6\" fill=\"var(--primary)\"/>\n  <text x=\"190\" y=\"42\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary-foreground)\">轨道 A：PyTorch c10/cuda 主线程低开销直发</text>\n  <text x=\"888\" y=\"41\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">发射路径极短 · 零框架后台线程</text>\n\n  <rect x=\"32\" y=\"66\" width=\"168\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"116\" y=\"92\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">Python / ATen 主线程</text>\n  <text x=\"116\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">算子分发 + 读 TLS 当前流</text>\n\n  <line x1=\"200\" y1=\"98\" x2=\"236\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"240\" y=\"66\" width=\"196\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"338\" y=\"92\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">c10/cuda 流句柄直查</text>\n  <text x=\"338\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">64位 StreamId 位解码查表</text>\n\n  <line x1=\"436\" y1=\"98\" x2=\"472\" y2=\"98\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"476\" y=\"66\" width=\"196\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"574\" y=\"92\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA Runtime / Driver</text>\n  <text x=\"574\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">微秒级打包写入 Pushbuffer</text>\n\n  <line x1=\"672\" y1=\"98\" x2=\"708\" y2=\"98\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"712\" y=\"66\" width=\"176\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"800\" y=\"92\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">GPU GPFIFO / 门铃</text>\n  <text x=\"800\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">用户态直敲门铃立即异步执行</text>\n\n  <!-- Bottom Track: torch_npu Two-Stage Async Pipeline -->\n  <rect x=\"16\" y=\"164\" width=\"888\" height=\"152\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <rect x=\"30\" y=\"174\" width=\"376\" height=\"26\" rx=\"6\" fill=\"var(--warning)\"/>\n  <text x=\"218\" y=\"192\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary-foreground)\">轨道 B：torch_npu Host 侧二级异步流水线（NPUQueue）</text>\n  <text x=\"888\" y=\"191\" text-anchor=\"end\" font-size=\"12\" fill=\"var(--muted-foreground)\">掩盖 CANN 算子构造与下发 CPU 开销</text>\n\n  <rect x=\"32\" y=\"214\" width=\"152\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"108\" y=\"238\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">Python 主线程</text>\n  <text x=\"108\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">算子元数据拷贝</text>\n  <text x=\"108\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">入队即刻返回</text>\n\n  <line x1=\"184\" y1=\"256\" x2=\"216\" y2=\"256\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"220\" y=\"214\" width=\"190\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"315\" y=\"238\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Repository 环形任务队列</text>\n  <text x=\"315\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">4096 固定槽位 · 原子读写指针</text>\n  <text x=\"315\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">三路 eventfd 阻塞与唤醒</text>\n\n  <line x1=\"410\" y1=\"256\" x2=\"442\" y2=\"256\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"446\" y=\"214\" width=\"210\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"551\" y=\"238\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">独立后台消费线程 acl_thread</text>\n  <text x=\"551\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">出队执行 CANN Tiling / ACL</text>\n  <text x=\"551\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">参数卸载至 ReleaseQueue</text>\n\n  <line x1=\"656\" y1=\"256\" x2=\"688\" y2=\"256\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"692\" y=\"214\" width=\"196\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"790\" y=\"238\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">昇腾 Stars 硬件 SQ / CQ</text>\n  <text x=\"790\" y=\"259\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">SQE 任务下沉硬件执行</text>\n  <text x=\"790\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">异常滞后回传主线程</text>\n</svg>",
+      "svg_caption": "图 13.1-1 PyTorch c10/cuda 主线程直发与 torch_npu Host 侧二级异步流水线全链路双轨对照"
+    },
+    {
+      "badge": "核心数据结构 · 环形队列与双检同步",
+      "title": "二、4096 槽位环形队列、内存序发布与三路 eventfd 零丢失唤醒协议",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "\n<p>既然 NPUQueue 位于每一个算子发射的绝对热路径上，其底层队列实现必须满足两个看似矛盾的严苛指标：<strong>高负载持续发射时绝对不能陷入操作系统内核态加锁阻塞</strong>，而在<strong>低负载空闲或满队背压时又不能盲目空转把宿主 CPU 核心烤到 100%</strong>。torch_npu 的任务仓库队列通过一套极为精巧的混合并发设计完美化解了这一矛盾：</p>\n<p><strong>1. 2 的幂固定容量与空满判别</strong>：任务队列在初始化时一次性向堆申请连续的 <strong>4096 个固定槽位</strong>（容量常量为 4096，恰好是 2 的 12 次方），每个槽位定长存放统一的任务参数封装体（支持算子接口、旧版编译执行算子、异步内存拷贝以及事件记录/等待/延迟销毁等全部控制面动作）。由于容量为 2 的幂，读写指针推进无需昂贵的除法取模运算，仅需对指针加一后与 <strong>4095 做按位与掩码回绕</strong>。为了无歧义地区分队空与队满，队列严格遵守经典环形缓冲区契约：当<strong>读指针等于写指针</strong>时判定为队空；当<strong>（写指针 + 1）按位与 4095 等于读指针</strong>时判定为队满。这意味着队列物理上牺牲了 1 个槽位，实际最大并发在途任务数为 <strong>4095 项</strong>。这一容量值是经过审慎工程权衡的：若容量过大，在途未执行的算子参数及引用的临时显存张量会长期滞留在队列中导致显存水位虚高；若容量过小，主线程稍微领先几步就会触发背压停顿，无法充分发挥异步重叠优势。</p>\n<p><strong>2. 原子内存序与单/多生产者防护</strong>：队列维护独立的原子读索引与写索引，并且各自附带一个原子布尔工作态标志（读工作态与写工作态）。尽管 PyTorch 常规执行模型下同一设备主要由单一主线程生产任务，仓库仍使用了一把轻量入队互斥锁串行化多个并发生产者线程（如多线程数据加载与后台析构事件入队）。当生产者完成向目标槽位拷贝参数（以及在性能剖析会话开启时写入对应的关联上下文槽位）后，必须使用<strong>释放内存序（Release）</strong>原子更新写指针；消费者线程则使用<strong>获取内存序（Acquire）</strong>读取写指针，并在彻底完成 ACL 调用和参数释放交接后，以释放内存序更新读指针。这种释放-获取同步对确保了：消费者一旦观测到写指针前进，此前写入槽位的所有算子元数据与指针内容在多核 CPU 缓存一致性协议下对消费者必然 100% 可见，绝不会读到半成品脏数据。</p>\n<p><strong>3. 三路 Linux 事件文件描述符（eventfd）与全内存屏障双检</strong>：当热路径队列非空且非满时，生产与消费完全在用户态通过原子变量极速流转，零系统调用。仅当出现三种边界状态时，系统才借助 Linux 内核提供的三路轻量级事件计数器（<strong>efd_read</strong>、<strong>efd_write</strong>、<strong>efd_empty</strong>）进入睡眠等待与精准唤醒：</p>\n<ul>\n  <li><strong>消费端空队休眠（efd_read）</strong>：消费者发现队空后，先将自身“读工作态”原子置为假，随后插入一条<strong>顺序一致性全内存屏障（seq_cst）</strong>，再<strong>第二次复检队列是否为空</strong>；若仍为空才阻塞读 efd_read 进入内核睡眠。相对应地，生产者在发布写指针后同样插入全内存屏障，再检测消费者“读工作态”，若发现消费者已休眠（为假）则向 efd_read 写入 1 立即唤醒它。正是这组双向全内存屏障 + 二次复检，从硬件指令重排根源上彻底消灭了“消费者刚判空准备睡，生产者刚入队误判消费者还醒着从而跳过唤醒”的经典死锁漏洞。</li>\n  <li><strong>生产端满队背压（efd_write）</strong>：当队列积压达 4095 项满队时，生产者将“写工作态”置假，过全内存屏障二次确认仍满后阻塞读 efd_write；消费者每消费并释放 1 项后，在屏障后若发现“写工作态”为假即写 efd_write 唤醒生产者。</li>\n  <li><strong>同步清队通知（efd_empty）</strong>：当外部调用同步清队时，在专用清队锁保护下将“需要队空”标志置真，过屏障二次确认非空后阻塞读 efd_empty；消费者每次出队后检查“需要队空标志为真且此刻恰好队空”，立即写 efd_empty 通知等待者放行。</li>\n</ul>\n<p><strong>4. 2 级高吞吐自旋轮询与三级 ReleaseQueue 卸载</strong>：在大模型推理等低延迟场景中，队列往往在微秒级间隙短暂变空，此时若立刻陷入内核睡眠再被唤醒，单次上下文切换与中断唤醒开销可达十余微秒。因此，当配置任务队列模式为 <strong>2 级（TASK_QUEUE_ENABLE=2）</strong>时，消费者在发现队空后不会立刻休眠，而是先在用户态原地自旋查询最多 <strong>20 万次（约 1 毫秒）</strong>；若期间新任务抵达便瞬间零延迟接手，超时仍空才转入 eventfd 休眠。此外，对于旧版算子执行完成后耗时较长的宿主侧描述符释放工作，队列还配套了一条容量为 <strong>8192 槽位</strong>的独立参数释放环形队列（<strong>ReleaseQueue</strong>）及其专属后台释放线程（<strong>release_thread</strong>，懒惰启动于首次释放旧式算子参数时），将析构开销从关键的消费下发线程彻底剥离，形成“主线程生产 → 消费线程下发 → 释放线程清理”的三级宿主流水。</p>\n",
+      "svg": "<svg viewBox=\"0 0 920 350\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"14\" y=\"12\" width=\"892\" height=\"326\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"38\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">NPUQueue 三线程协作、4096 槽位环形队列与三路 eventfd 通知协议</text>\n\n  <!-- Producer -->\n  <rect x=\"34\" y=\"64\" width=\"196\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"132\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">生产者（主线程）</text>\n  <text x=\"132\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 持入队互斥锁写入槽位</text>\n  <text x=\"132\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. Release 语义推进写指针</text>\n  <text x=\"132\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">满队时等待 efd_write</text>\n\n  <!-- Ring Buffer Slots -->\n  <rect x=\"278\" y=\"58\" width=\"364\" height=\"118\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"460\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Repository 固定环形数组（容量 4096 槽，最多存 4095 项）</text>\n\n  <!-- Slot Boxes -->\n  <rect x=\"296\" y=\"94\" width=\"46\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"319\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[0]</text>\n  <rect x=\"348\" y=\"94\" width=\"52\" height=\"34\" rx=\"4\" fill=\"var(--primary)\" stroke=\"var(--primary)\"/>\n  <text x=\"374\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">读指针</text>\n  <rect x=\"406\" y=\"94\" width=\"54\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"433\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">待消费</text>\n  <rect x=\"466\" y=\"94\" width=\"54\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"493\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">待消费</text>\n  <rect x=\"526\" y=\"94\" width=\"52\" height=\"34\" rx=\"4\" fill=\"var(--success)\" stroke=\"var(--success)\"/>\n  <text x=\"552\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">写指针</text>\n  <rect x=\"584\" y=\"94\" width=\"46\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"607\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[4095]</text>\n\n  <text x=\"460\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空队判别：读 == 写 ｜ 满队判别：(写 + 1) &amp; 4095 == 读</text>\n  <text x=\"460\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">全内存屏障 + 工作态双检，杜绝睡眠唤醒信号丢失</text>\n\n  <!-- Consumer -->\n  <rect x=\"690\" y=\"64\" width=\"196\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"788\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">消费者（acl_thread）</text>\n  <text x=\"788\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. Acquire 读取任务并下发</text>\n  <text x=\"788\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 2级模式空队轮询 1ms</text>\n  <text x=\"788\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空队时等待 efd_read</text>\n\n  <!-- Producer -> Ring -> Consumer arrows -->\n  <line x1=\"230\" y1=\"104\" x2=\"274\" y2=\"104\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"642\" y1=\"104\" x2=\"686\" y2=\"104\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Three eventfds -->\n  <rect x=\"34\" y=\"206\" width=\"256\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"162\" y=\"230\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">三路 Linux eventfd 同步机制</text>\n  <text x=\"48\" y=\"253\" font-size=\"12\" fill=\"var(--primary)\">• efd_read：生产者入队后唤醒休眠消费者</text>\n  <text x=\"48\" y=\"275\" font-size=\"12\" fill=\"var(--warning)\">• efd_write：消费者出队后唤醒满队生产者</text>\n  <text x=\"48\" y=\"297\" font-size=\"12\" fill=\"var(--success)\">• efd_empty：队空时唤醒同步清队等待者</text>\n\n  <!-- Sync drain box -->\n  <rect x=\"322\" y=\"206\" width=\"276\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"230\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">同步清队与异常收敛</text>\n  <text x=\"336\" y=\"253\" font-size=\"12\" fill=\"var(--foreground)\">• 同步清队前：先冲刷懒融合并释放 GIL</text>\n  <text x=\"336\" y=\"275\" font-size=\"12\" fill=\"var(--foreground)\">• 若后台出错：丢弃余项置 ERROR_EXIT</text>\n  <text x=\"336\" y=\"297\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 唤醒 efd_empty 与 efd_write 防止挂死</text>\n\n  <!-- ReleaseQueue -->\n  <rect x=\"630\" y=\"206\" width=\"256\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"758\" y=\"230\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">三级卸载：ReleaseQueue</text>\n  <text x=\"644\" y=\"253\" font-size=\"12\" fill=\"var(--foreground)\">• 容量 8192 槽，独立 release_thread</text>\n  <text x=\"644\" y=\"275\" font-size=\"12\" fill=\"var(--foreground)\">• 仅首次释放旧式算子参数时懒启动</text>\n  <text x=\"644\" y=\"297\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 避免参数析构阻塞 acl_thread 下发</text>\n\n  <!-- Connect consumer to ReleaseQueue -->\n  <line x1=\"788\" y1=\"168\" x2=\"788\" y2=\"202\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <!-- Connect ring to Sync drain -->\n  <line x1=\"460\" y1=\"176\" x2=\"460\" y2=\"202\" stroke=\"var(--error)\" stroke-width=\"1.6\" stroke-dasharray=\"4 3\" marker-end=\"url(#arr-e)\"/>\n</svg>",
+      "svg_caption": "图 13.1-2 NPUQueue 4096 槽位环形数组、三路 eventfd 通知机制与 ReleaseQueue 三级卸载拓扑"
+    },
+    {
+      "badge": "隐性同步陷阱 · 排空代价剖析",
+      "title": "三、同步清队（MakeSureQueueEmpty）的隐性性能气泡与跨流取句柄规范",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n<p>二级异步队列虽然极大地隐藏了宿主侧下发耗时，却引入了一个在 CUDA 直发模型下完全不存在的全新一致性格局：<strong>任务逻辑提交顺序（主线程视角）与底层 ACL 真实到达硬件顺序（消费线程视角）之间存在时间差</strong>。一旦有第三方库（例如集合通信库 HCCL、自定义 C++ 扩展、或外部显存拷贝与事件接口）准备绕过 NPUQueue 直接拿着底层原生流句柄向 CANN 运行时下发任务，灾难就会发生——如果队列里还积压着第 1~100 号前置算子尚未被消费线程送到硬件流，而主线程此时直接拿原生流句柄发出了第 101 号算子，第 101 号算子就会<strong>“插队”抢跑在 1~100 号算子之前进入硬件提交队列（SQ）</strong>，引发严重的读写乱序与数值错乱！</p>\n<p><strong>1. 默认取流即强排空的安全防御机制</strong>：为了彻底杜绝这种“越队插队”惨案，torch_npu 在流对象的默认获取原生句柄接口中埋设了一道严格的隐式同步门禁——凡是调用常规无参接口提取原生流句柄，内部都会先执行<strong>同步清队（MakeSureQueueEmpty）</strong>：如果开启了懒算子融合则先冲刷融合缓存，接着挂起主线程阻塞等待 efd_empty，直到后台消费线程把队列中积压的全部任务悉数弹出并交付给 CANN 运行时（读指针追平写指针），才把原生流句柄交还给调用方。值得注意的是，在默认单队列拓扑下，即便你只是查询某条辅助流或池内流的原生句柄，它依然会排空该设备<strong>默认流上的共享全局任务队列</strong>。</p>\n<p><strong>2. 流水线气泡的定量代价与免等待快路径</strong>：同步清队虽然保证了绝对保序，但它对性能的杀伤力不容小觑。一次强制清队会瞬间打断“主线程生产—消费线程下发”的重叠流水，迫使主线程原地干等数百微秒甚至数毫秒（视积压深度与单算子 Tiling 耗时而定），在性能剖析时间线（msprof）上表现为一条刺眼的宿主发射空白气泡，进而可能传导至 NPU 设备侧令计算队列断粮。因此，在框架内部实现（如缓存分配器记账、流标识比对、事件追踪记录等）中，如果调用方仅仅是把原生流指针当作哈希键或指针值进行比较，<strong>并不会立刻越过队列向硬件直发任务</strong>，源码严格区分提供了“免排空快路径”（传入不需要排空标记，或直接调用免等待获取当前流接口），绕开同步清队实现零开销指针读取。</p>\n<p><strong>3. 两种极易混淆的“同步”粒度</strong>：初学者常将<strong>宿主队列排空（MakeSureQueueEmpty）</strong>与<strong>设备硬件同步（Device/Stream Synchronize）</strong>混为一谈。前者仅仅保证宿主内存环形队列里的任务全部交给了 CANN 驱动并推进至硬件提交队列，并不等待 NPU 芯片算完；而后者则必须遵循<strong>“两阶段同步”</strong>铁律——例如设备全局同步函数会先遍历清空所有活跃任务队列（确保没有任何待下发算子滞留宿主），然后再调用底层 AscendCL 带超时机制的设备同步接口阻塞等待硬件完成队列（CQ）返回全部完工信号。此外，任务队列在刚刚完成初始化、状态尚处于初始态（INIT）时，主线程投入<strong>第一条任务</strong>后也会刻意执行一次同步清队并原子切换状态至运行态（RUN），以确保设备上下文绑定与首条链路初始化完全就绪后再放开全速异步流水。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "故障语义 · 异步滞后与排障策略",
+      "title": "四、异步异常滞后报错、硬件状态细分与同步阻塞排障模式",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "\n<p>在同步直发模型下，某行 Python 代码调用算子失败，错误码当场返回，Python 解释器打印的异常回溯栈（Stacktrace）分毫不差地指向罪魁祸首。但在 NPUQueue 二级异步架构下，<strong>报错时刻与出错代码行在时间和空间上彻底脱节</strong>，这就是昇腾工程排障中最著名的“异步异常滞后报错”现象。</p>\n<p><strong>1. 后台出错后的四步应急收敛流程</strong>：假设主线程飞速将算子 T1 至 T50 全部压入环形队列，此时主线程已经运行到第 50 行 Python 代码；而后台消费线程刚刚出队执行到第 12 号算子 T12 时，底层 CANN 返回了非零错误码（例如算子维度非法、内核执行越界或显存不足）。后台线程无法直接向主线程抛出 C++ 异常，它必须按严格次序执行四步状态收敛：</p>\n<ol>\n  <li><strong>现场取证</strong>：立刻从当前失败槽位的任务参数中提取具体的算子名称、拷贝长度或事件句柄，拼接写入全局错误摘要字符串（repo_error），确保后续主线程报错时能告诉工程师“真正出事的算子叫什么名字”。</li>\n  <li><strong>快速丢弃与清队</strong>：循环消费并释放队列中剩余的 T13 至 T50 全部积压任务，重置事件未记录计数，并将读指针强制拉齐写指针，同时向 efd_empty 与 efd_write 写入唤醒信号，彻底防止主线程永久死等在清队或满队阻塞点上。</li>\n  <li><strong>细粒度状态机分类标记</strong>：根据底层错误码与 CANN 错误日志关键字进行精细归类——若属普通算子或运行时逻辑错误，将仓库状态置为<strong>错误退出（ERROR_EXIT）</strong>；若识别到硬件级严重故障，则分别映射为不可纠正显存错误（<strong>UCE_EXIT</strong>）、HBM 多比特 ECC 错（<strong>HBM_ECC_EXIT</strong>）、疑似显存错（<strong>SUSPECT_MEM_EXIT</strong>）、片间互联断链（<strong>HCCS_LINK_EXIT</strong>）、集合通信重试失败（<strong>HCCL_OP_RETRY_EXIT</strong>）、远端节点故障（<strong>SUSPECT_REMOTE_EXIT</strong>）或强制停卡态（<strong>STOP_EXIT</strong>），以便上层集群容错框架（如 NPURecovery）决策是否尝试在线修复还是直接驱逐故障节点。</li>\n  <li><strong>滞后抛出与防重复抛错</strong>：主线程直到下一次调用入队操作（例如发射 T51）或执行同步清队时，在入口处检测到状态变为 ERROR_EXIT（或硬件故障态），先将状态原子翻转为可退出态（CAN_EXIT）避免重复抛错，随后才在主线程抛出运行时异常或显存溢出异常（若识别到 CANN OOM 字样则先触发 OOM 快照观测器）。此时打印出的 Python 调用栈停留在 T51 甚至无关的同步点，与真正的故障算子 T12 相隔数十行代码。</li>\n</ol>\n<p><strong>2. 同步阻塞排障模式（ASCEND_LAUNCH_BLOCKING=1）的底层真相</strong>：异常提示信息总会建议开发者设置环境变量 <code>ASCEND_LAUNCH_BLOCKING=1</code> 来获取精准栈帧。从配置管理源码看，一旦该环境变量（或其运行时兄弟开关 <code>ASCEND_RT_LAUNCH_BLOCKING=1</code>）开启，任务队列启用查询接口会直接短路返回 <strong>0</strong>——彻底关闭 NPUQueue，强制每一个算子与异步拷贝在主线程原地直发 CANN 并同步等待完成。这样虽然能让报错点 100% 精准定格在 T12 所在代码行，但代价是 Host/Device 并行流水荡然无存，端到端吞吐可能暴跌数倍甚至一个数量级，因此生产环境排障完毕后必须及时取消该环境变量。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "概念辨析 · 双平台全景总结",
+      "title": "五、易混概念精辨：追踪循环缓冲（RingBuffer）vs 任务队列（NPUQueue）及跨平台发射全景对照",
+      "k_ids": [
+        "K1",
+        "K2",
+        "K6"
+      ],
+      "body_html": "\n<p>阅读 torch_npu 核心目录源码时，许多工程师一看到 <code>RingBuffer.h</code> 头文件，便下意识认为它就是 NPUQueue 任务队列的底层环形缓冲区实现。这是一个典型的“望文生义”误区！对比两者的真实代码实现，它们在设计目标、并发同步策略、容量满处理与生命周期管理上存在根本区别：</p>\n<p><strong>1. 追踪循环缓冲（c10::RingBuffer）</strong>：该模板类实质上是从上游 PyTorch 同步而来的历史事件记录器，专用于显存缓存分配器记录最近 N 条分配/释放轨迹（alloc_trace）以及用户注释轨迹（annotation_buffer），以便在发生显存溢出（OOM）或导出内存快照时回溯历史。它的四大特征是：① <strong>有锁保护</strong>：每次插入与读取都直接加标准互斥锁；② <strong>覆写淘汰策略（Ring Overwrite）</strong>：当条目达到最大上限后绝不阻塞调用线程，而是移动游标直接覆写最老的历史记录，保证监控记录绝不反噬主业务吞吐；③ <strong>时间序旋转导出</strong>：导出快照时利用环形旋转拷贝算法将“游标之后的老条目”拼在“游标之前的新条目”前面，还原严格时间递增顺序；④ <strong>刻意不释放设计</strong>：底层动态数组堆指针在析构时故意保留泄漏（并向内存泄漏检测器声明豁免），防止进程退出阶段静态析构顺序错乱访问已销毁的 Python 解释器状态引发段错误。</p>\n<p><strong>2. 任务队列（NPUQueue / Repository）</strong>：专用于算子发射控制面数据通路，其核心约束是<strong>绝对不允许丢弃或覆写任何一条在途算子任务</strong>，因此满队时必须执行严格背压阻塞（等待 efd_write）；且为了压榨发射吞吐，采用定长 4096 槽位连续数组、原子读写索引与 Release/Acquire 无锁消费路径，并在析构阶段严谨地发送退出指令、等待后台线程汇合并关闭全部三个内核事件描述符。</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>对比维度</th>\n        <th>PyTorch c10/cuda 直发</th>\n        <th>torch_npu 任务队列（NPUQueue）</th>\n        <th>torch_npu 追踪循环缓冲（RingBuffer）</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>核心职责</strong></td>\n        <td>轻量级流路由与用户态直敲 GPU 门铃</td>\n        <td>解耦主线程与 CANN 下发，掩盖 Host 算子构造与 Tiling 开销</td>\n        <td>记录显存分配/释放/OOM 轨迹与快照注释</td>\n      </tr>\n      <tr>\n        <td><strong>后台线程架构</strong></td>\n        <td>无框架发射线程（主线程直发）</td>\n        <td>默认每卡 1 条消费线程（acl_thread）+ 懒启释放线程</td>\n        <td>无后台线程（由分配器调用线程同步写入）</td>\n      </tr>\n      <tr>\n        <td><strong>缓冲区满策略</strong></td>\n        <td>由硬件 GPFIFO 驱动层流控背压</td>\n        <td>严格保序不丢弃，写满 4095 槽通过 efd_write 阻塞主线程</td>\n        <td>循环覆写淘汰最旧记录，绝不阻塞主业务</td>\n      </tr>\n      <tr>\n        <td><strong>同步与并发模型</strong></td>\n        <td>TLS 当前流数组 + 64 位 StreamId 零锁查表</td>\n        <td>入队锁 + 原子读写指针 Release/Acquire + seq_cst 双检 eventfd</td>\n        <td>全程标准互斥锁保护动态数组与回绕索引</td>\n      </tr>\n      <tr>\n        <td><strong>异常与排障特征</strong></td>\n        <td>核函数执行异步滞后，需 CUDA_LAUNCH_BLOCKING=1</td>\n        <td>Host 下发与硬件执行双重异步滞后，需 ASCEND_LAUNCH_BLOCKING=1</td>\n        <td>OOM 时按时间序旋转导出历史分配栈帧</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "NPUQueue 二级异步发射流水线动态推演沙盘",
+    "subtitle": "追踪一个算子批次从主线程入队、后台消费线程下发、满队背压与 ReleaseQueue 卸载，到隐性清队气泡及异步滞后报错的完整状态演化。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 生产入队",
+        "title": "主线程拷贝参数入槽，Release 发布写指针并唤醒休眠消费线程",
+        "desc": "初始状态队列为空，后台 acl_thread 处于 efd_read 睡眠态。Python 主线程发起算子 T0，持入队锁校验状态正常后将参数拷贝到 0 号槽位，用 Release 内存序将写指针从 0 推至 1，随后经全内存屏障观测到消费线程未工作，向 efd_read 写 1 唤醒消费者并立即返回 Python。",
+        "metrics": [
+          {
+            "label": "环形队列占用",
+            "value": "1 / 4095 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "主线程返回延迟",
+            "value": "~2 μs（无 CANN 阻塞）",
+            "tone": "success"
+          },
+          {
+            "label": "acl_thread 状态",
+            "value": "被 efd_read 唤醒",
+            "tone": "warning"
+          },
+          {
+            "label": "仓库状态机",
+            "value": "RUN（运行态）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "写指针 = 1，读指针 = 0 ｜ 写工作态 = false → 读工作态即将转 true",
+        "points": [
+          "必须先完整写完槽位数据再以 Release 语义更新写指针，确保消费者可见完整参数。",
+          "发布写指针后必须经 seq_cst 全内存屏障再读“读工作态”，杜绝唤醒信号丢失。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：主线程写入任务参数并发布写指针</text>\n  <rect x=\"28\" y=\"56\" width=\"150\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"103\" y=\"84\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Python 主线程</text>\n  <text x=\"103\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拷贝 Op 结构体入槽</text>\n  <line x1=\"178\" y1=\"92\" x2=\"218\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"222\" y=\"52\" width=\"214\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"329\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">环形队列（写=1，读=0）</text>\n  <rect x=\"236\" y=\"86\" width=\"44\" height=\"34\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"258\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">T0</text>\n  <rect x=\"286\" y=\"86\" width=\"44\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"308\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空</text>\n  <rect x=\"336\" y=\"86\" width=\"44\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"358\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空</text>\n  <rect x=\"386\" y=\"86\" width=\"40\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"406\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">...</text>\n  <rect x=\"472\" y=\"56\" width=\"140\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.4\" stroke-dasharray=\"4 3\"/>\n  <text x=\"542\" y=\"84\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">acl_thread</text>\n  <text x=\"542\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">休眠于 efd_read</text>\n  <path d=\"M 103 128 L 103 182 L 542 182 L 542 132\" fill=\"none\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"210\" y=\"166\" width=\"230\" height=\"30\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"325\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">全内存屏障后见读未工作 → 写 efd_read</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 双级重叠",
+        "title": "主线程高速连发与 acl_thread 并行下发，2 级模式空队 1ms 自旋压低延迟",
+        "desc": "消费线程醒来后以 Acquire 语义观测写指针，连续取出 T0 执行耗时的 CANN Tiling 与 ACL 下发。同一时刻，主线程无需等待 T0 下发完毕，已在 Python 层连续把 T1、T2、T3 压入环形队列。热路径全程零系统调用；若开启 2 级任务队列，队空瞬间消费线程先原地轮询约 1ms（20 万次），避开内核休眠唤醒抖动。",
+        "metrics": [
+          {
+            "label": "环形队列占用",
+            "value": "3 / 4095 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "系统调用开销",
+            "value": "0 次（纯用户态原子推进）",
+            "tone": "success"
+          },
+          {
+            "label": "2 级空队轮询上限",
+            "value": "200,000 次（~1 ms）",
+            "tone": "primary"
+          },
+          {
+            "label": "Host/Device 重叠",
+            "value": "三级流水满载并行",
+            "tone": "success"
+          }
+        ],
+        "status_line": "写指针 = 4，读指针 = 1 ｜ 主线程与 acl_thread 均处于活跃工作态",
+        "points": [
+          "主线程的 Python 解释与构图时间，与消费线程的 CANN 算子下发时间彻底重叠。",
+          "2 级模式以适度 CPU 自旋换取微秒级响应，特别适合大模型推理 Decode 密集小算子场景。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：主线程与 acl_thread 形成 Host 侧双级并行流水</text>\n  <rect x=\"26\" y=\"56\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"101\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">主线程继续向前</text>\n  <text x=\"101\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">连发 T1 / T2 / T3</text>\n  <line x1=\"176\" y1=\"91\" x2=\"210\" y2=\"91\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"214\" y=\"52\" width=\"206\" height=\"80\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"317\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">环形队列（读=1，写=4）</text>\n  <rect x=\"226\" y=\"86\" width=\"42\" height=\"34\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"247\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">已出</text>\n  <rect x=\"274\" y=\"86\" width=\"42\" height=\"34\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"295\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">T1</text>\n  <rect x=\"322\" y=\"86\" width=\"42\" height=\"34\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"343\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">T2</text>\n  <rect x=\"370\" y=\"86\" width=\"42\" height=\"34\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"391\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">T3</text>\n  <line x1=\"420\" y1=\"91\" x2=\"454\" y2=\"91\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"458\" y=\"52\" width=\"156\" height=\"80\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"536\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">acl_thread 消费 T0</text>\n  <text x=\"536\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Tiling 计算 + ACL 下发</text>\n  <text x=\"536\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">空队 2级模式轮询 1ms</text>\n  <rect x=\"26\" y=\"154\" width=\"588\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">流水线收益：主线程 Python 构图与 acl_thread 下发 CANN SQE 时间完全重叠</text>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">2级模式（TASK_QUEUE_ENABLE=2）在队空时先自旋 20 万次（约 1ms），大幅减少内核唤醒延迟</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 满队背压",
+        "title": "队列触及 4095 上限触发背压流控，参数析构卸载至 ReleaseQueue",
+        "desc": "若主线程发射极快而某大算子下发偏慢，写指针追至 (写+1)&4095 == 读 时队列满。主线程将写工作态置假并经全内存屏障二次确认仍满后，阻塞等待 efd_write。与此同时，acl_thread 每完成一项 ACL 下发，将旧式算子参数的宿主内存释放动作甩给容量 8192 槽的 ReleaseQueue，自身立刻推进读指针并写 efd_write 唤醒主线程。",
+        "metrics": [
+          {
+            "label": "任务队列占用",
+            "value": "4095 / 4095（满队背压）",
+            "tone": "warning"
+          },
+          {
+            "label": "保留防歧义空槽",
+            "value": "1 槽（4096 - 4095）",
+            "tone": "primary"
+          },
+          {
+            "label": "ReleaseQueue 容量",
+            "value": "8192 槽（懒启动）",
+            "tone": "primary"
+          },
+          {
+            "label": "丢任务风险",
+            "value": "0（严格保序背压）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "(写+1)&4095 == 读 ｜ 主线程阻塞于 efd_write，等待消费端推进读指针",
+        "points": [
+          "限制队列最大 4095 项可避免无界积压导致宿主内存和在途临时显存张量失控暴涨。",
+          "ReleaseQueue 将耗时的宿主描述符析构移交给独立释放线程，保障 acl_thread 专注下发。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：队列满背压休眠与 ReleaseQueue 异步参数释放</text>\n  <rect x=\"26\" y=\"56\" width=\"166\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"109\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">主线程背压阻塞</text>\n  <text x=\"109\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写满 4095 槽触发满队</text>\n  <text x=\"109\" y=\"123\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">阻塞于 efd_write</text>\n  <rect x=\"218\" y=\"56\" width=\"184\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"310\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">队列满（4095/4096）</text>\n  <text x=\"310\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">(写+1)&amp;4095 == 读</text>\n  <text x=\"310\" y=\"123\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">保留 1 槽防空满歧义</text>\n  <rect x=\"428\" y=\"56\" width=\"186\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"521\" y=\"82\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">acl_thread 出队并唤醒</text>\n  <text x=\"521\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">推进读指针 + 写 efd_write</text>\n  <text x=\"521\" y=\"123\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">旧参数送 ReleaseQueue</text>\n  <path d=\"M 521 134 L 521 160 L 109 160 L 109 138\" fill=\"none\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"190\" y=\"170\" width=\"424\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"402\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">ReleaseQueue（8192 槽）：release_thread 异步析构旧式算子描述</text>\n  <text x=\"402\" y=\"207\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免宿主内存释放操作拖慢 acl_thread 消费吞吐</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 清队气泡",
+        "title": "跨组件提取原生流句柄触发 MakeSureQueueEmpty，流水线短暂排空",
+        "desc": "某算子或通信模块调用默认流句柄提取接口（need_empty=true），准备直接向底层流提交工作。为防新任务越过队列中积压的旧算子发生乱序，主线程被迫调用同步清队：先冲刷懒融合并按需释放 Python GIL，置 need_empty=true 阻塞于 efd_empty，直至 acl_thread 消费清空全部在途槽位后发信号放行。",
+        "metrics": [
+          {
+            "label": "主线程状态",
+            "value": "阻塞等待 efd_empty",
+            "tone": "warning"
+          },
+          {
+            "label": "清队后队列深度",
+            "value": "0（读指针 == 写指针）",
+            "tone": "success"
+          },
+          {
+            "label": "流水线状态",
+            "value": "出现 Host 发射停顿气泡",
+            "tone": "warning"
+          },
+          {
+            "label": "硬件是否完工",
+            "value": "否（仅保证已交 CANN）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "MakeSureQueueEmpty 完成 ｜ 仅保证宿主队列排空，不等价于 NPU 计算完成",
+        "points": [
+          "仅做指针比对或哈希记账时务必走免排空快路径（stream(false)），切忌无谓打断异步流水。",
+          "真正的设备同步（npuSynchronizeDevice）必须在清队完毕后再调用硬件同步等待 CQ 完工。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：取原生流句柄触发 MakeSureQueueEmpty 隐性排空气泡</text>\n  <rect x=\"26\" y=\"56\" width=\"184\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"118\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">主线程请求原生流句柄</text>\n  <text x=\"118\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">默认需先排空队列</text>\n  <text x=\"118\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">置 need_empty=true 等 efd</text>\n  <line x1=\"210\" y1=\"97\" x2=\"246\" y2=\"97\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"250\" y=\"56\" width=\"174\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"337\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">流水线停顿气泡</text>\n  <text x=\"337\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">主线程挂起不再生产</text>\n  <text x=\"337\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直至读指针追平写指针</text>\n  <line x1=\"424\" y1=\"97\" x2=\"460\" y2=\"97\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"464\" y=\"56\" width=\"150\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"539\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">队空触发唤醒</text>\n  <text x=\"539\" y=\"101\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">acl_thread 写 efd_empty</text>\n  <text x=\"539\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">返回安全有序的流句柄</text>\n  <rect x=\"26\" y=\"158\" width=\"588\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">工程启示：若仅需读取流句柄做映射或记录而不直接越队下发，应走不等待排空的快路径</text>\n  <text x=\"320\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">默认每设备仅默认流持有一个队列；只有开启每流独立队列开关时才按流隔离排空范围</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 滞后排障",
+        "title": "后台消费异常引发滞后报错，切换同步阻塞模式实现精准定界",
+        "desc": "后台消费线程在执行队列中的 T12 时遭遇 CANN 报错。acl_thread 立刻记录 T12 算子名至 repo_error，循环丢弃并释放残余槽位 T13..T48，依据错误码更新状态为 ERROR_EXIT（或硬件故障态如 UCE_EXIT）并唤醒所有阻塞事件描述符。主线程在入队 T49 时检测到状态异常才抛出错误，导致栈帧偏离 T12；开启 ASCEND_LAUNCH_BLOCKING=1 可关闭队列直发定位真凶。",
+        "metrics": [
+          {
+            "label": "仓库终态",
+            "value": "ERROR_EXIT → CAN_EXIT",
+            "tone": "warning"
+          },
+          {
+            "label": "报错栈帧偏移",
+            "value": "滞后 37 个算子（T49 处）",
+            "tone": "warning"
+          },
+          {
+            "label": "阻塞排障队列开关",
+            "value": "强制短路返回 0",
+            "tone": "primary"
+          },
+          {
+            "label": "排障后操作",
+            "value": "必须关闭阻塞恢复吞吐",
+            "tone": "success"
+          }
+        ],
+        "status_line": "异常信息同时附带 repo_error（真凶算子名）与 ASCEND_LAUNCH_BLOCKING=1 提示",
+        "points": [
+          "后台报错后必须清空队列并唤醒 efd_empty/efd_write，否则处于同步等待的主线程将永久卡死。",
+          "切记先阅读日志里 repo_error 捕获的故障算子名，必要时再用同步阻塞模式获取精确 Python 行号。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：后台消费失败触发异步异常滞后 vs 阻塞排障模式</text>\n  <rect x=\"26\" y=\"54\" width=\"280\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"166\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">默认异步模式：调用栈错位</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• T12 在 acl_thread 执行报错 → 置 ERROR_EXIT</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 清空 T13..T48 后，主线程入队 T49 时才抛错</text>\n  <text x=\"40\" y=\"134\" font-size=\"12\" fill=\"var(--muted-foreground)\">• Python 栈帧指向 T49，而非真凶 T12</text>\n\n  <rect x=\"334\" y=\"54\" width=\"280\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"474\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">开启同步阻塞排障模式（=1）</text>\n  <text x=\"348\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 任务队列开关强制归零，绕过 NPUQueue</text>\n  <text x=\"348\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 主线程直调 ACL 并在 T12 当场同步报错</text>\n  <text x=\"348\" y=\"134\" font-size=\"12\" fill=\"var(--warning)\">• 定位精准，但吞吐剧降，调试后须立即关闭</text>\n\n  <rect x=\"26\" y=\"156\" width=\"588\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">细粒度硬件故障收敛：区分普通算子错与 UCE / HBM 多比特 ECC / HCCS 断链</text>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">异常日志自动附带 repo_error 中捕获的故障算子名，帮助不重跑即可缩小排查范围</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将上述“CUDA 轻量化直发 vs 昇腾二级异步队列 NPUQueue 及追踪缓冲 RingBuffer”的全部原理，一一映射到 PyTorch 与华为开源 torch_npu 仓库的真实 C++ 源码。请先通读每张卡片顶部的中文设计说明，再逐行对照带中文注释的真实源码。",
+    "dictionary": [
+      {
+        "concept": "CUDA 64位流标识编解码与池化直发",
+        "symbol": "makeStreamId / CUDAStream::stream / getStreamFromPool",
+        "file": "pytorch/c10/cuda/CUDAStream.cpp",
+        "note": "将默认流、优先级池流与外部对齐指针编码进 64 位 StreamId，主线程零锁查表直接获取底层 cudaStream_t。"
+      },
+      {
+        "concept": "昇腾任务队列仓库与原子环形指针",
+        "symbol": "Repository / sring_idx / kQueueCapacity(4096)",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUQueue.h",
+        "note": "定义固定容量 4096 的环形任务队列接口、12 种细粒度仓库状态枚举（含 UCE/HBM ECC/HCCS）与 ReleaseQueue。"
+      },
+      {
+        "concept": "生产/消费、三路 eventfd 与同步清队",
+        "symbol": "Repository::WriteQueue / ReadQueue / Enqueue / Dequeue / MakeSureQueueEmpty",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUQueue.cpp",
+        "note": "实现 Release/Acquire 发布、seq_cst 双检防丢唤醒、2 级模式 20 万次轮询、异常清队与滞后报错提示。"
+      },
+      {
+        "concept": "昇腾流取句柄强排空与入队路由",
+        "symbol": "NPUStream::streamImpl / enCurrentNPUStream / npuSynchronizeDevice",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUStream.cpp",
+        "note": "默认单设备共享默认流仓库，提取原生句柄前自动调用 MakeSureQueueEmpty，设备同步执行清队+硬件同步两阶段。"
+      },
+      {
+        "concept": "队列模式与阻塞排障开关解析",
+        "symbol": "OptionsManager::GetTaskQueueEnable / CheckBlockingEnable",
+        "file": "torch_npu/torch_npu/csrc/core/npu/register/OptionsManager.cpp",
+        "note": "当 ASCEND_LAUNCH_BLOCKING=1 时短路返回 0 关闭队列；Ascend 960+ 默认返回 0 直发，旧架构默认返回 1。"
+      },
+      {
+        "concept": "显存追踪覆盖写循环缓冲区",
+        "symbol": "c10::RingBuffer<T>::insertEntries / getEntries",
+        "file": "torch_npu/torch_npu/csrc/core/npu/RingBuffer.h",
+        "note": "基于互斥锁和 std::vector 实现的覆盖写日志环形缓冲，专供 NPUCachingAllocator 记录历史分配轨迹。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · PyTorch CUDAStream 直发",
+        "title": "64 位 StreamId 位域编解码与零锁池化直发（CUDAStream.cpp）",
+        "file": "pytorch/c10/cuda/CUDAStream.cpp",
+        "lines": "136-165, 294-359",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>消除每次 CUDA 算子下发时的锁竞争与流对象堆分配开销，让主线程在纳秒级定位底层 <code>cudaStream_t</code> 并直接写入 GPU 用户态队列。</p><p><strong>核心控制流：</strong>1）每个线程维护独立的 <code>thread_local current_streams</code> 数组记录各卡当前 <code>StreamId</code>；2）每张卡每个优先级预创建 32 条非阻塞流（<code>kStreamsPerPool = 32</code>），通过原子计数器轮询派发；3）利用指针天然对齐特性（外部 <code>cudaStream_t</code> 末位必为 0），令原生池流末位为 1、次低 4 位编码优先级、随后 5 位编码槽位号；4）<code>CUDAStream::stream()</code> 纯位运算 O(1) 解析出原生句柄，全程无后台队列线程与额外内存拷贝。</p>",
+        "code": "// 常量定义：每优先级池固定 32 条非阻塞流，流类型占 4 位\nconstexpr int kStreamsPerPoolBits = 5;\nconstexpr int kStreamsPerPool = 1 << kStreamsPerPoolBits; // 32\nconstexpr unsigned int kDefaultFlags = cudaStreamNonBlocking;\nconstexpr int kStreamTypeBits = 4;\n\n// 从 64 位 StreamId 解码流类型：非零且最低位为 0 说明是外部对齐指针\ninline StreamIdType streamIdType(StreamId s) {\n  if ((!(s & 1)) && s) {\n    return StreamIdType(StreamIdType::EXT); // 外部流直接携带裸指针\n  }\n  int mask_for_type = (1 << kStreamTypeBits) - 1;\n  auto val = (s >> 1) & mask_for_type;      // 右移 1 位取 4 位类型/优先级\n  TORCH_CHECK(val || !(s & 1), \"invalid StreamId\", s);\n  return StreamIdType(val);\n}\n\n// 从 StreamId 高位提取 0~31 的流池槽位索引\ninline size_t streamIdIndex(StreamId s) {\n  return static_cast<size_t>(\n      (s >> (kStreamTypeBits + 1)) & ((1 << kStreamsPerPoolBits) - 1));\n}\n\n// 将类型与索引打包为 64 位 StreamId（默认流恒为 0，池流末位恒置 1）\nStreamId makeStreamId(StreamIdType st, size_t si) {\n  if (st.isDefault()) {\n    return static_cast<StreamId>(0);\n  }\n  return (static_cast<StreamId>(si) << (kStreamTypeBits + 1)) |\n      static_cast<StreamId>(st.getStreamType() << 1) | 1;\n}\n\n// 线程局部当前流数组：主线程读取当前流完全无锁\nthread_local std::unique_ptr<StreamId[]> current_streams = nullptr;\n\n// O(1) 零锁查表获取原生 cudaStream_t，随后主线程直发 CUDA Runtime\ncudaStream_t CUDAStream::stream() const {\n  c10::DeviceIndex device_index = stream_.device_index();\n  StreamId stream_id = stream_.id();\n  StreamIdType st = streamIdType(stream_id);\n  size_t si = streamIdIndex(stream_id);\n  initCUDAStreamsOnce();\n  check_gpu(device_index);\n  if (st.isDefault()) {\n    return nullptr; // CUDA 默认流句柄为 nullptr\n  } else if (st.isExt()) {\n    return reinterpret_cast<cudaStream_t>(stream_id); // 外部流直接还原指针\n  } else {\n    // 直接从三维静态数组中按 [优先级][设备号][槽位号] 返回流句柄\n    return streams[st.getStreamType() - 1][device_index][si];\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2 · torch_npu NPUQueue 核心",
+        "title": "4096 环形任务队列读写、双检唤醒与同步清队（NPUQueue.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUQueue.cpp",
+        "lines": "253-289, 368-418, 461-565, 698-759",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>将 Python 主线程的算子分发与耗时的 CANN Tiling/ACL 下发彻底解耦，同时在热路径保持用户态零系统调用、冷路径/满队时借助三路 Linux <code>eventfd</code> 高效睡眠不空烧 CPU。</p><p><strong>核心控制流与容错权衡：</strong>1）<code>WriteQueue</code> 持 <code>mu_enqueue</code> 校验状态与满队后拷贝参数，以 <code>memory_order_release</code> 更新 <code>write_idx</code>；2）<code>ReadQueue</code> 在 <code>task_queue_enable == 2</code> 且队空时先自旋 20 万次（约 1ms），出队调 <code>manager().Call</code> 下发 CANN，若失败则记录 <code>repo_error</code>、清空残余队列、细分硬件错误态并置 <code>ERROR_EXIT</code>；3）<code>Enqueue</code> 与 <code>MakeSureQueueEmpty</code> 均通过 <code>seq_cst</code> 全内存屏障 + 二次复检配合 <code>efd_read/efd_write/efd_empty</code> 杜绝唤醒丢失。</p>",
+        "code": "// 生产者写入环形槽位（容量 kQueueCapacity = 4096）\nbool Repository::WriteQueue(void* cur_paras) {\n  std::lock_guard<std::mutex> lock(mu_enqueue); // 串行化并发生产者\n  const RepoStatus current_status = GetStatus();\n  ThrowDeviceError(current_status, cur_paras);  // 若此前已发生 UCE/ECC 等硬件错则抛异常\n  if (IsFullQueue()) {                          // (write + 1) & 4095 == read\n    return false;                               // 返回 false 交由 Enqueue 挂起等待 efd_write\n  }\n  const auto writeIndex = write_idx.idx.load(std::memory_order_relaxed);\n  manager().Copy(data, writeIndex, cur_paras);  // 将算子/拷贝/事件参数拷贝至环形槽位\n  // 以 release 语义发布写指针，确保槽位内容先于指针推进对消费者可见\n  write_idx.idx.store((writeIndex + 1) & (kQueueCapacity - 1), std::memory_order_release);\n  return true;\n}\n\n// 消费者线程出队并执行 CANN ACL 下发\nbool Repository::ReadQueue() {\n  if (IsEmptyQueue()) {\n    const auto task_queue_enable = c10_npu::option::OptionsManager::GetTaskQueueEnable();\n    if (task_queue_enable == 2) {\n      // 2 级模式：空队时先原地自旋轮询最多 20 万次（约 1ms），压低唤醒抖动\n      for (int i = 0; i < READ_QUEUE_POLL_MAX_LOOP; ++i) {\n        if (!IsEmptyQueue()) break;\n      }\n      if (IsEmptyQueue()) return false;\n    } else {\n      return false;\n    }\n  }\n  const auto readIndex = read_idx.idx.load(std::memory_order_relaxed);\n  int ret = manager().Call(data, readIndex);    // 真正调用底层 CANN / ACL 接口\n  if (ret != 0) {\n    repo_error = get_func_error_msg(manager().getCurrentParams(data, readIndex)); // 记录故障算子名\n    while (!IsEmptyQueue()) {                   // 出错后快速丢弃并释放队列残余项\n      const auto discardIndex = read_idx.idx.load(std::memory_order_relaxed);\n      manager().Release(data, discardIndex, releaseQueue);\n      read_idx.idx.store((discardIndex + 1) & (kQueueCapacity - 1), std::memory_order_release);\n    }\n    std::string err_msg;\n    CheckDeviceError(ret, err_msg);             // 分类设置 ERROR_EXIT / UCE_EXIT / HBM_ECC_EXIT 等\n    ClearQueue();                               // 写 efd_empty 和 efd_write 防止主线程永久挂死\n    return false;\n  }\n  manager().Release(data, readIndex, releaseQueue); // 将旧式参数卸载至 ReleaseQueue 异步释放\n  // 以 release 语义推进读指针，归还该槽位给生产者复用\n  read_idx.idx.store((readIndex + 1) & (kQueueCapacity - 1), std::memory_order_release);\n  return true;\n}\n\n// 同步清队核心双检循环（MakeSureQueueEmpty 节选）\nwhile (!IsEmptyQueue()) {\n  std::lock_guard<std::mutex> lock(mu_empty);\n  need_empty.store(true, std::memory_order_relaxed); // 告知消费者清队需求\n  std::atomic_thread_fence(std::memory_order_seq_cst); // 全内存屏障防重排\n  if (!IsEmptyQueue()) {                             // 双重检查：确认非空再睡\n    s = eventfd_read(efd_empty, &u);                 // 阻塞等待消费者清空后唤醒\n    if (s != 0 && errno == EINTR) continue;          // 被信号中断则继续等待\n  }\n  need_empty.store(false, std::memory_order_relaxed);\n}"
+      },
+      {
+        "tab_label": "卡片 3 · 辨析 RingBuffer 与取流清队",
+        "title": "显存追踪覆盖写 RingBuffer 与流取句柄排空对照（RingBuffer.h）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/RingBuffer.h",
+        "lines": "22-80",
+        "explain_html": "<p><strong>辨析要点：</strong>许多读者容易将 <code>torch_npu/csrc/core/npu/RingBuffer.h</code> 误认为 <code>NPUQueue</code> 的底层环形队列实现。实际上它是从 PyTorch 同步而来的 <code>c10::RingBuffer&lt;T&gt;</code>，专供 <code>NPUCachingAllocator</code> 记录 <code>TraceEntry</code>（分配/释放/OOM 轨迹）与 <code>AnnotationEntry</code>。</p><p><strong>设计与 NPUQueue 的本质差异：</strong>1）它使用 <code>std::mutex</code> 全程加锁而非原子发布；2）槽满时直接覆盖最老记录（<code>alloc_trace_next++</code> 回绕），绝不背压阻塞主线程；3）导出时用 <code>std::rotate_copy</code> 将循环数组恢复为严格时间递增序；4）刻意不 <code>delete alloc_trace</code>，避免进程退出时与已销毁 Python 解释器状态产生析构竞态。</p>",
+        "code": "namespace c10 {\n\ntemplate <class T>\nclass RingBuffer {\n public:\n  RingBuffer() {\n    // 刻意在堆上分配且不主动释放，防止进程退出析构阶段访问已销毁的 Python 状态\n    alloc_trace = new std::vector<T>();\n  }\n\n  void setMaxEntries(size_t size) {\n    std::lock_guard<std::mutex> lk(alloc_trace_lock); // 互斥锁保护最大历史容量\n    alloc_trace_max_entries_ = std::max(static_cast<size_t>(1), size);\n  }\n\n  // 插入一条显存事件记录：满容后直接覆写最旧条目，绝不阻塞调用方\n  void insertEntries(const T& entry) {\n    std::lock_guard<std::mutex> lk(alloc_trace_lock);\n    if (alloc_trace->size() < alloc_trace_max_entries_) {\n      alloc_trace->emplace_back(entry);        // 未达上限时顺序追加\n    } else {\n      (*alloc_trace)[alloc_trace_next++] = entry; // 达上限后覆写最旧槽位\n      if (alloc_trace_next == alloc_trace_max_entries_) {\n        alloc_trace_next = 0;                  // 索引归零实现环形回绕\n      }\n    }\n  }\n\n  // OOM 快照导出：以 alloc_trace_next 为起点旋转拷贝，还原严格时间递增顺序\n  void getEntries(std::vector<T>& result) const {\n    std::lock_guard<std::mutex> lk(alloc_trace_lock);\n    result.reserve(result.size() + alloc_trace->size());\n    std::rotate_copy(\n        alloc_trace->begin(),\n        std::next(alloc_trace->begin(), alloc_trace_next),\n        alloc_trace->end(),\n        std::back_inserter(result));\n  }\n\n private:\n  size_t alloc_trace_max_entries_ = 1;\n  mutable std::mutex alloc_trace_lock;         // 全程互斥锁（区别于 NPUQueue 无锁读）\n  size_t alloc_trace_next = 0;                 // 下一次覆写的位置游标\n  std::vector<T>* alloc_trace;\n};\n\n} // namespace c10"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "q1",
+        "k": "K1",
+        "pts": 2,
+        "text": "PyTorch c10/cuda 在每张 GPU 上同样为算子发射专门创建了一条后台消费线程，以便隐藏 CUDA Runtime 参数打包与门铃写入的 CPU 耗时。",
+        "ans": "F",
+        "ok": "判断正确！CUDA Runtime 用户态写入 Pushbuffer 与敲门铃耗时极短，c10/cuda 主线程零锁查表后直接下发，无需框架级后台消费线程。",
+        "bad": "判断错误。PyTorch c10/cuda 采用主线程轻量直发架构，并不存在框架级后台发射线程；额外架设 Host 异步队列是 torch_npu 针对昇腾 CANN 算子下发特点做的二级流水优化。"
+      },
+      {
+        "id": "q2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在默认配置（未开启 PER_STREAM_QUEUE）下，torch_npu 在同一张 NPU 上为所有池内非阻塞流和辅助流共享同一个挂载在默认流上的任务队列仓库与后台消费线程。",
+        "ans": "T",
+        "ok": "判断正确！默认单队列共享模式既保证跨流提交次序的全局确定性，又避免创建过多后台线程争抢宿主 CPU 核心。",
+        "bad": "判断错误。源码中 enCurrentNPUStream 在 GetPerStreamQueue() 为假时，统一将携带各自目标流句柄的任务投递到 default_streams[device_index].repo。"
+      },
+      {
+        "id": "q3",
+        "k": "K3",
+        "pts": 2,
+        "text": "NPUQueue 环形队列的槽位容量常量为 4096，因此在队列满触发背压阻塞前，队列中最多可以同时积压 4096 个尚未被消费的任务。",
+        "ans": "F",
+        "ok": "判断正确！环形队列采用 (write + 1) & 4095 == read 判满，必须牺牲 1 个槽位避免空满状态歧义，实际最多缓存 4095 个任务。",
+        "bad": "判断错误。容量为 4096 但空满判别需留出 1 个哨兵槽位，当积压达到 4095 项时即触发 IsFullQueue() 为真并进入满队背压。"
+      },
+      {
+        "id": "q4",
+        "k": "K4",
+        "pts": 2,
+        "text": "调用 MakeSureQueueEmpty() 成功返回后，即可断言此前提交到该 NPU 流上的所有算子都已经全部在 NPU AI Core 上计算完毕且结果已写回 HBM。",
+        "ans": "F",
+        "ok": "判断正确！MakeSureQueueEmpty 仅确保宿主侧环形队列中的任务全部交给了 CANN 运行时，并不等待硬件算完；等待硬件完工还须调用流/设备同步接口。",
+        "bad": "判断错误。切勿混淆宿主排空与硬件同步：MakeSureQueueEmpty 只排空 Host 内存队列，硬件是否算完仍需依赖后续底层流同步或设备同步等待完成队列（CQ）。"
+      },
+      {
+        "id": "q5",
+        "k": "K5",
+        "pts": 2,
+        "text": "开启 ASCEND_LAUNCH_BLOCKING=1 后，torch_npu 的任务队列开关会被强制置零，报错 Python 栈帧可以精准指向故障算子所在代码行，但会导致端到端训练/推理性能明显下降。",
+        "ans": "T",
+        "ok": "判断正确！阻塞模式下 GetTaskQueueEnable() 短路返回 0，算子退化为同步直发，定位精准但丧失二级异步流水重叠红利，调试后须及时关闭。",
+        "bad": "判断错误。OptionsManager::GetTaskQueueEnable() 开头即检测 CheckBlockingEnable()，为真时直接返回 0 关闭异步队列，因此定位准确但性能显著下降。"
+      },
+      {
+        "id": "q6",
+        "k": "K6",
+        "pts": 2,
+        "text": "torch_npu 源码中的 RingBuffer.h 定义了无锁单生产者单消费者环形任务队列，供 NPUQueue 存放算子下发结构体。",
+        "ans": "F",
+        "ok": "判断正确！RingBuffer.h 中的 c10::RingBuffer<T> 是带互斥锁、满容覆写的历史事件循环缓冲，服务于显存分配器日志快照，而非 NPUQueue 任务队列。",
+        "bad": "判断错误。NPUQueue 的环形队列直接由 Repository 内部的原子索引 sring_idx 与定长数组实现；RingBuffer.h 是显存分配器专用的互斥锁覆写型轨迹缓冲区。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "q7",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 PyTorch c10/cuda 的 64 位 StreamId 编码设计与流句柄解析机制，下列说法正确的是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 原生池流将最低位 bit 0 置为 1，从而与地址天然对齐（末位为 0）的外部流指针严格区分"
+          },
+          {
+            "v": "B",
+            "t": "B. 每次调用 CUDAStream::stream() 都需要获取全局互斥锁并在哈希表中查找对应句柄"
+          },
+          {
+            "v": "C",
+            "t": "C. 默认流的 StreamId 编码为全 1（0xFFFFFFFFFFFFFFFF），以防止与外部空指针混淆"
+          },
+          {
+            "v": "D",
+            "t": "D. 每个设备优先级流池在每次申请流时动态调用底层创建接口，用完立刻销毁释放"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！外部 cudaStream_t 指针按字对齐末位必为 0，将原生池流末位置 1（默认流为 0）即可纯位运算 O(1) 零锁区分并查表。",
+        "bad": "解析：CUDAStream::stream() 通过位运算零锁直查静态数组（排除 B）；默认流 StreamId 为 0（排除 C）；每优先级池预创建 32 条流且轮询复用并刻意“泄漏”防进程退出顺序崩溃（排除 D）。"
+      },
+      {
+        "id": "q8",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）下列关于 torch_npu 异步任务队列拓扑与演进策略的描述中，哪些与真实源码实现一致？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 增设 Host 侧二级异步队列的核心收益是将 Python 构图调度与 CANN 算子参数构造/Tiling/下发时间重叠"
+          },
+          {
+            "v": "B",
+            "t": "B. 同步直发流池（SYNCLAUNCH）中的流会跳过 NPUQueue，由调用线程直接下发至底层 ACL 接口"
+          },
+          {
+            "v": "C",
+            "t": "C. 当开启 PER_STREAM_QUEUE=1 时，每个非默认流在首次入队时才会懒惰初始化专属任务队列仓库与消费线程"
+          },
+          {
+            "v": "D",
+            "t": "D. 在 Ascend 960 及更新一代芯片架构上，未显式设置 TASK_QUEUE_ENABLE 时默认关闭任务队列走低开销直发"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "全对！这四项精准覆盖了二级流水动因、SYNCLAUNCH 旁路流池、PER_STREAM_QUEUE 懒初始化及 Ascend 960+ 默认直发演进。",
+        "bad": "解析：四个选项均完全符合 torch_npu 真实源码（AsyncTaskQueueInterface.cpp、NPUStream.cpp 与 OptionsManager.cpp），缺少任意一项均不得分。"
+      },
+      {
+        "id": "q9",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NPUQueue 的 Enqueue 与 Dequeue 同步协议中，为何消费者在将“读工作态”置为假之后、阻塞读 efd_read 之前，必须插入 seq_cst 全内存屏障并再次检查队列是否为空？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 为了清空 CPU 指令缓存，防止后台消费线程执行到过期版本的算子二进制代码"
+          },
+          {
+            "v": "B",
+            "t": "B. 为了阻止 Store-Load 乱序重排导致的双边误判，彻底杜绝队列已有新任务但消费者永久休眠的唤醒丢失死锁"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了强制将 NPU 设备片上缓存刷写回 HBM，保证设备侧任务顺序"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了把所有积压任务一次性批量合并为单条超级算子描述符提交给驱动"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！这是经典的无锁双检休眠范式：双方在“改自身状态”与“读对方状态”之间插入 seq_cst 屏障，数学上消除 Store-Load 重排导致的唤醒丢失。",
+        "bad": "解析：seq_cst 内存屏障针对的是多核宿主 CPU 间的内存读写重排，核心目的是防止生产者跳过写 efd_read 而消费者随即睡眠的死锁漏洞。"
+      },
+      {
+        "id": "q10",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在默认单队列模式下，某自定义扩展在主线程高频循环中每次都通过无参默认接口 NPUStream::stream() 获取某辅助流的原生句柄（仅用于打印日志指针值，并未下发任务），最可能引发的系统级性能问题是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 导致硬件 SQ 队列资源瞬间耗尽并抛出 EL0009 错误"
+          },
+          {
+            "v": "B",
+            "t": "B. 每次调用都会隐式触发默认流共享队列的 MakeSureQueueEmpty 同步清队，反复打断 Host 异步流水线并产生发射气泡"
+          },
+          {
+            "v": "C",
+            "t": "C. 触发全卡 HBM 显存换出至宿主内存，导致 PCIe 带宽打满"
+          },
+          {
+            "v": "D",
+            "t": "D. 导致 ReleaseQueue 释放线程强制退出并引发段错误"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！无参 stream() 默认以需要排空模式运行，会反复阻塞主线程等待共享队列清空；仅作指针读取/比对时应改用免排空接口 stream(false)。",
+        "bad": "解析：NPUStream::stream() 内部调用 streamImpl()，默认检查默认流仓库是否初始化并执行 MakeSureQueueEmpty()，高频误用会彻底摧毁异步流水重叠收益。"
+      },
+      {
+        "id": "q11",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）当后台消费线程 acl_thread 执行第 12 号算子失败并进入错误处理分支时，源码中采取了哪些关键动作来保障进程可观测且不发生永久挂起？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从当前失败槽位提取故障算子名或拷贝参数写入全局错误摘要 repo_error，弥补异步调用栈偏移缺陷"
+          },
+          {
+            "v": "B",
+            "t": "B. 循环丢弃并释放队列中剩余的在途任务，并调用 ClearQueue 向 efd_empty 与 efd_write 发送唤醒信号防主线程死等"
+          },
+          {
+            "v": "C",
+            "t": "C. 依据返回码与错误文本细分 ERROR_EXIT、UCE_EXIT、HBM_ECC_EXIT、HCCS_LINK_EXIT 等硬件故障态"
+          },
+          {
+            "v": "D",
+            "t": "D. 立刻静默重启 NPU 硬件并自动从第 12 号算子原地重跑，完全不向主线程抛异常"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "回答正确！后台线程负责取证、清队防挂死与细粒度状态分类，随后交由主线程在后续 Enqueue 或清队入口抛出异常（不会静默吞错重跑）。",
+        "bad": "解析：A、B、C 均为 NPUQueue.cpp ReadQueue() 错误处理分支的真实动作；D 错误，后台线程绝不会静默吞掉错误，而是通过状态机将异常收敛回主线程显式抛出。"
+      },
+      {
+        "id": "q12",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 torch_npu 中 c10::RingBuffer<T> 模板类的实现细节，下列哪项表述是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 当记录条数超过最大上限时，insertEntries() 会挂起当前线程直到快照被读取清空"
+          },
+          {
+            "v": "B",
+            "t": "B. 导出历史记录时通过 std::rotate_copy 按环形游标旋转拼接，以还原严格的时间递增顺序"
+          },
+          {
+            "v": "C",
+            "t": "C. 其析构函数会立即释放底层 std::vector 并同步销毁所有关联的 Python 栈帧对象"
+          },
+          {
+            "v": "D",
+            "t": "D. 它采用完全无锁的原子索引更新，因此不持有任何互斥锁成员变量"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！RingBuffer 满容直接覆写不阻塞（排除 A），刻意泄漏堆指针防退出竞态（排除 C），全程由 alloc_trace_lock 互斥锁保护（排除 D），导出时用 rotate_copy 还原时间序。",
+        "bad": "解析：对照 RingBuffer.h 源码可知，其核心特点是加锁保护、满容覆写、刻意不析构底层 vector，并在 getEntries 中使用 std::rotate_copy 还原时间先后顺序。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "q13",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "PyTorch c10/cuda 的流池常量 kStreamsPerPool 设为 ______ 条非阻塞流（每设备每优先级），各线程的当前活动流标识存储在线程局部数组 ______ 中以实现无锁查询。",
+        "blanks": [
+          {
+            "ph": "填写每池流数量（数字）",
+            "std": "32",
+            "accept": [
+              "32",
+              "32条",
+              "32 条"
+            ]
+          },
+          {
+            "ph": "填写 TLS 数组名或中文术语",
+            "std": "current_streams",
+            "accept": [
+              "current_streams",
+              "线程局部当前流数组",
+              "TLS当前流数组",
+              "当前流数组"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q14",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "torch_npu 为每条异步流引入了后台消费线程，其线程名设置为 ______ ；而用于延迟异步释放旧式算子参数、容量为 8192 槽位的配套队列类名为 ______ 。",
+        "blanks": [
+          {
+            "ph": "填写消费线程名",
+            "std": "acl_thread",
+            "accept": [
+              "acl_thread",
+              "ACL_THREAD",
+              "ACL消费线程",
+              "acl线程"
+            ]
+          },
+          {
+            "ph": "填写释放队列类名",
+            "std": "ReleaseQueue",
+            "accept": [
+              "ReleaseQueue",
+              "释放队列",
+              "参数释放队列"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q15",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "NPUQueue 环形队列的物理槽位容量为 4096，实际最多容纳 ______ 个未消费任务；当环境变量 TASK_QUEUE_ENABLE 设为 ______ 时，消费线程在队空后会先原地自旋轮询最多 20 万次（约 1ms）再进入内核休眠。",
+        "blanks": [
+          {
+            "ph": "填写最大可存任务数",
+            "std": "4095",
+            "accept": [
+              "4095",
+              "4095个",
+              "4095项",
+              "kQueueCapacity-1"
+            ]
+          },
+          {
+            "ph": "填写队列模式数值",
+            "std": "2",
+            "accept": [
+              "2",
+              "2级",
+              "level 2",
+              "level2"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q16",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "当外部代码需要同步等待宿主任务队列排空时，NPUQueue 通过内核事件描述符 ______ 阻塞并接收队空通知；而若仅读取流句柄做映射而不直接向底层提交任务，应调用免等待排空接口 ______ 以避免打断异步流水。",
+        "blanks": [
+          {
+            "ph": "填写队空通知 eventfd 名称",
+            "std": "efd_empty",
+            "accept": [
+              "efd_empty",
+              "empty eventfd"
+            ]
+          },
+          {
+            "ph": "填写免排空取流接口",
+            "std": "stream(false)",
+            "accept": [
+              "stream(false)",
+              "getCurrentNPUStreamNoWait",
+              "stream(false) / getCurrentNPUStreamNoWait"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q17",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "当后台消费线程下发普通算子出错后，会将仓库状态机标记为 ______ ；若开发者希望消除异步调用栈错位、精确定位故障 Python 代码行，应设置环境变量 ______=1 强制进入同步模式。",
+        "blanks": [
+          {
+            "ph": "填写普通错误退出状态枚举",
+            "std": "ERROR_EXIT",
+            "accept": [
+              "ERROR_EXIT",
+              "RepoStatus::ERROR_EXIT",
+              "错误退出态"
+            ]
+          },
+          {
+            "ph": "填写同步排障环境变量名",
+            "std": "ASCEND_LAUNCH_BLOCKING",
+            "accept": [
+              "ASCEND_LAUNCH_BLOCKING",
+              "ASCEND_RT_LAUNCH_BLOCKING"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q18",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "c10::RingBuffer 在条目写满上限时采用 ______ 策略而不阻塞业务线程；导出轨迹时使用标准库算法 ______ 将循环缓冲区按游标还原为时间递增序。",
+        "blanks": [
+          {
+            "ph": "填写满容处理策略",
+            "std": "覆盖写",
+            "accept": [
+              "覆盖写",
+              "覆写",
+              "覆写最旧记录",
+              "覆盖最旧条目",
+              "覆盖最老记录",
+              "overwrite"
+            ]
+          },
+          {
+            "ph": "填写标准库旋转拷贝函数",
+            "std": "std::rotate_copy",
+            "accept": [
+              "std::rotate_copy",
+              "rotate_copy"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "q19",
+        "title": "跨平台发射架构根因辨析：为何 CUDA 可直发而昇腾需二级流水？",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "请从底层硬件命令提交开销、软件栈控制面工作负载以及框架层流管理实现三个角度，系统论述为何 PyTorch c10/cuda 主线程直接下发 CUDA Runtime 即可满足高吞吐要求，而 torch_npu 在主线程与 CANN ACL 之间必须专门架设一层 NPUQueue 二级异步流水线，并说明 Ascend 960+ 为何又逐步回归默认直发趋势。",
+        "demo": "1）CUDA 轻量化直发根因：CUDA Runtime/Driver 将核函数发射高度压缩在用户态完成，主线程将简短参数写入 Pushbuffer 并推进 GPFIFO、通过 MMIO 直敲门铃仅需数微秒，无复杂宿主侧 Tiling 计算；因此 c10/cuda 仅靠 TLS 当前流数组、64 位 StreamId 位域零锁解码和 32 流轮询池即可直发，无需额外后台线程（避免跨线程拷贝与唤醒延迟）。\n2）torch_npu 二级流水动因：在主流昇腾芯片（如 910B/910C）与 CANN 软件栈中，单算子发射前宿主 CPU 需完成动态形状推导、Workspace 评估、达芬奇分块 Tiling 计算与描述符构造，单算子 Host 耗时达数十微秒。若主线程同步承担，Python 调度构图与 CANN 下发串行叠加会引发严重 Host Bound；通过架设 NPUQueue（主线程快速拷贝参数入队返回 + 独立 acl_thread 后台消费下发），使“Python 构图、ACL 下发、NPU 执行”形成三级并行流水，大幅掩盖 Host 发射墙。\n3）代际演进：随着新一代 Ascend 960+ 芯片与 CANN 下发路径持续极致瘦身，宿主单算子直发耗时降至极低水平，此时额外队列拷贝与跨线程同步的固定开销反成负担，故源码对 Ascend 960+ 默认将 TASK_QUEUE_ENABLE 设为 0 回归直发。",
+        "rubric": [
+          {
+            "id": "r19_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确阐明 CUDA 用户态 Pushbuffer/GPFIFO/门铃极低开销及 c10/cuda 64 位 StreamId 零锁直发机制（4分）"
+          },
+          {
+            "id": "r19_2",
+            "k": "K2",
+            "pts": 4,
+            "label": "指出昇腾 CANN 算子下发侧形状推导/Tiling/参数构造耗时及 NPUQueue 实现三级流水重叠的原理（4分）"
+          },
+          {
+            "id": "r19_3",
+            "k": "K2",
+            "pts": 2,
+            "label": "结合源码点明 Ascend 960+ 轻量化后默认关闭队列回归直发的演进逻辑（2分）"
+          }
+        ]
+      },
+      {
+        "id": "q20",
+        "title": "无锁环形队列并发正确性与高吞吐调优设计",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "prompt": "请结合 NPUQueue（Repository）源码实现：（1）写出其空队/满队判定公式并解释为何容量选 4096 且实际仅存 4095 项；（2）推演若省去 seq_cst 全内存屏障，生产者和消费者之间如何发生“唤醒丢失死锁”；（3）对比 TASK_QUEUE_ENABLE=1 与 =2 的性能权衡，并简述它与 RingBuffer.h 的本质区别。",
+        "demo": "（1）空队判定：read_idx == write_idx；满队判定：(write_idx + 1) & 4095 == read_idx。4096 为 2 的 12 次方，可用按位与代替除法取模提升热路径效率；牺牲 1 槽位消除空满歧义，同时将最大在途任务控制在 4095 项，防止积压过多临时张量推高显存峰值或过小导致频繁背压。\n（2）唤醒丢失推演：若缺少 seq_cst 屏障，CPU 可能将消费者的“读队空”提前至“写 read_working=false”之前，同时将生产者的“读 read_working”提前至“写 write_idx”之前。此时消费者观测队空准备入睡，生产者却读到旧值 read_working=true 而跳过写 efd_read；随后消费者沉睡在 efd_read 上，队列虽有任务却再无人唤醒，引发永久挂死。双边在修改自身标志与读取对方状态间插入 seq_cst 屏障+二次复检即可从硬件内存模型上根除该竞态。\n（3）模式与 RingBuffer 对比：模式 1 队空立刻走 eventfd 休眠，省 CPU 但低延迟突发场景有十余微秒唤醒抖动；模式 2 队空先原地自旋轮询 20 万次（约 1ms），显著压低推理小算子尾延迟但增加轻载 CPU 占用。而 RingBuffer.h 是显存追踪专用的互斥锁覆写循环缓冲，满容直接覆盖旧日志不阻塞，与保序背压型任务队列截然不同。",
+        "rubric": [
+          {
+            "id": "r20_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确写出空/满位掩码公式、4095 实际容量原因及防显存虚高与防频繁背压的权衡（4分）"
+          },
+          {
+            "id": "r20_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "清晰推演 Store-Load 重排导致唤醒丢失的死锁路径，并说明双边 seq_cst + 二次复检的解决机理（4分）"
+          },
+          {
+            "id": "r20_3",
+            "k": "K3",
+            "pts": 2,
+            "label": "对比 TASK_QUEUE_ENABLE=1 与 =2（1ms/20 万次自旋）在延迟与 CPU 消耗上的权衡（2分）"
+          },
+          {
+            "id": "r20_4",
+            "k": "K6",
+            "pts": 2,
+            "label": "准确区分 NPUQueue（保序背压/原子读）与 RingBuffer.h（互斥锁/满容覆写/轨迹快照）（2分）"
+          }
+        ]
+      },
+      {
+        "id": "q21",
+        "title": "隐性同步清队气泡诊断与免排空快路径改造",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K2"
+        ],
+        "prompt": "某团队在昇腾 910B 上运行多流重叠推理时，通过 msprof 时间线发现主线程发射端频繁出现周期性数百微秒的停顿气泡，进而导致 AI Core 计算队列断流。排查代码发现，每层算子中都有一处自定义监控插件调用了当前流的无参 stream() 获取原生句柄以做流级指标归类，且另外一处高频调用了设备同步确认某分支计算进度。请分析这两个调用引发性能崩塌的底层机理，并给出基于 torch_npu 源码机制的精准优化方案。",
+        "demo": "1）无参 stream() 陷阱机理：torch_npu 中无参 NPUStream::stream() 默认执行 MakeSureQueueEmpty()，防止调用方拿到裸句柄后越过任务队列插队提交任务引发乱序。在默认单队列拓扑下，每次监控插件取句柄都会强制挂起主线程阻塞等待 efd_empty，直至默认流共享队列全部排空，反复切断“主线程生产—acl_thread 消费”流水并制造密集气泡。\n2）设备同步代价机理：npuSynchronizeDevice() 会依次执行两阶段阻塞——先清空所有活跃宿主队列，再调用底层同步接口死等 NPU 硬件完成所有流上已提交任务，不仅打断 Host 流水，还彻底消灭了多流并行与 Host/Device 异步重叠。\n3）精准优化方案：① 监控插件仅读取流句柄指针做归类记账而不直接越队下发，应改为免等待排空接口 stream(false) 或 getCurrentNPUStreamNoWait()，消除无谓清队；② 分支进度同步应改为轻量级流间硬件事件等待（Event record + wait_event）或在必要处仅使用单流异步查询，避免全设备硬同步；③ 若确有多条高并发独立计算/通信流且存在局部清队干扰，可评估开启 PER_STREAM_QUEUE=1 隔离各流队列，或对低延迟控制流选用 SYNCLAUNCH 直发流池。",
+        "rubric": [
+          {
+            "id": "r21_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "指出无参 stream() 默认触发 MakeSureQueueEmpty() 防止越队乱序，但在高频只读场景制造严重流水线气泡（4分）"
+          },
+          {
+            "id": "r21_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "拆解 npuSynchronizeDevice 的“排空宿主队列 + 等待硬件 CQ 完工”两阶段阻塞开销及对异步重叠的破坏（4分）"
+          },
+          {
+            "id": "r21_3",
+            "k": "K2",
+            "pts": 4,
+            "label": "给出针对性方案：改用 stream(false)/NoWait、用硬件 Event 替代设备同步，以及评估 PER_STREAM_QUEUE/SYNCLAUNCH（4分）"
+          }
+        ]
+      },
+      {
+        "id": "q22",
+        "title": "线上训练异步滞后报错的标准化排障与容错收敛分析",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K4"
+        ],
+        "prompt": "某千亿参数大模型在昇腾集群训练第 3,200 步时突然崩溃，Python 异常堆栈停在损失函数打印后的 optimizer.step() 中的一个普通加法算子，但底层报错信息却提示“the current working operator name is MatMulV2 ... Since the operator is called asynchronously, the stacktrace may be inaccurate”。请结合 NPUQueue 状态机与异常处理源码：（1）完整还原从 MatMulV2 出错到主线程在加法算子处崩塌的时间线；（2）说明为何源码在报错日志中特意区分普通 ERROR_EXIT 与 UCE_EXIT/HBM_ECC_EXIT 等硬件状态；（3）给出兼顾定位精度与集群资源成本的标准化排障步骤。",
+        "demo": "（1）崩溃时间线还原：前向/反向阶段主线程已将 MatMulV2 及后续数十个算子（含优化器更新前的若干操作）全部压入 4096 槽位 NPUQueue 并推进至 optimizer.step()。后台 acl_thread 滞后消费到 MatMulV2 时 CANN 返回非零错误码，acl_thread 立即提取该槽位算子名写入 repo_error，循环丢弃队列中全部残余槽位，将状态置为 ERROR_EXIT 并通过 ClearQueue 唤醒 efd_empty/efd_write。随后主线程在加法算子调用 Enqueue（或后续 MakeSureQueueEmpty）时入口检测到 ERROR_EXIT，先将状态改为 CAN_EXIT 防重复抛错，再把携带 MatMulV2 摘要的异常抛出，因此 Python 堆栈落在了滞后数十个算子的加法调用点。\n（2）状态细分意义：普通算子错（ERROR_EXIT）属于软件逻辑/维度/精度或 CANN OOM 问题，直接抛 RuntimeError/OutOfMemoryError 即可；而 UCE_EXIT、HBM_ECC_EXIT、HCCS_LINK_EXIT 等属于芯片显存物理坏页或板卡互联硬件故障，细分状态使上层高可用恢复框架（如 NPURecovery / 集群调度器）能精准区分软件 Bug 与硬件故障，决定执行内存坏块隔离热恢复还是驱逐故障卡重拉。\n（3）标准化排障步骤：第一步先直接依据日志中的 repo_error 算子名（MatMulV2）及前后 CANN slog/OOM 快照定位可疑模块，避免盲目全集群降速重跑；第二步若存在多个同名 MatMulV2 无法精确定位，在小规模单机/单卡复现环境中临时设置 ASCEND_LAUNCH_BLOCKING=1（使 GetTaskQueueEnable() 返回 0 退化同步直发）捕获精确 Python 行号；第三步修复后务必立即撤销 ASCEND_LAUNCH_BLOCKING=1，恢复二级异步流水高吞吐运行。",
+        "rubric": [
+          {
+            "id": "r22_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "完整还原主线程超前入队、acl_thread 消费 MatMulV2 报错写 repo_error、清残余队列置 ERROR_EXIT 及滞后抛错全过程（4分）"
+          },
+          {
+            "id": "r22_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "阐明区分 ERROR_EXIT 与 UCE/HBM_ECC/HCCS 等硬件故障态对上层故障隔离与自愈决策的工程价值（4分）"
+          },
+          {
+            "id": "r22_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "给出先查 repo_error/slog、再局部开 ASCEND_LAUNCH_BLOCKING=1 精准定界、修复后撤销的工程排障闭环（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：PyTorch c10/cuda 直发与 torch_npu 二级异步流水线架构辨析（对应 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：PyTorch c10/cuda 64 位 StreamId 位域布局与 O(1) 零锁查表解析</text>\n  <!-- 64-bit bar -->\n  <rect x=\"44\" y=\"56\" width=\"380\" height=\"52\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"234\" y=\"79\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">高 54 位（bit 63 .. bit 10）</text>\n  <text x=\"234\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原生池流固定为 0（保证符号位非负）</text>\n\n  <rect x=\"430\" y=\"56\" width=\"150\" height=\"52\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"505\" y=\"79\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">5 位流槽索引</text>\n  <text x=\"505\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">0..31（32 流/池）</text>\n\n  <rect x=\"586\" y=\"56\" width=\"144\" height=\"52\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"658\" y=\"79\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">4 位流类型/优先级</text>\n  <text x=\"658\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">DEFAULT / 优先级</text>\n\n  <rect x=\"736\" y=\"56\" width=\"100\" height=\"52\" rx=\"6\" fill=\"var(--success)\" stroke=\"var(--success)\"/>\n  <text x=\"786\" y=\"79\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary-foreground)\">bit 0 标志</text>\n  <text x=\"786\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">1=原生 0=外</text>\n\n  <rect x=\"44\" y=\"130\" width=\"250\" height=\"70\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"169\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">情况 1：StreamId == 0</text>\n  <text x=\"169\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接映射默认流（句柄为空指针）</text>\n\n  <rect x=\"314\" y=\"130\" width=\"252\" height=\"70\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">情况 2：非零且 bit 0 == 0</text>\n  <text x=\"440\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">外部对齐指针直接作为 StreamId 还原</text>\n\n  <rect x=\"586\" y=\"130\" width=\"250\" height=\"70\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"711\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">情况 3：bit 0 == 1</text>\n  <text x=\"711\" y=\"176\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按 [优先级][设备][索引] 零锁查数组</text>\n</svg>",
+      "svg_caption": "解析图 1：PyTorch c10/cuda 64 位 StreamId 零锁编解码与池化直发结构",
+      "body_html": "\n<p><strong>核心审题要点：</strong>本专题围绕“同样是 PyTorch 生态，为何 CUDA 直发而昇腾加队列”展开。</p>\n<ul>\n  <li><strong>Q1（✗）与 Q7（A）</strong>：CUDA 运行时在用户态直写 Pushbuffer 与 GPFIFO 门铃只需数微秒，因此 <code>c10/cuda</code> 将默认流（全 0）、外部对齐指针流（非零且 bit 0 = 0）和每优先级 32 条原生池流（bit 0 = 1）全部压缩进 64 位 <code>StreamId</code>，配合线程局部 <code>current_streams</code> 实现完全无锁的 O(1) 句柄解析，不设框架级后台线程。</li>\n  <li><strong>Q2（✓）、Q8（ABCD）与 Q14</strong>：昇腾 CANN 在主流芯片上算子发射的宿主侧形状推导与 Tiling 开销偏高，因此 <code>torch_npu</code> 通过 <code>NPUQueue</code> 与后台 <code>acl_thread</code> 形成三级流水重叠，并配 8192 槽 <code>ReleaseQueue</code> 卸载旧式参数释放。默认每卡共享默认流上的唯一仓库；开启 <code>PER_STREAM_QUEUE=1</code> 才按流懒初始化；<code>SYNCLAUNCH</code> 流池绕过队列直发；而在 <code>Ascend 960+</code> 上因下发路径极致瘦身，默认关闭队列回归直发。</li>\n  <li><strong>Q19 阅卷点拨</strong>：解答题切忌只背结论“昇腾慢所以加队列”，必须从<strong>硬件命令提交路径（Pushbuffer/门铃 vs CANN Tiling/ACL 构造）</strong>、<strong>三级流水重叠模型</strong>及<strong>Ascend 960+ 代际演进</strong>三个层次完整作答才能拿满 10 分。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：4096 环形队列、双检防唤醒丢失与 RingBuffer 辨析（对应 Q3、Q6、Q9、Q12、Q15、Q18、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 260\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：无锁双检防唤醒丢失时序（为何必须在设工作态与判空满之间插入全内存屏障）</text>\n\n  <!-- Left: Without Fence Bug -->\n  <rect x=\"30\" y=\"52\" width=\"400\" height=\"182\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"230\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例：缺少全内存屏障（发生 Store-Load 重排死锁）</text>\n  <text x=\"44\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 消费者：先乱序读队列为空，尚未把“读工作”置假</text>\n  <text x=\"44\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 生产者：写入新任务，紧接着乱序读到“读工作=真”</text>\n  <text x=\"44\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 生产者认为消费者正忙，跳过写 efd_read 唤醒</text>\n  <text x=\"44\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• 消费者随后置“读工作=假”并沉睡于 efd_read</text>\n  <text x=\"44\" y=\"204\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ 后果：队列非空但消费者永久挂起，系统死锁！</text>\n\n  <!-- Right: With seq_cst Fence -->\n  <rect x=\"450\" y=\"52\" width=\"400\" height=\"182\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"650\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">正解：双边 seq_cst 全内存屏障 + 二次复检</text>\n  <text x=\"464\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 消费者：置“读工作=假” → seq_cst 屏障 → 再检队空</text>\n  <text x=\"464\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 生产者：Release 发布写指针 → seq_cst 屏障 → 检读工作</text>\n  <text x=\"464\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">• 双方写操作严格全局定序，至少有一方必然看到对方更新</text>\n  <text x=\"464\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• 消费者看见非空则取消休眠，或生产者看见未工作写 efd</text>\n  <text x=\"464\" y=\"204\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 结论：数学上保证绝不丢唤醒，且热路径零内核态开销！</text>\n</svg>",
+      "svg_caption": "解析图 2：无锁双检休眠机制中 seq_cst 全内存屏障消除 Store-Load 唤醒丢失的机理",
+      "body_html": "\n<p><strong>核心审题要点：</strong>高频易错点集中在“容量 4096 vs 最大任务 4095”、“为何需要 seq_cst 屏障”以及“RingBuffer.h 不是 NPUQueue”。</p>\n<ul>\n  <li><strong>Q3（✗）与 Q15（4095 / 2）</strong>：环形数组容量 <code>kQueueCapacity = 4096</code>，但满队判定 <code>((write + 1) &amp; 4095) == read</code> 留出 1 个哨兵槽，故实际容量为 4095。模式 2（<code>TASK_QUEUE_ENABLE=2</code>）空队时先原地轮询 20 万次（约 1ms），显著削减大模型推理小算子的唤醒抖动。</li>\n  <li><strong>Q9（B）与 Q20</strong>：多核 CPU 的写缓冲（Store Buffer）允许后续读操作越过先前写操作执行（Store-Load 重排）。如果消费者设 <code>read_working=false</code> 后不加 <code>seq_cst</code> 屏障直接读队空，或生产者更新 <code>write_idx</code> 后不加屏障直接读 <code>read_working</code>，双方都会读到过期旧值，造成“队列非空却无人唤醒”的永久死锁。</li>\n  <li><strong>Q6（✗）、Q12（B）与 Q18</strong>：<code>torch_npu/RingBuffer.h</code> 是用于显存追踪快照的 <code>c10::RingBuffer&lt;T&gt;</code>，特点为全程互斥锁、满容<strong>覆盖写</strong>不阻塞、<code>std::rotate_copy</code> 旋转导出时间序以及刻意不释放堆指针防退出期析构竞态。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：MakeSureQueueEmpty 隐性排空气泡与流同步层次（对应 Q4、Q10、Q16、Q21）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "\n<p><strong>核心审题要点：</strong>务必在脑中清晰切分“宿主队列排空”与“设备计算完成”两道边界。</p>\n<ul>\n  <li><strong>Q4（✗）与 Q16（efd_empty / stream(false)）</strong>：<code>MakeSureQueueEmpty()</code> 通过阻塞等待 <code>efd_empty</code> 保证主线程此前塞入环形队列的所有任务均已由 <code>acl_thread</code> 交给 CANN 运行时，但算子可能仍在 Stars 硬件 SQ 中排队或正在 AI Core 中执行，尚未写回 HBM。只有继续调用设备/流硬件同步接口等待 CQ 完工，才算真正计算完毕。</li>\n  <li><strong>Q10（B）与 Q21 阅卷点拨</strong>：无参 <code>NPUStream::stream()</code> 默认会触发 <code>MakeSureQueueEmpty()</code> 以防越队插队乱序。在高频监控、指针比对、缓存池流键记录等非直发场景中误调无参 <code>stream()</code>，会在 msprof 上产生密集的宿主发射停顿气泡，必须切换为 <code>stream(false)</code> 或 <code>getCurrentNPUStreamNoWait()</code>；跨分支同步则应使用轻量硬件 Event 而非重型设备全局同步。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题四：异步异常滞后报错、硬件状态收敛与排障决策树（对应 Q5、Q11、Q17、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 260\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"240\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：昇腾异步发射异常诊断与排障决策树</text>\n\n  <rect x=\"290\" y=\"50\" width=\"300\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"440\" y=\"77\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">主线程抛出 ACL / Inner Error 异常</text>\n\n  <line x1=\"360\" y1=\"94\" x2=\"210\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"520\" y1=\"94\" x2=\"670\" y2=\"128\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"34\" y=\"132\" width=\"366\" height=\"102\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"217\" y=\"156\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">路径 1：先查日志中的 repo_error 算子名</text>\n  <text x=\"48\" y=\"179\" font-size=\"12\" fill=\"var(--foreground)\">• 核对“the current working operator name is ...”</text>\n  <text x=\"48\" y=\"200\" font-size=\"12\" fill=\"var(--foreground)\">• 判断是否属硬件故障（UCE / HBM ECC / HCCS 断链）</text>\n  <text x=\"48\" y=\"221\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若含 CANN OOM 字样，开启快照追踪定位显存峰值</text>\n\n  <rect x=\"480\" y=\"132\" width=\"366\" height=\"102\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"663\" y=\"156\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">路径 2：需精准 Python 栈帧则开同步阻塞</text>\n  <text x=\"494\" y=\"179\" font-size=\"12\" fill=\"var(--foreground)\">• 设 ASCEND_LAUNCH_BLOCKING=1 关闭任务队列</text>\n  <text x=\"494\" y=\"200\" font-size=\"12\" fill=\"var(--foreground)\">• 逐算子同步下发，报错行即真凶算子调用点</text>\n  <text x=\"494\" y=\"221\" font-size=\"12\" fill=\"var(--success)\">• 定位修复后必须撤销该变量，恢复二级异步流水</text>\n</svg>",
+      "svg_caption": "解析图 3：昇腾异步发射异常滞后定位与 ASCEND_LAUNCH_BLOCKING 排障决策树",
+      "body_html": "\n<p><strong>核心审题要点：</strong>掌握后台消费线程出错后的完整收敛动作与低成本排障路径。</p>\n<ul>\n  <li><strong>Q5（✓）、Q11（ABC）与 Q17（ERROR_EXIT / ASCEND_LAUNCH_BLOCKING）</strong>：后台 <code>acl_thread</code> 执行失败后，立即抓取失败槽位算子名写入 <code>repo_error</code>，循环释放全部在途残余槽位并调用 <code>ClearQueue()</code> 唤醒 <code>efd_empty</code> 与 <code>efd_write</code> 防止主线程死锁，再依据错误码细粒度置状态（软件错置 <code>ERROR_EXIT</code>，硬件故障置 <code>UCE_EXIT</code>/<code>HBM_ECC_EXIT</code>/<code>HCCS_LINK_EXIT</code> 等）。</li>\n  <li><strong>Q22 阅卷点拨</strong>：回答线上训练排障题时，高分关键在于体现<strong>生产工程成本意识</strong>——第一步应优先利用异常日志中自带的 <code>repo_error</code> 算子名与 slog/OOM 快照直接缩小范围，而非直接对千卡集群开启 <code>ASCEND_LAUNCH_BLOCKING=1</code>；仅在需精确定界 Python 调用行时于小规模复现环境临时开启，定位完毕务必立即撤销以恢复二级流水吞吐。</li>\n</ul>\n"
+    }
+  ]
+}

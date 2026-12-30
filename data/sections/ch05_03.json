@@ -1,0 +1,907 @@
+{
+  "id": "ch05_03",
+  "chapter": 5,
+  "section": "5.3",
+  "title": "可执行图原位更新（GraphExecUpdate）、专属内存池与分段捕获（Piecewise）策略",
+  "subtitle": "攻克静态图三大生产深水区：用原位更新与同构去重压碎多桶显存爆炸、用私有图内存池与弱引用锁死虚拟地址、用免编译分段捕获优雅绕过动态变长注意力断点",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "4.2 破除 cudaMalloc 全局阻塞：流序异步分配器（cudaMallocAsync / MemPool）原理",
+    "5.1 Host Bound 发射墙定量诊断：为何推理 Decode 阶段 CPU 逐核发射成为瓶颈",
+    "5.2 CUDA Graph 全生命周期：流捕获、跨流分叉汇聚 DAG、实例化与整图重放"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "可执行图原位更新与单节点热改",
+      "summary": "掌握整图原位更新（GraphExecUpdate）与单节点热改参数/事件句柄/动态启停（NodeSetEnabled）的微秒级刷新机制。"
+    },
+    {
+      "id": "K2",
+      "name": "拓扑同构红线与退化重实例化",
+      "summary": "准确判定允许原位更新的参数边界与必然失败的拓扑/类型变更边界，理解失败零破坏原子性与重实例化代价。"
+    },
+    {
+      "id": "K3",
+      "name": "多桶同构可执行图去重（Exec Dedup）",
+      "summary": "掌握基于拓扑排序规范签名将多个同构批大小桶归并共享单份可执行图映像的原理，以及不透明集群属性退避陷阱。"
+    },
+    {
+      "id": "K4",
+      "name": "专属图内存池（PrivatePool）与地址保活",
+      "summary": "深入理解私有图内存池路由隔离、双引用计数保活、Prefill/Decode 全局共池、Precarve 预切整块与弱引用防显存膨胀。"
+    },
+    {
+      "id": "K5",
+      "name": "分段捕获（Piecewise）与免编译可中断捕获",
+      "summary": "掌握在变长动态注意力处切分静态图的 Piecewise 与免编译 Breakable 范式，及段前输出工厂预留图池固定缓冲设计。"
+    },
+    {
+      "id": "K6",
+      "name": "缓冲槽协同与双平台（UpdatableGraph）对照",
+      "summary": "串联分段重放与固定槽位防踩踏闭环，对比 CUDA GraphExecUpdate 与华为昇腾 UpdatableGraph 及分段 SQ 配额约束。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 原位热刷与同构红线",
+      "title": "打破静态图僵化：可执行图原位更新（GraphExecUpdate）、单节点热改与拓扑同构边界",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p>学完 5.2 节后，读者已经明白：实例化一张包含数百个节点的静态可执行图（Executable Graph）是一项沉重的毫秒级工作——驱动需要完成有向无环图（DAG）拓扑展开、硬件信号量槽位分配、推流参数包预烘焙以及设备侧指令映像构建。然而在真实大模型推理与科学计算中，图内算子的<strong>输入指针、网格启动规模（Grid Dimension）、动态步长标量、外部同步事件句柄</strong>往往需要随批次变化而刷新。难道每改一个核函数标量参数，都要把整张可执行图销毁重来吗？</p>\n<p>CUDA 运行时为此提供了两层精细的<strong>微秒级原位热更新机制</strong>，彻底避免了在热路径上反复付出毫秒级重实例化代价：</p>\n<ul>\n  <li><strong>第一层：整图比对原位更新（GraphExecUpdate）。</strong>用户将一份新的模板图与已存在的可执行图一起提交给驱动。驱动逐节点核对两者的拓扑结构：如果新模板图与旧可执行图<strong>拓扑严格同构</strong>（节点总数相同、有向依赖边一一对应、每个位置上的节点类型完全一致），驱动便无需销毁重建整套硬件执行骨架，而是直接在原可执行图映像的设备元数据块上<strong>原位覆盖</strong>变化后的核函数参数、网格维度、内存拷贝地址甚至同类型的替换核函数句柄！整个刷新过程仅消耗数微秒至数十微秒，相比重新实例化提速两个数量级。</li>\n  <li><strong>第二层：单节点定向热改与启停开关（亚微秒级零模板刷新）。</strong>若业务只需改动整张图中寥寥几个节点的属性——甚至连构造一份新模板图都不必！运行时支持直接针对可执行图中的指定节点句柄执行手术刀式修改：例如，<strong>单节点事件换绑</strong>（SGLang 分层缓存 HiCache 会在重放前直接热改捕获好的外部事件等待节点所绑定的异步加载事件句柄，从而无需重新捕获即可对接每一轮最新的异步搬运流）；又例如，<strong>单节点动态启停开关（NodeSetEnabled）</strong>允许在单张静态图中以几乎零开销切换特定核函数、内存拷贝或清零节点的启用/禁用状态——被禁用的节点在重放时等价于空操作占位符，既保留了拓扑边连通性，又省去了执行该算子的 GPU 算力，非常适合可选尾段计算（如投机解码可选校验尾段或条件日志采集）的按需跳过！</li>\n</ul>\n<p>必须牢记 <strong>GraphExecUpdate 的拓扑同构硬红线与原子安全语义</strong>：一旦新模板图相对旧可执行图发生了节点增删、有向依赖边重连、某节点类型变更（例如原本是核函数节点变成了内存拷贝节点）、拷贝方向/内存种类改变，或跨越了不同的 CUDA 上下文，原位更新就会明确返回不兼容错误码（例如拓扑变更、节点类型不匹配等）。此时最可贵的系统契约在于<strong>失败零破坏原子性</strong>——一次失败的原位更新<strong>绝不会污染或损毁原有的可执行图</strong>，原可执行图仍然保持更新前的完整合法状态并可继续重放！调用方捕获到不兼容码后，再有条不紊地执行退化重实例化路径（销毁旧映像 → 重新实例化新模板图 → 预上传）。</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>变更场景</th>\n        <th>能否原位更新</th>\n        <th>底层行为与耗时量级</th>\n        <th>工程注意事项</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td>核函数参数值、指针地址、网格维度（GridDim）变化</td>\n        <td><strong>支持（快路径）</strong></td>\n        <td>原位覆写参数包，微秒级完成</td>\n        <td>确保新指针所指显存生命周期覆盖整个重放窗口</td>\n      </tr>\n      <tr>\n        <td>单节点外部事件句柄换绑 / 节点启停开关（NodeSetEnabled）</td>\n        <td><strong>支持（超快旁路）</strong></td>\n        <td>免模板图直改单节点，亚微秒级</td>\n        <td>启停开关仅适用于核函数、拷贝与清零节点；组间不可嵌套重叠</td>\n      </tr>\n      <tr>\n        <td>节点增删、依赖边拓扑变化、节点类型互换</td>\n        <td><strong>必然失败</strong></td>\n        <td>返回拓扑/类型不兼容码，原图无损</td>\n        <td>必须退化销毁并重新实例化，或提前按签名分桶隔离</td>\n      </tr>\n      <tr>\n        <td>共享内存分配、线程块维度（BlockDim）或跨上下文变更</td>\n        <td><strong>通常受限或失败</strong></td>\n        <td>触发结构性校验拒绝或静默陷阱</td>\n        <td>跨内核形态差异大的批次应拆入独立可执行图分组</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": "<svg viewBox=\"0 0 880 320\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"312\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">可执行图原位更新（GraphExecUpdate）同构校验、多桶去重与零破坏退化链路</text>\n\n  <!-- Left: Input template graph -->\n  <rect x=\"20\" y=\"50\" width=\"206\" height=\"170\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"123\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">新捕获模板图 (Graph_new)</text>\n  <rect x=\"34\" y=\"88\" width=\"178\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"123\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Kahn 拓扑序规范化</text>\n  <rect x=\"34\" y=\"130\" width=\"178\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"123\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">节点类型/属性/边哈希</text>\n  <text x=\"123\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">允许变更：网格/核参/指针</text>\n  <text x=\"123\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">不透明集群属性主动弃去重</text>\n\n  <!-- Arrow to decision -->\n  <line x1=\"226\" y1=\"135\" x2=\"266\" y2=\"135\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle: Isomorphism Check -->\n  <rect x=\"272\" y=\"64\" width=\"212\" height=\"142\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"378\" y=\"88\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">原位更新同构核验</text>\n  <text x=\"378\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1. 节点数与有向边全一致？</text>\n  <text x=\"378\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">2. 节点类型/上下文匹配？</text>\n  <text x=\"378\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">3. 同属图节点允许改参？</text>\n  <text x=\"378\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原子判定：成则刷新，败不毁原</text>\n\n  <!-- Upper branch: Success -->\n  <line x1=\"484\" y1=\"104\" x2=\"534\" y2=\"86\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"506\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">通过</text>\n\n  <rect x=\"540\" y=\"48\" width=\"320\" height=\"84\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"700\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">快路径：原位刷新唯一可执行映像</text>\n  <text x=\"700\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">微秒级覆盖核函数参数包/网格/事件句柄</text>\n  <text x=\"700\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">多批大小桶共享 1 份 Exec，显存元数据暴降</text>\n\n  <!-- Lower branch: Failure fallback -->\n  <line x1=\"484\" y1=\"166\" x2=\"534\" y2=\"184\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"506\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">失败</text>\n\n  <rect x=\"540\" y=\"144\" width=\"320\" height=\"84\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"700\" y=\"168\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">退化路径：原图零破坏 ＋ 重实例化</text>\n  <text x=\"700\" y=\"192\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">返回拓扑/类型不兼容码，原 Exec 仍可安全重放</text>\n  <text x=\"700\" y=\"214\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">销毁旧映像 → 重新实例化（毫秒级）→ 预上传</text>\n\n  <!-- Bottom bypass: Single-node hot update -->\n  <rect x=\"20\" y=\"242\" width=\"840\" height=\"60\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"440\" y=\"266\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">超轻单节点热改旁路（免建模板图，亚微秒级直改可执行图单个节点）</text>\n  <text x=\"440\" y=\"288\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 单节点核参数/事件句柄热换绑（如 HiCache 动态换绑加载事件）   ② 单节点启停开关（NodeSetEnabled 零开销跳过尾段核）</text>\n</svg>",
+      "svg_caption": "图 5.3-1：可执行图原位更新（GraphExecUpdate）的拓扑同构核验、零破坏退化重实例化与单节点热改旁路"
+    },
+    {
+      "badge": "模块二 · 多桶去重与驱动暗礁",
+      "title": "压碎多桶显存爆炸：同构可执行图去重（Exec Dedup）与不透明集群属性陷阱",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "\n<p>在 5.1 节我们建立了离线离散分桶（Bucketing）策略：为了服务动态并发请求，大模型推理引擎往往需要在启动期捕获 16 到 40 个不同批大小桶（如 1、2、4、8、16、24、32、48、64、96、128 等）。然而在 80 层超大规模模型（含 MoE 专家路由与多流并行）下，单个批大小桶的静态图就包含数千个核函数节点；如果将 30 个桶全部独立实例化为 30 份各自独立的设备侧可执行映像，光驱动层为这些可执行图常驻分配的设备指令缓冲、参数镜像与调度元数据就能吞噬<strong>数百兆至数吉字节的宝贵显存</strong>，直接挤压 KV Cache 并发容量！</p>\n<p>深入审视这 30 个批大小桶的模板图，工程师发现了一个惊人的结构规律：在许多相邻批大小档位下（例如批大小 1、2、4、8 甚至 16），模型每一层调用的竟然是<strong>完全相同的核函数符号、相同的线程块维度、相同的共享内存大小与相同的依赖拓扑</strong>，唯一不同的仅仅是每个核函数的网格规模（GridDim）和少量形状标量参数！既然它们的有向无环图结构完全同构，何必为每个桶单独保存一份臃肿的可执行图？</p>\n<p>生产级推理引擎 SGLang 正是借助 <strong>GraphExecUpdate 原位更新能力</strong>，构建了一套极其精妙的<strong>多桶可执行图去重架构（Deduped CUDA Graph Registry）</strong>：</p>\n<ol>\n  <li><strong>规范拓扑签名（Graph Signature）：</strong>捕获出每一份原始模板图后，系统先抽取全图所有节点与有向边，执行确定的 Kahn 拓扑排序（消除节点遍历顺序的随机性），再为排序后的每个节点提取载荷特征——对于核函数节点，记录核函数句柄、线程块三维尺寸、动态共享内存字节数及各类启动属性（刻意<strong>排除</strong>随桶变化的网格维度 GridDim！）；对于拷贝节点，记录源/目的内存类型；对于清零节点，记录元素字节宽度；对于子图节点，递归计算子图签名。最终将有序节点特征序列与规范化边集拼接为唯一的图拓扑哈希键。</li>\n  <li><strong>同构入组与单份实例复用：</strong>注册新桶的模板图时，系统用拓扑签名查表。若尚未命中，则执行一次完整的图实例化，创建一个共享可执行图组；若命中已有分组，系统直接对组内唯一的可执行图试探调用一次原位更新验证兼容性——验证通过即直接归入该组，<strong>彻底免除新可执行图实例化</strong>！在典型大模型部署中，数十张捕获图往往能去重压缩为寥寥数份可执行映像。</li>\n  <li><strong>重放按需热刷与私流异步预上传：</strong>线上推理重放某批大小桶时，若该组可执行图当前加载的恰好是同一桶，直接单门铃发射，零额外开销；若切换到了同组的另一批大小桶，仅耗时微秒级执行一次原位更新覆写网格与参数即可发射。此外，为了避免首次启动在主计算流上触发懒上传而卡住主机线程，去重注册表专门维护了一条<strong>独立的非阻塞私有预上传流</strong>：先在空闲私有流上立即完成异步预上传并记录无计时事件，再让主计算流设备侧等待该事件，做到主线程零卡顿。</li>\n  <li><strong>一线生产的真实驱动暗礁（不透明集群属性陷阱）：</strong>在最新的 Blackwell（如 B300）架构上，底层矩阵乘库可能对相同核函数句柄和相同网格在不同批大小下选用不同的<strong>首选线程块集群维度（Preferred Cluster Dimension）</strong>。某些早期版本用户态驱动无法通过驱动查询接口读出该属性，在执行原位更新后会静默残留旧桶的集群布局，酿成难以察觉的性能退化甚至硬件调度异常！因此 SGLang 在提取核载荷签名时加入了精准防呆：只要节点启用了线程块集群维度、却读不到首选集群维度属性，就强制将该节点句柄混入签名以主动放弃去重，退回独立实例化——直到新版驱动支持读取该属性后自动恢复共享，无需硬编码驱动版本号。这正是底层系统工程严谨性的典范。</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块三 · 专属内存池与虚拟地址保活",
+      "title": "虚拟地址为何绝不能漂移？专属图内存池（PrivatePool）、Precarve 预切与弱引用防膨胀",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n<p>CUDA Graph 在实例化阶段将所有核函数读写中间激活张量、临时工作区的<strong>显存虚拟地址（指针值）彻底焊死</strong>在设备指令流中。设想如果捕获期间直接使用 PyTorch 默认缓存分配器（Default Pool）会发生什么灾难：捕获进行中，算子 A 申请了地址为 0x7f00_4000 的中间块，算子 B 消费完后 Python 局部变量离开作用域将其释放回默认缓存池；紧接着捕获结束后，另一路 Eager 请求顺手从默认池把 0x7f00_4000 领走存放自己的重要权重或 KV 元数据。下一毫秒静态图重放，算子 A 毫不客气地往焊死的 0x7f00_4000 疯狂写入数据——两路任务瞬间相互踩踏，轻则输出结果变成乱码，重则触发硬件非法显存访问崩溃！</p>\n<p>为了彻底斩断“图内焊死地址”与“外部动态分配”之间的致命冲突，PyTorch 底层缓存分配器设计了核心基础设施——<strong>专属私有图内存池（PrivatePool，由唯一标识 MempoolId 索引）</strong>，并由五大环环相扣的机制护航：</p>\n<ul>\n  <li><strong>机制一：显存分配路由隔离与双阶段解耦。</strong>进入捕获作用域前，框架按指定的内存池标识创建（或复用）一个完全独立的私有内存池实例，内部拥有各自独立的“大块缓存池”与“小块缓存池”，并与默认公共池彻底绝缘。通过按流过滤的分配路由作用域，捕获期间该流上的全部显存申请与释放被精确截流进私有池内循环流转——不仅外部 Eager 任务永远碰不到这片专属虚拟地址，而且捕获流内后序算子还能合法复用前序已释放中间块的固定地址，极大压缩峰值显存占用！同时必须辨明一个重要源码细节：开启私有池路由作用域本身<strong>并不等同于</strong>“正在进行 CUDA 流捕获”（因为集合通信注册、普通隔离池也能借用该路由）；真正决定分配器是否禁止查询事件或阻塞同步的，是独立维护的流捕获活跃计数器。</li>\n  <li><strong>机制二：双计数引用保活，杜绝悬空踩踏。</strong>一张图被销毁重置时，分配器绝不能鲁莽地立刻把私有池里的显存全部归还给 GPU 驱动，原因有二：① 多个不同批大小桶或同一模型的多个分段图可能正<strong>共享</strong>同一个私有池；② 用户代码手里可能仍握着某张图捕获输出张量的强引用。为此，每个私有池严密维护两把计数器：<strong>图使用计数（use_count）</strong>记录当前有多少张存活的图正绑定该池；<strong>底层分配计数（cudaMalloc_count）</strong>记录该池尚未归还给驱动的底层大块段数。每当一张图释放该池时，图使用计数减一；只有当图使用计数严格跌至 0，系统才把该池登记入“可回收池集合”；待外部所有输出张量也析构释放、底层分配计数同步归零后，整个私有池才真正从内存版图中抹除！</li>\n  <li><strong>机制三：全局单池跨阶段互斥复用。</strong>大模型推理服务既有 Prefill 阶段也有 Decode 阶段，但两者在单卡上绝不会同时重放静态图。因此 SGLang 在进程全局仅创建<strong>唯一一个共享图内存池</strong>供 Prefill 与 Decode 后端共同持有（并通过弱引用集合追踪持有者生命周期）：整机只需为峰值显存更大的那个阶段预留一份私有池空间，直接省去近一半的静态图显存开销，且不同批大小桶按从大到小的顺序依次捕获，使后续小桶直接复刻复用最大桶已经切好的私有池显存块！</li>\n  <li><strong>机制四：预热保留峰值测量与 Precarve 预切整块防碎片。</strong>如果在捕获中途按需零碎地向驱动申请几十块大小不一的显存段，私有池内部极易形成难以拼接的外部空洞碎片。SGLang 的预切器（GraphPoolPrecarve）在预热阶段清空缓存后，精准测量整个前向的<strong>保留显存峰值增量（reserved_bytes，而非偏小的净已分配字节 allocated_bytes——因为前者才真实包含了对齐打包空洞）</strong>，并在首次进入捕获作用域的瞬间，一次性在私有池内划出一块等同于该峰值的超大连续字节跨度随即释放回私有池空闲表，让后续所有捕获算子在这片平整连贯的大画布上完美切块复用，碎片率断崖式下降！</li>\n  <li><strong>机制五：弱引用输出张量（weak_ref_tensor）释放中间占用。</strong>如果把每个静态图或每个分段捕获返回的中间结果张量以普通 Python 强引用长期缓存在字典里，分配器就会认为这些中间显存块一直处于“在用”状态，迫使后续各层或各段不断申请新显存，引发显存雪崩。解决方案是把静态图产出的中间张量包装为<strong>不增加底层存储引用计数的弱引用视图</strong>：一方面，底层整片物理显存由静态图对私有池的“图使用计数”死死锚定、绝不会被驱动回收；另一方面，分配器看到中间块引用归零后，就能在后续不相交的计算段中安全复用同一片虚拟地址，一举打破显存线性膨胀魔咒！</li>\n</ul>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块四 · 分段捕获与双平台对照",
+      "title": "跨越动态算子鸿沟：编译期分段（Piecewise）、免编译可中断捕获（Breakable）与双平台演进",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>尽管全图静态捕获（Full Graph）在 Decode 阶段所向披靡，但在面对 <strong>Prefill 变长上下文注意力、混合状态空间模型（Mamba）、带有条件通信或动态专家路由的模型</strong>时，全图捕获屡屡碰壁：一方面，动态注意力内核往往需要在主机侧根据当前请求列表实时计算变长分块元数据、甚至根据序列长度切换完全不同的核函数算法，无法被单张死板的静态图囊括；另一方面，强行将变长 Prefill 全部按最大长度填充（Padding）打成全图，会造成惊人的无效算力与显存浪费。</p>\n<p>为了在“保住绝大部分线性层/规范化层静态图红利”的同时“放行极少数动态算子自由运行”，业界演化出两条经典<strong>分段捕获（Piecewise Capture）</strong>技术路线：</p>\n<ul>\n  <li><strong>路线一：基于图编译器的编译期分段（Compile-Time Piecewise，如 PyTorch Inductor 路线）。</strong>先借助编译前端（TorchDynamo / FX）拦截整模型计算图，在预先登记的不可捕获自定义算子（如变长注意力）处把整张计算图静态切碎成 N+1 个子图模块。首轮动态形状编译完成后，再针对离散分桶尺寸分别预热并把每个静态子图模块单独捕获为一份标准静态图，所有子图共享同一个全局图内存池，且末段输出采用弱引用节省显存。该路线还能顺带享受算子自动融合红利，但其致命短板在于<strong>冷启动编译耗时长达数分钟</strong>，且一旦线上遇到未见过的多模态动态守卫（Guard）触发静默重编译，若缺少有效捕获流还需优雅降级回动态执行（Eager）。</li>\n  <li><strong>路线二：免编译运行时可中断捕获（Breakable CUDA Graph，SGLang CUDA Prefill 默认方案）。</strong>彻底摆脱沉重的图编译器依赖！通过在动态注意力、Mamba 状态更新等少数不可图化函数上直接挂载一个极轻量的<strong>运行时断点装饰器（eager_on_graph）</strong>，整个前向传播即可在纯运行时自动切成“静态段 0 → 动态 Eager 断点 → 静态段 1 → 动态断点 → …”的交替链条！它的精妙运作全靠四步协同：① <strong>段前预留图池缓冲</strong>——进入断点前，趁着前一段静态图还处于捕获态，先调用输出工厂在专属图内存池内为该动态算子预分配一份固定形状与固定虚拟地址的输出缓冲，确保后续静态段 1 永远绑定同一根输入指针；② <strong>安全截断与自动汇流</strong>——调用截断结束静态段 0（截断前框架会自动通过挂载的流等待钩子把任何衍生辅助流强制汇回主捕获流，彻底杜绝未汇流报错）；③ <strong>捕获期跳过与弱引用登记</strong>——捕获阶段不执行耗时的动态注意力本身，而是把所有输入张量与预留输出缓冲转为弱引用封装进重放闭包；④ <strong>无缝开启下一静态段</strong>——紧接着启动静态段 1 捕获，并继续绑定同一个私有内存池。由于全部静态段共同递增同一个图内存池的引用计数，只要任意一段存活，所有段间跨越断点传递的弱引用中间缓冲就绝对安全不漂移！线上重放时，CPU 仅需顺序触发“段 0 单门铃重放 → 动态断点 Eager 直跑并写入预留缓冲 → 段 1 单门铃重放”，既完全省去了长达数分钟的编译器冷启动，又将 90% 以上的细碎线性层发射墙一扫而空！</li>\n</ul>\n<p>最后，将视野横向拓展至<strong>华为开源昇腾（Ascend CANN）平台</strong>，两代异构运行时在解决“静态图动态化”难题上呈现出极具启发性的殊途同归：针对变长序列导致的算子分块（Tiling）参数变化，CUDA 侧依赖主机执行 <strong>GraphExecUpdate 原位刷参</strong> 或 <strong>Breakable 分段避让</strong>；而华为昇腾 ACLGraph 则专门打造了<strong>可更新图（UpdatableGraph）</strong>机制，允许在单张已下沉静态图上直接原位刷新核函数 Tiling 参数块与输入地址，无需针对每个序列长度重复实例化整图！同时 SGLang 在昇腾侧也实现了对等的免编译分段（Breakable NPU Graph）与编译分段后端；但工程师在昇腾上切分段落时必须严守一道 CUDA 上不存在的硬件红线——昇腾每张独立子图或并发分支都会实打实消耗芯片上有限的硬件提交队列（SQ）与流配额池，若对 80 层大模型切出上百个碎片静态段并叠加大批大小桶，极易直接触发 <strong>EL0009 / 207008 流与图资源耗尽报错</strong>（详见下卷 12.4 节）。因此在双平台工程实践中，都必须严格统筹分段粒度、共享内存池边界与静态缓冲槽的尾部填充安全。</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>技术方案</th>\n        <th>动态算子兼容度</th>\n        <th>冷启动与显存开销</th>\n        <th>核心内存与刷新支撑</th>\n        <th>跨平台注意红线</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>全图捕获 ＋ 多桶去重</strong></td>\n        <td>需静态化全链路（尾部填充）</td>\n        <td>启动快；去重后图元数据显存极低</td>\n        <td>PrivatePool ＋ GraphExecUpdate 去重</td>\n        <td>注意 Blackwell 不透明集群属性退避</td>\n      </tr>\n      <tr>\n        <td><strong>编译期分段（Inductor Piecewise）</strong></td>\n        <td>切开自定义动态算子，静态段可融合</td>\n        <td>冷启动编译慢（分钟级）；运行时快</td>\n        <td>共享全局图池 ＋ 末段弱引用输出</td>\n        <td>防 Dynamo 运行期重编译缺捕获流崩溃</td>\n      </tr>\n      <tr>\n        <td><strong>免编译分段（Breakable Graph）</strong></td>\n        <td>任意函数挂断点装饰器即动态直跑</td>\n        <td>零编译启动快；段间共享单池极省显存</td>\n        <td>段前输出工厂预留图池缓冲 ＋ 弱引用</td>\n        <td>段截断前须自动汇流所有衍生辅助流</td>\n      </tr>\n      <tr>\n        <td><strong>昇腾 UpdatableGraph / Breakable</strong></td>\n        <td>原位刷 Tiling 支持动态序列长度</td>\n        <td>大幅减少分桶图数与 HBM 元数据</td>\n        <td>模型运行实例原位更新 ＋ SOMA 复用</td>\n        <td>严控总图段/流数，防爆硬件 SQ 配额（EL0009）</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": "<svg viewBox=\"0 0 880 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"302\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">免编译可中断分段捕获（Breakable）与共享专属内存池（PrivatePool）协同全景</text>\n\n  <!-- Top execution lane -->\n  <rect x=\"20\" y=\"46\" width=\"176\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"108\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">静态段 0 (Graph_0)</text>\n  <text x=\"108\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RMSNorm / QKV 投影</text>\n  <text x=\"108\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RoPE 位置编码</text>\n  <text x=\"108\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">单门铃整段重放</text>\n\n  <line x1=\"196\" y1=\"99\" x2=\"232\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"238\" y=\"46\" width=\"212\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.4\" stroke-dasharray=\"5 3\"/>\n  <text x=\"344\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">Eager 动态断点</text>\n  <text x=\"344\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">变长 Prefill 注意力 / Mamba</text>\n  <text x=\"344\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">重算元信息，直读段 0 弱引用</text>\n  <text x=\"344\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">结果写入段前预留图池缓冲</text>\n\n  <line x1=\"450\" y1=\"99\" x2=\"486\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"492\" y=\"46\" width=\"176\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"580\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">静态段 1 (Graph_1)</text>\n  <text x=\"580\" y=\"90\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">O_proj / 残差连接</text>\n  <text x=\"580\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">MLP / SwiGLU 线性层</text>\n  <text x=\"580\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">复用同池中间地址</text>\n\n  <line x1=\"668\" y1=\"99\" x2=\"700\" y2=\"99\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"706\" y=\"46\" width=\"154\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"783\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">段间防呆闭环</text>\n  <text x=\"783\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">截断前自动汇流</text>\n  <text x=\"783\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">零编译冷启动</text>\n  <text x=\"783\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">Prefill 默认方案</text>\n\n  <!-- Vertical connectors to shared PrivatePool -->\n  <line x1=\"108\" y1=\"152\" x2=\"108\" y2=\"188\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"344\" y1=\"152\" x2=\"344\" y2=\"188\" stroke=\"var(--warning)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"580\" y1=\"152\" x2=\"580\" y2=\"188\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Bottom: Shared PrivatePool -->\n  <rect x=\"20\" y=\"194\" width=\"840\" height=\"98\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"218\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">全局共享专属图内存池（PrivatePool · 唯一 MempoolId）—— 所有静态段与 Prefill/Decode 互斥复用</text>\n\n  <rect x=\"36\" y=\"232\" width=\"254\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"163\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">引用计数保活 (use_count = 段数)</text>\n  <text x=\"163\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">任一段存活即锁定虚址绝不归还系统</text>\n\n  <rect x=\"310\" y=\"232\" width=\"260\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">弱引用（weak_ref）地址复用</text>\n  <text x=\"440\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">中间张量脱强引用，跨段复用同片显存</text>\n\n  <rect x=\"590\" y=\"232\" width=\"254\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"717\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Precarve 预切整块防碎片</text>\n  <text x=\"717\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按预热保留峰值一次切出连续跨度</text>\n</svg>",
+      "svg_caption": "图 5.3-2：免编译可中断分段捕获（Breakable）跨越动态注意力断点，与唯一共享 PrivatePool（引用计数保活＋弱引用复用＋Precarve 预切）协同全景"
+    }
+  ],
+  "sandbox": {
+    "title": "可执行图原位更新、PrivatePool 内存隔离与免编译分段捕获推演沙盘",
+    "subtitle": "5 步沉浸式推演：从多桶显存踩踏与膨胀危机，到 PrivatePool 预切锁址、拓扑签名去重刷参，再到 Breakable 分段跨越动态注意力闭环",
+    "steps": [
+      {
+        "badge": "步骤 1 · 双重工程危机",
+        "title": "裸捕 16 桶静态图：默认池地址踩踏 ＋ 独立可执行映像吞噬显存",
+        "desc": "直接沿用默认缓存池捕获 16 个批大小桶（bs=1..128）且各自独立实例化。Eager 流量顺手抢走已释放的图内固定指针引发数据覆盖，同时 16 份完整可执行映像常驻吞掉数 GB 显存。",
+        "metrics": [
+          {
+            "label": "独立可执行图数",
+            "value": "16 份（无去重）",
+            "tone": "warning"
+          },
+          {
+            "label": "图内固定地址安全",
+            "value": "高危（可被踩踏）",
+            "tone": "warning"
+          },
+          {
+            "label": "静态图元数据与碎片",
+            "value": "~2.6 GB",
+            "tone": "warning"
+          },
+          {
+            "label": "动态注意力支持",
+            "value": "不可捕获（崩溃）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "系统告急：缺乏私有池隔离、可执行去重与分段能力，静态图在真实多阶段线上服务中寸步难行！",
+        "points": [
+          "默认缓存分配器不知道某块虚拟地址已被静态图指令焊死，一旦被其他流复用立即酿成静默数据踩踏。",
+          "数十个批大小桶若各自实例化并独占内存池，会严重挤压大模型最宝贵的 KV Cache 显存空间。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 1：裸捕多桶静态图遭遇双危机——默认池虚址被抢占 ＋ 16 份独立可执行映像耗尽显存</text>\n  <rect x=\"24\" y=\"48\" width=\"398\" height=\"122\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"223\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">危机一：混用默认显存池导致地址踩踏</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 图内算子焊死中间缓冲指针 0x7f00_4000</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获结束后普通 Eager 请求顺手分配走同块内存</text>\n  <text x=\"40\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 重放瞬间并发覆盖，直接引爆精度崩坏或非法访存！</text>\n\n  <rect x=\"458\" y=\"48\" width=\"398\" height=\"122\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"657\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">危机二：16 个批大小桶独立实例化显存膨胀</text>\n  <text x=\"474\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• bs = 1, 2, 4, 8, 16, ..., 128 各自独立实例</text>\n  <text x=\"474\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 每份可执行图独占驱动元数据与设备指令缓冲</text>\n  <text x=\"474\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 仅图常驻开销与碎片即吞噬数 GB 宝贵 HBM！</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">诊断结论：静态图工程化绝不能止步于单次捕获，必须引入专属内存池隔离与可执行图去重！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 私有池与 Precarve",
+        "title": "激活全局共享 PrivatePool（MempoolId）与 Precarve 预切连续跨度",
+        "desc": "框架创建唯一全局 MempoolId，通过 beginAllocateToPool 将捕获流分配与外部 Eager 物理隔绝；预热时按 reserved_bytes 峰值精准测算需求并在捕获首刻一次预切连续整块，彻底消除外碎片。",
+        "metrics": [
+          {
+            "label": "图内存池标识",
+            "value": "MempoolId (1, 1)",
+            "tone": "primary"
+          },
+          {
+            "label": "池引用计数 use_count",
+            "value": "随存活图递增",
+            "tone": "primary"
+          },
+          {
+            "label": "外部 Eager 踩踏风险",
+            "value": "0%（完全绝缘）",
+            "tone": "success"
+          },
+          {
+            "label": "跨阶段共池省显存",
+            "value": "Prefill/Decode 共用",
+            "tone": "success"
+          }
+        ],
+        "status_line": "显存防线建成：图内中间激活与工作区全部锁死在专属连续地址跨度中，池内高效复用、池外绝对隔离！",
+        "points": [
+          "Precarve 必须采样 reserved_bytes.all.peak 而非 allocated 峰值，才能覆盖对齐空洞避免捕获期再次碎片扩张。",
+          "仅当 use_count 归零且所有外部输出引用析构释放后，PrivatePool 才会把物理块归还底层驱动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 2：开启专属私有内存池（PrivatePool）与 Precarve 预切整块——固定虚址且零碎片</text>\n\n  <rect x=\"24\" y=\"50\" width=\"236\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"142\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 预热测量保留峰值</text>\n  <text x=\"40\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 清空缓存并重置峰值统计</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 测 reserved_bytes 峰值</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--muted-foreground)\">（而非偏小的 allocated 峰值）</text>\n\n  <line x1=\"260\" y1=\"109\" x2=\"298\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"304\" y=\"50\" width=\"256\" height=\"118\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"432\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">2. 路由入专属 PrivatePool</text>\n  <text x=\"320\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 绑定唯一 MempoolId (1, 1)</text>\n  <text x=\"320\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 一次切出整块连续跨度 (mint)</text>\n  <text x=\"320\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• Eager 分配与图池物理绝缘</text>\n\n  <line x1=\"560\" y1=\"109\" x2=\"598\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"604\" y=\"50\" width=\"252\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"730\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">3. 引用计数锁死生命周期</text>\n  <text x=\"620\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 每新增 1 张图 use_count += 1</text>\n  <text x=\"620\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 仅当计数归 0 且无存活输出</text>\n  <text x=\"620\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">  才标记池可归还底层驱动</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">Prefill 与 Decode 互斥执行共享同一个全局图池，仅需按较大阶段峰值预留一份空间！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 拓扑去重与原位刷参",
+        "title": "Kahn 拓扑签名归并同构桶，GraphExecUpdate 微秒级原位刷参",
+        "desc": "对 16 个批大小模板图提取规范化拓扑签名（排除 GridDim），发现 bs=1..32 共 12 个桶结构完全同构，归并共享 1 份可执行图 Exec_A；bs=64..128 换用大 GEMM 核归入 Exec_B。换桶仅微秒级原位刷参！",
+        "metrics": [
+          {
+            "label": "可执行图常驻数",
+            "value": "16 份 → 2 份",
+            "tone": "success"
+          },
+          {
+            "label": "跨桶原位刷参耗时",
+            "value": "~18 μs",
+            "tone": "success"
+          },
+          {
+            "label": "拓扑不兼容回退行为",
+            "value": "原图零破坏保持有效",
+            "tone": "primary"
+          },
+          {
+            "label": "驱动元显存降幅",
+            "value": "-85%",
+            "tone": "success"
+          }
+        ],
+        "status_line": "去重生效：既保有 16 个精细批大小桶的低 Padding 优势，又把可执行图元数据压缩到极致！",
+        "points": [
+          "同构校验要求节点数、有向边、节点类型与块维度一致，而网格维度与标量参数变化可原位刷新。",
+          "遇到旧驱动无法读取的 Blackwell 首选集群维度属性时，签名主动纳入节点句柄放弃去重，确保 100% 正确性。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 3：同构多桶去重与 GraphExecUpdate 原位刷参——16 个桶归并为 2 份可执行映像</text>\n\n  <rect x=\"24\" y=\"50\" width=\"218\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"133\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">同构模板图组 (Sig_A)</text>\n  <rect x=\"40\" y=\"88\" width=\"186\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"133\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Graph[bs=4] · 仅 Grid 不同</text>\n  <rect x=\"40\" y=\"124\" width=\"186\" height=\"28\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"133\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Graph[bs=8] · 拓扑完全一致</text>\n\n  <line x1=\"242\" y1=\"109\" x2=\"286\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"292\" y=\"50\" width=\"286\" height=\"118\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"435\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">唯一共享可执行图 Exec_Group_A</text>\n  <text x=\"308\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 桶从 bs=4 切至 bs=8 时：</text>\n  <text x=\"308\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">  调用 GraphExecUpdate 原位刷参</text>\n  <text x=\"308\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">• 耗时仅微秒级，免重实例化！</text>\n\n  <line x1=\"578\" y1=\"109\" x2=\"618\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"624\" y=\"50\" width=\"232\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"740\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">独立异构组 (Sig_B)</text>\n  <text x=\"640\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• bs=64 触发更大 GEMM 核</text>\n  <text x=\"640\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 函数句柄与共享内存改变</text>\n  <text x=\"640\" y=\"144\" font-size=\"12\" fill=\"var(--warning)\">• 自动落入新分组独立实例化</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.09\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">若遇到不兼容更新，旧 Exec_Group 原样无损保持有效，绝不破坏正在运行的推理流水线！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 免编译分段捕获",
+        "title": "Prefill 遇动态注意力断点：Breakable 段前预留图池缓冲 ＋ 弱引用粘合",
+        "desc": "在变长 Prefill 注意力函数挂载 eager_on_graph 装饰器：先在段 0 捕获态通过输出工厂于共享图池内划定固定输出缓冲，自动汇流结束段 0，记录弱引用 Eager 断点闭包后无缝开启段 1 共享同一内存池。",
+        "metrics": [
+          {
+            "label": "图编译冷启动耗时",
+            "value": "0 s（完全免编译）",
+            "tone": "success"
+          },
+          {
+            "label": "静态段覆盖算子占比",
+            "value": "> 90%（线性/归约）",
+            "tone": "success"
+          },
+          {
+            "label": "段间中间张量持有",
+            "value": "weak_ref（零额外占）",
+            "tone": "primary"
+          },
+          {
+            "label": "衍生辅助流状态",
+            "value": "截断前自动汇流闭合",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "无缝越障：动态变长注意力完全自由执行，上下游所有密集微核依然锁定在共享图池的高速静态段内！",
+        "points": [
+          "输出工厂必须在结束段 0 之前调用，这样动态算子的输出缓冲直接归属私有图池，段 1 焊死的输入指针永久有效。",
+          "每段都是独立标准静态图，全部段共同持有同一私有池的 use_count，保护弱引用中间张量跨重放永不失效。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 4：Prefill 遇动态注意力——Breakable 免编译分段截断 ＋ 段前图池预留输出</text>\n\n  <rect x=\"24\" y=\"52\" width=\"184\" height=\"112\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"116\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">1. 捕获静态段 0</text>\n  <text x=\"116\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">捕获至注意力入口前</text>\n  <text x=\"116\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">在图池内预留输出缓冲</text>\n  <text x=\"116\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">自动汇流并结束段 0</text>\n\n  <line x1=\"208\" y1=\"108\" x2=\"246\" y2=\"108\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"252\" y=\"52\" width=\"234\" height=\"112\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.4\" stroke-dasharray=\"5 3\"/>\n  <text x=\"369\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">2. 注册 Eager 断点闭包</text>\n  <text x=\"369\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">捕获态跳过动态注意力计算</text>\n  <text x=\"369\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">用 weak_ref 保存入参/输出指针</text>\n  <text x=\"369\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">免去 torch.compile 数分钟等待</text>\n\n  <line x1=\"486\" y1=\"108\" x2=\"524\" y2=\"108\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"530\" y=\"52\" width=\"174\" height=\"112\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"617\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">3. 开启静态段 1</text>\n  <text x=\"617\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直接消费预留输出缓冲</text>\n  <text x=\"617\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">沿用同一个共享图池</text>\n  <text x=\"617\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">复用段 0 已过期显存</text>\n\n  <rect x=\"720\" y=\"52\" width=\"136\" height=\"112\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"788\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">内存守恒秘诀</text>\n  <text x=\"788\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">弱引用不增占</text>\n  <text x=\"788\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">段池计数保活</text>\n  <text x=\"788\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">虚址恒定不移</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">每段均为完整标准静态图，所有段共用同一 MempoolId，从而把跨段数据无缝粘合在同一套固定指针上！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 生产级全链路重放",
+        "title": "固定缓冲槽批量镜像 ＋ 分段重放 ＋ 单节点启停开关与事件热绑",
+        "desc": "在线请求到达：缓冲槽批量聚合拷入头部并安全清理尾部 Padding；随后顺序触发段 0 单门铃重放（按需热刷桶参数及动态事件句柄）→ 动态注意力 Eager 写入预留槽 → 段 1 重放（按需用 NodeSetEnabled 跳过可选尾段），截断返回！",
+        "metrics": [
+          {
+            "label": "主机发射压缩率",
+            "value": "350 核 → 少量段＋断点",
+            "tone": "success"
+          },
+          {
+            "label": "单节点启停切换延迟",
+            "value": "< 1 μs",
+            "tone": "success"
+          },
+          {
+            "label": "尾部非法访存风险",
+            "value": "0（ZERO/哨兵兜底）",
+            "tone": "success"
+          },
+          {
+            "label": "端到端系统状态",
+            "value": "低延迟＋低显存＋高灵活",
+            "tone": "success"
+          }
+        ],
+        "status_line": "全链路闭环达成：静态图的极致吞吐与在线推理的动态灵活性在运行时控制面完美统一！",
+        "points": [
+          "对于无需改拓扑的可选尾段或异步加载等待，直接用单节点 NodeSetEnabled 或事件热换绑即可亚微秒级动态切换。",
+          "跨平台迁移昇腾时须核算分段数与桶数乘积，避免碎片子图耗尽硬件 SQ 配额触发 EL0009。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 5：生产级重放全链路——缓冲槽批量镜像 → 分段重放 ＋ 动态节点开关协同落地</text>\n\n  <rect x=\"20\" y=\"54\" width=\"154\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"97\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 缓冲槽准备</text>\n  <text x=\"97\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">尾部清零/填哨兵</text>\n  <text x=\"97\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">聚合批量 D2D 拷贝</text>\n  <text x=\"97\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零冗余跳过同视图</text>\n\n  <line x1=\"174\" y1=\"107\" x2=\"202\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"208\" y=\"54\" width=\"154\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"285\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 重放静态段 0</text>\n  <text x=\"285\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">若换桶先原位刷参</text>\n  <text x=\"285\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">1 次门铃跑完前半层</text>\n  <text x=\"285\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">可选事件热换绑</text>\n\n  <line x1=\"362\" y1=\"107\" x2=\"390\" y2=\"107\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"396\" y=\"54\" width=\"160\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"476\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ Eager 断点执行</text>\n  <text x=\"476\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">动态变长注意力算子</text>\n  <text x=\"476\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">直写段前预留固定槽</text>\n  <text x=\"476\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">兼容任意动态元信息</text>\n\n  <line x1=\"556\" y1=\"107\" x2=\"584\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"590\" y=\"54\" width=\"144\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"662\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 重放静态段 1</text>\n  <text x=\"662\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">消费固定输出缓冲</text>\n  <text x=\"662\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">可选跳过尾段节点</text>\n  <text x=\"662\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">NodeSetEnabled</text>\n\n  <line x1=\"734\" y1=\"107\" x2=\"758\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"764\" y=\"54\" width=\"96\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"812\" y=\"88\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">截断返回</text>\n  <text x=\"812\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">[:raw_bs]</text>\n  <text x=\"812\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零气泡闭环</text>\n\n  <rect x=\"20\" y=\"180\" width=\"840\" height=\"34\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">全链路达成“显存零漂移 ＋ 静态段高吞吐 ＋ 动态断点高灵活 ＋ 多桶低常驻显存”四重平衡！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "原理既通，直击真实工业级源码：下面把可执行图原位更新去重、单节点动态启停与事件热绑、PyTorch PrivatePool 私有池路由计数，以及 SGLang 免编译 Breakable 分段捕获一一锚定到真实仓库代码。",
+    "dictionary": [
+      {
+        "concept": "可执行图原位更新与同构去重",
+        "symbol": "dedup_update() / graph_signature() / DedupedCudaGraphRegistry",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py",
+        "note": "通过 Kahn 拓扑排序生成图同构哈希，多桶共享单份可执行图并在切桶时用 cudaGraphExecUpdate 原位刷参。"
+      },
+      {
+        "concept": "图节点运行期动态启停开关",
+        "symbol": "SkippableGraphNodes / cudaGraphNodeSetEnabled",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py",
+        "note": "在单张静态图中记录区域节点句柄，重放前按需亚微秒级启用或禁用核函数/拷贝/清零节点，免维护双份图。"
+      },
+      {
+        "concept": "图内事件等待节点热改句柄",
+        "symbol": "HiCacheGraphEvents.bind() / cudaGraphExecEventWaitNodeSetEvent",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/hicache_graph_events.py",
+        "note": "捕获外部 EventWait 节点后，在每轮重放前直接热改该节点绑定的异步缓存加载事件句柄，免重构整图。"
+      },
+      {
+        "concept": "私有图内存池与双计数保活",
+        "symbol": "PrivatePool / beginAllocateToPool() / releasePool()",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "按 MempoolId 隔离私有大/小块池，依托 use_count 与 cudaMalloc_count 保护焊死虚拟地址直至全图析构。"
+      },
+      {
+        "concept": "全局共享图池与 Precarve 预切",
+        "symbol": "get_or_create_global_graph_memory_pool() / GraphPoolPrecarve",
+        "file": "sglang/python/sglang/srt/model_executor/runner_utils/pool.py",
+        "note": "Prefill/Decode 互斥共享唯一全局图池，并按预热 reserved_bytes 峰值一次预切连续整跨度消除内存碎片。"
+      },
+      {
+        "concept": "免编译分段捕获与断点装饰器",
+        "symbol": "eager_on_graph() / BreakableCUDAGraph / BreakableCUDAGraphCapture",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py",
+        "note": "在动态算子边界截断捕获，段前于图池预留输出缓冲、用弱引用粘合段间张量，免编译实现分段重放。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · SGLang 同构去重与 GraphExecUpdate",
+        "title": "拓扑签名归并多桶可执行图与原位更新热刷（dedup_update / register / replay）",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>大模型推理往往预捕获 20~40 个批大小桶，若每桶独立持有可执行图映像，会占用大量驱动元显存。本模块利用 CUDA <code>cudaGraphExecUpdate</code> 原位更新能力，将拓扑完全同构（仅 Grid 维度与核参数不同）的多个桶折叠为同一个 <code>GraphExecGroup</code>，只保留唯一一份 <code>graph_exec</code>。</p>\n<p><strong>核心控制流：</strong>① <code>kernel_node_payload</code> 提取核函数句柄、BlockDim、共享内存与启动属性，刻意忽略 GridDim，并对旧驱动不可读的 Blackwell <code>preferredClusterDim</code> 主动引入 <code>int(node)</code> 放弃去重防静默错配；② <code>graph_signature</code> 通过 Kahn 拓扑排序消除节点枚举乱序，构造规范签名；③ <code>register</code> 命中同构组后调用 <code>dedup_update</code> 验证原位更新（失败零破坏原图）；④ <code>replay</code> 在切桶时按需原位刷新，并在首次重放前借助独立的非阻塞私有流异步 <code>cudaGraphUpload</code>，避免阻塞主计算流。</p>\n",
+        "code": "# 真实源码精编：sglang/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py\ndef dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:\n    # 调用 CUDA Runtime 原位更新接口：拿新模板图刷新已有可执行图的参数与网格\n    err, info = cuda_rt.cudaGraphExecUpdate(graph_exec, raw_graph)\n    if info is None:\n        return False, f\"err={int(err)}\"\n    result = info.result\n    # 必须同时校验 API 返回码成功且更新结果枚举为 cudaGraphExecUpdateSuccess\n    ok = (\n        err == cuda_rt.cudaError_t.cudaSuccess\n        and result == cuda_rt.cudaGraphExecUpdateResult.cudaGraphExecUpdateSuccess\n    )\n    return ok, \"\" if ok else f\"err={int(err)} result={result}\"\n\ndef kernel_node_payload(node):\n    # 读取核函数节点的完整参数包与启动属性（协作启动/集群维度/共享内存配比等）\n    params = checkCudaErrors(cuda_drv.cuGraphKernelNodeGetParams(node))\n    attrs = kernel_attrs(node)\n    attr_values = dict(attrs)\n    # 关键防呆：部分旧驱动读不出 Blackwell preferredClusterDim，原位更新会静默残留旧值\n    # 若节点用了集群维度却读不出首选集群属性，则把节点唯一指针混入签名，主动放弃去重！\n    opaque_cluster = (\n        any(attr_values.get(\"clusterDim\", (0, 0, 0)))\n        and \"preferredClusterDim\" not in attr_values\n    )\n    # 注意：故意不包含 gridDim（网格维度随批大小桶变化，由 cudaGraphExecUpdate 原位刷入）\n    return (\n        (int(params.kern), int(params.func)),\n        (int(params.blockDimX), int(params.blockDimY), int(params.blockDimZ)),\n        int(params.sharedMemBytes),\n        attrs,\n        int(node) if opaque_cluster else None,\n    )\n\nclass DedupedCudaGraphRegistry:\n    def register(self, captured_graph) -> DedupedCudaGraph:\n        raw_graph = captured_graph.raw_cuda_graph()\n        # 基于 Kahn 拓扑排序生成与节点枚举顺序无关的规范拓扑签名\n        signature = graph_signature(raw_graph)\n        graph = DedupedCudaGraph(raw_graph, captured_graph, self)\n\n        group = self.groups.get(signature)\n        if group is not None:\n            # 命中已有同构组：试探原位更新（若不兼容，旧可执行图原样无损保持有效）\n            ok, detail = dedup_update(group.graph_exec, graph.raw_graph)\n            assert ok, f\"CUDA graph dedup register update failed ({detail})\"\n            group.current_raw_graph = graph.raw_graph\n            graph.group = group\n            group.graphs.append(graph)\n            return graph\n\n        # 首次见到该拓扑签名：独立实例化一份新的可执行图并建组\n        group = GraphExecGroup(\n            graph_exec=self.instantiate(graph.raw_graph),\n            current_raw_graph=graph.raw_graph,\n            graphs=[graph],\n        )\n        graph.group = group\n        self.groups[signature] = group\n        return graph\n\n    def replay(self, graph: DedupedCudaGraph, stream: int) -> None:\n        group = graph.group\n        raw_graph = graph.raw_graph\n        graph_exec = group.graph_exec\n        # 若本次重放的批大小桶不同于组内当前激活参数，微秒级原位刷参切换！\n        if group.current_raw_graph != raw_graph:\n            ok, detail = dedup_update(graph_exec, raw_graph)\n            assert ok, f\"CUDA graph dedup replay update failed ({detail})\"\n            group.current_raw_graph = raw_graph\n        # 首次发射前在空闲私有流异步预上传，避免阻塞主业务流上的在途工作\n        if not group.uploaded:\n            self.upload(group, stream)\n        # 单次门铃整图重放！\n        checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))"
+      },
+      {
+        "tab_label": "卡片 2 · PyTorch PrivatePool 专属图内存池",
+        "title": "PyTorch 缓存分配器的私有图内存池、分配路由与双计数释放（PrivatePool）",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>静态图在实例化时把中间张量的虚拟指针焊死在指令中，若直接从全局默认缓存池分配，捕获结束后外部 Eager 任务随时可能抢走并踩踏同一块显存。PyTorch 在 <code>CUDACachingAllocator.cpp</code> 中引入 <code>PrivatePool</code> 结构体，按唯一 <code>MempoolId_t</code> 划出独立的大/小块子池实现完全物理隔离。</p>\n<p><strong>核心控制流：</strong>① <code>PrivatePool</code> 维护 <code>use_count</code>（绑定存活图数）与 <code>cudaMalloc_count</code>（尚未还给驱动的段数），避免热路径 <code>BlockComparator</code> 加判断开销；② <code>beginAllocateToPool</code> 递增池引用计数并将带流过滤器的路由作用域压栈（源码注释明确强调：它只负责内存路由，不代表流处于捕获态，流捕获屏蔽由 <code>markCaptureBegin</code> 独立追踪）；③ 图重置销毁调用 <code>releasePool</code> 时仅递减 <code>use_count</code>，绝不贸然 <code>cudaFree</code>，直到 <code>use_count == 0</code> 才把该池移入 <code>graph_pools_freeable</code> 允许后续安全回收，从而保护共享同池的其他图与仍在存活的外部输出张量。</p>\n",
+        "code": "// 真实源码精编：pytorch/c10/cuda/CUDACachingAllocator.cpp (L1387-1416, L3507-3521, L3659-3681)\nstruct PrivatePool {\n  explicit PrivatePool(\n      MempoolId_t id,\n      std::shared_ptr<CUDAAllocator> allocator = nullptr)\n      : id(std::move(id)),\n        allocator_(std::move(allocator)),\n        large_blocks(/*small=*/false, this), // 专属大块空闲树，与默认公共池彻底物理隔离\n        small_blocks(/*small=*/true, this) {} // 专属小块空闲树，避免给全局比较器加分支税\n\n  MempoolId_t id{0, 0};            // 全局唯一私有图内存池标识（二元组）\n  int use_count{1};                // 当前绑定该池的存活 CUDA Graph 数量（多图/多段共享）\n  int cudaMalloc_count{0};         // 归属本池但尚未 cudaFree 归还驱动的大段数\n  std::shared_ptr<CUDAAllocator> allocator_;\n  BlockPool large_blocks;          // 池内大块缓存，仅供同池图内与同池共享图安全复用\n  BlockPool small_blocks;          // 池内小块缓存\n};\n\n// 开启私有池分配路由作用域：符合 filter 的流分配全部截流进 mempool_id 对应私有池\n// 注意：仅表示路由至私有池，并不等价于处于流捕获态（捕获态由 markCaptureBegin 另行追踪）\nvoid beginAllocateToPool(\n    MempoolId_t mempool_id,\n    std::function<bool(cudaStream_t)> filter,\n    bool no_grow = false) {\n  std::lock_guard<std::recursive_mutex> lock(mutex);\n  create_or_incref_pool(mempool_id); // 若池不存在则新建，否则递增 use_count 保活\n  for (auto it = allocation_scopes_.begin(); it != allocation_scopes_.end(); ++it) {\n    TORCH_CHECK(it->first != mempool_id,\n                \"beginAllocateToPool: already recording to mempool_id\");\n  }\n  allocation_scopes_.emplace_back(\n      mempool_id, AllocationScope{std::move(filter), no_grow});\n}\n\n// 图销毁或 MemPool 析构时释放池引用：严禁草率 cudaFree，必须等全部共享图及外部输出退出\nvoid releasePool(MempoolId_t mempool_id) {\n  std::lock_guard<std::recursive_mutex> lock(mutex);\n  auto pp = get_private_pool(mempool_id);\n  auto uc = --(pp->use_count);     // 递减存活图计数\n  TORCH_INTERNAL_ASSERT(uc >= 0);\n  if (uc == 0) {\n    // 仅当全部共享该池的静态图均已释放，才将其标记为可回收（供空闲段归还驱动）\n    bool inserted = graph_pools_freeable.insert({mempool_id, pp}).second;\n    TORCH_INTERNAL_ASSERT(inserted);\n    no_split_pools.erase(mempool_id);\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3 · SGLang 免编译 Breakable 分段捕获",
+        "title": "运行时断点装饰器、段前图池缓冲预留与弱引用段间粘合（eager_on_graph / replay）",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>Prefill 阶段的变长注意力或混合 Mamba 层包含强动态控制流，既无法整图静态捕获，又不希望付出 <code>torch.compile</code> 数分钟的冷启动编译代价。SGLang 设计了 <code>BreakableCUDAGraph</code> 与 <code>@eager_on_graph</code> 装饰器，在纯运行时将前向动态切分为多段标准静态图与极少数 Eager 断点。</p>\n<p><strong>核心控制流：</strong>① 捕获期触及 <code>@eager_on_graph</code> 装饰的动态函数时，趁上一段静态图尚未结束，先调用 <code>output_factory</code> 在共享图内存池内预留固定地址的输出张量；② 调用 <code>end_current_segment()</code> 自动汇流衍生流并封存静态段 0；③ 用 <code>retain_for_replay</code>（底层调用 <code>weak_ref_tensors</code>）把输入与预留输出转为弱引用注册到重放闭包——因为各段共同拉高了共享图池的 <code>use_count</code>，弱引用既能保住固定地址又不阻塞池内后续复用；④ 立即调用 <code>begin_next_segment()</code> 开启静态段 1。重放时 <code>BreakableCUDAGraph.replay()</code> 只需交替执行静态段重放与断点 Eager 闭包并将动态输出写回固定预留槽。</p>\n",
+        "code": "# 真实源码精编：sglang/.../breakable_cuda_graph/breakable_cuda_graph.py (L322-370, L392-406)\n@functools.wraps(inner)\ndef wrapper(*args, **kwargs):\n    # 获取当前线程上下文中正在运行的 Breakable 捕获录制器；非捕获态直接退化普通调用\n    capture = get_breakable_capture_recorder()\n    if capture is None:\n        if output_factory is not None:\n            return inner(*args, **kwargs)\n        run(*args, **kwargs)\n        return\n\n    # 关键时序：趁当前静态段仍在捕获态，先在共享图内存池内分配固定虚拟地址的输出缓冲！\n    output = output_factory(*args, **kwargs) if output_factory is not None else None\n    if pass_output:\n        kwargs = dict(kwargs, out=output)\n\n    # 封存当前已捕获的静态段（内部会先通过 wait_stream 钩子自动汇流全部衍生辅助流）\n    capture.end_current_segment()\n    if on_capture is not None:\n        on_capture(*args, **kwargs)\n\n    # 把入参转为弱引用（weak_ref_tensor）：底层存储由所有静态段的 mempool use_count 保活，\n    # Python 无需强持有每个中间张量，从而让私有图池在不同段之间安全复用显存！\n    captured_args = tuple(capture.retain_for_replay(a) for a in args)\n    captured_kwargs = {k: capture.retain_for_replay(v) for k, v in kwargs.items()}\n    if output_factory is None:\n        capture.register_eager_call(functools.partial(run, *captured_args, **captured_kwargs))\n    else:\n        captured_output = capture.retain_for_replay(output)\n        if pass_output:\n            captured_kwargs[\"out\"] = captured_output\n\n        def replay_fn():\n            # 重放期：在段间动态执行 Eager 注意力，并把结果原位拷入段前预留的固定输出槽\n            new_out = inner(*captured_args, **captured_kwargs)\n            _copy_into_output(captured_output, new_out)\n\n        capture.register_eager_call(replay_fn)\n\n    # 立即开启下一段标准 CUDAGraph 捕获，沿用同一个共享图内存池\n    capture.begin_next_segment()\n    return output\n\nclass BreakableCUDAGraph:\n    def replay(self) -> None:\n        stream = get_device_module().current_stream()\n        token = _current_stream_var.set(stream)\n        try:\n            # 若启用 HiCache 外部事件，先逐段热改 EventWait 节点所绑定的加载事件句柄\n            if self._hicache_graph_events is not None:\n                self._hicache_graph_events.bind(self._segments, self._hicache_wait_nodes)\n            # 交替推进：静态段单门铃重放 → Eager 断点动态直跑 → 下一静态段无缝续跑\n            for i, seg in enumerate(self._segments):\n                seg.replay()\n                if i < len(self._break_fns):\n                    self._break_fns[i]()\n        finally:\n            _current_stream_var.reset(token)"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "若仅需在单张静态图中临时跳过尾部某几个核函数节点，或在每轮重放前更换外部事件等待节点绑定的事件句柄，无需重新构造整张模板图，可直接通过单节点启停开关（NodeSetEnabled）或单节点事件热改接口在亚微秒级完成。",
+        "ans": "T",
+        "ok": "判断准确！单节点启停（cudaGraphNodeSetEnabled）与单节点事件换绑（cudaGraphExecEventWaitNodeSetEvent）正是免重构模板图的超轻量热改旁路。",
+        "bad": "正确！针对单节点的属性切换与启停开关，CUDA 提供了免整图比对的直接热改接口，延迟低至亚微秒级。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "当调用 GraphExecUpdate 对一个已实例化的可执行图进行原位更新、但因新模板图多出了 1 个节点而返回拓扑不兼容错误时，原有的可执行图映像会被部分覆写而损坏，必须立刻销毁否则重放必崩。",
+        "ans": "F",
+        "ok": "排雷精准！GraphExecUpdate 严格遵循原子安全契约：不兼容的更新失败绝不修改或破坏原有可执行图，原图仍可正常安全重放！",
+        "bad": "错误！原位更新失败具有零破坏原子性——若返回不兼容结果，旧可执行图保持原样完整有效，绝不会被半途写坏。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 SGLang 的多桶可执行图去重机制（DedupedCudaGraphRegistry）中，计算核函数节点拓扑哈希签名时必须把每个桶的网格维度（GridDim）一并纳入哈希，否则无法区分不同批大小的执行结果。",
+        "ans": "F",
+        "ok": "直击去重核心！GridDim 恰恰必须被刻意排除在拓扑签名之外，这样仅 GridDim 不同的相邻批大小桶才能落入同一分组共享 1 份可执行图，并在切桶重放前由 GraphExecUpdate 原位刷入最新 GridDim！",
+        "bad": "恰好相反！如果把随批大小变化的 GridDim 算进哈希键，每个桶签名都不同就完全无法去重了；GridDim 变更正是由原位更新负责刷新的。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 PyTorch 缓存分配器中，一旦针对某个 MempoolId 调用了 beginAllocateToPool，就等价于该设备的 CUDA 流已经进入流捕获态，分配器将全面禁止所有事件查询与同步操作。",
+        "ans": "F",
+        "ok": "源码级洞察！beginAllocateToPool 仅负责将匹配流的分配路由到私有池（NCCL 注册、普通 use_mem_pool 也会用），并不代表流在捕获；真正的流捕获态由 markCaptureBegin 独立追踪。",
+        "bad": "概念混淆！PyTorch 源码刻意将“私有池分配路由（allocation_scopes_）”与“真实流捕获态（capture_tracker_）”彻底拆分解耦。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 SGLang 的免编译可中断分段捕获（Breakable CUDA Graph）中，如果某个动态断点函数需要为下游静态段产出固定地址输出，其输出工厂（output_factory）必须在结束前一段静态图捕获之后、进入下一段捕获之前的 Eager 空窗期调用。",
+        "ans": "F",
+        "ok": "时序把握满分！output_factory 必须趁前一段静态图尚未结束（仍在共享图内存池捕获作用域内）就预先分配固定输出缓冲，这样该缓冲才归属于私有图池并被段间弱引用安全复用！",
+        "bad": "时序颠倒！必须趁前一段仍在捕获态（私有图池路由有效）时调用 output_factory 预留缓冲，再去结束前一段静态图。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "无论是 NVIDIA CUDA 还是华为昇腾 CANN，在面对 80 层大模型采用免编译分段捕获时，都可以不受限制地切分出上千个细碎静态子图段并叠加数十个批大小桶，底层驱动都会自动复用硬件队列而绝不会报资源耗尽错误。",
+        "ans": "F",
+        "ok": "双平台红线牢记于心！昇腾 NPU 上每张图段/并发分支受限于硬件提交队列（SQ）与流配额硬上限，过度切碎分段极易直接触发 EL0009 / 207008 资源耗尽报错！",
+        "bad": "严重跨平台陷阱！昇腾芯片的硬件 SQ 与流资源存在硬上限，分段过碎叠加多桶极易引爆 EL0009 / 207008 报错。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某推理引擎需要在单张静态图的尾部支持可选的“额外采样后处理”算子（部分请求需要执行，部分请求跳过），同时希望零重构模板图、不额外保存两份完整可执行图映像且切换延迟低于 1 微秒。以下最优雅的 CUDA Graph 运行时方案是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每遇到需跳过的请求就销毁原可执行图并现场重新捕获一张不含尾段的新图"
+          },
+          {
+            "v": "B",
+            "t": "B. 捕获期用 SkippableGraphNodes 记录该尾段区域内的核函数节点句柄，重放前按需调用 cudaGraphNodeSetEnabled 切换启停状态"
+          },
+          {
+            "v": "C",
+            "t": "C. 把整张模型图退回普通 Eager 逐核发射模式以获得 Python if 分支能力"
+          },
+          {
+            "v": "D",
+            "t": "D. 在静态图捕获期间直接插入 cudaStreamSynchronize 根据主机标志位裁剪节点"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准选型！cudaGraphNodeSetEnabled 允许单图内对指定核/拷贝/清零节点亚微秒级启停，被禁用节点化为无害占位边，零额外显存且零重实例化开销！",
+        "bad": "正确答案为 B。A 触发毫秒级重捕；C 重陷发射墙；D 违反捕获期严禁主机同步的硬禁令。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "【看图诊断】如图所示，某推理引擎尝试用新捕获的 bs=8 模板图 Graph_B 对已实例化的 bs=4 可执行图 Exec_A 调用 cudaGraphExecUpdate 进行原位更新。关于此次调用的结果与后续正确处置，下列说法正确的是（ ）。",
+        "svg": "<svg viewBox=\"0 0 820 185\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"177\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"26\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">【看图诊断】某推理引擎将 bs=4 与 bs=8 两份模板图先后送入同一可执行图做 GraphExecUpdate</text>\n\n  <rect x=\"24\" y=\"44\" width=\"366\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"207\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原可执行图 Exec_A（来源：bs=4）</text>\n  <rect x=\"42\" y=\"80\" width=\"96\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"90\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RMSNorm</text>\n  <line x1=\"138\" y1=\"95\" x2=\"160\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"166\" y=\"80\" width=\"96\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"214\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GEMM_Small</text>\n  <line x1=\"262\" y1=\"95\" x2=\"284\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"290\" y=\"80\" width=\"82\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"331\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SwiGLU</text>\n  <text x=\"207\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">共 3 个核节点，2 条串行边，Grid=(4,1,1)</text>\n\n  <rect x=\"430\" y=\"44\" width=\"366\" height=\"118\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"613\" y=\"66\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">待更新模板图 Graph_B（来源：bs=8）</text>\n  <rect x=\"444\" y=\"80\" width=\"76\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"482\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RMSNorm</text>\n  <line x1=\"520\" y1=\"95\" x2=\"534\" y2=\"95\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"540\" y=\"80\" width=\"76\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"578\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">PadMem</text>\n  <line x1=\"616\" y1=\"95\" x2=\"630\" y2=\"95\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"636\" y=\"80\" width=\"72\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"672\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GEMM_S</text>\n  <line x1=\"708\" y1=\"95\" x2=\"722\" y2=\"95\" stroke=\"var(--error)\" stroke-width=\"1.5\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"728\" y=\"80\" width=\"56\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"756\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Act</text>\n  <text x=\"613\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">多出 1 个 PadMem 节点（共 4 节点，3 条边）</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 原位更新成功，驱动自动在 Exec_A 中动态插入 PadMem 节点并更新其余网格参数"
+          },
+          {
+            "v": "B",
+            "t": "B. 原位更新返回拓扑不兼容失败，但原 Exec_A 保持原样未受损仍可安全服务 bs=4；针对 Graph_B 必须独立实例化新的可执行图"
+          },
+          {
+            "v": "C",
+            "t": "C. 原位更新返回失败，且 Exec_A 已被半途破坏，必须立即重启 CUDA 上下文恢复"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要在更新前调用一次 cudaGraphUpload 即可强制把 4 节点图刷进 3 节点可执行图"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图判断犀利！Graph_B 多出 1 个 PadMem 节点导致节点总数与边拓扑均不一致，必然触发拓扑变更失败；依据原子语义，Exec_A 原封不动保持健康，需为 Graph_B 另行实例化。",
+        "bad": "正确答案为 B。GraphExecUpdate 绝不支持增删节点或改变拓扑结构，但保证失败零破坏原可执行图。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于 SGLang 多桶可执行图去重（cuda_graph_dedup_mixin.py）的工程实现细节，下列陈述正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通过对模板图执行 Kahn 拓扑排序生成规范签名，消除底层 API 枚举节点次序不同带来的误判"
+          },
+          {
+            "v": "B",
+            "t": "B. 在核函数载荷签名中故意剔除 GridDim，使仅网格尺寸不同的相邻批大小桶可共享同一份可执行图"
+          },
+          {
+            "v": "C",
+            "t": "C. 若在旧版驱动上检测到核节点启用了 clusterDim 却无法读出 preferredClusterDim，会故意将节点句柄混入签名以放弃去重，防止静默残留旧集群布局"
+          },
+          {
+            "v": "D",
+            "t": "D. 为加速首次启动，去重注册表在主计算流上阻塞等待全部旧任务排空后再同步上传可执行图"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三项源码精髓全中！D 恰好相反：去重注册表专门建了一条空闲非阻塞私有流 upload_stream 立刻完成预上传，再通过无计时 Event 让主计算流设备侧等待，彻底避免主线程被在途任务卡死！",
+        "bad": "正确答案为 A、B、C。D 误判了预上传策略——SGLang 专门用独立空闲私有流预上传并配合 Event 交接，绝不堵塞主计算流。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于 PyTorch 专属图内存池（PrivatePool）与 SGLang 图池显存治理（runner_utils/pool.py），以下说法正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. PrivatePool 借助 use_count 统计绑定该池的存活图数，只有计数归零后才把该池登记入可回收集合"
+          },
+          {
+            "v": "B",
+            "t": "B. SGLang 让 Prefill 与 Decode 后端共享进程全局唯一的图内存池，因为两阶段不会并发重放，只需按较大阶段预留一份空间"
+          },
+          {
+            "v": "C",
+            "t": "C. GraphPoolPrecarve 测量预热峰值时刻意采用 reserved_bytes.all.peak 而非 allocated 峰值，目的是把内存块对齐打包空洞一并囊括进预切跨度"
+          },
+          {
+            "v": "D",
+            "t": "D. 将分段静态图的中间输出包装为 weak_ref_tensor 会立刻触发 cudaFree 把底层物理显存还给操作系统，导致下一段读取非法地址"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对通关！D 是经典误区：weak_ref_tensor 只释放 Python 张量强引用以便池内地址复用，底层物理跨度仍被静态图的 PrivatePool use_count 牢牢锁住，绝不会被 cudaFree！",
+        "bad": "正确答案为 A、B、C。D 错误：weak_ref_tensor 绝不会引发驱动回收，因为私有池由静态图的 use_count 保活锁定。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "对比 SGLang 的“编译期分段（cuda_piecewise_backend.py）”与“免编译可中断分段（BreakableCUDAGraph）”两条分段捕获路线，下列分析最精准的一项是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 编译期分段无需预热且零冷启动耗时，而 Breakable 必须依赖 TorchDynamo 完整编译整模型"
+          },
+          {
+            "v": "B",
+            "t": "B. Breakable 无需 torch.compile 冷启动，直接在动态注意力/Mamba 函数上挂载 eager_on_graph 装饰器即可在运行时将前向自动切为多段标准静态图与断点闭包"
+          },
+          {
+            "v": "C",
+            "t": "C. Breakable 的每一段静态图必须各自新建一个互不共享的 PrivatePool，因此显存占用比全图捕获高出十倍"
+          },
+          {
+            "v": "D",
+            "t": "D. 编译期分段中哪怕多模态输入触发了 Dynamo 运行期重编译且缺失捕获流，也能强行在无流状态下创建静态图"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "对比通透！Breakable 零编译冷启动、按断点自动分段且所有段共用同一个私有图池；而编译期分段依赖编译前端，遇到运行期重编译无捕获流时只能打印警告并优雅回退 Eager（见 cuda_piecewise_backend.py L168-175）。",
+        "bad": "正确答案为 B。A 颠倒了两条路线的编译依赖；C 错在 Breakable 所有段共享同一个私有图池；D 错在无捕获流时只能回退 Eager。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在跨平台大模型推理架构设计中，对比 NVIDIA CUDA 的 GraphExecUpdate 与华为昇腾 CANN 的 UpdatableGraph（ACLGraph），下列说法最符合真实底层机制的是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 两者设计哲学截然相反，昇腾 UpdatableGraph 完全不允许修改任何算子参数，只能整图重新编译"
+          },
+          {
+            "v": "B",
+            "t": "B. 两者均致力于在不重建整张静态图骨架的前提下原位刷新动态参数（CUDA 刷核参数/网格/事件句柄，昇腾直刷算子 Tiling 参数块与输入地址），但在昇腾侧若改用多段切分还需额外严控硬件 SQ 配额上限防 EL0009"
+          },
+          {
+            "v": "C",
+            "t": "C. 开启原位更新或分段捕获后，静态缓冲槽的尾部 Padding 清理（ZERO / FILL_SENTINEL）即可全面取消"
+          },
+          {
+            "v": "D",
+            "t": "D. CUDA 平台硬件 SQ 配额上限只有 64 条，因此比昇腾更容易触发 EL0009 报错"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "跨平台架构视野满分！双方在原位刷参思想上殊途同归，同时精准记牢昇腾 SQ 配额硬红线（EL0009）以及静态槽尾部防越界永不可省！",
+        "bad": "正确答案为 B。A 曲解了 UpdatableGraph；C 漏清尾部仍会引发越界访存；D 把昇腾的 EL0009 错安到了 CUDA 头上。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在 CUDA Graph 静态图动态热改体系中，用新模板图整体原位刷新同构可执行图参数的接口是【空1】；而针对单张可执行图无需模板即可亚微秒级启停单个核函数/拷贝节点的接口是【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：整图原位更新 API",
+            "std": "cudaGraphExecUpdate",
+            "accept": [
+              "cudaGraphExecUpdate",
+              "GraphExecUpdate",
+              "cuGraphExecUpdate",
+              "原位更新"
+            ]
+          },
+          {
+            "ph": "空2：单节点启停 API",
+            "std": "cudaGraphNodeSetEnabled",
+            "accept": [
+              "cudaGraphNodeSetEnabled",
+              "NodeSetEnabled",
+              "cuGraphNodeSetEnabled",
+              "节点启停"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "调用整图原位更新时，新旧两图必须满足节点数、依赖边与节点类型完全一致的【空1】约束；若因增删节点导致更新失败，驱动保证原可执行图【空2】（保持完好有效/部分损毁），调用方随后执行退化重实例化。",
+        "blanks": [
+          {
+            "ph": "空1：图结构一致性术语",
+            "std": "拓扑同构",
+            "accept": [
+              "拓扑同构",
+              "同构",
+              "拓扑一致",
+              "结构同构",
+              "topology"
+            ]
+          },
+          {
+            "ph": "空2：原图状态",
+            "std": "保持完好有效（零破坏）",
+            "accept": [
+              "保持完好有效",
+              "完好有效",
+              "零破坏",
+              "不受影响",
+              "不被修改",
+              "保持有效",
+              "无损"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "SGLang 的可执行图去重注册表先对模板图执行【空1】排序生成规范哈希签名，并在核载荷特征中刻意剔除随批大小变化的【空2】维度，从而让多个相邻批大小桶复用同一份可执行图映像。",
+        "blanks": [
+          {
+            "ph": "空1：消除遍历乱序的图排序算法",
+            "std": "Kahn 拓扑（拓扑排序）",
+            "accept": [
+              "Kahn",
+              "Kahn拓扑",
+              "拓扑",
+              "拓扑排序",
+              "topological",
+              "Kahn 拓扑"
+            ]
+          },
+          {
+            "ph": "空2：被剔除的核启动维度",
+            "std": "网格（Grid / GridDim）",
+            "accept": [
+              "Grid",
+              "grid",
+              "GridDim",
+              "gridDim",
+              "网格",
+              "网格维度"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "PyTorch 私有图内存池结构体 `PrivatePool` 依托【空1】记录当前绑定存活图数量，仅当其归零时才标记池可回收；SGLang 的 `GraphPoolPrecarve` 预切器在预热阶段刻意采样【空2】峰值（而非净已分配字节）来囊括对齐空洞。",
+        "blanks": [
+          {
+            "ph": "空1：存活图引用计数字段",
+            "std": "use_count",
+            "accept": [
+              "use_count",
+              "引用计数",
+              "图使用计数",
+              "use count"
+            ]
+          },
+          {
+            "ph": "空2：预热统计的保留峰值指标",
+            "std": "reserved_bytes（保留显存峰值）",
+            "accept": [
+              "reserved_bytes",
+              "reserved_bytes.all.peak",
+              "reserved",
+              "保留显存",
+              "保留字节",
+              "保留峰值"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 SGLang 免编译可中断分段捕获中，开发者在动态注意力函数上挂载【空1】装饰器声明断点；捕获期间跨段传递的中间输出被转为【空2】视图，既不阻止私有池地址复用，又依托段池引用计数保证虚址不漂移。",
+        "blanks": [
+          {
+            "ph": "空1：断点装饰器名",
+            "std": "eager_on_graph",
+            "accept": [
+              "eager_on_graph",
+              "@eager_on_graph"
+            ]
+          },
+          {
+            "ph": "空2：不占强引用的张量视图",
+            "std": "弱引用（weak_ref_tensor）",
+            "accept": [
+              "weak_ref",
+              "weak_ref_tensor",
+              "weak_ref_tensors",
+              "弱引用",
+              "弱引用张量"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "面对大模型动态变长序列，华为昇腾 ACLGraph 推出【空1】机制支持单图原位刷新 Tiling 参数；若在昇腾侧过度采用多段分段捕获叠加大量批大小桶，最需防范的硬件 SQ 配额耗尽错误码是【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：昇腾可原位更新图机制",
+            "std": "UpdatableGraph",
+            "accept": [
+              "UpdatableGraph",
+              "可更新图",
+              "Updatable"
+            ]
+          },
+          {
+            "ph": "空2：昇腾流/SQ 资源耗尽错码",
+            "std": "EL0009（或 207008）",
+            "accept": [
+              "EL0009",
+              "207008",
+              "EL0009/207008",
+              "EL0009 / 207008"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "可执行图原位更新与多桶去重架构精析：从同构签名到驱动暗礁排雷",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某 70B 模型推理服务预捕获了 24 个批大小桶（bs = 1, 2, 4, ..., 128），启动后发现单卡光静态图可执行映像就额外吃掉了近 2 GB 显存。（1）请完整说明 SGLang 如何借助 `graph_signature` 与 `cudaGraphExecUpdate` 实现多桶可执行图去重（说明为何需拓扑排序、为何载荷签名必须排除 GridDim、以及跨桶重放时的延迟代价）；（2）列举 3 类必然导致 `cudaGraphExecUpdate` 返回失败的变更，并说明失败发生时原有可执行图的状态及正确恢复流程；（3）解释在 Blackwell（B300）旧版驱动上，为何即便两张图核句柄与网格完全一致，去重模块仍须主动放弃对某些集群核函数的去重？",
+        "svg": null,
+        "demo": "（1）多桶去重与原位更新原理：① 规范拓扑签名：抽取模板图全节点与有向边，执行确定性 Kahn 拓扑排序消除驱动节点枚举次序的随机性；逐节点编码类型与不可原位变动的静态属性（如核句柄、BlockDim、共享内存字节数与启动属性），刻意剔除随批大小变化的 GridDim 与标量指针参数。② 入组共享：凡拓扑签名一致的相邻批大小桶（例如 bs=1..16）全部归入同一个 GraphExecGroup，仅首次实例化 1 份共享 graph_exec，后续同构桶调用 cudaGraphExecUpdate 核验兼容后直接共享，常驻图数从 24 份暴跌至 2~4 份。③ 切桶重放：同桶连续重放零额外开销；跨桶切换时仅执行一次微秒级原位刷参覆写网格与核参即可单门铃重放，首传通过独立私有流异步完成。\n（2）必然失败的三类变更与零破坏恢复：例如 ① 增删任意节点或改变依赖边拓扑；② 对应槽位节点类型变化（如 Kernel 变为 Memcpy）；③ 拷贝节点源/目的内存类型改变或跨 CUDA 上下文。依据原子安全契约，更新失败绝不会污染原有可执行图，原可执行图仍可继续正常服务；调用方捕获不兼容返回码后，只需对新模板图执行独立的重实例化（或销毁旧图后重实例化＋预上传）即可安全恢复。\n（3）Blackwell 不透明集群属性暗礁：在 Blackwell 上，cuBLAS 等底层库对同一核函数句柄在不同批大小下可能设置不同的首选线程块集群维度（preferredClusterDim）。若旧版驱动不支持经驱动 API 读出该属性，执行 cudaGraphExecUpdate 后驱动会静默残留旧桶的集群布局。因此 SGLang 检测若节点启用了 clusterDim 却无法读出 preferredClusterDim，就把节点唯一地址混入签名主动放弃去重，确保 100% 行为正确性，且无需硬编码驱动版本号。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "完整阐明 Kahn 拓扑排序签名、剔除 GridDim 归并多桶共享单份 Exec 及切桶微秒级原位刷参链路（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确列出 3 类必败拓扑/类型变更，并答清更新失败原图零破坏与退化重实例化恢复流程（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "精准剖析 Blackwell 旧驱动无法读出 preferredClusterDim 会静默残留旧布局及混入节点地址放弃去重的防呆巧思（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "PyTorch PrivatePool 专属图内存池全生命周期与 Precarve/弱引用协同推演",
+        "pts": 12,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "结合 PyTorch `CUDACachingAllocator.cpp` 与 SGLang `runner_utils/pool.py`，深入剖析以下四大显存底层问题：（1）为什么静态图捕获绝不能直接复用全局默认缓存池，而必须按 `MempoolId` 隔离进 `PrivatePool`？（2）为什么 `releasePool` 在图销毁时不能立即对私有池执行 `cudaFree`，必须同时受 `use_count` 与外部张量引用双重约束？（3）`GraphPoolPrecarve` 为何在预热测算预切容量时专门读取 `reserved_bytes.all.peak` 而非 `allocated_bytes`？（4）SGLang 如何在单卡上让 Prefill 与 Decode 进一步减半图池显存，又如何利用 `weak_ref_tensor` 避免多段捕获中间结果引发显存雪崩？",
+        "svg": null,
+        "demo": "（1）私有池隔离必要性：CUDA Graph 实例化时将核函数访问的所有中间缓冲虚拟地址永久焊死。若使用默认池，捕获中释放的中间块会立刻暴露给捕获后的外部 Eager 流量，后续 Eager 分配与静态图重放会并发写入同一虚拟地址，引爆数据踩踏或非法访存。通过 MempoolId 路由至独立 PrivatePool（私有大/小块树），实现图内安全复用、池外绝对绝缘。\n（2）双约束防悬空释放：因为 ① 多张不同桶或同一模型的多个分段静态图可能共享同一个 PrivatePool；② 外部调用方手里可能仍持有捕获输出张量的强引用。因此 releasePool 仅递减 use_count；只有 use_count 归零才把该池登记入 graph_pools_freeable；直至全部外部存活输出张量释放、cudaMalloc_count 归零，底层段才真正归还 GPU 驱动。\n（3）Precarve 采保留峰值原因：净已分配字节（allocated）只累加存活张量逻辑大小，忽略了缓存分配器按块对齐与切分产生的打包空洞（packing holes），按它预切必然偏小导致捕获期再次触发零碎扩容；只有 reserved_bytes.all.peak 真实反映包含打包空洞在内的完整物理占用，按此一次性预切（mint）整块连续跨度方可彻底根除外部碎片。\n（4）跨阶段共池与弱引用防膨胀：① Prefill 与 Decode 在单卡上绝不并发重放静态图，SGLang 让两者共享进程唯一全局图池，仅需按较大阶段峰值预留一份显存（且大桶优先捕获供小桶复用）；② 将各段产出的中间输出包装为 weak_ref_tensor 后，Python 强引用解除使分配器可在后续不相交计算段安全复用同一显存区域，同时静态图持有的 PrivatePool use_count 确保底层物理地址绝不被驱动回收，兼得地址恒定与显存紧凑！",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "讲透静态图焊死虚拟指针与默认池跨流踩踏风险，说明 PrivatePool 按 MempoolId 路由隔离原理（3分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确阐明 releasePool 受共享图 use_count 与外部输出张量/cudaMalloc_count 双重约束方可真正回收（3分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "答清 Precarve 采样 reserved_bytes.all.peak 而非 allocated 以覆盖打包空洞、一次性预切防碎片（3分）"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "讲清 Prefill/Decode 互斥共享全局唯一图池及 weak_ref_tensor 释强引用复用同池地址不漂移机制（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "免编译可中断分段捕获（Breakable）全流程控制面拆解与路线对比",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K4"
+        ],
+        "prompt": "在大模型 Prefill 阶段，每一层 Transformer 呈现“RMSNorm + QKV_Proj + RoPE（规整密集微核）→ 变长 FlashAttention（动态元数据与变长访存）→ O_Proj + 残差 + MLP（规整密集微核）”的夹心结构。（1）请逐步推演 SGLang `BreakableCUDAGraph` 配合 `@eager_on_graph` 在捕获态如何跨越变长注意力断点（必须写明：输出工厂何时调用、辅助流如何处理、断点函数捕获期是否真实运行、段 1 如何拿到段 0/断点输出）；（2）定量估算 32 层模型每层 12 个算子（其中 1 个动态注意力）采用 Breakable 分段后，主机 CPU 发射次数相比纯 Eager 下降了多少倍？（3）与基于 `torch.compile` 的编译期分段（`cuda_piecewise_backend`）相比，Breakable 的核心工程优劣权衡是什么？",
+        "svg": null,
+        "demo": "（1）Breakable 捕获态四步严密控制流：① 段 0 捕获 RMSNorm/QKV/RoPE 至变长注意力断点入口；② 趁段 0 仍处于私有图池捕获态，立即调用 output_factory 在共享图内存池中预分配固定虚拟地址的输出缓冲 out_buf（保证下游段 1 绑定的指针归属图池且恒定）；③ 调用 end_current_segment() 封存段 0——封存前借助挂载的 wait_stream 钩子自动把任何未归队的衍生辅助流强制汇回主捕获流防捕获失败；④ 捕获期直接跳过耗时的动态注意力计算，将入参和预留 out_buf 转为 weak_ref_tensor 封装进 Eager 重放闭包登记，紧接着调用 begin_next_segment() 以同一私有图池开启段 1 捕获（段 1 直接消费 out_buf 完成 O_Proj/MLP）。重放期依次执行“段 0 重放 → 动态断点 Eager 计算并原位拷入 out_buf → 段 1 重放”。\n（2）主机发射次数定量核算：纯 Eager 需发射 32 × 12 = 384 次 CPU 核发射。采用 Breakable 在 32 处注意力断点切分后，整模型形成 33 个静态段（首尾与层间融合相邻层 MLP+下层 QKV）＋ 32 次动态注意力断点调用，合计仅约 65 次发射，CPU 发射频次直接骤降近 6 倍（约消除 83% 发射墙），且 90% 以上的微核全部进入无气泡硬件背靠背执行！\n（3）与编译期分段（cuda_piecewise_backend）的工程权衡：Breakable 优势在于零编译冷启动（秒级拉起服务）、免疫多模态动态形状引发的 Dynamo 运行期重编译抖动、代码侵入极低（仅挂装饰器）；劣势在于无法自动享受 Inductor 跨算子融合（需配合手写融合核如 RMSNorm+Residual）。编译期分段则以数分钟冷启动编译代价换取静态段内的自动算子融合，且须做好无捕获流时回退 Eager 的防护。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 5,
+            "label": "完整答清段前图池 output_factory 预留、自动汇流封存段 0、捕获期跳过并 weak_ref 封装闭包、共池启段 1 四步时序（5分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确算出 384 次 Eager 发射压缩至 33 静态段＋32 断点（共 65 次，约降 6 倍 / 消 83% 发射）（3分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "客观对比 Breakable（零编译快启动、免重编译抖动）与编译期分段（Inductor 自动融合但冷启动慢、需防重编译兜底）（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "跨平台高难综合设计：异构推理引擎静态图动态化方案与双平台避坑蓝图",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K6",
+          "K5"
+        ],
+        "prompt": "你正在同时主导一套运行在 NVIDIA H100/B200 集群与华为昇腾（Ascend 910B/910C）集群上的统一大模型推理服务，需同时满足：① Decode 极致低延迟且单步包含异步 HiCache KV 加载等待及可选投机解码尾段；② Prefill 支持高度变长序列；③ 单卡 HBM 显存吃紧，静态图开销必须严控。（1）在 NVIDIA CUDA 平台上，请组合运用本节全部工具箱（固定缓冲槽、单节点热改/启停、多桶去重、共享图池、Breakable 分段）给出端到端控制面设计；（2）在迁移至华为昇腾 CANN 平台时，说明应如何利用 UpdatableGraph 与 Breakable NPU Graph 实现对等能力，并定量剖析为何昇腾侧切分过多段叠加大量批大小桶会引爆 EL0009 故障及对应缓解策略。",
+        "svg": null,
+        "demo": "（1）NVIDIA CUDA 平台端到端组合蓝图：① Decode 阶段启用 Full 全图 ＋ 离散分桶 ＋ 固定虚址缓冲槽注册表（批量聚合拷贝头部，尾部索引清零 ZERO、seq_lens 填哨兵 FILL_SENTINEL）；② 异步 HiCache KV 加载等待：在静态图中捕获外部 EventWait 节点，每轮重放前调用 cudaGraphExecEventWaitNodeSetEvent 亚微秒级热换绑当前加载槽事件，零重构开销；③ 可选投机解码尾段：用 SkippableGraphNodes 记录尾段核节点，重放前按需调用 cudaGraphNodeSetEnabled 亚微秒级开关，避免维护双倍图量；④ 显存压缩：Prefill 与 Decode 互斥共享进程唯一全局 PrivatePool（辅以 Precarve 预切整块），并开启 DedupedCudaGraphRegistry 通过 Kahn 拓扑签名将同构批大小桶归并共享单份可执行图（自动规避旧驱动不透明集群属性陷阱）；⑤ Prefill 阶段启用免编译 Breakable 分段捕获绕过变长注意力，段间中间张量全面采用 weak_ref_tensor 复用同池显存。\n（2）华为昇腾 CANN 对等迁移与 EL0009 防线：① 动态变长刷新：优先启用昇腾开源 ACLGraph 的 UpdatableGraph 能力，在单张静态图模型运行实例上直接原位刷新算子 Tiling 参数与输入地址，显著减少需要捕获的分桶图数量；② 分段与 SQ 配额定量防线：在昇腾硬件架构中，逻辑流与静态图实例会实打实占用芯片上有限的硬件提交队列（SQ，典型单芯片级硬配额上限数百至千级）与事件/模型资源槽。若 80 层大模型每层切出 2 个 Breakable 段（共 161 段）再乘以 16 个批大小桶，就会产生超过 2,500 张独立子图实例——一旦关联的流/SQ 配额越过芯片物理天花板，CANN Runtime 不会像 CUDA 那样静默折叠，而是直接抛出 EL0009 / 207008 资源耗尽报错！③ 缓解策略：在昇腾侧合并跨层分段粒度、精选稀疏分桶档位、优先用 UpdatableGraph 替代多桶拷贝，并复用全局固定捕获流池，把总流与子图资源严控在芯片 SQ 配额安全水位之内。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "精准在 CUDA 方案中组合运用事件热换绑（EventWaitNodeSetEvent）、节点启停开关（NodeSetEnabled）与多桶拓扑去重（4分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "完整串联 Decode Full＋缓冲槽防踩踏、Prefill Breakable 分段＋弱引用与跨阶段唯一共享 PrivatePool（4分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "透彻对比昇腾 UpdatableGraph 原位刷 Tiling 优势，并定量推演过多分段×多桶耗尽硬件 SQ 配额触发 EL0009 的根因与缓解方案（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：原位更新同构红线、单节点热改与多桶拓扑去重（覆盖 Q1~Q3, Q7~Q9, Q13~Q15, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"227\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】GraphExecUpdate 合法原位更新 vs 退化重实例化判定边界与去重护栏</text>\n\n  <rect x=\"24\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"158\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">允许原位热改（微秒级）</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 核函数网格维度 GridDim 变更</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 核函数标量参数与指针值变更</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 同类型节点局部核函数替换</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• EventWait/Record 句柄换绑</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• NodeSetEnabled 启停核/拷贝节点</text>\n\n  <rect x=\"308\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\"/>\n  <text x=\"442\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">必败退化重实例化（毫秒级）</text>\n  <text x=\"322\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 节点总数或有向依赖边增删</text>\n  <text x=\"322\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 对应位置节点类型改变</text>\n  <text x=\"322\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• Memcpy 方向/内存类型变更</text>\n  <text x=\"322\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 归属 CUDA 上下文变化</text>\n  <text x=\"322\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">原子保证：失败绝不破坏原 Exec！</text>\n\n  <rect x=\"592\" y=\"48\" width=\"264\" height=\"164\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"724\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">SGLang 去重工程护栏</text>\n  <text x=\"606\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• Kahn 拓扑序生成规范签名</text>\n  <text x=\"606\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 同签名桶共享 1 份 Exec</text>\n  <text x=\"606\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 私有空闲流异步预上传</text>\n  <text x=\"606\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">• 黑盒 preferredClusterDim：</text>\n  <text x=\"606\" y=\"186\" font-size=\"12\" fill=\"var(--muted-foreground)\">  旧驱动不可读时自动放弃去重</text>\n</svg>",
+      "svg_caption": "图 5.3-解1：GraphExecUpdate 合法热改 vs 退化重实例化判定边界与 SGLang 多桶去重护栏",
+      "body_html": "\n<p><strong>客观题逐题精解：</strong></p>\n<ul>\n  <li><strong>Q1 (T) &amp; Q7 (B) &amp; Q13 (cudaGraphExecUpdate / cudaGraphNodeSetEnabled)：</strong>务必区分两层动态刷新——整图参数/网格刷新走 <code>cudaGraphExecUpdate</code>；若仅仅是开关尾段核函数（如可选投机采样后处理）或换绑单个等待事件，走 <code>cudaGraphNodeSetEnabled</code> 或 <code>cudaGraphExecEventWaitNodeSetEvent</code> 亚微秒旁路，连模板图都不用建！</li>\n  <li><strong>Q2 (F) &amp; Q8 (B) &amp; Q14 (拓扑同构 / 保持完好有效)：</strong>看图题 Q8 是高频陷阱——<code>Graph_B</code> 多出 1 个 <code>PadMem</code> 节点打破了拓扑同构，原位更新必然报错，但核心契约是<strong>失败零破坏</strong>：<code>Exec_A</code> 毫发无损，继续服务 <code>bs=4</code>，只需为 <code>Graph_B</code> 独立实例化即可。</li>\n  <li><strong>Q3 (F) &amp; Q9 (A,B,C) &amp; Q15 (Kahn 拓扑 / GridDim)：</strong>理解去重本质——只有把随桶变化的 <code>GridDim</code> 从哈希键里踢出去，相邻同构桶才能撞进同一个 <code>GraphExecGroup</code> 共享唯一可执行映像！同时记住两个生产级细节：① Blackwell 旧驱动读不出 <code>preferredClusterDim</code> 时主动混入节点指针放弃去重防静默残留；② 首次预上传走独立非阻塞私有流 <code>upload_stream</code>（故 Q9 排除 D）。</li>\n</ul>\n<p><strong>解答题 Q19 阅卷点拨：</strong>答满 10 分需要三层并进：Kahn 拓扑去重去 GridDim 的机制、3 类必败变更与零破坏原子语义、以及 Blackwell 不透明集群属性的真实排雷逻辑。</p>\n"
+    },
+    {
+      "title": "专题二：PyTorch PrivatePool 专属图内存池、Precarve 预切与弱引用复用（覆盖 Q4, Q10, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】PyTorch PrivatePool 生命周期状态机：路由隔离、双计数保活与弱引用复用</text>\n\n  <rect x=\"20\" y=\"54\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. beginAllocateToPool</text>\n  <text x=\"112\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 MempoolId 创建/增计</text>\n  <text x=\"112\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">use_count += 1</text>\n  <text x=\"112\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按 stream 过滤路由分配</text>\n\n  <line x1=\"204\" y1=\"106\" x2=\"238\" y2=\"106\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"244\" y=\"54\" width=\"194\" height=\"104\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"341\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2. 捕获与段间复用</text>\n  <text x=\"341\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Precarve 预切整跨度</text>\n  <text x=\"341\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">弱引用释放中间强占有</text>\n  <text x=\"341\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">同池块安全复用零漂移</text>\n\n  <line x1=\"438\" y1=\"106\" x2=\"472\" y2=\"106\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"478\" y=\"54\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"570\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. releasePool(id)</text>\n  <text x=\"570\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">use_count -= 1</text>\n  <text x=\"570\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">计数未归零则继续锁池</text>\n  <text x=\"570\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">归零方入 freeable 集合</text>\n\n  <line x1=\"662\" y1=\"106\" x2=\"696\" y2=\"106\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"702\" y=\"54\" width=\"158\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"781\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. 彻底销毁回收</text>\n  <text x=\"781\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">外部输出全析构</text>\n  <text x=\"781\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">cudaMalloc_count==0</text>\n  <text x=\"781\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">整池归还 GPU 驱动</text>\n\n  <rect x=\"20\" y=\"176\" width=\"840\" height=\"36\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">关键警示：beginAllocateToPool 仅做内存路由，并不等于“处于流捕获态”；真正的捕获屏蔽由 markCaptureBegin 独立维护！</text>\n</svg>",
+      "svg_caption": "图 5.3-解2：PrivatePool 路由隔离、use_count/cudaMalloc_count 双计数生命周期与捕获态解耦图",
+      "body_html": "\n<p><strong>客观题逐题精解：</strong></p>\n<ul>\n  <li><strong>Q4 (F) &amp; Q10 (A,B,C) &amp; Q16 (use_count / reserved_bytes)：</strong>切记 PyTorch 源码的精妙拆分：<code>beginAllocateToPool</code> 只负责向 <code>allocation_scopes_</code> 登记路由过滤，绝不等价于处于流捕获态（捕获态由 <code>markCaptureBegin</code> 单独驱动 <code>capture_tracker_</code>）；<code>PrivatePool</code> 释放时严格校验 <code>use_count == 0</code> 且所有输出张量释放；<code>GraphPoolPrecarve</code> 采 <code>reserved_bytes.all.peak</code> 囊括对齐打包空洞；<code>weak_ref_tensor</code> 只卸除 Python 强引用促成同池复用，绝不触发驱动 <code>cudaFree</code>（故 Q10 不选 D）。</li>\n</ul>\n<p><strong>解答题 Q20 阅卷点拨：</strong>本题四小问层层递进：从“焊死虚拟地址防默认池踩踏”→“双计数防悬空”→“reserved_bytes 覆盖打包空洞”→“Prefill/Decode 互斥共池＋弱引用复用”，四块逻辑缺一不可。</p>\n"
+    },
+    {
+      "title": "专题三：免编译 Breakable 分段捕获与双平台（ACLGraph Updatable）对决（覆盖 Q5~Q6, Q11~Q12, Q17~Q18, Q21~Q22）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"227\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】全图捕获 vs 免编译分段（Breakable）vs 昇腾 UpdatableGraph 三维权衡全景</text>\n\n  <rect x=\"24\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">CUDA Full 全图捕获</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 发射开销：1 次整图门铃</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 动态适应：分桶 ＋ 尾部填充</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 启动速度：快（无编译器开销）</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--warning)\">• 局限：难容变长动态算子</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">定位：Decode 阶段绝对主力</text>\n\n  <rect x=\"308\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"442\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA Breakable 分段捕获</text>\n  <text x=\"322\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 发射开销：每层 1~2 段 ＋ 断点</text>\n  <text x=\"322\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 动态适应：注意力/Mamba 直跑</text>\n  <text x=\"322\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 显存治理：共用单池 ＋ 弱引用</text>\n  <text x=\"322\" y=\"164\" font-size=\"12\" fill=\"var(--success)\">• 突破：彻底免除编译冷启动</text>\n  <text x=\"322\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">定位：Prefill 阶段 CUDA 默认</text>\n\n  <rect x=\"592\" y=\"48\" width=\"264\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"724\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">昇腾 ACLGraph / Updatable</text>\n  <text x=\"606\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 原位更新：直刷 Tiling 参数块</text>\n  <text x=\"606\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 动态适应：单图覆多序列长度</text>\n  <text x=\"606\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 分段生态：支持 Breakable NPU</text>\n  <text x=\"606\" y=\"164\" font-size=\"12\" fill=\"var(--error)\">• 硬红线：分段过多易爆 SQ 配额</text>\n  <text x=\"606\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">须严控总流/子图数防 EL0009</text>\n</svg>",
+      "svg_caption": "图 5.3-解3：CUDA Full 全图 vs Breakable 免编译分段 vs 昇腾 UpdatableGraph 三维工程权衡全景",
+      "body_html": "\n<p><strong>客观题与压轴题精解：</strong></p>\n<ul>\n  <li><strong>Q5 (F) &amp; Q11 (B) &amp; Q17 (eager_on_graph / 弱引用)：</strong>牢记 Breakable 的黄金时序铁律——<strong>先趁上一段仍在捕获态调 <code>output_factory</code> 于私有图池预留固定输出缓冲，再自动汇流封存上一段，再以弱引用封装 Eager 断点闭包，最后共池开启下一段</strong>！一旦把预留缓冲放到封存之后，新缓冲会落入默认池，彻底破坏池内复用与生命周期锁定！</li>\n  <li><strong>Q6 (F) &amp; Q12 (B) &amp; Q18 (UpdatableGraph / EL0009)：</strong>双平台贯通核心——昇腾 UpdatableGraph 与 CUDA GraphExecUpdate 异曲同工，均致力于原位刷新动态参数；但昇腾硬件提交队列（SQ）与流资源有严格芯片级硬配额，切忌照搬 CUDA 上百个碎片分段×数十桶的暴力切法，否则瞬间引爆 <code>EL0009 / 207008</code>！</li>\n</ul>\n<p><strong>解答题 Q21 &amp; Q22 阅卷点拨：</strong>Q21 务必算清 384 → 65 次发射（33 段＋32 断点，降约 6 倍），客观比较免编译与编译期分段的冷启动/融合权衡；Q22 必须把全套动态控制面工具箱（缓冲槽＋事件热绑＋节点启停＋多桶去重＋共池＋Breakable）无缝组合，并定量点透昇腾侧 SQ 配额红线核算。</p>\n"
+    }
+  ]
+}

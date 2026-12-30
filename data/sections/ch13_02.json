@@ -1,0 +1,901 @@
+{
+  "id": "ch13_02",
+  "chapter": 13,
+  "section": "13.2",
+  "title": "框架显存池对决：CUDACachingAllocator vs NPUCachingAllocator（recordStream 与 Swap）",
+  "subtitle": "穿透 PyTorch 与 torch_npu 显存管理心脏：深度对比大小双池切分、多流 recordStream 防踩踏与 eraseStream 治理、VMM 可扩展段物理句柄复用、OOM 多级自救链及异步 Swap。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "4.2 流序异步分配与全局阻塞消除",
+    "4.3 VMM 虚实解耦与无拷贝扩容",
+    "11.2 昇腾 VMM 物理页句柄映射",
+    "13.1 NPUQueue 异步任务队列"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "双池块切分、对齐填充与超大块防碎片",
+      "summary": "掌握 512B 对齐、1MiB 大小池分界、2MiB/20MiB 段申请、2 的幂分桶与 max_split_size 禁切分规则，以及昇腾 32B 尾填充、16KB 基址对齐和 1G 大页策略。"
+    },
+    {
+      "id": "K2",
+      "name": "流关联复用与 recordStream 防跨流踩踏闭环",
+      "summary": "理解同流 FIFO 零同步复用的前提、跨流漏调 recordStream 引发的静默覆写危害，以及 recordStream→延迟插 Event→process_events 轮询归池合块的完整机制。"
+    },
+    {
+      "id": "K3",
+      "name": "多流显存膨胀治理：eraseStream、延迟回收与图内 DAG 复用",
+      "summary": "掌握 torch_npu 独有的 eraseStream 主动消事件、multi_stream_lazy_reclaim（512 阈值与先收割防悬垂指针陷阱），对照 CUDA 图捕获期 DAG 静态拓扑复用。"
+    },
+    {
+      "id": "K4",
+      "name": "VMM 可扩展段虚实解耦与 OOM 多级自救重试链",
+      "summary": "理解 Expandable Segments 预留 9/8 虚址消除动态 Batch 碎片、昇腾 free_physical_handles_ 重映射缓存，以及完整 OOM 多级自救与前置限额拦截机制。"
+    },
+    {
+      "id": "K5",
+      "name": "NPUMemorySwap 显存异步换出与 DMA 协同边界",
+      "summary": "掌握 memory_swap 四向拷贝映射通过异步任务队列走 DMA 流与计算流重叠的原理，识别非锁页宿主内存退化为同步等待的性能陷阱。"
+    },
+    {
+      "id": "K6",
+      "name": "PrivatePool 图内存池、检查点快照与 UCE 故障隔离",
+      "summary": "掌握图捕获私有池路由、引用计数回收与树状检查点状态恢复，以及昇腾 checkUceInMemPool 标记坏块支撑集群故障自愈的工程机制。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "内存池底座 · 规格分池与硬件亲和对齐",
+      "title": "一、为何必须构建框架级缓存显存池？大小双池切分与双平台对齐策略对决",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在深度学习训练和推理中，一次前向加反向传播往往伴随着成千上万次中间激活张量的创建与销毁。如果每次张量申请与释放都直接穿透到底层驱动的物理显存分配与释放接口，不仅单次系统调用与页表刷新耗时高达数十至数百微秒，更致命的是——底层传统释放接口往往隐含着<strong>全局设备同步屏障</strong>，会彻底摧毁加速器异步流水线！为此，PyTorch CUDA 侧的 <strong>CUDACachingAllocator</strong> 与华为昇腾的 <strong>NPUCachingAllocator</strong> 采用了一脉相承的“用户态缓存显存池”架构：向驱动批发整段显存，在框架内部按需切分、复用与合并，只有真正逼近显存上限时才归还驱动。</p>\n<p><strong>1. 共同的四级块体规格与防碎片边界</strong>：两套分配器均以 <strong>512 字节</strong>作为最小块粒度，以 <strong>1 MiB</strong> 为界将空闲块严格划分为<strong>小池（small_blocks）</strong>与<strong>大池（large_blocks）</strong>，防止大量零碎小张量散落在大块内存中导致整段大显存无法回收：</p>\n<ul>\n  <li><strong>小请求（不超过 1 MiB）</strong>：路由进入小池，当无合适空闲块时，底层一次性批发 <strong>2 MiB</strong> 整段，允许自由切分直至剩余不小于 512 字节。</li>\n  <li><strong>中大请求（大于 1 MiB 且小于 10 MiB）</strong>：路由进入大池，无空闲块时底层打包申请 <strong>20 MiB</strong>（昇腾也支持通过配置项自定义大段大小），切分后仅当剩余空间大于 1 MiB 时才把余量拆回大池。</li>\n  <li><strong>超大请求（达到或超过 10 MiB）</strong>：路由进入大池，默认按 <strong>2 MiB 向上对齐</strong>向驱动申请；当启用 2 的幂次分段取整（roundup_power2_divisions）时，会将相邻 2 的幂区间等分为若干档位（例如 4 档或 16 档），大幅提高动态变长张量对历史块的命中率。</li>\n  <li><strong>最大可切分阈值（max_split_size）防剁碎机制</strong>：如果一个 500 MiB 的超大空闲块被临时切走 10 MiB，剩下 490 MiB 虽空闲却因“已切分”无法单独归还驱动，极易引发“明明还有大量已保留未分配显存却报 OOM”的假性溢出。因此，两套分配器都严禁切分尺寸达到或超过最大切分阈值的超大块，仅允许尺寸差值在容限内的超大请求整体复用。</li>\n</ul>\n<p><strong>2. 昇腾 NPUCachingAllocator 的三大硬件亲和专属定制</strong>：在继承 PyTorch 架构的同时，昇腾针对达芬奇芯片存储子系统做出了三项关键增强：</p>\n<ul>\n  <li><strong>32 字节尾部安全填充（AddPadSize）</strong>：在早期与 Ascend 910B/910C 芯片及旧版 CANN 上，部分达芬奇向量指令在尾块预取时存在微小的尾部越界读风险，因此 NPUCachingAllocator 在每一次请求取整前都会自动追加 <strong>32 字节填充</strong>并调用 32 字节对齐分配接口；直到新一代 <strong>Ascend 950 配合 CANN 9.1.0 及以上版本</strong>从硬件与算子侧根除该限制后，填充长度才自动归零。</li>\n  <li><strong>1 GiB 超大页与灵活分配策略</strong>：面对千亿模型动辄数十 GiB 的权重与 KV Cache，昇腾支持在配置中指定大池采用 <strong>1 GiB 巨页物理内存策略（ACL_MEM_MALLOC_HUGE1G_ONLY）</strong>，大池请求直接按 1 GiB 向上打包，大幅压缩设备端地址转换旁路缓存（TLB）缺失率；若环境 CANN 版本（低于 8.1.RC1）或驱动版本（低于 25.0.RC1）不支持，或请求落在小池，则自动安全降级为巨页优先策略（HUGE_FIRST）。</li>\n  <li><strong>16 KiB 基址对齐切分</strong>：针对大块（不小于 2 MiB）且启用可扩展段的大池分配，昇腾默认支持按 16 KiB 对齐调整块起始指针（将前导零头拆出回插池中），以匹配特定高带宽内存访问与集合通信对齐要求。</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 920 350\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"14\" y=\"12\" width=\"892\" height=\"326\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"38\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">CUDACachingAllocator vs NPUCachingAllocator 双池路由、VMM 虚实解耦与 OOM 多级自救全景</text>\n\n  <!-- Step 1: Request Rounding -->\n  <rect x=\"30\" y=\"56\" width=\"194\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"127\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 请求规整与池路由</text>\n  <text x=\"44\" y=\"103\" font-size=\"12\" fill=\"var(--foreground)\">• 最小块对齐：512 B</text>\n  <text x=\"44\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 昇腾旧架构 +32 B 尾填充</text>\n  <text x=\"44\" y=\"145\" font-size=\"12\" fill=\"var(--foreground)\">• &lt;= 1 MiB → 小池（2 MiB 段）</text>\n  <text x=\"44\" y=\"166\" font-size=\"12\" fill=\"var(--foreground)\">• &gt; 1 MiB → 大池（20 MiB+）</text>\n\n  <line x1=\"224\" y1=\"116\" x2=\"256\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Best-Fit Tree Search -->\n  <rect x=\"260\" y=\"56\" width=\"210\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"365\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">2. 同流最佳适配检索</text>\n  <text x=\"274\" y=\"103\" font-size=\"12\" fill=\"var(--foreground)\">• 红黑树按(流, 大小, 地址)排序</text>\n  <text x=\"274\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 严格限定仅复用同流空闲块</text>\n  <text x=\"274\" y=\"145\" font-size=\"12\" fill=\"var(--foreground)\">• 块 &gt;= max_split_size 禁切分</text>\n  <text x=\"274\" y=\"166\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 图捕获期路由至 PrivatePool</text>\n\n  <line x1=\"470\" y1=\"116\" x2=\"502\" y2=\"116\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3: Expandable VMM Segment -->\n  <rect x=\"506\" y=\"56\" width=\"384\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"698\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">3. 未命中 → 底层申请 / Expandable Segments (VMM)</text>\n  <text x=\"520\" y=\"103\" font-size=\"12\" fill=\"var(--foreground)\">• 传统模式：cudaMalloc / AclrtMallocAlign32（支持 1G 大页）</text>\n  <text x=\"520\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• VMM 扩展段：预留 9/8 显存虚址，按 2M/20M 物理页按需映射</text>\n  <text x=\"520\" y=\"145\" font-size=\"12\" fill=\"var(--primary)\">• 昇腾特色：解映射句柄暂存 free_physical_handles_ 零拷贝重映射</text>\n  <text x=\"520\" y=\"166\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 消除变长 Batch 残片，支持低地址回填促使分段再次合并</text>\n\n  <!-- Step 4: OOM Multi-Stage Retry Chain -->\n  <rect x=\"30\" y=\"200\" width=\"860\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"224\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">4. 底层申请失败 → OOM 多级自救重试链（由轻到重逐级释放）</text>\n\n  <rect x=\"46\" y=\"240\" width=\"144\" height=\"66\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"118\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L1 回调与 GC</text>\n  <text x=\"118\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按块龄回收大池块</text>\n\n  <line x1=\"190\" y1=\"273\" x2=\"212\" y2=\"273\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"216\" y=\"240\" width=\"150\" height=\"66\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"291\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">L2 溢出池与超大块</text>\n  <text x=\"291\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">借用 OOM 池/释放大块</text>\n\n  <line x1=\"366\" y1=\"273\" x2=\"388\" y2=\"273\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"392\" y=\"240\" width=\"248\" height=\"66\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"516\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">L3 全局同步与全量回收（昇腾加重）</text>\n  <text x=\"516\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">解锁→同步清队+清Workspace→解映射/释放</text>\n\n  <line x1=\"640\" y1=\"273\" x2=\"662\" y2=\"273\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"666\" y=\"240\" width=\"208\" height=\"66\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"770\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">L4 OOM 观测器与异常/拦截</text>\n  <text x=\"770\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">触发快照或前置限额安全拒批</text>\n</svg>",
+      "svg_caption": "图 13.2-1 CUDACachingAllocator 与 NPUCachingAllocator 双池路由、VMM 虚实解耦与 OOM 多级自救全景"
+    },
+    {
+      "badge": "并发正确性 · 多流防踩踏闭环",
+      "title": "二、流关联复用契约、recordStream 异步护航与昇腾多流膨胀治理",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "\n<p>缓存分配器最精妙也最危险的地方，在于它如何与“宿主超前发射、设备滞后执行”的异步模型共处。设想：Python 主线程在计算流 S0 上申请了张量块 B，发射算子 K1 读写 B，紧接着删除 Python 引用触发块 B 归池，随即在同一条流 S0 上申请块 B2 并发射算子 K2——即使分配器瞬间把同一物理地址 B 再次发给了 K2，<strong>硬件也绝不会发生数据踩踏</strong>！原因在于，同一条流上的 K1 与 K2 在硬件提交队列（GPFIFO / Stars SQ）中严格遵循先进先出（FIFO）顺序，硬件必然等 K1 彻底执行完毕才开始运行 K2。正因如此，两套分配器的红黑树检索键都将<strong>所属流指针作为第一排序维度</strong>，严格规定：一块空闲显存默认只能被它原本所属的同一条流零同步复用。</p>\n<p><strong>1. 跨流访问的“静默踩踏”陷阱与 recordStream 闭环</strong>：一旦张量块 B 在流 S0 上分配并计算完，紧接着被传递给另一条并发流 S1（例如集合通信流、异步拷贝流或并行分支流）消费，上述单流 FIFO 契约瞬间失效！主线程在把 S1 的任务提交进队列后便可能立即销毁张量引用，此时硬件上 S1 甚至还没开始读取块 B。若分配器毫不知情，把 B 立刻放回 S0 的空闲树，S0 上紧随其后的新算子马上复用 B 的地址写入新数据，就会把 S1 正在读取的内存悄无声息地覆盖污染——这种异步释放后使用（Use-After-Free）往往不报任何硬件异常，只表现为训练损失值突然发散为 NaN！</p>\n<p>解决之道便是调用 <strong>recordStream(S1)</strong>，向分配器登记“外部流 S1 也使用了块 B”。完整防踩踏状态机包含四步：① 调用 <code>recordStream(S1)</code> 时，若 S1 恰好等于原分配流 S0 则直接忽略；否则将 S1 插入块元数据中的<strong>流使用集合（stream_uses）</strong>。② 当主线程调用 <code>free(B)</code> 释放张量时，分配器标记其已不再被 Python 持有（allocated=false），但检测到流使用集合非空，<strong>坚决拒绝将其归还空闲红黑树</strong>，而是遍历集合中每一个外部流 S1，在 S1 的当前位置记录一枚硬件事件（Event），令块的未决事件计数加一，并将（事件，块）二元组压入流专属事件队列。③ 在后续的分配请求中，分配器调用 <strong>事件轮询回收（process_events）</strong>，对每条流的事件队列从队首逐一发起非阻塞硬件查询（碰到首个未完成事件即停止该流扫描，因同流有序）；每查询到一枚事件已就绪，便将对应块的事件计数减一。④ 直到该块在<strong>所有</strong>登记外部流上的事件计数全部归零，分配器才调用真正的块归池函数，将其插回原流 S0 的空闲树并尝试与物理地址相邻的左右空闲块合并。</p>\n<p><strong>2. 多流显存膨胀痛点与双平台的差异化破局</strong>：虽然 recordStream 保证了 100% 安全，但在通信计算重叠的大规模分布式训练中，它带来了一个棘手的副作用——<strong>显存水位膨胀</strong>。因为哪怕流 S0 已经通过显式硬件事件等待确认 S1 早已算完，只要没有触发足够及时的事件轮询，或者在图捕获期间严禁调用事件查询接口，大量原本安全的跨流块都会被滞留在待回收队列中迟迟无法复用。针对这一难题，PyTorch CUDA 与 torch_npu 分别演化出了极具特色的工程利器：</p>\n<ul>\n  <li><strong>昇腾主动擦除与懒收割并发修复</strong>：torch_npu 在多流显存复用治理中，不仅支持在通信与计算流已通过显式同步保障安全后调用 <strong>eraseStream</strong>——直接从块的流使用集合与事件队列中注销对应流、立即扣减事件计数并在归零时瞬间归池复用；而且针对海量跨流事件频繁查询带来的 Host 开销，提供了<strong>多流延迟回收开关（multi_stream_lazy_reclaim）</strong>：只有当待查事件积压总数超过阈值 <strong>512 项</strong>，或池内找不到空闲块时才执行事件轮询。尤为值得称道的是源码中记录的一起经典并发缺陷修复：旧版代码在选出空闲块之后再执行事件收割，由于刚选出的块虽已移出红黑树但尚未置已分配标志，收割相邻块触发合块时会误以为该块仍空闲而将其吞并释放，造成悬垂野指针崩溃！新版源码严格改为<strong>“先判断积压触发收割 → 再选块 → 若选不到且未收割再补收割一次”</strong>，彻底消除了悬垂指针风险。</li>\n  <li><strong>CUDA 图捕获期静态 DAG 拓扑复用</strong>：在图捕获期间，CUDA 和昇腾均严禁调用硬件事件查询接口（否则破坏图捕获状态）。旧方案只能把图捕获期内跨流释放的块统统推迟到捕获结束后再回收，白白推高图显存峰值。现代 PyTorch <code>CUDACachingAllocator</code> 新增了基于有向无环图（DAG）静态拓扑的复用机制：在捕获期释放跨流块时记录所有使用流当时的终端图节点作为<strong>释放标记（free markers）</strong>；当后续捕获流需要新分配时，沿当前终端节点执行反向深度优先搜索（DFS），只要某延迟块的全部释放标记均已被当前全部终端节点覆盖（意味着后续一切新节点必然排在其最后一次使用之后），便可在<strong>零事件查询</strong>的前提下安全清掉流占用并当场图内复用！</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 920 340\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"14\" y=\"12\" width=\"892\" height=\"316\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"38\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">多流异步踩踏机理 vs recordStream 硬件事件护航与安全归池时序</text>\n\n  <!-- Top: Without recordStream (Danger) -->\n  <rect x=\"30\" y=\"54\" width=\"860\" height=\"112\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"46\" y=\"76\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例：未调用 recordStream（主线程释放后立刻归池，引发跨流静默踩踏）</text>\n\n  <rect x=\"46\" y=\"90\" width=\"170\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"131\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">流 S0 分配块 B</text>\n  <text x=\"131\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">发射算子写入 B</text>\n\n  <line x1=\"216\" y1=\"119\" x2=\"250\" y2=\"119\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"254\" y=\"90\" width=\"190\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"349\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">流 S1 跨流消费块 B</text>\n  <text x=\"349\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">S1 硬件尚未执行到该任务</text>\n\n  <line x1=\"444\" y1=\"119\" x2=\"478\" y2=\"119\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"482\" y=\"90\" width=\"184\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"574\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Python 析构触发 free(B)</text>\n  <text x=\"574\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">stream_uses 空 → 立刻归 S0 池</text>\n\n  <line x1=\"666\" y1=\"119\" x2=\"700\" y2=\"119\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"704\" y=\"90\" width=\"170\" height=\"58\" rx=\"6\" fill=\"var(--error)\"/>\n  <text x=\"789\" y=\"113\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">S0 新张量复用块 B</text>\n  <text x=\"789\" y=\"133\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">覆写 S1 正读数据！</text>\n\n  <!-- Bottom: With recordStream (Safe) -->\n  <rect x=\"30\" y=\"184\" width=\"860\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"46\" y=\"206\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">正解：调用 recordStream(S1)（冻结归池 → 插流上事件 → 轮询就绪后再合并归池）</text>\n\n  <rect x=\"46\" y=\"220\" width=\"178\" height=\"74\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"135\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. recordStream(S1)</text>\n  <text x=\"135\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">将 S1 登记进 stream_uses</text>\n  <text x=\"135\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（若 S1==S0 直接忽略）</text>\n\n  <line x1=\"224\" y1=\"257\" x2=\"254\" y2=\"257\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"258\" y=\"220\" width=\"194\" height=\"74\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"355\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. free(B) 挂起延后</text>\n  <text x=\"355\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">不归池！在 S1 插 Event</text>\n  <text x=\"355\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">event_count++ 入流事件队</text>\n\n  <line x1=\"452\" y1=\"257\" x2=\"482\" y2=\"257\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"486\" y=\"220\" width=\"194\" height=\"74\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"583\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3. process_events 轮询</text>\n  <text x=\"583\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">非阻塞查询 S1 事件队首</text>\n  <text x=\"583\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未就绪即止；就绪则计数-1</text>\n\n  <line x1=\"680\" y1=\"257\" x2=\"710\" y2=\"257\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"714\" y=\"220\" width=\"160\" height=\"74\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"794\" y=\"243\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. event_count == 0</text>\n  <text x=\"794\" y=\"263\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">调用 free_block 安全归池</text>\n  <text x=\"794\" y=\"282\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">与左右空闲邻居合并</text>\n</svg>",
+      "svg_caption": "图 13.2-2 未调用 recordStream 的跨流静默踩踏 vs recordStream 硬件事件护航与安全归池时序"
+    },
+    {
+      "badge": "抗碎片革命 · VMM 扩展段与 OOM 自救链",
+      "title": "三、可扩展虚拟段（Expandable Segments）虚实解耦与 OOM 多级自救重试链",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n<p><strong>1. 动态 Batch 碎片灾难与 VMM 虚实解耦破局</strong>：在变长序列推理或梯度累积场景中，当批次规模从 N 微调至 N+1 时，新申请的张量比旧缓存段略大一点点，无法复用旧段，只能向驱动申请新段；而较小的张量却又插进了旧大段的前半截，留下大量无法合并的尾部细窄残片（Slivers）。在传统分配模式下，不同次调用获得的物理段虚拟地址互不连续，即便总空闲碎片加起来还有 20 GiB，依然无法拼出一块 2 GiB 的连续大张量，最终惨遭碎片型 OOM。</p>\n<p>CUDA 与昇腾均引入了基于底层虚拟内存管理（VMM）的<strong>可扩展虚拟段（Expandable Segments）</strong>从根源上终结碎片：为每条流的内存池一次性预留高达设备总显存 <strong>9/8 倍（即 1 又 1/8 倍）</strong>的巨大连续虚拟地址区间（但不占用一字节物理显存；昇腾在开启 HCCL 零拷贝时会对小池和非默认流大池分别收紧至 2 GiB 与 10 GiB 防止通信域虚址耗尽）。随后随着张量申请增长，分配器仅按 <strong>2 MiB（小池）</strong>或 <strong>20 MiB（大池）</strong>的粒度按需申请物理页并映射到同一段连续虚址的低位空洞中——所有分配天然紧邻平铺在一条巨型连续虚拟段内！一旦发生显存紧张，只需将空闲物理页解映射并重新映射到其他空洞或另一条流的扩展段，彻底实现<strong>物理页无拷贝重排与碎片清零</strong>。</p>\n<p><strong>2. 昇腾物理页句柄缓存池（free_physical_handles_）巧思</strong>：由于底层物理页申请与释放涉及较重的驱动页表操作，NPUCachingAllocator 在块池中额外维护了一个<strong>空闲物理句柄向量</strong>：在非强制释放物理显存的解映射场景下，调用解映射接口后并不急着归还驱动，而是将物理内存句柄暂存进该向量；下次任何扩展段需要扩张映射时，优先弹出缓存句柄直接执行虚实映射，绕过耗时的物理页分配系统调用！</p>\n<p><strong>3. OOM 多级自救重试链与前置安全拦截</strong>：当快速检索失败且首次向驱动申请新段返回显存不足时，两套分配器绝不会立刻报错退出，而是执行一套精密的“由轻到重”多级自救重试链：① 触发注册的外部内存释放回调再搜池；② 若设置了显存占比上限与垃圾回收阈值，优先按块闲置年龄回收大池中超过平均块龄的未切分块；③ 尝试向声明允许 OOM 回退的专用内存池借块；④ 按需释放一个或多个超大未切分缓存块满足当前大小；⑤ 若仍失败且未处于图捕获上下文中，则进入<strong>终极全量回收</strong>——在昇腾上，此处必须先<strong>临时释放分配器递归互斥锁</strong>（严防持锁等待同步引发死锁），再调用全局设备同步（先排空 NPUQueue 再等硬件完工），接着清空专属的算子工作空间缓存池（<strong>NPUWorkspaceAllocator</strong>），最后同步回收全部跨流事件、释放全部未切分块与全部缓存物理页句柄后发起最终重试！此外，为了避免在线推理服务因直接撞穿驱动显存而引发不可恢复的设备中止，两套分配器都新增了<strong>前置限额拒批开关（throw_on_npumalloc_oom）</strong>：在调用底层申请前即核验是否超出单进程允许比例，超限则直接温和返回空指针或抛可捕获异常并异步通知监控观测器。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "显存卸载 · NPUMemorySwap 与图私有池",
+      "title": "四、NPUMemorySwap 异步换出协同、图私有池检查点与 UCE 坏块隔离",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>当模型参数与长上下文激活值即便零碎片也确实超出单卡 HBM 物理容量时，除了分布式切分之外，另一条关键工程路径是利用宿主大容量 DRAM 实施<strong>显存换出与换入（Offload / Swap）</strong>。</p>\n<p><strong>1. NPUMemorySwap 与异步任务队列的无缝协同</strong>：torch_npu 在核心运行时层提供了精炼的显存换出接口（<code>memory_swap</code>），统一封装了主机到主机（type=0）、主机到设备换入（type=1）、设备到主机换出（type=2）以及设备到设备（type=3）四种方向。它在完成非空指针、长度合法性与方向枚举校验后，并不执行阻塞拷贝，而是直接调用异步拷贝发射任务（<code>LaunchAsyncCopyTask</code>）将拷贝参数压入当前流的 <strong>NPUQueue 异步任务队列</strong>（或在同步流/关闭队列时直调异步拷贝接口）。借助这一设计，上层框架（如重计算与卸载引擎）只需切换到一条独立的辅助数据搬运流发起换出/换入，即可令昇腾 SDMA 拷贝引擎的 PCIe 传输与 AI Core 的前向/反向计算流完美并行重叠。</p>\n<p>需要高度警惕的一条系统边界是<strong>宿主内存页锁定契约</strong>：只有当换出目标主机缓冲来自框架锁页分配器（Pinned Memory）或已显式向驱动注册锁定物理页时，硬件 DMA 引擎才能直接异步搬运；如果传入的是普通操作系统分页内存（未注册的普通堆内存），由于操作系统随时可能将其换出到磁盘导致 DMA 物理地址失效，torch_npu 的主机缓存分配器辅助路径会强制退化为<strong>同步等待流完成拷贝</strong>，使换出流与计算流的重叠优势化为乌有。</p>\n<p><strong>2. 图私有池（PrivatePool）与树状检查点状态恢复</strong>：无论是 CUDA Graph 还是昇腾 ACLGraph，图捕获过程会把算子访问的设备虚拟地址像水泥一样永久烘焙进图节点中。如果捕获期间从默认池分配了地址 X，重放时该地址一旦被 Eager 模式的普通张量借走就会导致灾难性覆写。因此，两套分配器均在捕获开始时通过作用域栈（allocation_scopes_）将捕获流的所有分配精准路由至专属的<strong>图私有内存池（PrivatePool）</strong>，并用引用计数保护这些段在所有共享该池的图彻底销毁前绝不归还给驱动或默认池。更进一步，为了支持类似 <code>cudagraph_trees</code> 的树状多分支图复用（例如捕获了 A→B→C 后，重放完 A→B 准备新捕获分支 D），分配器支持对私有池做<strong>检查点快照与精确回滚（getCheckpointState / setCheckpointPoolState）</strong>：完整记录每段内每个子块的偏移、尺寸与存活状态，在开启新分支捕获前强制复原私有池块拓扑，避免新分支覆盖上游分支存活的输出张量。</p>\n<p><strong>3. 昇腾特色：不可纠正显存错误（UCE）坏块隔离</strong>：在超大规模集群长稳训练中，HBM 颗粒偶发多比特不可纠正硬件错误（UCE）是常见杀手。NPUCachingAllocator 为每个显存块维护了安全标记（is_safe）并提供 <strong>checkUceInMemPool</strong> 扫描机制：当驱动上报故障物理页区间时，分配器遍历所有在用与缓存块，将与故障区间存在地址重叠的显存块精准标记为不安全并置位全局数据污染标志，使上层容错引擎能够清晰识别受损张量边界，并在释放重分配刷新后恢复健康块状态，避免整个千卡作业因单页坏点而盲目全量重启。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "双平台横评 · 工程选型总表",
+      "title": "五、CUDACachingAllocator vs NPUCachingAllocator 全维工程特性对照",
+      "k_ids": [
+        "K1",
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>虽然两套分配器共享相同的双池切分思想与流关联并发语义，但在底层硬件特性、异步队列联动、物理页策略与高可用容错上形成了鲜明的平台差异。下表总结了生产调优与架构面试中最常考的八大核心维度：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>对比维度</th>\n        <th>PyTorch CUDACachingAllocator</th>\n        <th>torch_npu NPUCachingAllocator</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>基础对齐与页策略</strong></td>\n        <td>512B 最小块，无额外尾填充；标准 2MiB GPU 物理页</td>\n        <td>512B 最小块 + 旧架构 32B 尾填充（Ascend 950+ CANN 9.1.0 起为 0）；支持 16KB 基址对齐与 1GiB 巨页</td>\n      </tr>\n      <tr>\n        <td><strong>VMM 可扩展段</strong></td>\n        <td>cuMemAddressReserve / cuMemCreate / cuMemMap，9/8 虚址（支持按流类别缩容）</td>\n        <td>AclrtReserveMemAddress / AclrtMallocPhysical / AclrtMapMem，独有 <strong>free_physical_handles_</strong> 解映射物理句柄复用池</td>\n      </tr>\n      <tr>\n        <td><strong>多流防踩踏与膨胀治理</strong></td>\n        <td>recordStream + 捕获期基于 DAG 终端反向 DFS 的静态安全复用</td>\n        <td>recordStream + 独有 <strong>eraseStream</strong> 主动消事件 + <strong>multi_stream_lazy_reclaim</strong>（512 阈值且先收割防悬垂）</td>\n      </tr>\n      <tr>\n        <td><strong>OOM 终极回收前同步</strong></td>\n        <td>在池内直接同步跨流事件并调用 cudaFree / unmap</td>\n        <td>必须先<strong>解锁</strong>调 npuSynchronizeDevice 排空 NPUQueue，再清空 <strong>NPUWorkspaceAllocator</strong> 后释放缓存块与物理句柄</td>\n      </tr>\n      <tr>\n        <td><strong>显存换出协作</strong></td>\n        <td>依赖异步 cudaMemcpyAsync 与锁页池（CachingHostAllocator）</td>\n        <td>提供统一 <strong>NPUMemorySwap</strong>（四向枚举经 NPUQueue 异步派发），同样要求锁页内存避免同步退化</td>\n      </tr>\n      <tr>\n        <td><strong>分配锁并发优化</strong></td>\n        <td>支持调用 cudaMalloc 时按配置释放分配器锁</td>\n        <td>支持 <code>release_lock_on_npumalloc</code> 配合 ScopeExit 在底层分配期安全放锁</td>\n      </tr>\n      <tr>\n        <td><strong>线上防打穿护栏</strong></td>\n        <td>支持 OOM 限额拒绝与异步观测器通知</td>\n        <td>支持 <code>throw_on_npumalloc_oom</code> 按单进程显存比例前置拒批，防驱动致命中止</td>\n      </tr>\n      <tr>\n        <td><strong>硬件故障隔离</strong></td>\n        <td>主要依赖驱动级页面退役与集群级故障重启</td>\n        <td>分配器内建 <strong>checkUceInMemPool</strong> 与块级 <code>is_safe</code> 标记，配合 NPURecovery 实现坏块精准隔离与自愈</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "缓存显存池切分、多流 recordStream 防踩踏与 VMM/Swap 动态推演沙盘",
+    "subtitle": "5 步还原一张大张量从双池切分、跨流异步防踩踏、事件收割合块、VMM 物理页重映射到 OOM 多级自救与异步 Swap 的完整生命周期。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 双池切分",
+        "title": "4 MiB 张量命中大池路由，底层申请 20 MiB 整段并拆出 16 MiB 余块",
+        "desc": "计算流 S0 请求 4 MiB 张量。分配器先做 512B 对齐（昇腾旧芯片另加 32B 尾填充再向上对齐），因大于 1 MiB 路由至大池。红黑树中 S0 尚无可用块，按 1~10 MiB 规则向驱动申请 20 MiB 整段，将其切分为 4 MiB 活动块 B 和 16 MiB 空闲余块 R（通过 prev/next 双向指针相连），把 R 插回大池空闲树。",
+        "metrics": [
+          {
+            "label": "目标内存池",
+            "value": "大池（&gt; 1 MiB）",
+            "tone": "primary"
+          },
+          {
+            "label": "底层段 / 切分余量",
+            "value": "20 MiB / 16 MiB 回池",
+            "tone": "success"
+          },
+          {
+            "label": "保留显存 / 已分配",
+            "value": "20 MiB / 4 MiB",
+            "tone": "primary"
+          },
+          {
+            "label": "块属主绑定流",
+            "value": "计算流 S0",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "块 B（4 MiB, allocated=true, stream=S0）↔ 块 R（16 MiB, allocated=false, 在大池树中）",
+        "points": [
+          "大池把 1~10 MiB 请求统一打包进 20 MiB 段，避免高频小规模调用底层分配接口。",
+          "切分出的物理相邻块用双向链表串联，为日后释放时 O(1) 合并还原整段埋下伏笔。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：请求规整对齐与大池 20 MiB 段切分</text>\n  <rect x=\"26\" y=\"54\" width=\"184\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"118\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">申请 4 MiB 张量（流 S0）</text>\n  <text x=\"118\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">&gt; 1 MiB → 路由至大池</text>\n  <text x=\"118\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">1~10 MiB 底层申请 20 MiB</text>\n  <line x1=\"210\" y1=\"95\" x2=\"246\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"250\" y=\"54\" width=\"364\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"432\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">20 MiB 连续段被切分为前后相邻双块（prev / next 指针相连）</text>\n  <rect x=\"268\" y=\"88\" width=\"110\" height=\"36\" rx=\"5\" fill=\"var(--primary)\"/>\n  <text x=\"323\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">块 B（4 MiB 已用）</text>\n  <rect x=\"386\" y=\"88\" width=\"210\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"491\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">剩余块 R（16 MiB 回插大池红黑树）</text>\n  <rect x=\"26\" y=\"156\" width=\"588\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">若后续有 &gt;= max_split_size 的超大请求：严禁切分，防止超大整段被剁碎无法回收</text>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">昇腾在 Ascend 950 + CANN 9.1.0 前还会附加 32 字节尾部填充（AddPadSize）防算子越界读</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 跨流登记",
+        "title": "通信流 S1 异步读取块 B，调用 recordStream(S1) 建立跨流安全契约",
+        "desc": "计算流 S0 算完梯度写入块 B 后，通过硬件事件通知通信流 S1 发起 AllReduce 异步读取块 B。此时上层代码必须对张量调用 recordStream(S1)，分配器判断 S1 不等于块属主流 S0，于是将 S1 插入 B 的流使用集合 stream_uses，正式向分配器宣告“除 S0 外，S1 也正在异步依赖这块显存”。",
+        "metrics": [
+          {
+            "label": "块 B 属主流",
+            "value": "计算流 S0",
+            "tone": "primary"
+          },
+          {
+            "label": "stream_uses 集合",
+            "value": "{ 通信流 S1 }",
+            "tone": "warning"
+          },
+          {
+            "label": "当前未决事件数",
+            "value": "0（尚未触发 free）",
+            "tone": "primary"
+          },
+          {
+            "label": "跨流踩踏风险",
+            "value": "已受 recordStream 保护",
+            "tone": "success"
+          }
+        ],
+        "status_line": "B.allocated = true ｜ B.stream_uses = { S1 } ｜ S1 硬件通信仍在异步执行中",
+        "points": [
+          "如果忘记调用 recordStream(S1)，B.stream_uses 为空，主线程释放张量后会立刻引发跨流覆写踩踏。",
+          "若对原分配流 S0 重复调用 recordStream(S0)，分配器直接忽略，因为同流硬件 FIFO 天然有序。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：跨流通信/计算使用块 B 并调用 recordStream(S1)</text>\n  <rect x=\"26\" y=\"54\" width=\"176\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"114\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">分配流 S0（计算流）</text>\n  <text x=\"114\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生产完张量后准备释放</text>\n  <text x=\"114\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">B.stream == S0</text>\n  <rect x=\"228\" y=\"54\" width=\"184\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"320\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">块 B 元数据更新</text>\n  <text x=\"320\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">stream_uses = { S1 }</text>\n  <text x=\"320\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">跨流使用契约已登记</text>\n  <rect x=\"438\" y=\"54\" width=\"176\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"526\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">外部流 S1（通信流）</text>\n  <text x=\"526\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">异步执行 AllReduce 读 B</text>\n  <text x=\"526\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">尚未在硬件上完成读取</text>\n  <line x1=\"202\" y1=\"96\" x2=\"224\" y2=\"96\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"438\" y1=\"96\" x2=\"416\" y2=\"96\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"26\" y=\"156\" width=\"588\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">关键防线：若漏调 recordStream(S1)，主线程析构块 B 后 S0 会立刻复用该地址并覆写 S1 正在读的数据</text>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同一流内复用则天生安全（硬件 SQ/GPFIFO 按 FIFO 顺序执行），因此 recordStream(S0) 会直接短路忽略</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 事件收割",
+        "title": "主线程释放块 B 时插流上事件冻结归池，轮询就绪后归池并与 R 合并",
+        "desc": "Python 侧删除张量引用调用 free(B)。分配器见 stream_uses 非空，不将 B 放回空闲树，而是在通信流 S1 上记录硬件事件 E1，令 B.event_count 增至 1 并压入 S1 事件队列。随后某次 malloc 触发 process_events 非阻塞查询 E1 返回完成，B.event_count 归零，分配器执行 free_block 把 B 归还 S0 大池并立即与右侧空闲邻居 R 合并回完整的 20 MiB 未切分段。",
+        "metrics": [
+          {
+            "label": "free 瞬间状态",
+            "value": "挂起（未进空闲树）",
+            "tone": "warning"
+          },
+          {
+            "label": "E1 就绪后事件数",
+            "value": "1 → 0（安全解冻）",
+            "tone": "success"
+          },
+          {
+            "label": "相邻合并结果",
+            "value": "4 MiB + 16 MiB → 20 MiB",
+            "tone": "success"
+          },
+          {
+            "label": "是否可归还驱动",
+            "value": "是（已恢复未切分整段）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "B 与 R 合并成 20 MiB 整段（prev=null, next=null）｜ 碎片完全消除",
+        "points": [
+          "只要存在任意未完成事件或非空 stream_uses，相邻合并检查 try_merge_blocks 就会拒绝合并以防越界。",
+          "在昇腾上，若通信与计算流已显式同步，可调用 eraseStream 立即消掉未查事件，消除显存水位滞后膨胀。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：free(B) 插入流上事件，待 S1 完工轮询通过后安全归池合块</text>\n  <rect x=\"26\" y=\"54\" width=\"180\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"116\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">主线程 free(B)</text>\n  <text x=\"116\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">allocated = false</text>\n  <text x=\"116\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">不归池！插入 Event E1</text>\n  <line x1=\"206\" y1=\"96\" x2=\"236\" y2=\"96\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"240\" y=\"54\" width=\"178\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"329\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">events[S1] 队列</text>\n  <text x=\"329\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">(E1, 块 B) 等待就绪</text>\n  <text x=\"329\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">B.event_count = 1</text>\n  <line x1=\"418\" y1=\"96\" x2=\"448\" y2=\"96\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"452\" y=\"54\" width=\"162\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"533\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">E1 查询就绪</text>\n  <text x=\"533\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">event_count 减至 0</text>\n  <text x=\"533\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">B + R 合回 20 MiB 整块</text>\n  <rect x=\"26\" y=\"156\" width=\"588\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">昇腾优化：若通信流与计算流已完成显式同步，可调用 eraseStream 立即消事件提前回收</text>\n  <text x=\"320\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">开启 multi_stream_lazy_reclaim 时，积压超过 512 项或在选块前触发收割，防相邻合块破坏出池块指针</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · VMM 扩展段",
+        "title": "动态 Batch 尺寸递增触发 Expandable Segments，低地址回填与物理句柄缓存复用",
+        "desc": "启用可扩展虚拟段后，分配器在推理变长批次中不再频繁向驱动申请离散小段，而是在预先保留的 9/8 显存连续虚址段内，以 20 MiB 物理块粒度按需映射。当中间某段空闲被解映射释放物理页时，昇腾将其物理句柄缓存进 free_physical_handles_；下一次新批次扩张时，直接从该缓存弹出句柄重映射到最低可用虚址空洞，促使分散块再次拼成整段且避免昂贵的底层物理页重新分配。",
+        "metrics": [
+          {
+            "label": "虚址预留规模",
+            "value": "9/8 设备总显存（零物理占用）",
+            "tone": "primary"
+          },
+          {
+            "label": "大池映射粒度",
+            "value": "20 MiB / 物理句柄",
+            "tone": "primary"
+          },
+          {
+            "label": "昇腾解映射复用",
+            "value": "free_physical_handles_ 缓存",
+            "tone": "success"
+          },
+          {
+            "label": "离散段碎片率",
+            "value": "趋近 0%（虚址连续）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "低地址优先映射策略促使段内分散块自然合拢，物理句柄缓存省去重复 AclrtMallocPhysical",
+        "points": [
+          "可扩展段以极微小的初始映射延迟，根治了动态 Batch 场景中“总空闲充足却无法拼出连续大块”的碎片 OOM。",
+          "由于单个大张量无法跨越不同的扩展段，若手动调小单段虚址预留，需确保不低于最大单张量尺寸。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：Expandable Segments (VMM) 虚实解耦与昇腾物理句柄池复用</text>\n  <rect x=\"26\" y=\"54\" width=\"588\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"320\" y=\"75\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">每流预留连续虚拟地址段（9/8 设备总显存），按 20 MiB 物理块按需映射/解映射</text>\n  <rect x=\"44\" y=\"84\" width=\"118\" height=\"26\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"103\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">已映射 20M</text>\n  <rect x=\"168\" y=\"84\" width=\"118\" height=\"26\" rx=\"4\" fill=\"var(--primary)\"/>\n  <text x=\"227\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">已映射 20M</text>\n  <rect x=\"292\" y=\"84\" width=\"142\" height=\"26\" rx=\"4\" fill=\"var(--success)\"/>\n  <text x=\"363\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">低址回填新映射</text>\n  <rect x=\"440\" y=\"84\" width=\"156\" height=\"26\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"518\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">未映射虚址（0 物理占用）</text>\n\n  <rect x=\"26\" y=\"136\" width=\"282\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"167\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">解映射不急着归还驱动</text>\n  <text x=\"167\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">AclrtUnmapMem 解绑虚址后</text>\n  <text x=\"167\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">句柄暂存 free_physical_handles_</text>\n\n  <line x1=\"308\" y1=\"175\" x2=\"334\" y2=\"175\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"338\" y=\"136\" width=\"276\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"476\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">再次扩张直接重映射</text>\n  <text x=\"476\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">弹出缓存句柄直接 AclrtMapMem</text>\n  <text x=\"476\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跳过耗时 AclrtMallocPhysical</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 自救与换出",
+        "title": "显存逼近上限触发 OOM 多级自救重试链，配合 NPUMemorySwap 异步卸载减压",
+        "desc": "突发长序列请求导致物理显存告急：分配器依次尝试回调释放、GC、溢出池回退与释放超大块；若仍不足，在昇腾上先临时解锁并调用 npuSynchronizeDevice 排空 NPUQueue 并等待设备完工，清空 NPUWorkspaceAllocator 工作空间，再释放所有未切分缓存块及全部缓存物理页句柄后重试。为从根源降低峰值，业务层通过 NPUMemorySwap 将冷激活异步换出至锁页主机内存，DMA 搬运经 NPUQueue 派发与 AI Core 计算并行。",
+        "metrics": [
+          {
+            "label": "OOM 自救关键前置",
+            "value": "先解锁 → 清队同步 + 清 Workspace",
+            "tone": "warning"
+          },
+          {
+            "label": "NPUMemorySwap 路径",
+            "value": "LaunchAsyncCopyTask → NPUQueue",
+            "tone": "primary"
+          },
+          {
+            "label": "锁页主机内存要求",
+            "value": "必须（否则退化同步拷贝）",
+            "tone": "warning"
+          },
+          {
+            "label": "线上防崩溃护栏",
+            "value": "throw_on_npumalloc_oom 限额拒批",
+            "tone": "success"
+          }
+        ],
+        "status_line": "全链路防线：双池复用 → VMM 去碎片 → 多级自救与 Workspace 清理 → 异步 Swap 卸载",
+        "points": [
+          "OOM 终极回收前必须解锁再做设备同步，严守“绝不持分配器锁陷入同步/抢 GIL”的防死锁铁律。",
+          "昇腾算子 Workspace 独立缓存在 NPUWorkspaceAllocator 中，OOM 重试前同步清空常能瞬间腾出数 GiB 救命空间。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：显存告急触发 OOM 全量自救与 NPUMemorySwap 异步换出</text>\n  <rect x=\"26\" y=\"54\" width=\"278\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"165\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">OOM 终极自救（NPUCachingAllocator）</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">1. 解开分配器锁防死锁，调全设备同步</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">2. 清空 NPUWorkspaceAllocator 算子工作区</text>\n  <text x=\"40\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">3. 释放全部未切分块与物理句柄后重试申请</text>\n\n  <rect x=\"330\" y=\"54\" width=\"284\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"472\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">主动降压：NPUMemorySwap 异步换出</text>\n  <text x=\"344\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 4 种方向映射：H2H / H2D / D2H / D2D</text>\n  <text x=\"344\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 经 LaunchAsyncCopyTask 压入 NPUQueue</text>\n  <text x=\"344\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• 独立流 DMA 搬运，与 AI Core 计算并行</text>\n\n  <rect x=\"26\" y=\"162\" width=\"588\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">工程边界：若目标主机内存非锁页/未注册内存，DMA 拷贝会退化为同步等待流完成，吞吐骤降</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">线上推理可开启 throw_on_npumalloc_oom 限额提前拒批，防止打穿驱动引发不可恢复设备中止</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节双平台显存缓存分配器与显存换出的全部底层原理，精准映射到 PyTorch CUDA、torch_npu 分配器与显存换出三大真实 C++ 源码文件。请先读懂卡片顶部的中文设计说明，再精读逐行中文注释源码。",
+    "dictionary": [
+      {
+        "concept": "CUDA 跨流释放延后、事件轮询与图内 DAG 复用",
+        "symbol": "DeviceCachingAllocator::free_locked / recordStream / insert_events / process_events / free_safe_blocks_in_capture",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "实现跨流 stream_uses 登记、非阻塞事件队列轮询归池，以及图捕获期反向 DFS 判定安全图内复用。"
+      },
+      {
+        "concept": "昇腾延迟收割、OOM 重试链与工作空间清理",
+        "symbol": "DeviceCachingAllocator::malloc / release_cached_blocks / checkUceInMemPool",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUCachingAllocator.cpp",
+        "note": "实现选块前先收割防悬垂指针、解锁后同步清队+清理 NPUWorkspaceAllocator 的 OOM 重试链，以及 UCE 坏块标记。"
+      },
+      {
+        "concept": "昇腾 VMM 扩展段与物理页句柄复用缓存",
+        "symbol": "ExpandableSegment::map / unmapHandles / BlockPool::free_physical_handles_",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUCachingAllocator.cpp",
+        "note": "通过 AclrtReserveMemAddress/AclrtMallocPhysical/AclrtMapMem 实现虚实解耦，并缓存解映射物理句柄加速重映射。"
+      },
+      {
+        "concept": "昇腾主动注销跨流事件防显存膨胀",
+        "symbol": "DeviceCachingAllocator::eraseStream / AddPadSize / GetCachingAllocPolicy",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUCachingAllocator.cpp",
+        "note": "显式同步后直接移除流事件加速回收；控制 32B 尾填充（Ascend 950+ 清零）与 1GiB 巨页物理内存策略。"
+      },
+      {
+        "concept": "昇腾分配器配置项（懒回收/限额拒批/1G页）",
+        "symbol": "NPUAllocatorConfig (multi_stream_lazy_reclaim / throw_on_npumalloc_oom / page_size_1g_enable)",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUAllocatorConfig.h",
+        "note": "解析 PYTORCH_NPU_ALLOC_CONF 专属参数，控制延迟回收、放锁分配、16KB 基址对齐与 OOM 主动拒批。"
+      },
+      {
+        "concept": "昇腾四向显存异步换出与换入接口",
+        "symbol": "at_npu::native::memory_swap",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUMemorySwap.cpp",
+        "note": "将 H2H/H2D/D2H/D2D 四类搬运封装为异步拷贝任务投递至 NPUQueue，与 AI Core 计算流重叠执行。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · CUDA recordStream 与事件收割",
+        "title": "跨流防踩踏闭环与图捕获期 DAG 复用（CUDACachingAllocator.cpp）",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "lines": "2738-2769, 2809-2829, 2891-2905, 5168-5247",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>在不牺牲同流 FIFO 零同步复用的前提下，彻底消除跨流异步访问引发的显存提前复用踩踏，并在 CUDA Graph 捕获期免事件查询实现安全图内复用。</p><p><strong>核心控制流：</strong>1）<code>recordStream</code> 忽略原分配流，将其余使用流登记进 <code>block-&gt;stream_uses</code>；2）<code>free_locked</code> 发现 <code>stream_uses</code> 非空时，普通模式调用 <code>insert_events</code> 向各使用流插 <code>cudaEventRecord</code> 挂起回收，图捕获期则记录终端节点 <code>free markers</code>；3）<code>process_events</code> 按流队首非阻塞 <code>cudaEventQuery</code>，全部事件就绪（<code>event_count == 0</code>）才真正 <code>free_block</code> 归池合块。</p>",
+        "code": "// 1. 登记外部流对该显存块的使用关系（防止主线程提前归池导致跨流覆写）\nvoid recordStream(Block* block, cuda::CUDAStream stream) {\n  std::lock_guard<std::recursive_mutex> lock(mutex);\n  if (stream.stream() == block->stream) {\n    // 同一流上的使用由硬件 GPFIFO 天然保序，无需任何事件同步，直接忽略\n    return;\n  }\n  block->stream_uses.insert(stream); // 记入外部使用流集合\n}\n\n// 2. 释放路径（free_locked 节选）：区分单流直接归池 vs 跨流挂起插事件\nif (!block->stream_uses.empty()) {\n  if (is_capture_context()) [[unlikely]] {\n    if (CUDAAllocatorConfig::graph_capture_record_stream_reuse()) {\n      // 图捕获期禁止 cudaEventQuery：记录各流当前 DAG 终端节点作为静态释放标记\n      deferred_blocks.emplace(block, record_free_markers(block));\n    } else {\n      deferred_blocks.emplace(block, std::vector<cudaGraphNode_t>{});\n    }\n  } else {\n    insert_events(block); // 常规模式：向每个外部流记录硬件 Event 并推迟归池\n  }\n} else {\n  free_block(block, context); // 仅在原分配流使用过，立刻安全归池并合块\n}\n\n// 3. 为所有登记的外部流插入硬件完成事件\nvoid insert_events(Block* block) {\n  stream_set streams(std::move(block->stream_uses));\n  for (auto& stream : streams) {\n    EventPool::Event event = create_event_internal(stream.device_index());\n    C10_CUDA_CHECK(cudaEventRecord(*event, stream.stream())); // 在外部流打点\n    block->event_count++;                                     // 递增未决事件计数\n    cuda_events[stream].emplace_back(std::move(event), block);\n  }\n}\n\n// 4. 非阻塞事件收割：按流顺序查队首，全部就绪后才真正归池复用\nvoid process_events(const std::shared_ptr<GatheredContext>& context) {\n  for (auto it = cuda_events.begin(); it != cuda_events.end();) {\n    while (!it->second.empty()) {\n      auto& e = it->second.front();\n      EventPool::Event event = std::move(e.first);\n      Block* block = e.second;\n      cudaError_t err = C10_CUDA_ERROR_HANDLED(cudaEventQuery(*event));\n      if (err == cudaErrorNotReady) {\n        (void)cudaGetLastError();      // 清除 NotReady 错误状态\n        e.first = std::move(event);    // 归还事件所有权，同流后续必然未完故立刻 break\n        break;\n      }\n      block->event_count--;\n      if (block->event_count == 0) {\n        free_block(block, context);    // 所有外部流均已完工，安全归池与相邻合块\n      }\n      it->second.pop_front();\n    }\n    it = it->second.empty() ? cuda_events.erase(it) : ++it;\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2 · 昇腾延迟收割、VMM 与 OOM 自救",
+        "title": "NPUCachingAllocator 选块前收割、物理句柄缓存与 OOM 重试链（NPUCachingAllocator.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUCachingAllocator.cpp",
+        "lines": "433-484, 581-611, 1303-1375, 1784-1802",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>化解昇腾多流事件积压查询开销与合块悬垂指针风险，通过解映射物理句柄缓存消除 VMM 重复分配系统调用，并在 OOM 终极自救时严谨协调 <code>NPUQueue</code> 排空与 <code>NPUWorkspaceAllocator</code> 算子工作区清理。</p><p><strong>核心控制流与容错权衡：</strong>1）<code>multi_stream_lazy_reclaim</code> 必须在 <code>get_free_block</code> 之前先收割（防相邻块合并误删未置 <code>allocated=true</code> 的出池块）；2）<code>ExpandableSegment</code> 解映射时把物理句柄存入 <code>pool-&gt;free_physical_handles_</code>，下次扩张零分配直接重映射；3）终极 OOM 重试前必用 <code>UnlockGuard</code> 临时解锁再做 <code>npuSynchronizeDevice</code> 防死锁；4）<code>eraseStream</code> 支持同步后主动消事件即时回收。</p>",
+        "code": "// 1. 多流延迟回收安全顺序：必须在选块前收割，防邻块合并破坏未标记出池块指针\nconst bool lazy_reclaim = NPUAllocatorConfig::multi_stream_lazy_reclaim() && C10_LIKELY(!has_active_captures);\nbool reaped = false;\nif (lazy_reclaim) {\n  size_t sum = 0;\n  for (auto it = npu_events.begin(); it != npu_events.end(); ++it) {\n    sum += it->second.size();\n  }\n  if (sum > kLazyQuerySize) {      // 积压事件超 512 项才统一收割\n    process_events(context);\n    reaped = true;\n  }\n}\nbool block_found = get_free_block(params) ||\n    (trigger_free_memory_callbacks(params) && get_free_block(params));\nif (lazy_reclaim && !block_found && !reaped) {\n  process_events(context);         // 池中无块且尚未收割，安全补收一次再找\n  block_found = get_free_block(params);\n}\n\n// 2. 终极 OOM 重试链：必须先临时解锁再全设备同步（防死锁），并清空 Workspace\nif (!block_found && !params.oom_rejection_info.rejected && C10_LIKELY(!is_capture_context())) {\n  {\n    UnlockGuard guard(lock);       // 关键：放开分配器锁，严守锁序避免同步/GIL 死锁\n    c10_npu::npuSynchronizeDevice(true); // 先清空 NPUQueue 再等待设备硬件完成\n  }\n  c10_npu::NPUWorkspaceAllocator::emptyCache(device, true); // 释放算子工作空间缓存\n  block_found = (release_cached_blocks(true, context, true) && alloc_block(params, true, context, lock));\n}\n\n// 3. ExpandableSegment 解映射缓存物理句柄与下次映射复用\n// --- unmapHandles 中解映射：传入 pool 时不调 AclrtFreePhysical，直接缓存句柄 ---\nfor (auto i : c10::irange(begin, end)) {\n  Handle h = handles_.at(i).value();\n  handles_.at(i) = c10::nullopt;\n  NPU_CHECK_ERROR(c10_npu::acl::AclrtUnmapMem((char*)ptr_ + segment_size_ * i, getHcclComm()));\n  if (!pool) {\n    NPU_CHECK_ERROR(c10_npu::acl::AclrtFreePhysical(h.handle)); // 强制还给驱动\n  } else {\n    pool->free_physical_handles_.push_back(h.handle);           // 留存供下次零分配重映射\n  }\n}\n\n// 4. 昇腾独有：显式流同步后主动擦除跨流登记并立即归池，遏制显存膨胀\nvoid eraseStream(Block* block, c10_npu::NPUStream stream) {\n  std::shared_ptr<c10::GatheredContext> context = maybeGatherContext(RecordContext::ALL);\n  std::lock_guard<std::recursive_mutex> lock(mutex);\n  block->stream_uses.erase(stream);\n  for (auto it = npu_events[stream].begin(); it != npu_events[stream].end();) {\n    if (block != it->second) { it++; continue; }\n    it = npu_events[stream].erase(it);\n    block->event_count--;\n    if (block->event_count == 0) {\n      free_block(block, context);  // 无需等待下一次轮询，立即归池合并\n      break;\n    }\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 3 · 昇腾 NPUMemorySwap 异步换出",
+        "title": "四向拷贝封装与 NPUQueue 异步 DMA 卸载（NPUMemorySwap.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUMemorySwap.cpp",
+        "lines": "22-48",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>在大模型长上下文或超大激活超出 HBM 容量时，提供统一、零阻塞的显存换出（D2H）与换入（H2D）底层原语，令 PCIe DMA 搬运与 AI Core 矩阵计算在独立流上高度并行。</p><p><strong>核心控制流与工程前提：</strong><code>memory_swap</code> 完成源/目标指针非空、字节数大于零与方向枚举 <code>[0, 3]</code> 校验后，映射为标准 <code>aclrtMemcpyKind</code>，随后通过 <code>LaunchAsyncCopyTask</code> 将拷贝任务投入 <code>NPUQueue</code> 当前流（需由调用方提前切换至独立数据搬运流并确保主机端使用锁页内存，否则普通未注册主机内存将触发同步等待流退化）。</p>",
+        "code": "namespace at_npu {\nnamespace native {\n\n// 昇腾统一显存换出/换入底层入口：非阻塞投递至 NPUQueue 异步拷贝通道\nvoid memory_swap(void* dst, size_t dst_len, void* src, size_t src_len, int type) {\n  // 1. 严格参数边界检查：拒绝空指针、零长度和越界拷贝方向\n  TORCH_CHECK(dst != nullptr, \"dst is nullptr\", PTA_ERROR(ErrCode::PTR));\n  TORCH_CHECK(src != nullptr, \"src is nullptr\", PTA_ERROR(ErrCode::PTR));\n  TORCH_CHECK(dst_len > 0, \"expect dst_len > 0, but got: \", dst_len, PTA_ERROR(ErrCode::VALUE));\n  TORCH_CHECK(src_len > 0, \"expect src_len > 0, but got: \", src_len, PTA_ERROR(ErrCode::VALUE));\n  TORCH_CHECK(type >= 0 && type <= 3, \"expect type in [0, 3], but got: \", type, PTA_ERROR(ErrCode::VALUE));\n\n  // 2. 将轻量整型枚举映射为 AscendCL 四向拷贝方向常量\n  aclrtMemcpyKind kind = aclrtMemcpyKind::ACL_MEMCPY_HOST_TO_HOST;\n  switch (type) {\n    case 0:\n      kind = aclrtMemcpyKind::ACL_MEMCPY_HOST_TO_HOST;    // 主机 → 主机\n      break;\n    case 1:\n      kind = aclrtMemcpyKind::ACL_MEMCPY_HOST_TO_DEVICE;  // 换入：主机 DRAM → NPU HBM\n      break;\n    case 2:\n      kind = aclrtMemcpyKind::ACL_MEMCPY_DEVICE_TO_HOST;  // 换出：NPU HBM → 主机 DRAM\n      break;\n    case 3:\n      kind = aclrtMemcpyKind::ACL_MEMCPY_DEVICE_TO_DEVICE; // 设备 → 设备片内/片间搬运\n      break;\n    default:\n      break;\n  }\n\n  // 3. 封装为 ASYNC_MEMCPY 任务压入当前流 NPUQueue，由后台 acl_thread 下发至 SDMA 引擎\n  NPU_CHECK_ERROR(c10_npu::queue::LaunchAsyncCopyTask(dst, dst_len, src, src_len, kind));\n}\n\n} // namespace native\n} // namespace at_npu"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "q1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在 NPUCachingAllocator 中，无论何种昇腾芯片型号与 CANN 版本，分配器都会永久固定为每次显存申请附加 32 字节尾部填充以防算子越界读。",
+        "ans": "F",
+        "ok": "判断正确！源码 AddPadSize() 明确检测芯片与 CANN 版本：从 Ascend 950 且 CANN >= 9.1.0 起，32 字节尾部填充自动清零（add_size = 0）。",
+        "bad": "判断错误。仅在旧代际芯片或旧版 CANN 上附加 32 字节填充；Ascend 950 配合 CANN 9.1.0 及以上版本已无需该填充。"
+      },
+      {
+        "id": "q2",
+        "k": "K2",
+        "pts": 2,
+        "text": "若张量 B 在流 S0 上分配并计算完成，随后仅继续在同一条流 S0 上被后续算子消费并立刻释放，此时无需调用 recordStream 也不会发生异步显存踩踏。",
+        "ans": "T",
+        "ok": "判断正确！同一条流上的任务在硬件队列（GPFIFO / Stars SQ）中严格按 FIFO 顺序执行，同流复用天然安全；recordStream 对原分配流本身也会直接短路忽略。",
+        "bad": "判断错误。缓存分配器按流隔离空闲红黑树，同流复用依托硬件流内 FIFO 顺序保证绝对安全，只有跨流使用时才必须调用 recordStream。"
+      },
+      {
+        "id": "q3",
+        "k": "K3",
+        "pts": 2,
+        "text": "开启 NPUCachingAllocator 的多流延迟回收（multi_stream_lazy_reclaim）后，应当先调用 get_free_block 选出空闲块，再执行 process_events 收割积压事件，以最大化命中速度。",
+        "ans": "F",
+        "ok": "判断正确！先选块后收割会导致严重内存破坏：刚出池的块尚未标记 allocated=true，收割其相邻块触发 try_merge_blocks 会把出池块误当空闲块吞并 delete！必须先收割再选块。",
+        "bad": "判断错误。这正是 NPUCachingAllocator 源码注释中重点警示的并发破坏缺陷：选块前必须先检查积压（超 512 项）完成收割，绝不能在持有未定案出池块时执行 process_events。"
+      },
+      {
+        "id": "q4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Expandable Segments（可扩展虚拟段）模式下，为每条流预留 9/8 倍设备总显存大小的虚拟地址空间会立刻占据对应容量的物理 HBM，导致多流场景启动即 OOM。",
+        "ans": "F",
+        "ok": "判断正确！VMM 虚实解耦阶段调用 ReserveMemAddress 仅保留连续虚拟地址区间，不占用任何物理 HBM；物理页仅在后续按 2MiB/20MiB 粒度实际映射时才消耗。",
+        "bad": "判断错误。预留虚拟地址空间（cuMemAddressReserve / AclrtReserveMemAddress）不消耗物理显存，只在按需 map 物理页时才实际占用 HBM（但极端多流场景需注意虚拟地址空间 VSZ 上限）。"
+      },
+      {
+        "id": "q5",
+        "k": "K5",
+        "pts": 2,
+        "text": "NPUMemorySwap 的 memory_swap 接口通过将拷贝封装为异步任务投递进 NPUQueue，使显存换出（D2H）和换入（H2D）得以在独立流上与 AI Core 计算并行重叠。",
+        "ans": "T",
+        "ok": "判断正确！memory_swap 映射方向后直接调用 LaunchAsyncCopyTask 进入 NPUQueue，搭配独立流和锁页内存即可实现 DMA 搬运与计算重叠。",
+        "bad": "判断错误。NPUMemorySwap.cpp 的实现核心正是调用 c10_npu::queue::LaunchAsyncCopyTask，而非同步阻塞拷贝。"
+      },
+      {
+        "id": "q6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 CUDA Graph 或 ACLGraph 捕获结束后，一旦用户释放了对应的图对象引用，分配器必须立刻把该图 PrivatePool 中的所有显存块归还给底层驱动，否则必然发生显存泄漏。",
+        "ans": "F",
+        "ok": "判断正确！多个图可能共享同一个 PrivatePool，且用户外部可能仍持有图输出张量引用，因此分配器用 use_count 引用计数追踪，仅当计数归零才将池标为可释放（graph_pools_freeable）。",
+        "bad": "判断错误。PrivatePool 可能被多张捕获图共享或仍有活跃输出张量，只有 releasePool 将 use_count 减至 0 后才允许在后续回收中逐步释放未切分空闲块。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "q7",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 CUDACachingAllocator 与 NPUCachingAllocator 的双池规格路由与防碎片策略，下列哪项表述准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 小于等于 1 MiB 的请求进入小池并按 2 MiB 整段向驱动申请；1~10 MiB 请求进入大池并默认按 20 MiB 整段申请"
+          },
+          {
+            "v": "B",
+            "t": "B. 尺寸大于等于 max_split_size 的超大空闲块会被优先切分成多个 2 MiB 小块以加速小张量分配"
+          },
+          {
+            "v": "C",
+            "t": "C. 在昇腾开启 1 GiB 巨页策略（page_size:1g）后，小池（small_blocks）也会同步强制改用 1 GiB 巨页分配"
+          },
+          {
+            "v": "D",
+            "t": "D. 空闲块红黑树仅按块大小排序，任何流均可直接零同步捞取其他流刚释放的同尺寸空闲块"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！1 MiB 为大小池分界（小池 2 MiB、大池 1~10 MiB 用 20 MiB）；超大块严禁切分（排除 B）；小池强制降级为 HUGE_FIRST 不使用 1G 巨页（排除 C）；红黑树按流隔离（排除 D）。",
+        "bad": "解析：对照 NPUCachingAllocator.cpp 源码，小池绝不启用 1G 巨页（GetCachingAllocPolicy 显式判断 is_small_pool 返回 HUGE_FIRST），超大块严禁切分，空闲池严格绑定原流。"
+      },
+      {
+        "id": "q8",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "某分布式训练任务中，流 S0 计算完梯度张量 G 后，流 S1 通过硬件 Event 等待 S0 完毕并异步发起 AllReduce 读取 G，但代码漏调了 G.record_stream(S1)。若主线程随即释放 Python 变量 G 并继续在 S0 上分配新激活张量，最可能出现什么现象？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 驱动层自动捕获跨流地址冲突并立即抛出 OutOfMemoryError"
+          },
+          {
+            "v": "B",
+            "t": "B. G 的物理显存立刻回到 S0 空闲树并被新激活张量覆写，导致 S1 读到脏数据、训练 Loss 静默发散或出现 NaN"
+          },
+          {
+            "v": "C",
+            "t": "C. 分配器自动触发全设备同步等待 S1 完成 AllReduce，仅导致轻微性能下降"
+          },
+          {
+            "v": "D",
+            "t": "D. S1 的 AllReduce 任务会被 NPUQueue 自动丢弃并置仓库为 UCE_EXIT 状态"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！漏调 recordStream 导致 G 的 stream_uses 为空，free(G) 立刻把地址放回 S0 池，S0 新算子随即覆盖 S1 尚未读完的数据，造成隐蔽极深的静默数值踩踏。",
+        "bad": "解析：缓存分配器无法凭空感知跨流算子对裸指针的引用，漏调 recordStream 既不会报错也不会自动同步，而是直接引发异步 Use-After-Free 静默数据污染。"
+      },
+      {
+        "id": "q9",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）针对多流 recordStream 引发的显存水位膨胀及图捕获期禁止事件查询的难题，PyTorch CUDA 与 torch_npu 源码中分别采用了哪些真实工程优化？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. torch_npu 提供 eraseStream 接口，在确认跨流已显式同步后主动注销流登记与未决事件，立即归池合块"
+          },
+          {
+            "v": "B",
+            "t": "B. torch_npu 提供 multi_stream_lazy_reclaim 开关，仅当待查事件积压超过 kLazyQuerySize（512）或池内无块时才在选块前收割"
+          },
+          {
+            "v": "C",
+            "t": "C. PyTorch CUDACachingAllocator 在图捕获期支持基于 DAG 终端节点反向 DFS 检查释放标记（free_safe_blocks_in_capture），免事件查询安全图内复用"
+          },
+          {
+            "v": "D",
+            "t": "D. 两套分配器在图捕获期间都会每 10 个算子自动插入一次设备全局同步以释放跨流事件队列"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B 精准对应 NPUCachingAllocator.cpp 的真实优化，C 对应 CUDACachingAllocator.cpp 的图捕获 DAG 拓扑复用；图捕获期严禁设备同步与 EventQuery（排除 D）。",
+        "bad": "解析：图捕获期间执行设备同步或 EventQuery 属于非法操作会直接破坏捕获状态（D 错误）；A、B、C 均为两大仓库的真实源码优化。"
+      },
+      {
+        "id": "q10",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在 NPUCachingAllocator 遭遇显存不足进入 OOM 自救重试链及 VMM 可扩展段回收流程时，下列哪些实现细节是源码中真实存在的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 终极重试释放缓存块前，先使用 UnlockGuard 临时释放分配器递归锁，再调用 npuSynchronizeDevice 排空 NPUQueue 并等待设备完工"
+          },
+          {
+            "v": "B",
+            "t": "B. 在释放默认缓存池前，还会同步调用 NPUWorkspaceAllocator::emptyCache 清空算子工作空间缓存"
+          },
+          {
+            "v": "C",
+            "t": "C. ExpandableSegment 解映射时若未要求强制释放物理页，可将 aclrtDrvMemHandle 暂存入 BlockPool::free_physical_handles_ 供下次扩张零分配重映射"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启 throw_on_npumalloc_oom 后，若累加显存超出单进程显存比例阈值则提前拒批返回空指针，避免打穿驱动触发致命设备中止"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "全对！这四项精准覆盖了 NPUCachingAllocator.cpp 的解锁防死锁同步、Workspace 联动清理、VMM 物理句柄复用及前置限额护栏四大硬核细节。",
+        "bad": "解析：A、B、C、D 四项均 100% 源自 NPUCachingAllocator.cpp 源码，漏选任何一项均不得分。"
+      },
+      {
+        "id": "q11",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "某工程师使用 NPUMemorySwap 的 memory_swap 将 NPU 上 2 GiB 激活张量换出到主机端普通 malloc 分配的未注册分页内存中，期望与 AI Core 反向计算完全并行，但实测发现拷贝流与主线程出现严重卡顿。最可能的底层根因是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. memory_swap 仅支持 D2D 拷贝，不支持 D2H 方向"
+          },
+          {
+            "v": "B",
+            "t": "B. 未注册的普通分页主机内存无法被硬件 DMA 安全异步访问，底层退化为同步等待流拷贝完成，丧失异步重叠"
+          },
+          {
+            "v": "C",
+            "t": "C. memory_swap 强制要求每次拷贝长度必须小于 2 MiB，超大张量会触发死循环"
+          },
+          {
+            "v": "D",
+            "t": "D. NPUQueue 队列不允许放入 ASYNC_MEMCPY 类型的任务结构体"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！异步 DMA 要求主机物理页固定不换出，普通未注册 malloc 内存会触发 CachingHostAllocator 中的 process_unregistered_mem_location_type 强制同步流，破坏计算与换出重叠。",
+        "bad": "解析：memory_swap 完整支持 H2H/H2D/D2H/D2D 四向并经 NPUQueue 异步派发；但主机端必须使用锁页内存，否则驱动/运行时被迫退化为同步拷贝以防页表失效。"
+      },
+      {
+        "id": "q12",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "当昇腾集群中某张 NPU 卡的 HBM 发生硬件多比特不可纠正错误（UCE）后，NPUCachingAllocator::checkUceInMemPool 的核心作用是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 立即软件重算该地址上的神经网络梯度以修复硬件比特翻转"
+          },
+          {
+            "v": "B",
+            "t": "B. 扫描全池显存块找出与驱动上报故障区间重叠的块，将其 is_safe 标记置为 false 并设置全局数据不安全标志，供上层容错框架精准隔离"
+          },
+          {
+            "v": "C",
+            "t": "C. 自动将该 NPU 上所有张量静默迁移到另一张 GPU 卡继续训练"
+          },
+          {
+            "v": "D",
+            "t": "D. 永久关闭该进程的缓存显存池并切换为每次算子调用直调 aclrtMalloc"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！checkUceInMemPool 通过地址区间重叠检测定位受 UCE 影响的显存块，打上 is_safe=false 标记并置全局不安全标志，形成软硬协同坏块隔离闭环。",
+        "bad": "解析：分配器无法靠软件凭空修复已损坏的 HBM 硬件数据，其核心职责是精准标识受损显存块边界（is_safe=false）以便上层 NPURecovery 隔离与重加载恢复。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "q13",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "CUDA 与昇腾缓存分配器均以 ______ 作为小池与大池的分界线；昇腾大池开启 1 GiB 巨页配置后，底层将使用策略常量 ______ 申请物理显存以降低 TLB 缺失率。",
+        "blanks": [
+          {
+            "ph": "填写大小池分界尺寸",
+            "std": "1 MiB",
+            "accept": [
+              "1 MiB",
+              "1MB",
+              "1048576",
+              "1048576字节",
+              "1M"
+            ]
+          },
+          {
+            "ph": "填写 1G 巨页策略名或中文描述",
+            "std": "ACL_MEM_MALLOC_HUGE1G_ONLY",
+            "accept": [
+              "ACL_MEM_MALLOC_HUGE1G_ONLY",
+              "HUGE1G_ONLY",
+              "1G大页策略",
+              "1G巨页"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q14",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "跨流使用显存块时调用 recordStream 会将外部流记入块的 ______ 集合；待主线程释放该块后，分配器向各外部流插入硬件事件，直到事件轮询使块的 ______ 字段减为 0 时才真正归池并合块。",
+        "blanks": [
+          {
+            "ph": "填写流使用集合字段名",
+            "std": "stream_uses",
+            "accept": [
+              "stream_uses",
+              "流使用集合"
+            ]
+          },
+          {
+            "ph": "填写未决事件计数字段名",
+            "std": "event_count",
+            "accept": [
+              "event_count",
+              "事件计数",
+              "未决事件数"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q15",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 torch_npu 中，当用户已显式同步外部流并希望立刻消除 recordStream 带来的显存滞后膨胀，可调用 ______ 接口注销流占用；而开启延迟回收开关后，待查事件积压超过 ______ 项时会在选块前触发统一收割。",
+        "blanks": [
+          {
+            "ph": "填写主动擦除流接口名",
+            "std": "eraseStream",
+            "accept": [
+              "eraseStream",
+              "erase_stream"
+            ]
+          },
+          {
+            "ph": "填写 kLazyQuerySize 数值",
+            "std": "512",
+            "accept": [
+              "512",
+              "512项",
+              "kLazyQuerySize"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q16",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "Expandable Segments 默认为每条流预留设备总显存 ______ 倍的连续虚拟地址空间；NPUCachingAllocator 在终极 OOM 回收同步清队后，除了释放默认缓存池外，还会同步清空专属的算子工作空间池 ______ 。",
+        "blanks": [
+          {
+            "ph": "填写预留虚址倍率（分数）",
+            "std": "9/8",
+            "accept": [
+              "9/8",
+              "1.125",
+              "1又1/8",
+              "1 1/8"
+            ]
+          },
+          {
+            "ph": "填写工作空间分配器类名",
+            "std": "NPUWorkspaceAllocator",
+            "accept": [
+              "NPUWorkspaceAllocator",
+              "WorkspaceAllocator",
+              "算子工作空间分配器"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q17",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "NPUMemorySwap 的 memory_swap 函数中，方向参数 type=2 对应设备到主机换出（______）；函数最终调用 ______ 将拷贝压入异步任务队列以实现与计算重叠。",
+        "blanks": [
+          {
+            "ph": "填写 D2H 拷贝方向常量或简写",
+            "std": "ACL_MEMCPY_DEVICE_TO_HOST",
+            "accept": [
+              "ACL_MEMCPY_DEVICE_TO_HOST",
+              "D2H",
+              "DeviceToHost",
+              "设备到主机"
+            ]
+          },
+          {
+            "ph": "填写异步拷贝发射函数名",
+            "std": "LaunchAsyncCopyTask",
+            "accept": [
+              "LaunchAsyncCopyTask",
+              "c10_npu::queue::LaunchAsyncCopyTask"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q18",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "图捕获期间，分配器将新申请的显存路由至专属的 ______ 以防烘焙地址被 Eager 覆写；昇腾分配器通过扫描故障区间并将受损块的 ______ 标志置为 false 来隔离 HBM UCE 硬件错误。",
+        "blanks": [
+          {
+            "ph": "填写图私有内存池类名或中文名",
+            "std": "PrivatePool",
+            "accept": [
+              "PrivatePool",
+              "图私有池",
+              "私有内存池",
+              "图私有内存池"
+            ]
+          },
+          {
+            "ph": "填写块安全标志字段名",
+            "std": "is_safe",
+            "accept": [
+              "is_safe",
+              "安全标志",
+              "安全标记"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "q19",
+        "title": "多流 recordStream 并发安全机理与显存膨胀综合治理",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "prompt": "在大模型流水线并行与通信计算重叠训练中，张量频繁在计算流 S0 与集合通信流 S1 之间流转。请系统回答：（1）完整推演 recordStream 从登记、主线程 free 挂起到 process_events 轮询归池合块的全过程；（2）分析为何大量使用 recordStream 会造成显存峰值虚高，并对比 torch_npu 的 eraseStream / multi_stream_lazy_reclaim 与 PyTorch CUDA 图捕获期 DAG 静态复用分别如何化解这一痛点；（3）解释为何延迟回收必须在选块之前收割，否则会产生什么致命缺陷。",
+        "demo": "（1）recordStream 安全闭环：当流 S0 分配的块 B 被流 S1 异步使用时，调用 recordStream(S1) 将 S1 记入 B.stream_uses（若为原流 S0 则直接跳过）。当主线程释放 B 调用 free(B) 时，因 stream_uses 非空，B 不归还 S0 空闲红黑树，而是遍历 stream_uses 向 S1 记录硬件 Event 并递增 B.event_count，压入 S1 的事件队列。后续 malloc 调用 process_events 对各流事件队首非阻塞查询（遇未就绪即停），就绪则递减 event_count，直至 event_count == 0 才执行 free_block 归还 S0 空闲树并与左右空闲块合并。\n（2）膨胀根因与双平台破局：由于事件仅在后续 malloc 轮询时异步回收，且图捕获期严禁 EventQuery，许多实际上已通过流间同步结束使用的块滞留在事件队列中迟迟无法复用，导致显存虚高。对此，torch_npu 提供 eraseStream 在显式同步后主动擦除流登记和事件并立刻归池，以及 multi_stream_lazy_reclaim（积压超 512 项或无块时批量收割）减少查询开销；而 PyTorch CUDA 在图捕获期引入 free_safe_blocks_in_capture，释放时记下 DAG 终端释放标记，新分配时从当前终端反向 DFS，若所有释放标记皆为前驱即免 EventQuery 当场安全图内复用。\n（3）选块前收割的并发安全原因：get_free_block 仅将选中块移出红黑树，尚未进入 alloc_found_block 将其 allocated 置为 true。若此时先执行 process_events 回收其物理相邻块，try_merge_blocks 会看到该出池块 allocated==false、event_count==0 而误以为其仍在空闲池中，将其合并吞噬并 delete 销毁，导致返回给调用方的 Block* 变为悬垂野指针引发崩溃！因此在选块前先判定积压并完成收割可彻底根除此竞态。",
+        "rubric": [
+          {
+            "id": "r19_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "准确写出 recordStream 登记 stream_uses、free 挂起插 Event、process_events 轮询至 event_count==0 才 free_block 合块全流程（4分）"
+          },
+          {
+            "id": "r19_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "指出显存膨胀根因，并完整对比 torch_npu 的 eraseStream/懒收割与 CUDA 图捕获期 DAG 反向 DFS 复用策略（4分）"
+          },
+          {
+            "id": "r19_3",
+            "k": "K3",
+            "pts": 4,
+            "label": "精准阐明先选块后收割导致未置 allocated=true 的块被 try_merge_blocks 吞并 delete 的悬垂指针机理（4分）"
+          }
+        ]
+      },
+      {
+        "id": "q20",
+        "title": "动态 Batch 碎片型 OOM 根因与 VMM Expandable Segments 调优剖析",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K4"
+        ],
+        "prompt": "某长上下文大模型在线服务在运行数小时后突发 OOM，报错信息显示：“64.00 GiB total capacity; 41.20 GiB already allocated; 1.10 GiB free; 61.50 GiB reserved in total by PyTorch”。请诊断：（1）为何明明有超过 20 GiB 已保留未分配显存却仍无法满足一次 2 GiB 的大张量申请？（2）解释 max_split_size 与 Expandable Segments（VMM）分别如何从软件策略和硬件页表映射两层化解该问题，并说明昇腾在 ExpandableSegment 解映射时的物理句柄复用设计；（3）说明为什么在昇腾开启 HCCL 零拷贝时要收紧小池和非默认流大池的虚址预留量。",
+        "demo": "（1）碎片型 OOM 诊断：总保留 61.50 GiB 远超已分配 41.20 GiB，说明约 20.30 GiB 显存被锁死在“已切分的离散段残片（inactive_split_bytes）”中。在变长 Batch 推理下，多次向驱动申请的离散段各自部分被小/中张量占据，每段虽有空洞但因仍含存活子块而无法整体释放还给驱动；不同离散段虚拟地址不连续，因此无法拼出连续 2 GiB 大块。\n（2）两层化解策略：① 软件切分护栏：设置合适的 max_split_size_mb，禁止大于该阈值的整段大块被小请求剁碎，保证 OOM 时可将超大未切分块整体释放给驱动；② VMM 可扩展段：启用 expandable_segments:True 后，每条流一次性预留 9/8 总显存的连续虚址空间，按 2MiB/20MiB 粒度按需将物理页映射进同一连续虚址且优先回填低地址空洞，所有分配在虚址上天然紧邻合并；OOM 时只需解映射空洞物理页并重映射到新位置，彻底消灭跨段不可合并碎片。昇腾更进一步在 BlockPool 维护 free_physical_handles_ 缓存解映射后的 aclrtDrvMemHandle，下次扩张直接 AclrtMapMem 复用，跳过高昂的物理页分配。\n（3）HCCL 零拷贝虚址收紧原因：HCCL 通信域注册零拷贝共享地址空间存在硬件/驱动级虚拟地址窗口上限，若每条流的小池和众多非默认流大池都按 9/8 总显存粗放预留，很快会打穿 HCCL 虚址配额；因此 NPUCachingAllocator 在开启 HCCL 零拷贝时将小池限制在 2 GiB、非默认流大池限制在 10 GiB 以保障虚址充裕。",
+        "rubric": [
+          {
+            "id": "r20_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确从 reserved(61.5G) >> allocated(41.2G) 识别出离散段部分占用导致的碎片型 OOM 与不可归还原因（4分）"
+          },
+          {
+            "id": "r20_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "讲清 max_split_size 禁切大块、VMM 9/8 虚址预留 + 2M/20M 按需映射低址回填，以及昇腾 free_physical_handles_ 缓存重映射（5分）"
+          },
+          {
+            "id": "r20_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确说明开启 HCCL 零拷贝时为防止打穿通信域虚址配额而将小池/非默认流大池分别限制为 2 GiB / 10 GiB（3分）"
+          }
+        ]
+      },
+      {
+        "id": "q21",
+        "title": "NPUCachingAllocator OOM 终极自救锁序与 NPUMemorySwap 工程落地",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "请结合 NPUCachingAllocator.cpp 与 NPUMemorySwap.cpp 源码分析：（1）当常规分配与局部回收失败进入终极 OOM 重试时，为何 NPUCachingAllocator 必须先使用 UnlockGuard 释放分配器互斥锁再调用 npuSynchronizeDevice，且还要额外清空 NPUWorkspaceAllocator？（2）若要基于 NPUMemorySwap 设计一套“前向层间冷激活异步换出、反向提前预取换入”的显存卸载方案，请列出必须满足的三项运行时工程前提以防性能退化或数据竞争。",
+        "demo": "（1）OOM 终极自救设计机理：① 必须先解锁再同步：npuSynchronizeDevice 会调用 MakeSureQueueEmpty 排空 NPUQueue 并等待设备完工；而在等待过程中可能涉及释放/重获 Python GIL（如配合旧版 aclop 编译）或回调其他线程，如果此时一直死握分配器递归锁，极易与“另一线程先拿 GIL 再析构张量请求分配器锁”形成 AB-BA 循环死锁（源码明确要求全局锁序必为 GIL → Allocator Lock）。② 必须清空 NPUWorkspaceAllocator：昇腾众多高算力融合算子（如 FlashAttention、MatMul）的临时工作空间由独立的 NPUWorkspaceAllocator 单独缓存管理，往往占用数 GiB HBM；在默认缓存池 OOM 终极自救前同步清空工作空间池，能立刻腾出可观物理显存避免误报 OOM。\n（2）基于 NPUMemorySwap 的异步卸载三项工程前提：① 独立流与硬件事件同步：换出（D2H, type=2）与换入（H2D, type=1）必须提交在独立于主计算流的辅助 DMA 流上，通过 Event record/wait 确保主计算流写完该层激活后才启动换出、换入完成后才启动反向计算，并对涉及的跨流张量调用 recordStream 防止提前复用踩踏；② 宿主侧必须使用锁页内存（Pinned Memory）：普通未注册 malloc 主机内存会导致底层退化为同步等待流，彻底丧失计算与 PCIe DMA 并行重叠；③ 保持 NPUQueue 异步开启且避免频繁触发 MakeSureQueueEmpty：确保 memory_swap 封装的 ASYNC_MEMCPY 任务平滑经后台 acl_thread 下发至 SDMA 引擎，不人为插入全设备同步气泡。",
+        "rubric": [
+          {
+            "id": "r21_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "阐明 UnlockGuard 放锁再做 npuSynchronizeDevice 的防锁序反转死锁（GIL→Allocator Lock）根因（4分）"
+          },
+          {
+            "id": "r21_2",
+            "k": "K4",
+            "pts": 2,
+            "label": "指出 NPUWorkspaceAllocator 独立缓存算子临时工作区，OOM 前清空可释放大块物理显存（2分）"
+          },
+          {
+            "id": "r21_3",
+            "k": "K5",
+            "pts": 6,
+            "label": "完整给出独立搬运流+Event/recordStream 保序、宿主锁页内存防同步退化、保持异步队列无多余清队三项前提（6分）"
+          }
+        ]
+      },
+      {
+        "id": "q22",
+        "title": "图捕获私有内存池检查点恢复与集群 UCE 坏块隔离架构设计",
+        "pts": 10,
+        "ks": [
+          "K6",
+          "K1"
+        ],
+        "prompt": "请分析在大规模推理与训练生产环境中：（1）为何树状连续捕获多个分叉子图（例如共享前缀图 A→B 后分别捕获分支 C 和分支 D）时，仅仅依赖 PrivatePool 还不够，必须引入 getCheckpointState 与 setCheckpointPoolState？（2）结合 NPUCachingAllocator 的 1 GiB 巨页策略与 checkUceInMemPool 机制，讨论开启超大页与发生硬件 UCE 坏块隔离之间的权衡与协同应对思路。",
+        "demo": "（1）树状分叉图为何需要检查点快照：PrivatePool 保证了图内烘焙的虚拟地址不被外部 Eager 覆写；但重放图 A→B 时，分配器并不真正运行 malloc/free，所以私有池的软件账本依然停留在上一次捕获完 C 时的状态，无法感知当前正在重放的 A→B 输出张量依然存活！如果此时直接开始捕获分支 D，分配器可能会把 A→B 输出张量占用的块当成“空闲块”重新分配给 D 导致覆写。通过 getCheckpointState 在 B 捕获结束时拍下各段内部每个子块地址、大小与 allocated 状态的快照，并在捕获 D 之前调用 setCheckpointPoolState 清掉旧态、按快照精确重建分块与存活标记，即可安全复用共享私有池且绝不踩踏上游活跃输出。\n（2）1 GiB 巨页与 UCE 坏块隔离的权衡与协同：开启 1 GiB 巨页策略（ACL_MEM_MALLOC_HUGE1G_ONLY）能极大减少千亿权重和大 KV Cache 的 TLB 缺失率、提升访存带宽；但其物理段粒度高达 1 GiB，一旦发生 HBM 多比特 UCE 故障，checkUceInMemPool 按地址重叠扫描时，整块关联的 1 GiB 大块都会被标记为 is_safe=false，坏页“爆炸半径”远大于 2 MiB 页。因此生产协同策略为：① 仅对大池启用 1G 巨页（源码已强制小池降级为 HUGE_FIRST）；② 对只读权重段发生 UCE 时由上层 NPURecovery 触发坏块隔离并从副本/Host 重新加载恢复；③ 对超高容错敏感场景可结合 VMM 20 MiB 细粒度段与前置 OOM 拒批，在 TLB 性能与故障隔离半径间取得平衡。",
+        "rubric": [
+          {
+            "id": "r22_1",
+            "k": "K6",
+            "pts": 5,
+            "label": "透彻说明图重放不更新分配器软件账本导致分叉捕获可能覆写上游存活输出，及 Checkpoint 快照/恢复的精确重建机制（5分）"
+          },
+          {
+            "id": "r22_2",
+            "k": "K1",
+            "pts": 2,
+            "label": "准确指出 1 GiB 巨页降低 TLB 缺失率但增大物理段粒度，且小池强制降级 HUGE_FIRST（2分）"
+          },
+          {
+            "id": "r22_3",
+            "k": "K6",
+            "pts": 3,
+            "label": "结合 checkUceInMemPool 的 is_safe 坏块区间标记，合理分析爆炸半径权衡与坏块隔离恢复策略（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：大小双池切分规格、昇腾 32B 填充与 1G 巨页策略（对应 Q1、Q7、Q13、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：缓存分配器四级块体规格路由与 max_split_size 防碎片界线</text>\n\n  <rect x=\"34\" y=\"56\" width=\"186\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"127\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">小请求（&lt;= 1 MiB）</text>\n  <text x=\"127\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">进入小池 small_blocks</text>\n  <text x=\"127\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">底层按 2 MiB 整段申请</text>\n  <text x=\"127\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">允许切分至最小 512 B</text>\n  <text x=\"127\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">规整粒度：512 B 倍数</text>\n\n  <rect x=\"242\" y=\"56\" width=\"194\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"339\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">中大请求（1~10 MiB）</text>\n  <text x=\"339\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">进入大池 large_blocks</text>\n  <text x=\"339\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">底层打包申请 20 MiB 段</text>\n  <text x=\"339\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">余量 &gt; 1 MiB 方可切分</text>\n  <text x=\"339\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">减少频繁调用底层分配</text>\n\n  <rect x=\"458\" y=\"56\" width=\"190\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"553\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">大请求（&gt;= 10 MiB）</text>\n  <text x=\"553\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">进入大池 large_blocks</text>\n  <text x=\"553\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 2 MiB 向上对齐申请</text>\n  <text x=\"553\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">昇腾 1G 页按 1 GiB 打包</text>\n  <text x=\"553\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">支持 2 的幂次分桶减少残片</text>\n\n  <rect x=\"670\" y=\"56\" width=\"176\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"758\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">超大块 &gt;= max_split</text>\n  <text x=\"758\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">严禁切分！整体复用</text>\n  <text x=\"758\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅接受差值在容限内请求</text>\n  <text x=\"758\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">防止 OOM 时被碎片钉死</text>\n  <text x=\"758\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">可整体归还驱动自救</text>\n</svg>",
+      "svg_caption": "解析图 1：缓存分配器四级块体规格路由与 max_split_size 禁切防碎片边界",
+      "body_html": "\n<p><strong>核心审题要点：</strong>牢记 512B / 1MiB / 2MiB / 10MiB / 20MiB 五个关键阈值，以及昇腾独有的版本演化细节。</p>\n<ul>\n  <li><strong>Q1（✗）与 Q7（A）</strong>：<code>NPUCachingAllocator.cpp</code> 的 <code>AddPadSize()</code> 仅在旧架构/旧 CANN 追加 32 字节尾填充，<strong>Ascend 950 且 CANN >= 9.1.0 起已清零</strong>；同理，<code>GetCachingAllocPolicy</code> 明确规定小池（<code>is_small_pool</code>）绝不使用 1 GiB 巨页，而是回退至 <code>ACL_MEM_MALLOC_HUGE_FIRST</code>。</li>\n  <li><strong>Q13（1 MiB / ACL_MEM_MALLOC_HUGE1G_ONLY）</strong>：大小池分界固定为 1 MiB；大池开启 1G 页策略可显著缓解千亿模型访存 TLB 抖动。</li>\n  <li><strong>Q20 碎片诊断要点</strong>：线上看到 <code>reserved</code> 远大于 <code>allocated</code> 仍报 OOM，第一反应必然是<strong>离散段部分被占导致的不可归还残片</strong>，标准药方是调优 <code>max_split_size_mb</code> 或开启基于 VMM 的 <code>expandable_segments:True</code>。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：多流 recordStream 防踩踏与延迟回收并发安全修复（对应 Q2、Q3、Q8、Q9、Q14、Q15、Q19）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"230\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：多流延迟回收并发陷阱 —— 为何 NPUCachingAllocator 必须在 get_free_block 之前先收割事件</text>\n\n  <rect x=\"30\" y=\"52\" width=\"400\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"230\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">旧版错误顺序：先选块 → 再 process_events</text>\n  <text x=\"44\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">1. get_free_block 选出空闲块 B 并从红黑树移出</text>\n  <text x=\"44\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">2. 此时尚未调 alloc_found_block，B.allocated 仍为假！</text>\n  <text x=\"44\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">3. 随后触发 process_events 回收与 B 相邻的块 A</text>\n  <text x=\"44\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">4. try_merge_blocks 见 B.allocated==false 将 B 吞并并 delete</text>\n  <text x=\"44\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ 后果：params.block 变成悬垂野指针，分配器瞬间崩溃！</text>\n\n  <rect x=\"450\" y=\"52\" width=\"400\" height=\"172\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"650\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">修复后安全顺序：先检查积压收割 → 再选块</text>\n  <text x=\"464\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">1. 若待查事件总数 &gt; 512，在选块前立刻 process_events</text>\n  <text x=\"464\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">2. 此时无未落盘的半成品出池块，邻块合并绝对安全</text>\n  <text x=\"464\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">3. 随后执行 get_free_block 命中即刻 alloc_found_block</text>\n  <text x=\"464\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">4. 若未命中且尚未收割，再次安全收割后再检索一次</text>\n  <text x=\"464\" y=\"198\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">→ 结论：既保留快路径低查询开销，又根除悬垂指针破坏！</text>\n</svg>",
+      "svg_caption": "解析图 2：multi_stream_lazy_reclaim 为何必须在选块前完成事件收割以防悬垂指针",
+      "body_html": "\n<p><strong>核心审题要点：</strong>把握“同流 FIFO 天生安全、跨流必调 recordStream、释放靠 Event 拖延归池、选块前先收割防合块误杀”四句口诀。</p>\n<ul>\n  <li><strong>Q2（✓）、Q8（B）与 Q14（stream_uses / event_count）</strong>：跨流漏调 <code>recordStream</code> 是分布式训练最隐蔽的 Bug 之一，不会直接报硬件异常，而是由原流新张量静默覆写外部流尚未读完的数据。</li>\n  <li><strong>Q3（✗）、Q9（ABC）与 Q15（eraseStream / 512）</strong>：面对多流事件滞后膨胀，昇腾提供了 <code>eraseStream</code> 主动消事件及 <code>multi_stream_lazy_reclaim</code>（阈值 <code>kLazyQuerySize = 512</code>），且新版源码修复了“先选块再收割导致未标记 <code>allocated</code> 的出池块被相邻合块 <code>delete</code>”的严重并发缺陷；PyTorch CUDA 则在图捕获期利用 <code>free_safe_blocks_in_capture</code> 做 DAG 反向 DFS 静态拓扑复用。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：VMM 可扩展段物理句柄复用、OOM 终极自救与 NPUMemorySwap（对应 Q4、Q5、Q10、Q11、Q16、Q17、Q21）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "\n<p><strong>核心审题要点：</strong>把 VMM 虚实解耦、OOM 解锁同步与 Workspace 清理、以及异步 Swap 锁页前提串成一条完整链路。</p>\n<ul>\n  <li><strong>Q4（✗）、Q10（ABCD）与 Q16（9/8 / NPUWorkspaceAllocator）</strong>：VMM 预留 9/8 虚址不占物理 HBM；昇腾 <code>ExpandableSegment::unmapHandles</code> 在非强制释放物理页时把 <code>aclrtDrvMemHandle</code> 暂存至 <code>free_physical_handles_</code>，下次映射直接复用省去 <code>AclrtMallocPhysical</code>。进入终极 OOM 重试前必须先 <code>UnlockGuard</code> 放锁再调 <code>npuSynchronizeDevice</code>（遵守 <code>GIL → Allocator Lock</code> 全局锁序），并清空 <code>NPUWorkspaceAllocator</code>。</li>\n  <li><strong>Q5（✓）、Q11（B）、Q17（ACL_MEMCPY_DEVICE_TO_HOST / LaunchAsyncCopyTask）与 Q21</strong>：<code>NPUMemorySwap</code> 将四向搬运压入 <code>NPUQueue</code> 走异步 SDMA 流，但主机端必须是锁页/已注册内存，否则会触发同步等待流退化，彻底破坏计算与换出并行重叠。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题四：PrivatePool 图内存池检查点恢复与昇腾 UCE 坏块隔离（对应 Q6、Q12、Q18、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"230\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：CUDA 与昇腾图捕获期内存隔离、检查点恢复与 UCE 故障隔离对比</text>\n\n  <rect x=\"30\" y=\"54\" width=\"260\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"160\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">PrivatePool 图私有池</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获期新分配路由进专属私有池</text>\n  <text x=\"44\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 烘焙虚址在重放期严禁 Eager 复用</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 引用计数归零才转可释放表</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 支持多图树状检查点快照回滚</text>\n  <text x=\"44\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 捕获期禁止 EventQuery / 同步</text>\n\n  <rect x=\"310\" y=\"54\" width=\"260\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA 捕获期 DAG 静态复用</text>\n  <text x=\"324\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 跨流块在捕获期记下终端释放标记</text>\n  <text x=\"324\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 新分配时自当前终端反向 DFS 遍历</text>\n  <text x=\"324\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 若释放标记皆为所有终端前驱</text>\n  <text x=\"324\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">• 无需 EventQuery 即安全图内复用</text>\n  <text x=\"324\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 显著压缩多流图捕获显存峰值</text>\n\n  <rect x=\"590\" y=\"54\" width=\"260\" height=\"168\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"720\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">昇腾 UCE 故障显存块隔离</text>\n  <text x=\"604\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 查询底层上报的 UCE 坏页物理范围</text>\n  <text x=\"604\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 扫描全池区间重叠块置 is_safe=false</text>\n  <text x=\"604\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 置全局数据不安全标志通知容错层</text>\n  <text x=\"604\" y=\"176\" font-size=\"12\" fill=\"var(--warning)\">• 释放重分配后主动刷新安全状态</text>\n  <text x=\"604\" y=\"200\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 支撑千卡训练集群在线故障自愈</text>\n</svg>",
+      "svg_caption": "解析图 3：PrivatePool 私有池、CUDA 捕获期 DAG 复用与昇腾 UCE 坏块隔离对比",
+      "body_html": "\n<p><strong>核心审题要点：</strong>理解静态图地址冻结的生命周期边界，以及硬件故障在框架显存池层的软硬协同隔离闭环。</p>\n<ul>\n  <li><strong>Q6（✗）与 Q18（PrivatePool / is_safe）</strong>：图私有池通过 <code>use_count</code> 引用计数保护多图共享与输出张量存活，归零后才移入 <code>graph_pools_freeable</code> 等待回收；树状分叉图捕获必须借 <code>getCheckpointState</code> / <code>setCheckpointPoolState</code> 还原上游重放期的活跃块账本，避免新分支覆写上游输出。</li>\n  <li><strong>Q12（B）与 Q22 阅卷点拨</strong>：<code>checkUceInMemPool</code> 遍历所有段与块，按字节地址重叠精准标记 <code>is_safe = false</code> 并触发全局数据不安全标志，与上层 <code>NPURecovery</code> 协同隔离坏块。同时注意回答 1 GiB 巨页提升访存 TLB 命中率与增大 UCE 坏块爆炸半径之间的系统级权衡。</li>\n</ul>\n"
+    }
+  ]
+}

@@ -1,0 +1,878 @@
+{
+  "id": "ch02_04",
+  "chapter": 2,
+  "section": "2.4",
+  "title": "GPU 硬件抢占（Preemption）演进：CTA 边界 vs 指令级（CILP）上下文切换",
+  "subtitle": "揭秘现代 GPU 如何在高达数十 MB 片上寄存器与共享内存的重压下，从粗粒度网格等待演进至 Pascal+ 指令级抢占（CILP），以及内核两段式防重加载硬件抢占协议。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "2.1 GPU 硬件引擎全景（GR/CE）与 Channel 通道隔离抽象",
+    "2.3 Runlist 运行列表、硬件时间片轮转（Timeslice）与通道组（TSG）调度"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "GPU 抢占的物理重压：巨型片上架构状态",
+      "summary": "从硬件存储体量定量理解为何 CPU 线程切换仅需保存数 KB，而现代 GPU 完整片上架构状态（寄存器文件+共享内存+Warp 控制态）高达 50~65 MB。"
+    },
+    {
+      "id": "K2",
+      "name": "三代计算抢占演进（WFI → CTA 边界 → CILP）",
+      "summary": "掌握等待空闲（WFI Grid 级）、线程块边界排空（CTA-Level）与 Pascal+ 指令级抢占（CILP）的触发粒度、响应延迟特征与演进动因。"
+    },
+    {
+      "id": "K3",
+      "name": "CILP 空间换时间的定量代价模型",
+      "summary": "精确核算每计算 TSG 预留 GR 上下文缓冲区（GR_CTX_BUFFER）的显存占用膨胀，以及单次 CILP 保存/恢复双趟显存搬运的切换时延。"
+    },
+    {
+      "id": "K4",
+      "name": "两段式硬件抢占与防中途重加载铁律",
+      "summary": "吃透真实内核源码的硬件防死锁协议：显式抢占/挂起必须先禁用 CHRAM/TSG，再发 RUNLIST_PREEMPT 同步等待 PBDMA 与后端引擎双完成。"
+    },
+    {
+      "id": "K5",
+      "name": "抢占的三大高阶应用（UVM 缺页/调试/机密计算轮换）",
+      "summary": "理解 Fault Method Buffer 如何支撑 UVM 可重放缺页暂停、CILP 如何赋能 CUDA 硬件断点调试，以及机密计算密钥轮换前禁用抢占清场通道。"
+    },
+    {
+      "id": "K6",
+      "name": "跨平台抢占权衡（NVIDIA CILP vs 昇腾块级边界）",
+      "summary": "对比 NVIDIA 指令级全状态倾倒与华为昇腾 Stars/FFTS+ 依托细粒度块级/子任务边界免片上 SRAM 转存的工程取舍。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "原理 1 · 第一性难题与三代演进",
+      "title": "为什么打断一个 GPU 核函数比打断 CPU 线程难一万倍？三代抢占演进史",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在操作系统课程中，CPU 抢占式多任务调度似乎轻而易举：时钟中断响起，内核只需把当前核心的几十个通用整数寄存器、向量寄存器（AVX-512）和指令指针压入内核栈——总体积不过 <strong>2~4 KB</strong>，短短几百纳秒就能把 CPU 交给高优先级线程。</p>\n<p>然而，当我们在上一节 2.3 看到 GPU 的 1024 μs 时间片倒计时归零，硬件调度器 ESCHED 准备强行请下正在满载运行计算核函数的 TSG_1 时，迎面撞上的是一堵令人震撼的物理高墙：<strong>GPU 为了用海量线程零开销隐藏访存延迟，把成千上万个活跃线程的上下文全部常驻在片上 SRAM 中！</strong>以一张拥有 132 个 SM 的现代数据中心 GPU 为例，单个 SM 拥有 256 KB 物理寄存器文件与高达 228 KB 的共享内存（Shared Memory），再加上每个活跃 Warp 的程序计数器（PC）、活动线程掩码、谓词寄存器与线程块同步栅栏状态，整张芯片瞬间驻留的片上架构状态总量高达 <strong>132 × (256 + 228) KB ≈ 64 MB</strong>——比单个 CPU 核心庞大了超过 <strong>15,000 倍</strong>！</p>\n<p>正是这 64 MB 庞大的片上易失性状态，主导了 NVIDIA GPU 跨越十余年的<strong>三代计算抢占微架构演进</strong>：</p>\n<ol>\n  <li><strong>第一代：网格/绘制边界等待空闲（WFI, Wait-For-Idle，Kepler 及更早）</strong>：最原始的“非抢占式”妥协。硬件发出切换信号后，必须老老实实死等当前正在执行的整张计算网格（Grid，可能包含数万个线程块）全部执行完毕、SM 彻底空转后，才将控制权交给下一个 TSG。如果某个训练核函数或死循环核函数耗时 50 毫秒甚至数秒，高优先级推理与桌面渲染就会被死死卡住，甚至触发操作系统看门狗重置整张显卡（TDR Timeout）。</li>\n  <li><strong>第二代：CTA（线程块）边界抢占（CTA-Level Preemption，Maxwell 引入）</strong>：硬件调度器收到抢占请求后，立即<strong>停止向 SM 派发尚未启动的新线程块（CTA）</strong>，但允许已经驻留在 SM 上跑了一半的在途 CTA 继续执行直至自然退场（称为排空 Drain），同时把网格中尚未执行的剩余 CTA 索引记入上下文。<strong>精妙之处在于：因为每个在途 CTA 都善始善终跑完了，SM 里的寄存器文件和共享内存全成了无用垃圾，根本不需要向显存保存一字节 SM 内部状态！</strong>但它的致命软肋依然明显：一旦遇到单个线程块耗时几毫秒的“长 CTA”或“持久内核（Persistent Kernel）”，高优先级任务仍不得不苦等最慢的那颗 CTA 排空，延迟毫无确定上界。</li>\n  <li><strong>第三代：计算指令级抢占（CILP, Compute Instruction-Level Preemption，Pascal 及更新架构）</strong>：彻底打破长 CTA 魔咒的微架构革命（图形渲染管线则同步演进为像素级抢占 GFXP）。一旦抢占脉冲下达，硬件不再等待任何线程块结束，而是在<strong>单条机器指令（SASS 指令）边界</strong>立刻冻结所有 SM 上的全部活跃 Warp，由硬件微控制器与高速片上总线协同，将全部 SM 的寄存器文件、共享内存、Warp 指令指针、活动掩码与同步屏障状态原封不动地倾倒进显存中预留的专属上下文缓冲区（<code>GR_CTX_BUFFER</code>），在几十微秒内实现 SM 彻底清场！待稍后重新换入该 TSG 时，硬件再把几十 MB 状态读回 SM，从被冻结的那一条精确指令无缝续算，用户程序完全零感知！</li>\n</ol>",
+      "svg": "<svg viewBox=\"0 0 880 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"299\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">GPU 三代计算抢占（Preemption）粒度与响应延迟演进对照</text>\n\n  <!-- Vertical preemption request line -->\n  <line x1=\"296\" y1=\"54\" x2=\"296\" y2=\"286\" stroke=\"var(--error)\" stroke-width=\"2\" stroke-dasharray=\"5 4\"/>\n  <rect x=\"234\" y=\"44\" width=\"124\" height=\"24\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"296\" y=\"60\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">抢占请求抵达 t₀</text>\n\n  <!-- Gen 1: WFI / Grid level -->\n  <text x=\"26\" y=\"96\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">第一代：Grid 边界（WFI 等待空闲）</text>\n  <rect x=\"26\" y=\"106\" width=\"130\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"91\" y=\"127\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">CTA 波次 1</text>\n  <rect x=\"160\" y=\"106\" width=\"136\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"228\" y=\"127\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">CTA 波次 2</text>\n  <rect x=\"300\" y=\"106\" width=\"290\" height=\"32\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"445\" y=\"127\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">死等整个 Grid 余下全部波次算完（数十 ms!）</text>\n  <rect x=\"596\" y=\"106\" width=\"256\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"724\" y=\"127\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">高优任务姗姗来迟切入</text>\n\n  <!-- Gen 2: CTA level -->\n  <text x=\"26\" y=\"166\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">第二代：CTA 线程块边界抢占（Maxwell / 基础模式）</text>\n  <rect x=\"26\" y=\"176\" width=\"270\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"161\" y=\"197\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">在途 CTA 正常执行</text>\n  <rect x=\"300\" y=\"176\" width=\"166\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"383\" y=\"197\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">停发新块，排空旧 CTA</text>\n  <rect x=\"472\" y=\"176\" width=\"380\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"662\" y=\"197\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">排空即切入高优（无需存 SM 寄存器，但怕长 CTA！）</text>\n\n  <!-- Gen 3: CILP -->\n  <text x=\"26\" y=\"236\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第三代：指令级抢占 CILP（Pascal+ 计算微架构革命）</text>\n  <rect x=\"26\" y=\"246\" width=\"270\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"161\" y=\"267\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">在途 CTA 执行至指令 #K</text>\n  <rect x=\"300\" y=\"246\" width=\"96\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"348\" y=\"267\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">存态 ~35μs</text>\n  <rect x=\"402\" y=\"246\" width=\"450\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"627\" y=\"267\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">单条指令边界即冻结 Warp 并转存寄存器/共享内存，亚百微秒切入高优 ✓</text>\n</svg>",
+      "svg_caption": "图 2.4-1：GPU 三代计算抢占（WFI 网格等待 → CTA 线程块排空 → Pascal+ CILP 指令级冻结）响应时序对比"
+    },
+    {
+      "badge": "原理 2 · CILP 空间与时间定量账本",
+      "title": "没有免费的午餐：CILP 抢占的显存膨胀代价与亚百微秒带宽核算",
+      "k_ids": [
+        "K1",
+        "K3"
+      ],
+      "body_html": "<p>既然 CILP 指令级抢占能把抢占响应延迟压低到几十微秒、彻底免疫超长核函数和持久内核的阻塞，为什么系统架构师在规划大规模多租户 GPU 集群时依然对 CILP 保持高度敬畏？答案藏在严谨的<strong>空间账本</strong>与<strong>时间账本</strong>定量建模中：</p>\n<ul>\n  <li><strong>空间账本（显存上下文缓冲预留膨胀）</strong>：为了确保任意时刻遭遇抢占都有立即可用的显存着陆区（绝不能等到抢占发生那一刻再去动态申请显存，否则万一显存已满就会立刻死锁），内核驱动在创建每一个 GR 计算通道组（TSG）的构造期（<code>kchangrpapiConstruct_IMPL</code>），就必须遍历全部图形/计算上下文缓冲枚举（<code>GR_CTX_BUFFER</code>），从该 TSG 的上下文缓冲池（<code>pCtxBufPool</code>）中预先划拨并锁定数十兆字节的显存。如果一张 80 GB 显存的 GPU 上盲目拉起 120 个彼此独立的抢占型计算进程（120 个独立 TSG），哪怕这些进程还没加载一行模型权重，光是预留的 CILP 上下文保存区就会吃掉 <code>120 × ~60 MB ≈ 7.2 GB</code> 的宝贵显存！这也是生产环境中推崇使用 MPS（多进程收敛进单 TSG 共享上下文缓冲）或 MIG（每实例 SM 数量大幅缩减，单 TSG 缓冲同步按比例缩小）的深层物理原因。</li>\n  <li><strong>时间账本（双趟 HBM 搬运与流水线冲刷）</strong>：虽然现代 HBM3 显存带宽高达 2~3 TB/s，但一次完整的跨 TSG 指令级上下文切换包含“<strong>保存旧 TSG 状态（S 字节）+ 恢复新 TSG 状态（S 字节）+ 前端/SM 流水线排空与重载开销</strong>”。以 <code>S = 64 MB</code>、有效上下文搬运带宽 <code>2.0 TB/s</code> 测算，单趟保存需 <code>64 MB / 2,000,000 MB/s ≈ 32 μs</code>，一出一进加控制面微码协调共计约 <strong>75~100 μs</strong>。对比 2.3 节算过的 1024 μs 时间片，一次完整 CILP 切换损耗约 8%~10% 的时间片周期；但如果把时间片错误调小到 150 μs，GPU 就会立刻陷入“干活一半、倒腾上下文一半”的严重颠簸陷阱。</li>\n</ul>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n  <thead><tr><th>抢占模式</th><th>引入代际</th><th>中断粒度</th><th>每 TSG 额外显存缓冲</th><th>典型响应延迟</th><th>核心短板与适用场景</th></tr></thead>\n  <tbody>\n    <tr><td><strong>WFI（网格边界）</strong></td><td>Kepler 及更早</td><td>整张 Grid 执行完毕</td><td>极小（仅基础状态）</td><td>数 ms ~ 数秒（不可控）</td><td>长核函数引发 TDR 超时；现已仅用于极轻/不可抢占引擎</td></tr>\n    <tr><td><strong>CTA 边界抢占</strong></td><td>Maxwell 及以后</td><td>在途线程块自然排空</td><td>极小（无需保存 SM 态）</td><td>数十 μs ~ 数 ms（取决于最长 CTA）</td><td>零显存膨胀，但遇到持久内核/长 CTA 尾延迟失控</td></tr>\n    <tr><td><strong>CILP 指令级抢占</strong></td><td>Pascal / Volta / Turing / Ampere / Hopper / Blackwell</td><td>单条 SASS 机器指令边界</td><td><strong>高（数十 MB / TSG）</strong></td><td><strong>确定性 ~30~80 μs</strong></td><td>免疫持久核、支持 UVM 缺页与调试，但多独立 TSG 显存开销重</td></tr>\n  </tbody>\n</table></div>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "原理 3 · 内核两段式抢占协议与防死锁铁律",
+      "title": "硬核排雷：为何抢占前必须先禁用 TSG？两段式硬件抢占状态机拆解",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>纸上谈兵的抢占只是画一条“时间线切过去”的箭头，但在真实的 GPU 硬件与开源内核驱动（<code>kernel_channel_group_api.c</code> 与 <code>kernel_fifo_ga100.c</code>）中，执行一次受控的同步抢占（例如高优控制命令抢占 TSG、异常通道挂起 Halt 或热复位），是一场必须严丝合缝的<strong>两段式硬件握手</strong>，稍有不慎就会触发整卡级的“引擎抢占超时（Engine Preempt Timeout）”死锁！</p>\n<p>原因在于：一条活跃的 TSG 在硬件上同时横跨两个解耦的子系统——<strong>前端拉取子系统（PBDMA，位于 Host 接口）</strong>与<strong>后端执行子系统（GR/CE 物理引擎）</strong>。下发一次抢占脉冲后，这两个子系统是异步独立完成撤离的：轻巧的前端 PBDMA 通常在 1~2 微秒内就冻结完毕并将指针回存至 RAMFC，而沉重的后端 GR 引擎可能还需 30~50 微秒来执行 CILP 倾倒 64 MB 寄存器和共享内存。</p>\n<p>设想一下：如果在发出抢占脉冲之前，驱动<strong>忘记先去 Channel RAM（CHRAM）里禁用该 TSG / Channel</strong>，灾难就会在电光火石间发生——当 PBDMA 刚撤离完毕、后端 GR 引擎还在苦苦搬运上下文的那个微秒窗口里，自主循环扫描 Runlist 的硬件调度器 ESCHED 突然扫到这个仍然处于“使能（Enable）”状态的 TSG 且发现它队列非空，于是立刻又把该 TSG <strong>重新加载回 PBDMA 前端</strong>！这一记“回马枪”直接打断并无限期拖延后端引擎的抢占清场流程，最终导致等待抢占完成的驱动线程活生生等爆超时上限！</p>\n<p>因此，NVIDIA 开源内核驱动严格恪守以下<strong>四步铁律协议</strong>：</p>\n<ol>\n  <li><strong>先禁用防重加载</strong>：若需要同步等待抢占完成（<code>bWait == NV_TRUE</code>），先调用 <code>kfifoChannelGroupDisable</code> 或向 Ampere+ 通道 RAM 寄存器 <code>NV_CHRAM_CHANNEL(ChID)</code> 写入清除使能位（<code>_ONES_CLEAR_BITS</code>），把该通道/TSG 暂时移出硬件调度器的候选视野；</li>\n  <li><strong>下发硬件抢占脉冲</strong>：向目标 Runlist 的硬件抢占寄存器（<code>NV_RUNLIST_PREEMPT</code>）写入抢占类型（如 Runlist 级或 TSG 级抢占），同时向前端 PBDMA 与后端物理引擎广播撤离指令；</li>\n  <li><strong>带超时轮询双重清场</strong>：循环读取 <code>NV_RUNLIST_PREEMPT</code> 寄存器，死盯硬件状态位 <code>_RUNLIST_PREEMPT_PENDING</code> 直至前端 PBDMA 与后端引擎全部保存完毕并由硬件清零该位（且需校验客户端手动超时不得超出内核安全上限 <code>MAX_MANUAL_TIMEOUT_US</code>）；</li>\n  <li><strong>按需重新使能或安全销毁</strong>：确认彻底清场后，如果是常规抢占操作，最后调用 <code>kfifoChannelGroupEnable</code> 恢复使能；如果是异常通道挂起或密钥轮换，则保持禁用直至恢复或轮换完成。</li>\n</ol>",
+      "svg": "<svg viewBox=\"0 0 880 300\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"284\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">GPU 硬件两段式抢占协议：先禁用防重加载 → 双重排空 PBDMA 与引擎 → 轮询归零</text>\n\n  <!-- Step 1 -->\n  <rect x=\"26\" y=\"58\" width=\"176\" height=\"92\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"114\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">① 先禁用 TSG/通道</text>\n  <text x=\"114\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">清零 CHRAM 使能位</text>\n  <text x=\"114\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">阻断 ESCHED 中途</text>\n  <text x=\"114\" y=\"141\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">把该组重新加载回来！</text>\n\n  <line x1=\"204\" y1=\"104\" x2=\"232\" y2=\"104\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <!-- Step 2 -->\n  <rect x=\"236\" y=\"58\" width=\"176\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"324\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">② 下发抢占脉冲</text>\n  <text x=\"324\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">写 RUNLIST_PREEMPT</text>\n  <text x=\"324\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同时通知前端 PBDMA</text>\n  <text x=\"324\" y=\"141\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">与后端 GR/CE 引擎</text>\n\n  <line x1=\"414\" y1=\"104\" x2=\"442\" y2=\"104\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3 -->\n  <rect x=\"446\" y=\"58\" width=\"204\" height=\"92\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"548\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">③ 前端与后端双重保存</text>\n  <text x=\"548\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">· PBDMA 回存 RAMFC</text>\n  <text x=\"548\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">· GR 执行 CILP/CTA</text>\n  <text x=\"548\" y=\"141\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">倾倒寄存器/共享内存至显存</text>\n\n  <line x1=\"652\" y1=\"104\" x2=\"680\" y2=\"104\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 4 -->\n  <rect x=\"684\" y=\"58\" width=\"170\" height=\"92\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"769\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">④ 轮询归零与善后</text>\n  <text x=\"769\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">确认 PREEMPT_PENDING</text>\n  <text x=\"769\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">硬件位清零后，切入</text>\n  <text x=\"769\" y=\"141\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">新 TSG 或重新使能 ✓</text>\n\n  <!-- Pitfall comparison box -->\n  <rect x=\"26\" y=\"170\" width=\"828\" height=\"104\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"440\" y=\"194\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">【内核源码级致命陷阱】为何不能省略步骤 ①（Disable TSG）直接等待抢占完成？</text>\n  <text x=\"46\" y=\"218\" font-size=\"12\" fill=\"var(--foreground)\">· 抢占是“前端 PBDMA”与“后端物理引擎”异步协同完成的两阶段动作：前端 PBDMA 往往几微秒就先抢占完，后端 GR 引擎仍在倾倒数十 MB 上下文。</text>\n  <text x=\"46\" y=\"240\" font-size=\"12\" fill=\"var(--foreground)\">· 若未先禁用 TSG，ESCHED 看到前端已空、该 TSG 又处于使能态，极可能在引擎尚未抢占完的瞬间把该 TSG 重新加载回前端，导致引擎抢占永不结束并超时报错！</text>\n  <text x=\"46\" y=\"262\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">· 证据锚点：见 open-gpu-kernel-modules/.../kernel_channel_group_api.c L1534-1546 (kchangrpapiCtrlCmdPreempt_IMPL)。</text>\n</svg>",
+      "svg_caption": "图 2.4-2：GPU 硬件两段式抢占协议状态机与“先禁用 CHRAM 防中途重加载”防超时死锁机理"
+    },
+    {
+      "badge": "原理 4 · 超越时间片：抢占的三大实战高阶场景",
+      "title": "不仅为了多进程轮转：UVM 缺页中断、硬件单步调试与机密计算密钥轮换",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>很多工程师误以为“只要我的 GPU 服务器单卡独享只跑一个大模型训练进程，硬件抢占机制就彻底用不上了”。这其实是对现代异构运行时的一大误解——即使整张卡只跑一个进程，底层硬件抢占机制依然在三大关键基础设施场景中扮演着不可或缺的基石角色：</p>\n<ul>\n  <li><strong>场景一：统一虚拟内存（UVM）可重放缺页中断与 Fault Method Buffer</strong>。当运行在 SM 上的核函数访问了一个尚在主机内存中的统一虚拟内存页时，GPU MMU 会触发可重放缺页故障（Replayable Page Fault）。为了不让该缺页核函数死死锁死整张 GPU 直到主机完成慢速 PCIe 页迁移，硬件依托 Pascal+ CILP 抢占能力暂停该缺页上下文，同时内核在每个通道组初始化阶段（<code>kchangrpInit_IMPL</code>）专门为每条运行队列（Runqueue）分配并经 BAR2 映射了一块<strong>故障方法缓冲区（<code>HW_ENG_FAULT_METHOD_BUFFER</code>）</strong>，用于在故障抢占瞬间暂存引擎流水线里尚未消化完毕的在途方法。待 CPU 侧迁移好物理页并补齐页表后，硬件无缝重放继续执行！</li>\n  <li><strong>场景二：CUDA 硬件源码级单步调试（cuda-gdb / Compute Sanitizer）</strong>。当开发者在某个核函数的循环体内部打下一颗断点时，SM 上成百上千个 Warp 必须立刻停在精确的机器指令处，把寄存器与共享内存状态冻结交由调试器检查。如果芯片缺乏 CILP 指令级抢占保存/恢复能力，任何命中断点的核函数都将把整张 GPU 彻底钉死，根本无法在不丢态的前提下与宿主调试器交互。</li>\n  <li><strong>场景三：机密计算（Confidential Computing）在线密钥轮换（Key Rotation）</strong>。在 Hopper/Blackwell 机密计算模式下，主机与 GPU 之间经加密通道搬运数据需受加密包数量上限约束，达到阈值前必须轮换加密密钥。阅读开源驱动 <code>kernel_fifo_ctrl.c</code>（<code>subdeviceCtrlCmdFifoDisableChannelsForKeyRotation_IMPL</code>）可见：轮换前内核必须强制调用硬件禁用并抢占所有关联通道，确保旧密钥对应的所有在途 DMA 与计算指令彻底静默清场，方才安全切换新密钥并重新放行通道！</li>\n</ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "原理 5 · 跨平台抢占架构取舍",
+      "title": "横向对决：NVIDIA 指令级 CILP vs 华为昇腾 Stars/FFTS+ 细粒度块级协作调度",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>对比 NVIDIA GPU 与华为昇腾（Ascend）NPU 在任务抢占粒度上的路线分野，能让我们深刻体会“芯片应用场景决定硬件微架构边界”的系统设计哲学：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n  <thead><tr><th>对比维度</th><th>NVIDIA GPU（Pascal+ CILP 指令级抢占）</th><th>华为昇腾 NPU（Stars 块级 + FFTS+ 子任务边界）</th></tr></thead>\n  <tbody>\n    <tr><td><strong>核心设计诉求</strong></td><td>既要跑数据中心 AI，又要兼容桌面图形渲染、游戏、UVM 缺页与任意用户自定义持久核</td><td>纯粹面向大模型训练与高吞吐 AI 推理，算子由图编译器/Tiling 策略高度规整切分</td></tr>\n    <tr><td><strong>片上易失状态特征</strong></td><td>SM 含大容量寄存器文件 + 共享内存（全卡 ~50~65 MB）</td><td>达芬奇 AI Core 内置庞大的 L1/L0A/L0B/L0C 矩阵累加缓存与 UB（Unified Buffer），在脉动矩阵乘指令中途强切并全量转存代价极高</td></tr>\n    <tr><td><strong>抢占/切换粒度</strong></td><td>支持<strong>单条机器指令边界（CILP）</strong>强行冻结并全量倾倒至显存预留区</td><td>倾向在<strong>硬件 Block / Task 边界或 FFTS+ 子任务（Sub-Task）边界</strong>进行快速切换与高优插队，避免中途转存庞大的 Cube/UB 片上中间态</td></tr>\n    <tr><td><strong>内存与时延权衡</strong></td><td>每计算 TSG 需常驻数十 MB 显存上下文缓冲，换取对任意持久核的 ~50 μs 强抢占确定性</td><td><strong>零巨型片上 SRAM 上下文倾倒缓冲区开销</strong>，显存利用率高；需通过合理 Tiling 切块控制单子任务执行时长以保障高优任务切入敏捷度</td></tr>\n  </tbody>\n</table></div>\n<div class=\"tb-callout tint-success\"><strong>第 2 章全章知识收官串联：</strong>至此，我们已完整贯通 GPU 命令提交通道的四重底层支柱——<strong>2.1 硬件引擎与 Channel 隔离 → 2.2 两级 Pushbuffer/GPFIFO 与零 ioctl BAR Doorbell → 2.3 双缓冲 Runlist、TSG 与时间片交错轮转 → 2.4 WFI/CTA/CILP 硬件抢占与两段式清场</strong>。掌握了这四层硬件底座，下一章（第 3 章 CUDA Stream、Event 与 Hyper-Q 假依赖）的一切上层并发规律都将迎刃而解！</div>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "时间片到期遭遇超长核函数：CTA 边界排空 vs CILP 指令级抢占 5 步动态推演",
+    "subtitle": "把时间拉近到微秒尺度，逐帧追踪两段式禁用防重入协议以及 CILP 如何用 50 MB 显存换取 140 倍抢占响应提速。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 到期危局",
+        "title": "TSG_1 时间片耗尽，但 132 个 SM 被剩余 5 ms 的长 CTA 死死占满",
+        "desc": "离线训练任务 TSG_1 的 1024 μs 硬件时间片已耗尽，而高优在线推理 TSG_2（延迟红线 < 200 μs）正在 Runlist 上急切等待。此时 TSG_1 在 132 个 SM 上驻留着约 50 MB 的活跃寄存器与共享内存状态，单个长 CTA 还要跑整整 5,000 μs。",
+        "status_line": "危局态：TSG_1 满片到期且长 CTA 未完，TSG_2 面临 25 倍于 SLA 红线的卡顿风险",
+        "metrics": [
+          {
+            "label": "SM 活跃上下文体量",
+            "value": "~50 MB (132 SM)",
+            "tone": "warning"
+          },
+          {
+            "label": "长 CTA 剩余耗时",
+            "value": "5,000 μs",
+            "tone": "warning"
+          },
+          {
+            "label": "高优推理 SLA 红线",
+            "value": "< 200 μs",
+            "tone": "primary"
+          }
+        ],
+        "points": [
+          "GPU 片上活跃上下文比 CPU 单核大一万五千倍，不能像 CPU 一样在 L1 缓存内纳秒级压栈切换。",
+          "此时时间片已归零，若采用早期 WFI 网格边界模式甚至要等整个 Grid 几十毫秒才换出。",
+          "硬件控制面准备启动标准两段式抢占流程请下 TSG_1。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：时间片到期警报 —— 长 CTA 霸占 132 个 SM，高优推理急待切入</text>\n\n  <rect x=\"22\" y=\"50\" width=\"290\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"167\" y=\"74\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">GR0 引擎（132 SM 全满载）</text>\n  <text x=\"167\" y=\"96\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">运行中：TSG_1 巨型训练核函数</text>\n  <text x=\"167\" y=\"116\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单个长 CTA 剩余耗时：5,000 μs</text>\n  <text x=\"167\" y=\"138\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">片上活跃状态：寄存器+共享内存 ≈ 50 MB</text>\n\n  <rect x=\"330\" y=\"50\" width=\"188\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"424\" y=\"74\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">就绪队列等待中</text>\n  <text x=\"424\" y=\"98\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">TSG_2（高优在线推理）</text>\n  <text x=\"424\" y=\"120\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">SLA 延迟红线：&lt; 200 μs</text>\n  <text x=\"424\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">TSG_1 时间片 1024 μs 已到！</text>\n\n  <rect x=\"22\" y=\"170\" width=\"496\" height=\"48\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"199\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">关键抉择：ESCHED 必须立刻请下 TSG_1，才能守住高优推理的延迟红线！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 禁用防重入",
+        "title": "清零 CHRAM 使能位阻断重加载，并发脉冲冻结前端 PBDMA",
+        "desc": "驱动/固件首先清零目标通道/TSG 在 Channel RAM 中的使能位，确保 ESCHED 绝不会在抢占中途将其重新加载回来引发死锁；随即向 NV_RUNLIST_PREEMPT 写入抢占指令，前端 PBDMA 在 ~2 μs 内率先停止抓取并回存 RAMFC。",
+        "status_line": "两段式协议进行中：CHRAM 已禁用，前端 PBDMA 已安全退出（2 μs），等待后端 SM 引擎撤离",
+        "metrics": [
+          {
+            "label": "CHRAM 使能位",
+            "value": "DISABLED（防重入）",
+            "tone": "success"
+          },
+          {
+            "label": "前端 PBDMA 冻结",
+            "value": "已完成 (~2 μs)",
+            "tone": "success"
+          },
+          {
+            "label": "引擎抢占状态位",
+            "value": "PENDING = 1",
+            "tone": "warning"
+          }
+        ],
+        "points": [
+          "若跳过禁用步骤直接发抢占，前端 PBDMA 退出后 ESCHED 可能立刻重载该 TSG，造成引擎抢占超时死锁。",
+          "前端 PBDMA 只需把当前 GP_GET/方法解析状态存回小巧的 RAMFC，耗时极短。",
+          "决定整次抢占延迟上限的真正胜负手，取决于后端 GR 引擎采用 CTA 边界还是 CILP 模式。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：先禁用 CHRAM 使能位防重加载，再向前端/引擎发抢占脉冲</text>\n\n  <rect x=\"22\" y=\"54\" width=\"224\" height=\"92\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"134\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">① 禁用 TSG_1 防止重入</text>\n  <text x=\"134\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">写 CHRAM_CHANNEL 清使能</text>\n  <text x=\"134\" y=\"120\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">锁定调度器不许回载 TSG_1</text>\n  <text x=\"134\" y=\"138\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">杜绝抢占超时死锁 ✓</text>\n\n  <line x1=\"248\" y1=\"100\" x2=\"288\" y2=\"100\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"292\" y=\"54\" width=\"226\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"405\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">② 前端 PBDMA 率先冻结</text>\n  <text x=\"405\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">写 NV_RUNLIST_PREEMPT</text>\n  <text x=\"405\" y=\"120\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">PBDMA 停止抓取 GPFIFO</text>\n  <text x=\"405\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">未发方法暂存 RAMFC / 缓冲</text>\n\n  <rect x=\"22\" y=\"162\" width=\"496\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"185\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">前端 PBDMA 仅耗时 ~2 μs 即完成冻结；现在压力完全来到后端 132 个 SM！</text>\n  <text x=\"270\" y=\"205\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">下一步直观对比：CTA 边界排空 vs CILP 指令级冻结的巨大差距</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · CTA 模式痛点",
+        "title": "【对照分支】若退回 CTA 边界模式，高优推理被迫苦等 5,000 μs",
+        "desc": "如果芯片或上下文仅启用 CTA 边界抢占，硬件只会阻止新线程块进入 SM，却无法中断已在 SM 上运行的旧 CTA。结果高优 TSG_2 被迫原地苦等 5,000 μs 排空长 CTA，虽然省下了 50 MB 上下文显存，却彻底击穿 200 μs 推理 SLA！",
+        "status_line": "对照分支诊断：CTA 边界零显存缓冲代价，但遇到长 CTA/持久核时响应延迟完全失控",
+        "metrics": [
+          {
+            "label": "CTA 额外显存缓冲",
+            "value": "0 MB（最省空间）",
+            "tone": "success"
+          },
+          {
+            "label": "CTA 模式等待延迟",
+            "value": "5,000 μs（超标 25×）",
+            "tone": "warning"
+          },
+          {
+            "label": "高优推理 SLA",
+            "value": "严重违约 ✗",
+            "tone": "warning"
+          }
+        ],
+        "points": [
+          "CTA 边界抢占之所以不需显存缓冲，是因为在途线程块全部善始善终跑完，片上寄存器和共享内存自然作废。",
+          "一旦遇到持久内核（Persistent Kernel）或超长融合算子，CTA 边界退化得与 WFI 一样缓慢。",
+          "这正是 Pascal 及以后架构必须引入 CILP 指令级抢占的根本驱动力。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3（对照分支）：若仅用 CTA 边界抢占 —— 被迫苦等 5,000 μs！</text>\n\n  <rect x=\"22\" y=\"52\" width=\"496\" height=\"96\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"270\" y=\"75\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">CTA 边界模式（仅停止派发新 CTA，无法打断已在 SM 上的长 CTA）</text>\n\n  <rect x=\"38\" y=\"90\" width=\"280\" height=\"42\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"178\" y=\"116\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">在途长 CTA 顽强运行剩余 5,000 μs…</text>\n\n  <rect x=\"328\" y=\"90\" width=\"174\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"415\" y=\"116\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">高优 TSG_2 干等超时！</text>\n\n  <rect x=\"22\" y=\"162\" width=\"496\" height=\"56\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"270\" y=\"185\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">CTA 边界短板暴露：虽然上下文显存开销为 0 MB，但抢占延迟无确定上界！</text>\n  <text x=\"270\" y=\"205\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">只要遇到持久内核（Persistent Kernel）或超长 CTA，高优 SLA 彻底击穿</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · CILP 极速倾倒",
+        "title": "【Pascal+ 破局】CILP 停在单条指令 #4821，35 μs 倾倒 50 MB 至显存",
+        "desc": "启用 CILP 后，132 个 SM 立刻在当前正在执行的机器指令 #4821 边界同步冻结所有 Warp，全速通过 HBM3 总线将 33.8 MB 寄存器文件 + 16.2 MB 共享内存及 Warp 控制态倾倒进 TSG_1 预先分配的 GR_CTX_BUFFER，全程仅 ~35 μs！",
+        "status_line": "CILP 清场完成：PREEMPT_PENDING 硬件位清零！SM 仅用 ~35 μs 彻底释放给高优推理",
+        "metrics": [
+          {
+            "label": "CILP 清场延迟",
+            "value": "~35 μs（快 140×）",
+            "tone": "success"
+          },
+          {
+            "label": "预留 GR_CTX_BUFFER",
+            "value": "~50 MB / TSG",
+            "tone": "warning"
+          },
+          {
+            "label": "冻结指令精度",
+            "value": "PC = #4821（单指令）",
+            "tone": "primary"
+          }
+        ],
+        "points": [
+          "上下文缓冲区必须在 TSG 构造阶段就从 ctxBufPool 预先锁定，绝不可等到抢占瞬间才动态分配。",
+          "凭借数 TB/s 的 HBM 高带宽，50 MB 级状态倾倒可在数十微秒内完成。",
+          "硬件清零 NV_RUNLIST_PREEMPT_PENDING 标志位，标志着前端与后端双重抢占彻底成功。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4（Pascal+ 破局）：CILP 在指令边界即刻冻结并倾倒 ~50 MB 状态</text>\n\n  <rect x=\"22\" y=\"52\" width=\"212\" height=\"102\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"128\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">132 个 SM 立即冻结 Warp</text>\n  <text x=\"128\" y=\"97\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">· 精确停在指令 PC = #4821</text>\n  <text x=\"128\" y=\"117\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">· 寄存器文件：33.8 MB</text>\n  <text x=\"128\" y=\"137\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">· 共享内存 + 元数据：16.2 MB</text>\n\n  <line x1=\"236\" y1=\"103\" x2=\"294\" y2=\"103\" stroke=\"var(--success)\" stroke-width=\"2.4\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"265\" y=\"90\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">HBM3</text>\n  <text x=\"265\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">~25 μs</text>\n\n  <rect x=\"298\" y=\"52\" width=\"220\" height=\"102\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"408\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">显存预留 GR_CTX_BUFFER</text>\n  <text x=\"408\" y=\"97\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">属于 TSG_1 的 ctxBufPool</text>\n  <text x=\"408\" y=\"117\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">完整保存 PC / 掩码 / Barrier</text>\n  <text x=\"408\" y=\"137\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">SM 仅耗时 ~35 μs 全清场 ✓</text>\n\n  <rect x=\"22\" y=\"168\" width=\"496\" height=\"50\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"270\" y=\"198\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">空间换时间奇迹：预留 ~50 MB 显存，把抢占响应由 5,000 μs 压榨至 ~35 μs（快 140 倍）！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 秒切与无损续算",
+        "title": "高优 TSG_2 150 μs 极速完工，TSG_1 回载 50 MB 从 #4821 无损续算",
+        "desc": "TSG_2 瞬间载入 SM 并在 150 μs 内完成在线推理返回结果（端到端排队+执行仅 ~185 μs < 200 μs 红线）。随后 ESCHED 切回 TSG_1，从显存缓冲回载 50 MB 状态，所有线程块精准从指令 #4821 继续运行，零计算返工！",
+        "status_line": "演进闭环达成：CILP 用每 TSG 数十 MB 显存与单次往返 ~70 μs 搬运代价，换取确定性微秒级强抢占",
+        "metrics": [
+          {
+            "label": "高优推理端到端响应",
+            "value": "~185 μs（达标 ✓）",
+            "tone": "success"
+          },
+          {
+            "label": "单次往返显存搬运",
+            "value": "~100 MB (存+取)",
+            "tone": "warning"
+          },
+          {
+            "label": "TSG_1 算力返工率",
+            "value": "0%（精准断点续算）",
+            "tone": "success"
+          }
+        ],
+        "points": [
+          "CILP 是典型的“空间换确定性时间”设计，切忌在单卡上无节制创建上百个独立计算 TSG 造成显存浪费。",
+          "这套硬件冻结与恢复能力同时支撑了 UVM 可重放缺页中断与 GPU 源码级断点调试。",
+          "至此第 2 章四节全线贯通，点击“进入习题”检验你的全章硬件前端掌控力！"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：高优 TSG_2 秒速执行，TSG_1 稍后从指令 #4821 无损续算</text>\n\n  <rect x=\"22\" y=\"54\" width=\"144\" height=\"86\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"94\" y=\"79\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">TSG_1 存态</text>\n  <text x=\"94\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">~35 μs 落显存</text>\n  <text x=\"94\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">PENDING 清零</text>\n\n  <line x1=\"168\" y1=\"97\" x2=\"194\" y2=\"97\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"198\" y=\"54\" width=\"148\" height=\"86\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"272\" y=\"79\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">TSG_2 极速运行</text>\n  <text x=\"272\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">推理算子 150 μs 完工</text>\n  <text x=\"272\" y=\"124\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">完美达标 SLA ✓</text>\n\n  <line x1=\"348\" y1=\"97\" x2=\"374\" y2=\"97\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"378\" y=\"54\" width=\"140\" height=\"86\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"448\" y=\"79\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">TSG_1 无损恢复</text>\n  <text x=\"448\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">回载 ~50 MB 状态</text>\n  <text x=\"448\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">从指令 #4821 续算</text>\n\n  <rect x=\"22\" y=\"158\" width=\"496\" height=\"60\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"182\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">工程代价总账：每次 CILP 切出+切回共搬运 ~100 MB 显存，损耗 ~70 μs 切换带宽</text>\n  <text x=\"270\" y=\"203\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">因此多租户高并发下切忌滥建上百个抢占型计算 TSG，以免显存被上下文缓冲吃空！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面我们直接阅读 NVIDIA 官方开源内核驱动（open-gpu-kernel-modules）中与硬件抢占、通道禁用防重加载、上下文缓冲预留以及机密计算轮换清场直接相关的真实 C 源码，把硬件抢占协议从概念落到寄存器级实证。",
+    "dictionary": [
+      {
+        "concept": "TSG 同步抢占与防重加载协议",
+        "symbol": "kchangrpapiCtrlCmdPreempt_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c",
+        "note": "执行 TSG 抢占控制指令：若需同步等待完成，必须先 Disable TSG 防止 PBDMA 退出后被重加载造成引擎抢占超时。"
+      },
+      {
+        "concept": "Ampere 寄存器级通道禁用与抢占轮询",
+        "symbol": "kfifoStartChannelHalt_GA100 / kfifoCompleteChannelHalt_GA100",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/ampere/kernel_fifo_ga100.c",
+        "note": "清除 NV_CHRAM_CHANNEL 使能位，写 NV_RUNLIST_PREEMPT 发起抢占，并带超时轮询 _RUNLIST_PREEMPT_PENDING 清零。"
+      },
+      {
+        "concept": "GR 抢占上下文缓冲池预留",
+        "symbol": "kchangrpapiConstruct_IMPL (GR_CTX_BUFFER)",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c",
+        "note": "创建 GR 通道组时遍历 GR_CTX_BUFFER 枚举，从上下文池预先锁定用于保存庞大硬件上下文的显存区域。"
+      },
+      {
+        "concept": "故障方法缓冲区分配与 BAR2 映射",
+        "symbol": "kchangrpAllocFaultMethodBuffers_HAL / kchangrpMapFaultMethodBuffers_HAL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group.c",
+        "note": "为每条 Runqueue 预配并映射 Fault Method Buffer，供可重放缺页或抢占瞬间保存未消化引擎方法。"
+      },
+      {
+        "concept": "通道禁用与机密计算密钥轮换抢占",
+        "symbol": "subdeviceCtrlCmdFifoDisableChannels_IMPL / subdeviceCtrlCmdFifoDisableChannelsForKeyRotation_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_ctrl.c",
+        "note": "校验抢占事件内核特权，以及在机密计算轮换密钥前批量禁用并抢占关联通道清场。"
+      },
+      {
+        "concept": "通道实例块 WFI 切换模式编程",
+        "symbol": "kfifoChannelGetEngineContextFieldFormat_TU102",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/turing/kernel_fifo_tu102.c",
+        "note": "向实例块写入引擎上下文虚址及基础等待空闲（NV_RAMIN_ENGINE_CS_WFI）初始上下文切换属性。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "源码 1：TSG 抢占与“先禁用防重加载”铁律",
+        "title": "kchangrpapiCtrlCmdPreempt_IMPL —— 避免 PBDMA 与引擎异步抢占超时的核心保护",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c",
+        "lines": "L1458-L1586",
+        "explain_html": "<p><strong>解决什么系统瓶颈与硬件死锁隐患：</strong>对一个包含多条活跃通道的 TSG 发起同步抢占（<code>bWait = NV_TRUE</code>）时，硬件必须同时等待“前端 PBDMA 撤离”与“后端 GR/CE 引擎保存上下文撤离”。源码注释一针见血地指出：如果不在等待前先禁用 TSG，一旦 PBDMA 或首个引擎先一步完成撤离，调度器就可能把这个仍处于启用态的 TSG 重新装回前端，导致后端引擎抢占彻底超时！</p><p><strong>核心控制流：</strong>在 <code>kchangrpapiCtrlCmdPreempt_IMPL</code> 中，若运行在 GSP 客户端或虚拟化环境，则经 <code>NV_RM_RPC_CONTROL</code> 转发给 GSP 固件/宿主机执行；本地执行路径首先拦截超过 <code>NVA06C_CTRL_CMD_PREEMPT_MAX_MANUAL_TIMEOUT_US</code> 的非法长超时请求；紧接着在 <code>if (pPreemptParams-&gt;bWait)</code> 分支调用 <code>kfifoChannelGroupDisable</code> 禁用该 TSG 并置位 <code>bChanGrpDisabled = NV_TRUE</code>；待抢占流程执行完毕跳至 <code>out</code> 标签后，再对称调用 <code>kfifoChannelGroupEnable</code> 恢复通道组调度使能，保证异常路径也不遗漏恢复。</p>",
+        "code": "// 片段节选自 open-gpu-kernel-modules/.../fifo/kernel_channel_group_api.c (L1479-L1586)\n// 1. GSP 卸载或 vGPU 模式下，经由 RPC 转发至持有物理 Runlist 的 GSP-RM / Host-RM 执行\nif (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))\n{\n    NV_RM_RPC_CONTROL(pGpu, RES_GET_CLIENT_HANDLE(pKernelChannelGroupApi),\n                      RES_GET_HANDLE(pKernelChannelGroupApi),\n                      NVA06C_CTRL_CMD_PREEMPT,\n                      pPreemptParams, sizeof(NVA06C_CTRL_PREEMPT_PARAMS),\n                      status);\n}\nelse\n{\n    // 2. 校验客户端传入的手动超时上限，防止恶意无限期占用内核等待锁\n    if (pPreemptParams->bWait &&\n        pPreemptParams->bManualTimeout &&\n        pPreemptParams->timeoutUs > NVA06C_CTRL_CMD_PREEMPT_MAX_MANUAL_TIMEOUT_US)\n    {\n        return NV_ERR_INVALID_ARGUMENT;\n    }\n\n    /*\n     * 3. 硬件防重入铁律（原版源码核心注释）：\n     *    必须先禁用 TSG 再同步等待 PBDMA 和后端引擎共同抢占完成！\n     *    如果未禁用 TSG，该 TSG 可能在 PBDMA 刚抢占完或第一个引擎刚退出时被\n     *    硬件重新加载回来，直接导致后端引擎抢占超时失败！\n     */\n    if (pPreemptParams->bWait)\n    {\n        status = kfifoChannelGroupDisable(pGpu, pKernelFifo, pKernelChannelGroup);\n        NV_ASSERT_OR_GOTO(status == NV_OK, out);\n        bChanGrpDisabled = NV_TRUE;\n    }\n    // ... 校验类描述符并等待硬件抢占完成 ...\n\nout:\n    // 4. 抢占完成后（无论成功还是中途出错跳转 out），对称恢复 TSG 使能状态\n    if (bChanGrpDisabled)\n    {\n        tmpStatus = kfifoChannelGroupEnable(pGpu, pKernelFifo, pKernelChannelGroup);\n        NV_ASSERT(tmpStatus == NV_OK);\n        if (status == NV_OK)\n            status = tmpStatus;\n    }\n}"
+      },
+      {
+        "tab_label": "源码 2：Ampere 硬件寄存器级禁用与抢占轮询",
+        "title": "kfifoStartChannelHalt_GA100 & kfifoCompleteChannelHalt_GA100 —— 寄存器编程实证",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/ampere/kernel_fifo_ga100.c",
+        "lines": "L856-L934",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>当某个通道发生严重故障需要紧急挂起（Halt）或受控停机时，底层硬件寄存器究竟需要按什么顺序编程才能把正在高速运行的通道干净利落地请出芯片？</p><p><strong>核心控制流：</strong>这两个 HAL 函数堪称教科书级的寄存器交互实证。前半段 <code>kfifoStartChannelHalt_GA100</code> 先查表将通道的 <code>runlistId</code> 翻译成两个物理寄存器基址——通道 RAM 基址 <code>chramPriBase</code> 与 Runlist 控制基址 <code>runlistPriBase</code>；接着向 <code>chramPriBase + NV_CHRAM_CHANNEL(ChID)</code> 写入 <code>_ONES_CLEAR_BITS | _ENABLE_IN_USE</code>，以硬件“写 1 清零”原子语义关闭该通道使能；随后向 <code>runlistPriBase + NV_RUNLIST_PREEMPT</code> 写入 <code>_TYPE_RUNLIST</code> 下发硬件抢占脉冲。后半段 <code>kfifoCompleteChannelHalt_GA100</code> 则在超时守卫 <code>gpuCheckTimeout</code> 保护下不断轮询读回 <code>NV_RUNLIST_PREEMPT</code>，直到硬件把 <code>_RUNLIST_PREEMPT_PENDING</code> 标志位自动拉低为假，方才宣告抢占彻底落袋。</p>",
+        "code": "// 片段节选自 open-gpu-kernel-modules/.../fifo/arch/ampere/kernel_fifo_ga100.c (L856-L934)\n// 第一步：原子禁用通道并触发硬件 Runlist 抢占脉冲\nvoid kfifoStartChannelHalt_GA100(OBJGPU *pGpu, KernelFifo *pKernelFifo, KernelChannel *pKernelChannel)\n{\n    NvU32 chramPriBase, runlistPriBase, channelVal, runlistVal = 0;\n    NvU32 runlistId = kchannelGetRunlistId(pKernelChannel);\n\n    // 1. 通过引擎信息表查出该 Runlist 对应的通道 RAM 基址与 Runlist 控制寄存器基址\n    if (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, runlistId,\n            ENGINE_INFO_TYPE_CHRAM_PRI_BASE, &chramPriBase) != NV_OK) return;\n    if (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, runlistId,\n            ENGINE_INFO_TYPE_RUNLIST_PRI_BASE, &runlistPriBase) != NV_OK) return;\n\n    // 2. 写通道 RAM 寄存器（写 1 清零原子模式），先禁用该通道防止被重新调度\n    channelVal = FLD_SET_DRF(_CHRAM, _CHANNEL, _WRITE_CONTROL, _ONES_CLEAR_BITS, 0);\n    channelVal = FLD_SET_DRF(_CHRAM, _CHANNEL, _ENABLE, _IN_USE, channelVal);\n    GPU_REG_WR32(pGpu, chramPriBase + NV_CHRAM_CHANNEL(pKernelChannel->ChID), channelVal);\n\n    // 3. 向硬件 Runlist 抢占控制寄存器写入抢占脉冲，通知 PBDMA 与后端引擎立即撤离\n    runlistVal = FLD_SET_DRF(_RUNLIST, _PREEMPT, _TYPE, _RUNLIST, 0);\n    GPU_REG_WR32(pGpu, runlistPriBase + NV_RUNLIST_PREEMPT, runlistVal);\n}\n\n// 第二步：带超时保护轮询硬件抢占挂起位（PENDING），确认前后端均已撤离完毕\nvoid kfifoCompleteChannelHalt_GA100(OBJGPU *pGpu, KernelFifo *pKernelFifo,\n                                    KernelChannel *pKernelChannel, RMTIMEOUT *pTimeout)\n{\n    NvU32 runlistPriBase, runlistVal = 0;\n    if (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST,\n            kchannelGetRunlistId(pKernelChannel), ENGINE_INFO_TYPE_RUNLIST_PRI_BASE,\n            &runlistPriBase) != NV_OK) return;\n\n    do\n    {\n        // 超过硬件看门狗时限即跳出，防止物理死卡锁死内核 CPU 线程\n        if (gpuCheckTimeout(pGpu, pTimeout) == NV_ERR_TIMEOUT)\n            break;\n        // 读回抢占控制寄存器，观察硬件自动维护的 PENDING 状态位\n        runlistVal = GPU_REG_RD32(pGpu, runlistPriBase + NV_RUNLIST_PREEMPT);\n    } while (FLD_TEST_DRF(_RUNLIST, _PREEMPT, _RUNLIST_PREEMPT_PENDING, _TRUE, runlistVal));\n}"
+      },
+      {
+        "tab_label": "源码 3：上下文缓冲预留与机密计算轮换抢占",
+        "title": "GR_CTX_BUFFER 预留、Fault Method Buffer 与 Key Rotation 通道清场",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_ctrl.c",
+        "lines": "L751-L830 (及 kernel_channel_group_api.c L348-L372)",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>第一，CILP 等硬件抢占瞬间必须立刻写入数十 MB 显存，如果届时现分配显存将因锁冲突或 OOM 死锁；第二，在机密计算密钥达到加密包阈值需要在线轮换密钥时，必须安全暂停、抢占清场全部关联通道再无缝放行。</p><p><strong>核心控制流：</strong>在 <code>kernel_channel_group_api.c</code> 构造 GR 类型通道组时，驱动遍历全部 <code>GR_CTX_BUFFER</code> 枚举，调用 <code>kgraphicsGetCtxBufferInfo</code> 获取各类上下文保存缓冲（含抢占保存区、溢出缓冲等）的大小并在 <code>pCtxBufPool</code> 中预先留足显存配额；而在 <code>kernel_fifo_ctrl.c</code> 中，<code>subdeviceCtrlCmdFifoDisableChannels_IMPL</code> 严格限制异步抢占通知事件 <code>pRunlistPreemptEvent</code> 仅允许内核特权级使用，随后的 <code>subdeviceCtrlCmdFifoDisableChannelsForKeyRotation_IMPL</code> 则将待轮换通道批量封装送入 <code>kfifoDisableChannelsForKeyRotation_HAL</code>，完成禁用 → 硬件抢占清场 → 密钥切换 → 条件恢复使能的完整闭环。</p>",
+        "code": "// 片段 A：TSG 构造阶段遍历并预留全部 GR 上下文保存缓冲区（kernel_channel_group_api.c L349-L371）\nif (RM_ENGINE_TYPE_IS_GR(pKernelChannelGroup->engineType))\n{\n    KernelGraphics *pKernelGraphics = GPU_GET_KERNEL_GRAPHICS(pGpu,\n                                          RM_ENGINE_TYPE_GR_IDX(pKernelChannelGroup->engineType));\n    // 探测本卡/本 MIG 实例最大局部上下文缓冲需求（随 SM 数量按比例变化）\n    kgraphicsDiscoverMaxLocalCtxBufferSize(pGpu, pKernelGraphics);\n\n    // 遍历所有 GR_CTX_BUFFER 类型（涵盖主上下文及抢占保存缓冲区等），逐项记录预留字节数\n    FOR_EACH_IN_ENUM(GR_CTX_BUFFER, bufId)\n    {\n        if (kgrmgrIsCtxBufSupported(bufId, NV_FALSE))\n        {\n            const CTX_BUF_INFO *pBufInfo = kgraphicsGetCtxBufferInfo(pGpu, pKernelGraphics, bufId);\n            bufInfoList[bufCount++] = *pBufInfo; // 加入 TSG 专属 ctxBufPool 预先锁定显存\n        }\n    }\n    FOR_EACH_IN_ENUM_END;\n    bReserveMem = NV_TRUE;\n}\n\n// 片段 B：机密计算密钥轮换前批量禁用并硬件抢占通道清场（kernel_fifo_ctrl.c L795-L830）\nNV_STATUS\nsubdeviceCtrlCmdFifoDisableChannelsForKeyRotation_IMPL\n(\n    Subdevice *pSubdevice,\n    NV2080_CTRL_FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION_PARAMS *pDisableChannelParams\n)\n{\n    // 1. 校验待禁用抢占的通道列表长度不越界\n    NV_CHECK_OR_RETURN(LEVEL_INFO,\n        pDisableChannelParams->numChannels <= NV_ARRAY_ELEMENTS(pDisableChannelParams->hChannelList),\n        NV_ERR_INVALID_ARGUMENT);\n\n    // 2. 拷贝客户端与通道句柄列表至内部参数结构\n    for (i = 0; i < pDisableChannelParams->numChannels; i++)\n    {\n        pParams->hClientList[i]  = pDisableChannelParams->hClientList[i];\n        pParams->hChannelList[i] = pDisableChannelParams->hChannelList[i];\n    }\n    pParams->numChannels = pDisableChannelParams->numChannels;\n\n    // 3. 执行禁用 + 硬件抢占清场，确保旧密钥全部在途任务清空后再轮换新密钥并按标志重新启用\n    status = kfifoDisableChannelsForKeyRotation_HAL(pGpu, pKernelFifo, pRmCtrlParams,\n                                                    pDisableChannelParams->bEnableAfterKeyRotation,\n                                                    NV_FALSE, pParams);\n    portMemFree(pParams);\n    return status;\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "c24_tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "与单核 CPU 线程上下文（数 KB）类似，现代数据中心 GPU 整个芯片全部 SM 上驻留的寄存器文件与共享内存总量也仅约几十 KB，因此抢占保存几乎零内存开销。",
+        "ans": "F",
+        "ok": "判断正确！现代数据中心 GPU（如 132 SM）片上寄存器文件与共享内存总量高达 50~65 MB，比 CPU 庞大一万五千倍以上！",
+        "bad": "严重低估数量级！现代 GPU 单个 SM 就有 256 KB 寄存器与上百 KB 共享内存，全卡上百 SM 总状态达 50~65 MB，远超 CPU 的数 KB。"
+      },
+      {
+        "id": "c24_tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "CTA 边界抢占通过停止向 SM 派发新线程块、等待在途线程块自然排空实现切换，因此无需把 SM 内部的寄存器和共享内存转存到显存，但容易被超长 CTA 或持久内核拖垮延迟。",
+        "ans": "T",
+        "ok": "判断正确！精准概括了 CTA 边界抢占“零显存缓冲代价，却怕长 CTA/持久核”的双面特性。",
+        "bad": "判断错误：CTA 边界抢占正是靠等待在途 CTA 自然完成来免去 SM 内部状态保存，代价是无法打断超长 CTA 导致响应延迟失控。"
+      },
+      {
+        "id": "c24_tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "为了节省显存，GPU 硬件通常等到 CILP 指令级抢占真正触发的那一微秒，才临时调用内存管理器动态申请数十 MB 显存来存放被倾倒的寄存器和共享内存。",
+        "ans": "F",
+        "ok": "判断正确！上下文缓冲必须在 TSG 构造阶段就从 ctxBufPool 预先划拨锁定，若等到抢占瞬间现分配会因锁冲突或 OOM 直接死锁！",
+        "bad": "危险误区！抢占瞬间硬件必须立刻向预先分配并映射好的 GR_CTX_BUFFER 倾倒状态，否则遇显存耗尽将导致整卡不可恢复死锁。"
+      },
+      {
+        "id": "c24_tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在对活跃 TSG 执行同步硬件抢占（bWait = TRUE）时，如果驱动不先禁用该 TSG 就直接等待抢占完成，该 TSG 可能在前端 PBDMA 退出后被硬件重新加载回前端，导致后端引擎抢占超时。",
+        "ans": "T",
+        "ok": "判断正确！这是开源驱动 kchangrpapiCtrlCmdPreempt_IMPL 中明文警示的硬件两段式防重加载铁律。",
+        "bad": "判断错误：因 PBDMA 与后端引擎异步撤离，若不先 Disable TSG，硬件调度器极易在前端空出后立即重载该 TSG，导致后端引擎抢占永不结束而超时。"
+      },
+      {
+        "id": "c24_tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "即使一张数据中心 GPU 仅运行单一进程，底层的硬件抢占与故障方法缓冲区机制依然在 UVM 可重放缺页中断、硬件单步调试以及机密计算密钥轮换中发挥关键作用。",
+        "ans": "T",
+        "ok": "判断正确！抢占不仅是多租户时间片轮转的抓手，也是 UVM 缺页重放、断点调试与机密计算轮换清场的共同基石。",
+        "bad": "判断错误：单进程环境下 UVM 缺页暂停、cuda-gdb 断点以及 CC 在线密钥轮换同样强依赖硬件抢占与通道清场。"
+      },
+      {
+        "id": "c24_tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "与 NVIDIA 为兼容桌面渲染和持久核而设计重量级 CILP 指令级全态倾倒不同，华为昇腾 NPU 更倾向在 AI Core 块级（Block/Task）或 FFTS+ 子任务边界切换，以规避巨额片上 L0/L1/UB 矩阵缓存转存代价。",
+        "ans": "T",
+        "ok": "判断正确！深刻理解了两平台由应用场景与片上存储结构决定的抢占粒度权衡。",
+        "bad": "判断错误：华为昇腾 NPU 聚焦规整 Tiling 的 AI 算子，倾向在块级或 FFTS+ 子任务边界调度切换，免去脉动矩阵累加器与 UB 全量转存开销。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "c24_mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "假设某代 GPU 拥有 108 个 SM，每个 SM 配备 256 KB 寄存器文件与 164 KB 共享内存（忽略少量 Warp 元数据）。当所有 SM 满载活跃线程块并触发一次完整的指令级抢占（CILP）保存时，硬件大约需要向显存倾倒多少字节的片上状态？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 约 420 KB"
+          },
+          {
+            "v": "B",
+            "t": "B. 约 4.4 MB"
+          },
+          {
+            "v": "C",
+            "t": "C. 约 44.3 MB（108 × 420 KB）"
+          },
+          {
+            "v": "D",
+            "t": "D. 约 4.4 GB"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "计算准确！每 SM 状态 = 256 + 164 = 420 KB；全卡 108 SM 总状态 = 108 × 420 KB = 45,360 KB ≈ 44.3 MB！",
+        "bad": "核算一下乘法：每 SM 有 256 + 164 = 420 KB，全卡 108 个 SM 合计 108 × 420 KB = 45,360 KB ÷ 1024 ≈ 44.3 MB（选项 C）。"
+      },
+      {
+        "id": "c24_mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "一个持续监听队列、永不退出的大模型持久内核（Persistent Kernel）正在 GPU 上运行。此时另一个高优先级容器启动并分得时间片。在下列哪种硬件抢占模式下，高优先级容器能够在几十微秒内成功抢得 SM 执行，而不会被永久饿死？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. WFI（Wait-For-Idle 网格边界等待）"
+          },
+          {
+            "v": "B",
+            "t": "B. CTA 边界抢占（等待在途 CTA 自然排空）"
+          },
+          {
+            "v": "C",
+            "t": "C. Pascal+ CILP（计算指令级抢占）"
+          },
+          {
+            "v": "D",
+            "t": "D. 以上三种均无法抢占持久内核"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "回答正确！持久内核的 CTA 常驻循环永不退出，WFI 和 CTA 边界都会永久等死；唯有 CILP 能在单条 SASS 指令边界强行冻结 Warp 并倾倒状态切出！",
+        "bad": "解析错误：持久内核的线程块不会主动退出，因此 WFI 和 CTA 边界抢占都会陷入无限等待；只有指令级抢占 CILP 能在单条指令处强行中断保存（选项 C）。"
+      },
+      {
+        "id": "c24_mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在单张 80 GB 显存的 GPU 上启用 CILP 抢占时，下列关于其性能与显存代价权衡的分析哪些是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 若在一张卡上直接部署 100 个彼此独立进程（100 个独立计算 TSG），仅预留的 GR 上下文缓冲区就可能占用数 GB 显存"
+          },
+          {
+            "v": "B",
+            "t": "B. 一次完整的跨 TSG 指令级上下文切换需经历“保存旧上下文 + 恢复新上下文”双趟显存带宽搬运"
+          },
+          {
+            "v": "C",
+            "t": "C. 通过 MPS 将多个进程收敛至单个共享 TSG，或通过 MIG 切分减小每实例 SM 数量，都能显著降低每租户的上下文缓冲区显存开销"
+          },
+          {
+            "v": "D",
+            "t": "D. CILP 恢复被抢占的核函数时，所有被中断的线程块必须从第 0 条指令全部重算一遍以保证正确性"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 精准剖析了 CILP 的空间膨胀、双趟带宽代价及 MPS/MIG 缓解之道；D 错在 CILP 精确保存了 Warp PC、寄存器与共享内存，恢复后从断点下一条指令无损续算，绝不重算！",
+        "bad": "漏选或错选！正确答案为 A、B、C。D 错在 CILP 是精准断点冻结与恢复，零算力返工。"
+      },
+      {
+        "id": "c24_mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "阅读 Ampere 开源驱动代码 kfifoStartChannelHalt_GA100 与 kfifoCompleteChannelHalt_GA100，硬件级挂起并抢占一个通道的精确寄存器操作顺序是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 先写 NV_RUNLIST_PREEMPT 发抢占脉冲 → 等抢占结束 → 最后再禁用通道"
+          },
+          {
+            "v": "B",
+            "t": "B. 先向 NV_CHRAM_CHANNEL 写入写-1-清零标志禁用该通道 → 再写 NV_RUNLIST_PREEMPT 发抢占脉冲 → 最后在超时守卫下轮询 _RUNLIST_PREEMPT_PENDING 归零"
+          },
+          {
+            "v": "C",
+            "t": "C. 直接对 GPU 整卡执行 PCIe 硬件复位，无需操作 CHRAM 或 Runlist 寄存器"
+          },
+          {
+            "v": "D",
+            "t": "D. 直接把 USERD 里的 GP_PUT 改成 0 即可让后端 SM 立即停机"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！严格遵循“先禁用 CHRAM 防重加载 → 再写 RUNLIST_PREEMPT 触发抢占 → 带超时轮询 PENDING 清零”的硬件黄金序列。",
+        "bad": "解析错误：精确寄存器顺序为“先禁用 NV_CHRAM_CHANNEL → 再写 NV_RUNLIST_PREEMPT → 最后轮询 _RUNLIST_PREEMPT_PENDING 清零”（选项 B）。"
+      },
+      {
+        "id": "c24_mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】以下哪些系统级功能真实依赖 GPU 硬件通道禁用、抢占或故障方法缓冲区（Fault Method Buffer）机制？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 统一虚拟内存（UVM）发生可重放缺页故障时，保存通道组在途方法并暂停执行以待主机页迁移"
+          },
+          {
+            "v": "B",
+            "t": "B. 机密计算（Confidential Computing）在线密钥轮换前，批量禁用并抢占清场关联通道以防新旧密钥数据交错"
+          },
+          {
+            "v": "C",
+            "t": "C. 使用 cuda-gdb 在核函数指令内部命中硬件断点并检查实时寄存器状态"
+          },
+          {
+            "v": "D",
+            "t": "D. 静态编译期把 PTX 汇编代码翻译成 SASS 二进制机器码"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！UVM 可重放缺页（A）、CC 密钥轮换清场（B）与硬件指令断点调试（C）均直接依赖硬件抢占体系；D 纯属 CPU 离线编译动作，与 GPU 运行时抢占无关。",
+        "bad": "漏选或错选！正确答案为 A、B、C。D 属于静态编译阶段，不涉及运行时 GPU 硬件抢占。"
+      },
+      {
+        "id": "c24_mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "对比 NVIDIA GPU 与华为昇腾 NPU 的抢占切换机制，为何昇腾达芬奇架构不效仿 NVIDIA 对 AI Core 内部全部脉动累加器与 UB 缓存做单指令级全量倾倒？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 昇腾 NPU 硬件上不支持多流调度，只能单流执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 达芬奇架构面向规整切块的 AI 算子，AI Core 片上 L0/L1/UB 矩阵缓存体量巨大；选择在块级/FFTS+ 子任务边界切换既可免去巨额显存上下文缓冲预留和全态转存开销，又能靠合理 Tiling 保证高优切换敏捷度"
+          },
+          {
+            "v": "C",
+            "t": "C. 昇腾芯片没有片外 HBM 高带宽显存可以存放上下文"
+          },
+          {
+            "v": "D",
+            "t": "D. 昇腾所有算子都只在宿主 CPU 上串行执行"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！看透了“规整 AI 算子 Tiling 块边界切分”替代“重型全芯片指令级倾倒”的架构经济学。",
+        "bad": "解析错误：昇腾面向 AI 算子工作负载，AI Core 片上矩阵/向量 SRAM 体积庞大，通过在块级或 FFTS+ 子任务边界切换可免去巨额显存上下文预留与带宽倾倒（选项 B）。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "c24_f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "现代数据中心 GPU 之所以指令级上下文切换沉重，是因为每个 SM 片上都驻留着大容量的 ______ 文件和 ______（SRAM 片上高速暂存区），全卡总量可达 50~65 MB。",
+        "blanks": [
+          {
+            "ph": "空1（SM 核心存储）",
+            "accept": [
+              "寄存器",
+              "寄存器文件",
+              "Register",
+              "RegisterFile",
+              "RF"
+            ],
+            "std": "寄存器"
+          },
+          {
+            "ph": "空2（SM 共享存储）",
+            "accept": [
+              "共享内存",
+              "SharedMemory",
+              "SMEM",
+              "Shmem"
+            ],
+            "std": "共享内存（Shared Memory）"
+          }
+        ]
+      },
+      {
+        "id": "c24_f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "GPU 计算抢占历经三代演进：早期死等整张网格清空的 ______（英文简称）模式 → Maxwell 停发新块等待在途线程块排空的 ______ 边界模式 → Pascal+ 单条机器指令边界冻结的 CILP 模式。",
+        "blanks": [
+          {
+            "ph": "空1（等待空闲简称）",
+            "accept": [
+              "WFI",
+              "WaitForIdle",
+              "Wait-For-Idle",
+              "Grid"
+            ],
+            "std": "WFI（Wait-For-Idle）"
+          },
+          {
+            "ph": "空2（线程块英文简称）",
+            "accept": [
+              "CTA",
+              "ThreadBlock",
+              "线程块"
+            ],
+            "std": "CTA"
+          }
+        ]
+      },
+      {
+        "id": "c24_f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "Pascal+ 引入的计算指令级抢占英文简称 ______（全称 Compute Instruction-Level Preemption）；内核在创建 GR 通道组时必须从上下文池预先锁定显存区，源码枚举名简称 ______。",
+        "blanks": [
+          {
+            "ph": "空1（计算指令级抢占简称）",
+            "accept": [
+              "CILP"
+            ],
+            "std": "CILP"
+          },
+          {
+            "ph": "空2（上下文缓冲枚举/概念）",
+            "accept": [
+              "GR_CTX_BUFFER",
+              "ctxBufPool",
+              "上下文缓冲区",
+              "抢占缓冲区"
+            ],
+            "std": "GR_CTX_BUFFER"
+          }
+        ]
+      },
+      {
+        "id": "c24_f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "执行同步硬件抢占时，必须先在 ______（通道 RAM 简称）中禁用该通道/TSG 防止中途重加载，再向硬件抢占寄存器写入脉冲并同时等待前端 ______ 与后端物理引擎全部撤离完毕。",
+        "blanks": [
+          {
+            "ph": "空1（通道 RAM 简称）",
+            "accept": [
+              "CHRAM",
+              "ChannelRAM",
+              "NV_CHRAM_CHANNEL",
+              "通道RAM"
+            ],
+            "std": "CHRAM（Channel RAM）"
+          },
+          {
+            "ph": "空2（前端拉取单元简称）",
+            "accept": [
+              "PBDMA",
+              "HostPBDMA"
+            ],
+            "std": "PBDMA"
+          }
+        ]
+      },
+      {
+        "id": "c24_f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "为支持 UVM 可重放缺页暂停期间暂存未消化引擎方法，驱动为每个通道组按 Runqueue 分配并经 BAR2 映射了 ______ 缓冲区；在机密计算在线切换加密密钥（______）前同样需批量禁用并抢占清场通道。",
+        "blanks": [
+          {
+            "ph": "空1（故障方法缓冲）",
+            "accept": [
+              "FaultMethodBuffer",
+              "故障方法",
+              "故障方法缓冲区",
+              "HW_ENG_FAULT_METHOD_BUFFER",
+              "MthdBuffer"
+            ],
+            "std": "故障方法（Fault Method Buffer）"
+          },
+          {
+            "ph": "空2（密钥轮换术语）",
+            "accept": [
+              "KeyRotation",
+              "密钥轮换",
+              "Key Rotation"
+            ],
+            "std": "密钥轮换（Key Rotation）"
+          }
+        ]
+      },
+      {
+        "id": "c24_f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "与 NVIDIA 的指令级全态倾倒不同，华为昇腾芯片依托片上调度器 Stars 在 ______（块/任务）或 ______ 硬件引擎的子任务（Sub-Task）边界实现免片上 SRAM 全量转存的轻量切换。",
+        "blanks": [
+          {
+            "ph": "空1（块/任务粒度）",
+            "accept": [
+              "Block",
+              "Task",
+              "块",
+              "块级",
+              "任务",
+              "任务块"
+            ],
+            "std": "Block / Task（块级）"
+          },
+          {
+            "ph": "空2（子图融合引擎名）",
+            "accept": [
+              "FFTS+",
+              "FFTS",
+              "FFTSPlus"
+            ],
+            "std": "FFTS+"
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "c24_e1",
+        "title": "定量建模：132-SM GPU 启用 CILP 的显存占用爆炸与单次切态带宽耗时精算",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K3"
+        ],
+        "prompt": "某数据中心 GPU 拥有 132 个 SM，每个 SM 配备 256 KB 寄存器文件与 228 KB 共享内存（另外全卡 Warp 元数据与状态缓冲合共约 2 MB），HBM 显存容量为 80 GB，硬件上下文保存/恢复有效吞吐带宽为 2.0 TB/s（按 1 TB = 1,000,000 MB 估算，1 MB = 1024 KB），除显存传输外流水线冻结与重载微码固定开销为 15 μs。\n（1）计算单张卡满载时，每个独立抢占型 GR TSG 至少需要预留多大的 CILP 上下文保存缓冲区（精确到 0.1 MB）？\n（2）计算一次完整跨 TSG 的 CILP 上下文切换（保存旧 TSG + 恢复新 TSG + 固定微码开销）共耗时多少微秒？\n（3）若某云厂商在一张 80 GB 显存的该型号卡上直接采用时间片共享运行 80 个彼此独立的轻量推理容器（每容器 1 个独立 TSG），仅 CILP 预留上下文缓冲就会吞噬多少 GB 显存（占总显存百分比）？请提出两种工程架构手段将此开销压降 80% 以上。",
+        "demo": "（1）单 TSG 上下文缓冲区体积计算：\n  · 全卡寄存器文件 = 132 × 256 KB = 33,792 KB = 33.0 MB；\n  · 全卡共享内存 = 132 × 228 KB = 30,096 KB ≈ 29.4 MB；\n  · 加上 2.0 MB 元数据与控制状态，总计 S = 33.0 + 29.4 + 2.0 = 64.4 MB。\n（2）单次完整跨 TSG 切换时延计算：\n  · 单趟保存（64.4 MB）耗时 = 64.4 / 2,000,000 秒 = 32.2 μs；\n  · 单趟恢复（64.4 MB）耗时 = 32.2 μs；\n  · 加上 15 μs 固定流水线冲刷/微码开销，完整切换总耗时 = 32.2 + 32.2 + 15 = 79.4 μs（约 80 μs）。\n（3）80 容器显存爆炸核算与两种压降手段：\n  · 80 个独立 TSG 预留总显存 = 80 × 64.4 MB = 5,152 MB ≈ 5.03 GB，占 80 GB 总显存的 6.3%（尚未计入页表与 CUDA 运行时固定开销！）。\n  · 压降手段一（MPS 单 TSG 收敛）：启用多进程服务（MPS），将多租户客户端通道收敛至 1 个共享硬件 TSG 中（靠 Volta+ 独立 VEID 维持地址隔离），全卡仅需维护 1 份 64.4 MB 缓冲区，上下文显存开销暴降 98.75%（压缩超 80%）；\n  · 压降手段二（MIG 物理切分或非抢占轻量任务合并）：启用 MIG（如 7 实例切分，每实例仅 ~16~18 SM，单实例上下文缓冲按比例缩小至 ~9 MB）并严格限制单实例内独立计算 TSG 数量，同时配合模型多租户 Serving 进程内复用单上下文池，同样可将上下文显存压降 85% 以上。",
+        "rubric": [
+          {
+            "id": "r_c24_e1_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "精确算出单 TSG 上下文体积 S = 33.0 + 29.4 + 2.0 = 64.4 MB（3分）"
+          },
+          {
+            "id": "r_c24_e1_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "精确算出单次双趟切换耗时 32.2×2 + 15 = 79.4 μs（3分）"
+          },
+          {
+            "id": "r_c24_e1_3",
+            "k": "K3",
+            "pts": 4,
+            "label": "算出 80 容器吞噬 ~5.03 GB（6.3%），并给出 MPS 收敛单 TSG 与 MIG/进程内合并两种有效压降方案（4分）"
+          }
+        ]
+      },
+      {
+        "id": "c24_e2",
+        "title": "并发排障实战：还原“省略 Disable TSG”引发的引擎抢占超时死锁",
+        "pts": 12,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某驱动工程师在开发自定义通道组强制抢占工具时，为了“减少一次寄存器写操作”，去掉了 kchangrpapiCtrlCmdPreempt_IMPL 中的 kfifoChannelGroupDisable 步骤，直接向硬件下发 NV_RUNLIST_PREEMPT 脉冲并开始轮询等待 _RUNLIST_PREEMPT_PENDING 清零。高并发压测中频繁爆发“Engine Preempt Timeout（引擎抢占超时）”严重错误。请结合前端 PBDMA 与后端物理引擎的异步撤离时序、ESCHED 扫描机制以及 Ampere 开源源码，逐步还原这场硬件竞态死锁的完整触发链条，并写出正确的四步硬件防死锁协议。",
+        "demo": "（1）硬件竞态死锁触发链条还原：\n  · T0 时刻：目标 TSG 正同时活跃在前端拉取器（PBDMA）与后端计算引擎（GR，正在满载执行大核函数）上，且其 CHRAM 使能位仍为 ENABLE。\n  · T1 时刻：省略禁用步骤直接写 NV_RUNLIST_PREEMPT 发出抢占脉冲，通知 PBDMA 和 GR 引擎撤离。\n  · T2 时刻（+2 μs）：轻巧的前端 PBDMA 率先撤离完毕，把当前指针存回 RAMFC，PBDMA 变为空闲；而沉重的后端 GR 引擎此刻仍在执行几十微秒的 CILP 上下文保存（或正在等待多引擎协同清场）。\n  · T3 时刻（+3 μs，灾难发生）：自主循环扫描 Runlist 的硬件调度器 ESCHED 扫到了这个仍然处于 ENABLE 状态、且用户态刚又新敲了门铃（队列非空）的 TSG，发现前端 PBDMA 空闲，立刻将其重新加载回前端并再次派发给后端引擎！\n  · T4 时刻：后端引擎刚刚接近完成或被迫反复重启抢占流程，_RUNLIST_PREEMPT_PENDING 位始终无法稳定归零，最终驱动轮询循环触发 gpuCheckTimeout 返回 NV_ERR_TIMEOUT（引擎抢占超时死锁）！\n（2）正确的四步硬件防死锁协议：\n  ① 先向通道 RAM 寄存器（NV_CHRAM_CHANNEL）写入 _ONES_CLEAR_BITS 原子清除使能位（或调用 kfifoChannelGroupDisable），彻底将该 TSG/通道移出 ESCHED 候选视野；\n  ② 向目标 Runlist 抢占寄存器（NV_RUNLIST_PREEMPT）写入抢占指令；\n  ③ 在超时守卫保护下循环轮询 _RUNLIST_PREEMPT_PENDING 直至前端 PBDMA 与后端全部引擎均完成撤离、该位自动归零；\n  ④ 确认彻底清场后，再按业务需要对称调用 kfifoChannelGroupEnable 恢复使能（即使异常退出路径也必须对称恢复或安全销毁）。",
+        "rubric": [
+          {
+            "id": "r_c24_e2_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确指出前端 PBDMA 与后端引擎异步撤离存在显著时间差（2 μs vs 数十 μs）（4分）"
+          },
+          {
+            "id": "r_c24_e2_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "完整还原 TSG 未禁用时被 ESCHED 中途重新加载回前端、打断后端清场导致 PENDING 永不清零触发超时的死锁链（4分）"
+          },
+          {
+            "id": "r_c24_e2_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "严谨写出“先 CHRAM 写-1-清零禁用 → 写 RUNLIST_PREEMPT → 带超时轮询 PENDING 归零 → 对称重使能”四步协议（4分）"
+          }
+        ]
+      },
+      {
+        "id": "c24_e3",
+        "title": "三代抢占选型与高阶场景剖析：从持久内核、UVM 缺页到机密计算密钥轮换",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K5"
+        ],
+        "prompt": "请系统对比 WFI（网格边界）、CTA 边界抢占与 CILP（指令级抢占）三种硬件机制，并分别剖析以下三个真实生产场景为何离了现代硬件抢占体系就寸步难行：（1）多租户共享 GPU 上混跑一个常驻通信的持久内核（Persistent Kernel）与在线低延迟推理；（2）UVM 统一虚拟内存大显存超售训练期间触发高频可重放缺页；（3）Hopper/Blackwell 机密计算环境下的数据流在线密钥轮换（Key Rotation）。",
+        "demo": "（1）三代抢占核心对比：WFI 等待整张 Grid 清空（延迟高达数秒、易触 TDR）；CTA 边界停发新块并等待在途 CTA 自然排空（零 SM 显存缓冲，但无法打断超长 CTA）；CILP 在单条 SASS 指令边界冻结全部 Warp 并将几十 MB 寄存器/共享内存倾倒至预留 GR_CTX_BUFFER（确定性几十微秒抢占、零算力返工）。\n（2）持久内核混部场景：持久内核的线程块一旦进驻 SM 就持续循环消费任务队列永不退出，WFI 与 CTA 边界模式永远等不到在途 CTA 自然结束，会导致在线推理永久饿死；唯有 CILP 能在任意单条指令处强行冻结持久核并切入推理，推理结束后再精准恢复持久核续跑。\n（3）UVM 缺页超售场景：核函数访存缺页时，主机需要数十至数百微秒经 PCIe 迁移 4 KB~2 MB 内存页。依靠 Pascal+ 硬件抢占配合通道组预分配并映射至 BAR2 的故障方法缓冲区（Fault Method Buffer），硬件能把缺页上下文与未消化在途方法安全暂停保存，让出 SM 给其他就绪计算流，待页迁移补齐页表后无损重放，避免单次缺页锁死全卡。\n（4）机密计算密钥轮换场景：AES-GCM 加密通道的 IV 计数器严禁回绕复用，达到数据量阈值前必须更换会话密钥。内核通过 subdeviceCtrlCmdFifoDisableChannelsForKeyRotation_IMPL 先批量禁用并硬件抢占清场所有关联通道，确保旧密钥加密的在途 DMA/命令流彻底归零后再原子写入新密钥并放行通道，保障机密数据零错解、零泄露。",
+        "rubric": [
+          {
+            "id": "r_c24_e3_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "准确辨析 WFI / CTA / CILP 三代抢占差异，并说明唯有 CILP 能打断永不退出的持久内核（4分）"
+          },
+          {
+            "id": "r_c24_e3_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "讲透 UVM 可重放缺页借助硬件抢占与 BAR2 映射的 Fault Method Buffer 保存状态防全卡锁死（4分）"
+          },
+          {
+            "id": "r_c24_e3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确说明机密计算在线密钥轮换前需先批量禁用并硬件抢占清场通道以隔离新旧密钥在途数据（4分）"
+          }
+        ]
+      },
+      {
+        "id": "c24_e4",
+        "title": "跨平台架构权衡：数据中心 AI 芯片该做指令级 CILP 还是细粒度块级抢占？",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K6"
+        ],
+        "prompt": "在下一代大模型推理芯片架构论证会上，两位首席架构师展开激辩：甲方主张“必须效仿 NVIDIA 实现全芯片单条机器指令级抢占（CILP）以实现极致抢占确定性”；乙方主张“应效仿华为昇腾 Stars + FFTS+ 路线，放弃芯片内矩阵单元单指令中断，坚持在 AI Core 块级（Block）或子任务（Sub-Task）边界切换，靠编译器控制 Tiling 块时长”。请从硬件片上状态体量、芯片面积与功耗代价、多租户显存预算以及在线长上下文推理（Prefill vs Decode 混部）四个维度深入评估双方方案，给出你的综合架构结论。",
+        "demo": "（1）片上状态体量对比：GPU 的 SM 是标量/SIMT 向量结构，64 MB 寄存器/共享内存虽大但结构规整可按 SM 条带化倾倒；而达芬奇等专用 AI 矩阵核内嵌深度流水化的脉动 Cube 阵列（L0A/L0B/L0C 累加器）与大容量 L1/UB 暂存区，若在脉动计算周期中途硬停并倾倒全部中间累加态，硬件布线与保存/恢复逻辑极其臃肿复杂。\n（2）芯片面积与功耗代价：实现指令级 CILP 需要在每个计算核内部增加大量状态读出通路、微码冻结逻辑与全核同步屏障电路，抬高芯片面积与静态功耗；而块级/子任务边界抢占（类似 CTA 边界 + FFTS+ Sub-Task）在子任务完成瞬间片上局部状态自然清空，硬件实现极简、功耗面积零冗余。\n（3）多租户显存预算对比：CILP 强迫每个独立计算上下文常驻预留数十 MB 显存缓冲，高并发多租户下极易引发 GB 级显存损耗；块级/子任务边界切换实现零上下文保存缓冲，把 100% 宝贵 HBM 留给模型权重与 KV Cache。\n（4）Prefill 与 Decode 混部场景定论：在线推理最怕长序列 Prefill 大算子（耗时数十 ms）卡死短平快的 Decode 抢占。但与开放图形生态里不可控的第三方死循环持久核不同，大模型推理的 Prefill 算子（如 FlashAttention / GEMM）完全受自身编译器与算子库掌控！因此面向纯数据中心 AI 推理芯片，**乙方路线（硬件块级/FFTS+ 子任务边界切换 + 编译器/运行时强制将大 Prefill 算子按 Chunked Prefill 和细粒度 Tiling 拆分为百微秒级子任务块）是性价比最高的架构最优解**——它以零显存缓冲、零复杂片上倾倒硬件的极简代价，同样达成了百微秒级抢占敏捷度；而只有在面向通用开放计算、图形渲染或强调试/UVM 缺页生态时，甲方全芯片 CILP 才具有不可替代的价值。",
+        "rubric": [
+          {
+            "id": "r_c24_e4_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "对比 SM SIMT 状态与达芬奇脉动 Cube/L0/L1/UB 状态在指令中途倾倒的硬件复杂度差异（3分）"
+          },
+          {
+            "id": "r_c24_e4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "从芯片面积功耗与多租户显存预算两方面清晰权衡 CILP 预留数十 MB/TSG vs 块级零缓冲的得失（4分）"
+          },
+          {
+            "id": "r_c24_e4_3",
+            "k": "K2",
+            "pts": 5,
+            "label": "结合 Prefill/Decode 混部指出纯 AI 算子可控性，给出“块级/FFTS+ 子任务边界 + Chunked Prefill/细粒度 Tiling”与“通用生态才需 CILP”的辩证定论（5分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：GPU 片上巨型状态与三代抢占演进（对应判断 1~2、选择 1~2、填空 1~2）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"229\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：为什么 GPU 指令级抢占（CILP）比 CPU 线程切换重一万倍？片上状态体量对比</text>\n\n  <!-- CPU Box -->\n  <rect x=\"28\" y=\"56\" width=\"290\" height=\"162\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"173\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">单核 CPU 架构上下文（~数 KB）</text>\n  <text x=\"46\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">· 通用整数寄存器：~0.25 KB</text>\n  <text x=\"46\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">· AVX-512 向量寄存器：~2 KB</text>\n  <text x=\"46\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">· PC / 栈指针 / CR3 页表基址：&lt; 0.1 KB</text>\n  <text x=\"46\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">总存态体积 ≈ 2~4 KB（L1 内纳秒级切完）</text>\n\n  <!-- Multiplier badge -->\n  <rect x=\"336\" y=\"112\" width=\"126\" height=\"48\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"399\" y=\"133\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">体量悬殊</text>\n  <text x=\"399\" y=\"151\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">&gt; 15,000 倍！</text>\n\n  <!-- GPU Box -->\n  <rect x=\"480\" y=\"56\" width=\"372\" height=\"162\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"666\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">数据中心 GPU（以 132 SM 为例 · ~64 MB）</text>\n  <text x=\"498\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">· 寄存器文件：132 × 256 KB = 33.0 MB</text>\n  <text x=\"498\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">· 共享内存：132 × 228 KB ≈ 29.4 MB</text>\n  <text x=\"498\" y=\"156\" font-size=\"12\" fill=\"var(--foreground)\">· Warp PC / 谓词 / 活动掩码 / Barrier：~1.5 MB</text>\n  <text x=\"498\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">总存态体积 ≈ 64 MB（必须倾倒至 HBM 预留区）</text>\n</svg>",
+      "svg_caption": "图解：单核 CPU（2~4 KB）与数据中心 GPU（~64 MB）架构状态体量相差逾 15,000 倍的物理现实",
+      "body_html": "<ul>\n  <li><strong>体量决定架构（判断 1 ✗、选择 1 C、填空 1）：</strong>108 个 SM × (256 KB 寄存器 + 164 KB 共享内存) = 45,360 KB ≈ <code>44.3 MB</code>；132 SM 芯片更达 ~64 MB。正是这巨型片上易失状态，使得 GPU 无法轻易模仿 CPU 的纳秒级压栈切线程。</li>\n  <li><strong>三代演进与持久核试金石（判断 2 ✓、选择 2 C、填空 2）：</strong>WFI 死等整张 Grid；CTA 边界停发新块排空在途 CTA（零 SM 显存缓冲，但遇永不退出的持久内核照样饿死）；唯有 Pascal+ 指令级抢占 <strong>CILP</strong> 能在单条 SASS 指令边界冻结 Warp 并保存全态，彻底攻克持久核阻塞。</li>\n</ul>"
+    },
+    {
+      "title": "专题二：CILP 空间换时间定量账本与硬件两段式防死锁协议（对应判断 3~4、选择 3~4、填空 3~4）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"229\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：CILP 上下文显存爆炸风险与时间-空间定量权衡矩阵</text>\n\n  <!-- Left: Per-TSG memory cost -->\n  <rect x=\"28\" y=\"54\" width=\"400\" height=\"166\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"228\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">空间账本：显存预留膨胀（多进程痛点）</text>\n  <text x=\"46\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">· 每个启用 CILP 的独立计算 TSG 均需独占上下文缓冲</text>\n  <text x=\"46\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">· 1 个 TSG ≈ 64 MB；若单卡滥开 100 个独立计算进程：</text>\n  <text x=\"46\" y=\"154\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">  仅上下文预留缓冲就吞噬 100 × 64 MB = 6.4 GB 显存！</text>\n  <text x=\"46\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">· 应对：用 MPS 收敛多进程共享单 TSG 或用 MIG 缩小 SM 数</text>\n  <text x=\"46\" y=\"204\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  → 显著压缩每进程上下文缓冲常驻显存开销 ✓</text>\n\n  <!-- Right: Latency formula -->\n  <rect x=\"452\" y=\"54\" width=\"400\" height=\"166\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"652\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">时间账本：单次往返切换时延估算</text>\n  <text x=\"470\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">· 设有效上下文搬运带宽 B = 2.0 TB/s，状态体积 S = 64 MB</text>\n  <text x=\"470\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">· 一次切出（保存 S）≈ 64 MB / 2 TB/s ≈ 32 μs</text>\n  <text x=\"470\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">· 一次完整切换（保存旧 S + 恢复新 S + 流水冲刷）：</text>\n  <text x=\"470\" y=\"178\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">  总切态延迟 ≈ 32 + 32 + 16 = 80 μs（亚百微秒级）</text>\n  <text x=\"470\" y=\"204\" font-size=\"12\" fill=\"var(--muted-foreground)\">· 远优于 CTA 排空长核函数时的数毫秒不可控尾延迟</text>\n</svg>",
+      "svg_caption": "图解：多独立计算 TSG 带来的显存上下文缓冲膨胀账本与单次往返切态带宽耗时公式",
+      "body_html": "<ol>\n  <li><strong>CILP 预留铁律与无损续算（判断 3 ✗、选择 3 ABC、填空 3）：</strong><code>GR_CTX_BUFFER</code> 必须在 TSG 构造阶段就从 <code>ctxBufPool</code> 预先锁定，绝不可等到抢占瞬间动态申请；且 CILP 精准保存 Warp PC，恢复后从断点续算绝不从头重算（故选择 3 D 项错）。</li>\n  <li><strong>两段式硬件防重加载序列（判断 4 ✓、选择 4 B、填空 4）：</strong>牢记真实源码 <code>kchangrpapiCtrlCmdPreempt_IMPL</code> 与 <code>kfifoStartChannelHalt_GA100</code> 的铁律顺序——<strong>① 先清零 CHRAM 使能位禁用通道/TSG → ② 再写 NV_RUNLIST_PREEMPT 发脉冲 → ③ 带超时轮询 PENDING 归零等待 PBDMA 与后端引擎双完成 → ④ 对称恢复使能</strong>。跳过第一步会因前端先退、ESCHED 中途重载而触发引擎抢占超时死锁！</li>\n</ol>"
+    },
+    {
+      "title": "专题三：高阶应用场景与双平台抢占哲学对决（对应判断 5~6、选择 5~6、填空 5~6）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：双平台抢占哲学对决（NVIDIA CILP 指令级 vs 昇腾 Stars/FFTS+ 细粒度块级）</text>\n\n  <rect x=\"28\" y=\"54\" width=\"394\" height=\"156\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"225\" y=\"77\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA GPU：指令级抢占（CILP / GFXP）</text>\n  <text x=\"44\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">· 驱动力：兼顾桌面渲染、UVM 缺页中断、调试断点与混部</text>\n  <text x=\"44\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">· 颗粒度：单条机器指令（SM 级寄存器与共享内存全倾倒）</text>\n  <text x=\"44\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">· 优缺点：任意持久核都能几十微秒强切，但显存预留开销重</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">· 配套安全：先 Disable CHRAM 防重加载，再双阶段排空</text>\n\n  <rect x=\"458\" y=\"54\" width=\"394\" height=\"156\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"655\" y=\"77\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">华为昇腾 NPU：Stars 块级与 FFTS+ 子任务边界</text>\n  <text x=\"474\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">· 驱动力：聚焦纯粹 AI 算力，规避巨型 Cube L0/L1/UB 转存</text>\n  <text x=\"474\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">· 颗粒度：AIC/AIV 块（Block）或 FFTS+ 子任务（Sub-Task）</text>\n  <text x=\"474\" y=\"150\" font-size=\"12\" fill=\"var(--foreground)\">· 优缺点：零片上 SRAM 上下文转存负担、显存极省；</text>\n  <text x=\"474\" y=\"176\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">  靠编译器切细算子 Tiling 块边界实现快速平滑切换 ✓</text>\n</svg>",
+      "svg_caption": "图解：NVIDIA 指令级 CILP（通用开放生态）与华为昇腾 Stars/FFTS+ 块级子任务边界（纯 AI 极简高效）对决",
+      "body_html": "<ul>\n  <li><strong>单进程也离不开抢占（判断 5 ✓、选择 5 ABC、填空 5）：</strong>UVM 可重放缺页暂停（配合 BAR2 映射的 <code>Fault Method Buffer</code> 暂存未消化方法）、<code>cuda-gdb</code> 指令级断点以及机密计算在线密钥轮换（<code>Key Rotation</code>）前强制禁用清场，全部植根于硬件抢占机制。</li>\n  <li><strong>跨平台权衡（判断 6 ✓、选择 6 B、填空 6）：</strong>昇腾达芬奇架构聚焦规整 AI 算子，选择在 <code>Block / Task</code> 或 <code>FFTS+</code> 子任务边界切换，省却庞大的片上 Cube/L0/L1/UB 全量倾倒缓冲与布线代价。</li>\n</ul>"
+    },
+    {
+      "title": "专题四：综合解答题满分拆解与阅卷采分点指引（对应解答题 19~22）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "<ul>\n  <li><strong>解答题 19（定量建模）：</strong>核对三组硬数字：① 单 TSG <code>33.0 + 29.4 + 2.0 = 64.4 MB</code>；② 完整切换 <code>32.2×2 + 15 = 79.4 μs</code>；③ 80 容器吞噬 <code>~5.03 GB (6.3%)</code>，并写出 MPS 收敛单 TSG 与 MIG 缩减 SM 两招压降方案。</li>\n  <li><strong>解答题 20（死锁排障）：</strong>核心采分点在于准确还原“前端 PBDMA 2 μs 先撤离 vs 后端引擎数十 μs 仍在倒态”的时间差窗口内，ESCHED 见使能位未关把 TSG 重载回前端的致命竞争。</li>\n  <li><strong>解答题 21（三大场景）：</strong>持久核靠 CILP 单指令中断、UVM 靠抢占 + Fault Method Buffer 防锁死全卡、机密计算靠批量禁用抢占清场隔离新旧密钥在途包。</li>\n  <li><strong>解答题 22（芯片架构辩论）：</strong>避免“一刀切”捧一踩一！纯 AI 推理芯片用“块级/FFTS+ 子任务边界 + Chunked Prefill 细粒度 Tiling”性价比最高；开放图形/通用计算与强调试生态则必须配备全芯片 CILP。</li>\n</ul>"
+    }
+  ]
+}

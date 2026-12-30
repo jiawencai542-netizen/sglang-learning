@@ -1,0 +1,917 @@
+{
+  "id": "ch14_02",
+  "chapter": 14,
+  "section": "14.2",
+  "title": "云原生容器与集群拓扑调度：Ascend Docker Runtime（Prestart Hook）与 Volcano/Koordinator",
+  "subtitle": "穿透异构算力接入云原生容器与万卡调度器的核心机制：精讲 Ascend Docker Runtime Prestart Hook 与 NVIDIA Container Toolkit 注入链路、三层设备 ID 映射、Volcano/Koordinator 成组调度与 HCCS/NUMA 拓扑亲和，直击设备侧绑核与内存控制组源码。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "14.1 昇腾 vNPU（vdavinci）算力切分 vs NVIDIA MIG",
+    "7.2 昇腾芯片代际演进（910B → 双芯 910C → 950）",
+    "7.4 CANN 与 HDK 驱动 ABI 强配套契约",
+    "13.3 宿主 CPU 亲和与中断绑核"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "OCI Prestart Hook 设备与驱动注入双轨机理",
+      "summary": "掌握标准容器引擎无法原生感知加速卡的根源，精通 Ascend Docker Runtime（ascend-docker-hook）与 NVIDIA Container Toolkit 挂载字符设备节点、公共管理设备、只读宿主机驱动库与设备 cgroup 白名单的完整链路。"
+    },
+    {
+      "id": "K2",
+      "name": "容器内三层设备 ID 映射与 ABI 解耦规范",
+      "summary": "彻底分清宿主机物理设备 ID（phyDevId）、容器/驱动逻辑设备 ID（logicDevId）与用户视图 ID（userDevId）三层转换关系，守住“镜像严禁打包宿主机驱动库、生产严禁滥用特权容器”两大铁律。"
+    },
+    {
+      "id": "K3",
+      "name": "Volcano / Koordinator 成组调度与队列弹性治理",
+      "summary": "理解默认逐 Pod 调度引发多机分布式训练死锁的数学机理，掌握基于 PodGroup 的成组调度（Gang Scheduling）、层级队列公平共享（DRF/Capacity）以及 Binpack 紧凑装箱 vs Spread 容灾打散选型。"
+    },
+    {
+      "id": "K4",
+      "name": "万卡集群拓扑感知调度（HCCS 满环 / 超节点 / NUMA / NVLink）",
+      "summary": "精通拓扑盲区导致断 HCCS 环与跨 NUMA 通信带宽暴跌 5~10 倍的根因，掌握调度器按卡间直连环、超节点高速域及 PCIe/NUMA 亲和打分的核心策略与运行时拓扑查询方法。"
+    },
+    {
+      "id": "K5",
+      "name": "容器化设备侧微隔离：AI CPU 绑核、SCHED_FIFO 与内存 Cgroup",
+      "summary": "理解云原生混部下除容器外层隔离外，芯片队列调度服务还需进行片上 AI CPU 核心位图绑核、开启实时调度优先级（SCHED_FIFO）以及将宿主机裸进程号纳入设备内存控制组防内存踩踏。"
+    },
+    {
+      "id": "K6",
+      "name": "开源源码实证贯通（device.cpp & bind_cpu_utils.cpp）",
+      "summary": "结合 cann-runtime 真实源码核验卡间拓扑查询、三层设备 ID 互转、双芯 VF Die1 物理裸片反查、cpuset 写入及 system() 调用前恢复 SIGCHLD=SIG_DFL 防止 ECHILD 失败的工程细节。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "容器穿透 · 为什么标准 Docker/containerd 天生看不见异构加速卡？",
+      "title": "1. OCI Prestart Hook 全链路注入对决：Ascend Docker Runtime vs NVIDIA Container Toolkit",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>Linux 容器的本质是操作系统通过命名空间（Namespace）隔离进程视图、通过控制组（Cgroup）限制资源配额的沙箱环境。标准的开放容器倡议（OCI）运行时（如 <code>runc</code>）默认只认识通用 CPU、系统内存与虚拟网卡，根本不知道宿主机 PCIe 插槽上插着昇腾 NPU 还是 NVIDIA GPU，更不知道哪些字符设备节点属于同一张卡、应该把宿主机哪个版本的用户态驱动动态库映射进容器。</p><p>早期最粗糙的做法是在启动容器时传入“特权模式”标志并手动逐个挂载 <code>/dev</code> 设备，或者干脆把宿主机驱动库打包进业务容器镜像。但这两种做法在生产集群中都是灾难：特权模式彻底摧毁了容器安全边界，同宿主机上某个业务容器可以越权重置邻居容器正在训练的加速卡；而把内核驱动配套的用户态动态库打进镜像，则会违反第 7.4 节强调的“HDK 驱动内核态与用户态 ABI 强配套契约”——镜像一旦漂移到驱动版本略有不同的节点上就会立刻因符号或接口版本不匹配而崩溃。</p><p>为了同时满足<strong>“镜像一次构建、全集群可移植”</strong>与<strong>“容器按卡最小权限硬隔离”</strong>，华为昇腾与 NVIDIA 不约而同地采用了基于 OCI 生命周期钩子（Prestart Hook，NVIDIA 生态亦正演进至标准化容器设备接口 CDI）的动态拦截注入架构，二者流程高度对称但挂载体细节极具硬件特色：</p><ol><li><strong>第一步：集群设备插件发现与声明</strong>。宿主机上的 Kubernetes 设备插件（Ascend Device Plugin 或 NVIDIA Device Plugin）周期性巡检物理卡与 vNPU/MIG 切片的健康状态及数量，向控制面上报扩展资源；当某 Pod 被调度至本节点后，设备插件并非直接修改容器文件系统，而是通过分配响应向容器注入标准化的可见设备环境变量（昇腾为 <code>ASCEND_VISIBLE_DEVICES</code>，NVIDIA 为 <code>NVIDIA_VISIBLE_DEVICES</code>）。</li><li><strong>第二步：OCI 运行时封装层拦截改写规格</strong>。<code>containerd</code> 拉起容器时调用的不再是原生 <code>runc</code>，而是封装层 <code>ascend-docker-runtime</code>（或 <code>nvidia-container-runtime</code>）。封装层读取容器的 OCI 配置描述符，一旦检测到目标环境变量存在，便在配置中动态插入一条 <strong>Prestart Hook（启动前钩子）</strong> 指令（指向 <code>ascend-docker-hook</code> 或 <code>nvidia-container-cli</code>），随后再把控制权交回原生 <code>runc</code>。</li><li><strong>第三步：Prestart Hook 精准注入四大核心资产</strong>。当 <code>runc</code> 刚刚为容器建立好独立的挂载命名空间与控制组、但容器内用户主进程尚未执行的黄金窗口期，Prestart Hook 自动触发并完成四件大事：<br/>① <strong>挂载授权算力字符设备</strong>：在昇腾平台按需挂载指定的 <code>/dev/davinciX</code>（若为 vNPU 切片则为对应的 <code>/dev/vdavinciX</code>），在 NVIDIA 平台挂载对应的 <code>/dev/nvidiaX</code> 及 MIG 能力节点；<br/>② <strong>挂载必需的公共控制面设备节点</strong>：这是极易遗漏的实战高频坑——昇腾容器不仅需要 <code>/dev/davinciX</code>，还必须挂载设备管理节点 <code>/dev/davinci_manager</code>、共享虚拟内存管理节点 <code>/dev/devmm_svm</code> 以及宿主机设备高速通信通道 <code>/dev/hisi_hdc</code>；对标 NVIDIA 平台必须挂载 <code>/dev/nvidiactl</code> 与统一虚拟内存节点 <code>/dev/nvidia-uvm</code>；<br/>③ <strong>只读绑定挂载宿主机驱动用户态库与运维工具</strong>：将宿主机已安装且与当前 Linux 内核驱动完全配套的 HDK 用户态动态库与 <code>npu-smi</code>（对标 NVIDIA 的 <code>libcuda.so</code>、<code>libnvidia-ml.so</code> 与 <code>nvidia-smi</code>）以只读方式映射进容器，彻底实现容器镜像与宿主机驱动版本的完美解耦；<br/>④ <strong>更新容器设备控制组（Device Cgroup）白名单</strong>：仅将授权设备的主次设备号加入该容器的白名单，即使容器内恶意或异常代码自行创建同名设备节点，也会在操作系统内核层被直接拦截拒绝！</li></ol>",
+      "svg": "<svg viewBox=\"0 0 880 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"299\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">云原生 OCI 容器设备注入全链路：Ascend Docker Runtime vs NVIDIA Container Toolkit</text>\n\n  <!-- Top Row: Kubelet -> Device Plugin -> containerd -> Runtime Wrapper -->\n  <rect x=\"24\" y=\"54\" width=\"176\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"112\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. Kubelet + Device Plugin</text>\n  <text x=\"112\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">分配卡号并写入可见环境变量</text>\n\n  <line x1=\"200\" y1=\"83\" x2=\"236\" y2=\"83\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"242\" y=\"54\" width=\"184\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"334\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">2. OCI 运行时拦截层</text>\n  <text x=\"334\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">改写 spec 注入 Prestart Hook</text>\n\n  <line x1=\"426\" y1=\"83\" x2=\"462\" y2=\"83\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"468\" y=\"54\" width=\"184\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"560\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">3. runc 建命名空间后触发</text>\n  <text x=\"560\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">容器主进程启动前执行 Hook</text>\n\n  <line x1=\"652\" y1=\"83\" x2=\"688\" y2=\"83\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"694\" y=\"54\" width=\"162\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"775\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">4. 容器内隔离视角</text>\n  <text x=\"775\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">仅见分配卡 · HDK 解耦</text>\n\n  <!-- Bottom Left: Ascend Docker Runtime Hook -->\n  <rect x=\"24\" y=\"132\" width=\"406\" height=\"158\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"227\" y=\"156\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Ascend Docker Runtime（ascend-docker-hook）注入清单</text>\n  <text x=\"42\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 环境变量：ASCEND_VISIBLE_DEVICES（指定物理卡或 vNPU）</text>\n  <text x=\"42\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">• 算力字符设备：/dev/davinciX（或 /dev/vdavinciX 虚拟节点）</text>\n  <text x=\"42\" y=\"226\" font-size=\"12\" fill=\"var(--primary)\">• 公共控制节点：davinci_manager + devmm_svm + hisi_hdc</text>\n  <text x=\"42\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• 宿主机只读挂载：HDK 驱动用户态库、配置与 npu-smi</text>\n  <text x=\"42\" y=\"272\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">• 强边界：更新容器 Device Cgroup 白名单防越权 mknod</text>\n\n  <!-- Bottom Right: NVIDIA Container Toolkit Hook / CDI -->\n  <rect x=\"450\" y=\"132\" width=\"406\" height=\"158\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"653\" y=\"156\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA Container Toolkit（Hook / CDI）注入清单</text>\n  <text x=\"468\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">• 环境变量：NVIDIA_VISIBLE_DEVICES（支持 UUID 与 MIG）</text>\n  <text x=\"468\" y=\"204\" font-size=\"12\" fill=\"var(--foreground)\">• 算力字符设备：/dev/nvidiaX（以及 MIG 专属能力节点）</text>\n  <text x=\"468\" y=\"226\" font-size=\"12\" fill=\"var(--primary)\">• 公共控制节点：nvidiactl + nvidia-uvm + nvidia-modeset</text>\n  <text x=\"468\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• 宿主机只读挂载：libcuda.so、libnvidia-ml.so、nvidia-smi</text>\n  <text x=\"468\" y=\"272\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">• 演进趋势：标准化 CDI 声明式规范替代侵入式 Hook</text>\n</svg>",
+      "svg_caption": "图 14.2-1：OCI 容器运行时 Prestart Hook 全链路设备与驱动注入对照图（Ascend Docker Runtime vs NVIDIA Container Toolkit）"
+    },
+    {
+      "badge": "视角映射 · 容器内为何总是看到 0 号卡？",
+      "title": "2. 容器内三层设备 ID 映射机理与常见多卡排障红线",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>在云原生容器化集群中，一个极具迷惑性却无处不在的现象是：Kubernetes 明明把宿主机上物理槽位号为 4、5、6、7 的四张昇腾卡分配给了某个推理容器，但登录进容器运行脚本或查询设备总数时，看到的设备总数是 4，且设备编号清一色变成了 <code>0、1、2、3</code>！一旦发生底层硬件 ECC 告警、HCCS 链路闪断或者需要按物理拓扑编排通信环时，如果分不清编号空间，运维人员甚至可能去拔掉宿主机上完全无辜的 0 号物理卡！</p><p>为此，昇腾开源 CANN 运行时在控制面清晰定义了<strong>三层设备编号体系</strong>，并在 AscendCL 设备接口层提供了完整的双向转换能力：</p><table class=\"tb-table\"><thead><tr><th>设备 ID 层级</th><th>含义与编号范围</th><th>核心作用与典型使用场景</th></tr></thead><tbody><tr><td><strong>物理设备 ID（Physical Device ID）</strong></td><td>宿主机物理槽位及芯片的真实硬件编号（如 8 卡机的 0~7，双芯 16 Die 机的 0~15）</td><td>硬件运维换卡定位、宿主机 <code>npu-smi</code> 物理监控、HCCS 物理互联端口与 PCIe/NUMA 拓扑锚点</td></tr><tr><td><strong>逻辑设备 ID（Logic Device ID）</strong></td><td>驱动屏蔽不可见设备后，在当前容器命名空间内从 0 开始连续重排的编号（如 0~3）</td><td>容器内进程默认传入 <code>SetDevice</code> 的基准编号，使业务代码完全无需关心宿主机具体分了哪几号物理卡</td></tr><tr><td><strong>用户视图 ID（User Device ID）</strong></td><td>上层框架、环境变量二次掩码（如 <code>ASCEND_RT_VISIBLE_DEVICES</code>）或进程子集筛选后的用户可见编号</td><td>单容器内多进程切分可见卡、框架层 Rank 映射与运行时逻辑 ID 解耦</td></tr></tbody></table><p><strong>高频工程避坑</strong>：第一，分布式训练任务在容器内建立集合通信域（HCCL/NCCL）或上报监控指标时，若需把容器内报错的逻辑卡号精准关联到物理机房槽位，必须调用运行时提供的逻辑 ID 与物理 ID 互转接口，而非靠人工硬猜；第二，切忌在同一容器内把宿主机挂载进来的 <code>ASCEND_VISIBLE_DEVICES</code> 与业务脚本自定义的可见卡过滤逻辑混为一谈导致越界报错；第三，在容器镜像制作阶段，业务镜像只应包含 Python 环境、AI 框架和 CANN 工具套件（Toolkit），<strong>绝对不要把宿主机 HDK 驱动目录拷贝进镜像</strong>，确保由宿主机 Prestart Hook 按节点实际驱动版本动态注入。</p>",
+      "svg": null
+    },
+    {
+      "badge": "集群大脑 · 突破单 Pod 盲区，让万卡协同满速奔跑",
+      "title": "3. 大规模训推集群调度架构：Volcano / Koordinator 的成组调度与拓扑感知",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>容器单机挂载只是把卡安全交到了一个 Pod 手里；当集群规模扩大到数百台服务器、数千乃至上万张昇腾 NPU 或 NVIDIA GPU 时，原生 Kubernetes 默认调度器（<code>kube-scheduler</code>）的两大先天缺陷会直接摧毁整个集群的有效算力利用率（MFU）：</p><ul><li><strong>致命缺陷一：逐 Pod 调度引发的分布式资源死锁</strong>。原生调度器每次只孤立地为一颗 Pod 寻找宿主机。假设集群共有 8 台空闲整机，此时作业 A（需 6 台）与作业 B（需 6 台）同时提交：默认调度器可能先给 A 分出 4 台、再给 B 分出 4 台，结果两套分布式训练作业都因为凑不齐完整的通信世界大小（World Size）而永久挂起等待，彼此攥着已占用的 4 台昂贵算力绝不松手，形成经典的“集群分配率 100%、有效算力产出 0%”的分布式死锁！</li><li><strong>致命缺陷二：拓扑盲区引发的跨 NUMA 与断环通信雪崩</strong>。现代 AI 服务器内部绝不是扁平均匀的总线——以 8 卡昇腾服务器为例，8 张卡往往分为两组 4 卡半环或组成 8 卡全互联 HCCS 高速域，且每半组卡分别挂载在宿主机的不同 CPU NUMA 节点与独立 PCIe 交换树下；进入 910C（双芯 16 Die）与超节点（SuperPod）时代，机内与跨机高速总线域（UB/HCCS）的带宽更是比传统跨交换机以太网高出一个数量级。如果拓扑盲区的调度器把一个 4 卡作业随意塞进了跨越两个 NUMA 节点的碎片槽位（如物理卡 0、2、5、7），原本可以走片内全速 HCCS 满环直连的集合通信会被迫退化为经跨片总线的低速转发，实测通信带宽骤降 5 至 10 倍，大模型训练步时瞬间崩盘！</li></ul><p>为此，以华为开源并捐赠给 CNCF 的 <strong>Volcano</strong> 以及阿里开源的 <strong>Koordinator</strong> 为代表的云原生批量与异构调度器，构建了三大核心能力彻底重塑大规模 AI 集群调度：</p><ol><li><strong>成组调度（Gang Scheduling / PodGroup 原子准入）</strong>：将属于同一个分布式作业的所有 Worker Pod 封装为一个具备最小可用数（<code>minAvailable</code>）的作业组（PodGroup）。调度周期中严格执行“全有或全无（All-or-Nothing）”语义：只有当集群剩余资源足以一次性凑齐全部所需节点时才统一落盘绑定；否则整组暂缓排队，绝不允许占半残坑位引发死锁！再叠加层级队列与主导资源公平算法（DRF / Capacity），支持多部门间空闲算力弹性借用与高优任务触发优雅抢占。</li><li><strong>多级拓扑感知打分（Topology-Aware Scheduling）</strong>：通过节点特征发现组件与扩展设备插件（如 Ascend Device Plugin 上报的芯片型号、HCCS 环拓扑与超节点编号，或 Koordinator 的设备拓扑模型），调度器在预选与优选阶段实行<strong>三级亲和收敛</strong>：① <strong>卡内/机内亲和</strong>：4 卡作业优先锁定同一条完整 HCCS 半环且同属一个 NUMA 节点的 4 张卡，避免跨 Socket 流量穿越；② <strong>整机/超节点域亲和</strong>：多机千亿大模型优先收敛至同一个高速超节点（SuperPod）或同一个叶子交换机（ToR）域内，压缩多跳网络抖动；③ <strong>运行时验证兜底</strong>：容器启动后，上层通信库与框架还可调用运行时双卡拓扑查询接口实测任意两张逻辑卡间的真实物理互联属性（如 HCCS 直连 vs PCIe 路由），作为部署健康校验的最后一道防线。</li><li><strong>装箱防碎片与打散高可用策略辩证选用</strong>：面向混部集群中的单卡/双卡小推理与开发作业，调度器应启用 <strong>Binpack（紧凑装箱）</strong> 策略，将小任务尽量塞满同一台半空闲机器，从而把完整干净的 8 卡整机留给大型分布式训练作业，彻底消灭“全集群到处剩 1~2 张零散卡却跑不起一个 8 卡作业”的算力碎片噩梦；反之，面向对容灾有极高要求的在线多副本推理服务，则应启用 <strong>Spread（均衡打散）</strong> 策略，将副本分散到不同物理宿主机与机架，防止单节点掉电导致全线服务中断。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 880 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"294\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">万卡集群调度双核心：Gang Scheduling 防死锁 ＋ HCCS/NVLink 与 NUMA 拓扑亲和</text>\n\n  <!-- Left: Bad Scheduling (Topology Blind + Deadlock) -->\n  <rect x=\"24\" y=\"52\" width=\"404\" height=\"234\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"226\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">反例：默认调度器（无成组 + 拓扑盲区）</text>\n\n  <rect x=\"42\" y=\"92\" width=\"368\" height=\"72\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"226\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">缺陷一：分布式互锁死锁（Resource Starvation）</text>\n  <text x=\"58\" y=\"135\" font-size=\"12\" fill=\"var(--foreground)\">Job A 要 8 卡仅获 4 卡挂起等待；Job B 要 8 卡也获 4 卡</text>\n  <text x=\"58\" y=\"154\" font-size=\"12\" fill=\"var(--muted-foreground)\">双双占坑不释放，集群 100% 分配却 0% 有效算力产出！</text>\n\n  <rect x=\"42\" y=\"176\" width=\"368\" height=\"96\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"226\" y=\"198\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">缺陷二：断 HCCS 环与跨 NUMA 通信雪崩</text>\n  <text x=\"58\" y=\"219\" font-size=\"12\" fill=\"var(--foreground)\">4 卡 Pod 错配为 [卡0, 卡2, 卡5, 卡7]（跨双 NUMA 与断环）</text>\n  <text x=\"58\" y=\"239\" font-size=\"12\" fill=\"var(--error)\">• 卡间通信被迫退化走跨 Socket PCIe/UPI，带宽跌 5~10 倍</text>\n  <text x=\"58\" y=\"259\" font-size=\"12\" fill=\"var(--muted-foreground)\">• AllReduce 成为全局短板，训练步时成倍拉长</text>\n\n  <!-- Right: Good Scheduling (Volcano / Koordinator) -->\n  <rect x=\"452\" y=\"52\" width=\"404\" height=\"234\" rx=\"9\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"654\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">正解：Volcano / Koordinator 成组 + 拓扑亲和</text>\n\n  <rect x=\"470\" y=\"92\" width=\"368\" height=\"72\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"654\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">破局一：PodGroup 成组调度（All-or-Nothing）</text>\n  <text x=\"486\" y=\"135\" font-size=\"12\" fill=\"var(--foreground)\">校验 minAvailable = 8：不足则整组暂缓，不占半残坑位</text>\n  <text x=\"486\" y=\"154\" font-size=\"12\" fill=\"var(--primary)\">搭配队列弹性借还（DRF/Capacity）与抢占回填消除碎片</text>\n\n  <rect x=\"470\" y=\"176\" width=\"368\" height=\"96\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"654\" y=\"198\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">破局二：HCCS 满环 / 超节点 + NUMA 亲和打分</text>\n  <text x=\"486\" y=\"219\" font-size=\"12\" fill=\"var(--foreground)\">4 卡 Pod 优先收敛至同半环 [卡0,1,2,3] + 绑定 NUMA 0</text>\n  <text x=\"486\" y=\"239\" font-size=\"12\" fill=\"var(--success)\">• 卡间走全速 HCCS/NVLink 直连，Host 拷贝零跨片转发</text>\n  <text x=\"486\" y=\"259\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 多机训练优先收敛于同一超节点（SuperPod）与同框交换机</text>\n</svg>",
+      "svg_caption": "图 14.2-2：大规模 AI 集群调度核心机制对比——默认调度器的死锁与断环陷阱 vs Volcano/Koordinator 成组准入与 HCCS/NUMA 拓扑亲和"
+    },
+    {
+      "badge": "芯片级微隔离 · 当容器进入运行时，设备侧如何收口最后一道隔离防线？",
+      "title": "4. 容器内设备侧微隔离闭环：AI CPU 绑核、SCHED_FIFO 实时优先级与内存控制组",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>许多工程师误以为只要 Kubernetes 做好了节点调度、Prestart Hook 做好了设备文件挂载，云原生容器化的隔离工作就大功告成了。但当我们深入华为开源 <code>cann-runtime</code> 芯片侧队列调度服务（<code>queue_schedule</code>）的底层源码后，会发现真正的工业级高可用隔离必须一直下沉到<strong>设备侧处理器线程与内存控制组（cgroup）</strong>之中：</p><ul><li><strong>精细化片上多核解析与 VF 专属 AI CPU 绑核</strong>：一颗昇腾芯片的片上处理器群包含控制核心（CCPU）、数据核心（DCPU）、算子调度核心（AICPU）与任务调度核（TSCPU）。在物理整卡与 vNPU（VF）虚拟化并存的云原生节点上，队列调度服务首先通过设备编号区间判断当前是否运行于 VF 虚拟设备模式（若处于双芯芯片的二号裸片 VF 区间，则先向驱动反查所属物理裸片编号），然后按模式区分读取物理卡全局或 VF 专属的 AI CPU 核心占用位图（BitMap），逐位解析出归属本容器的物理核心编号列表。在绑定工作线程时，不仅要调用 POSIX 线程亲和接口锁定目标核心，还需将线程号写入设备侧特定的 <code>cpuset</code> 虚拟文件系统任务列表（<code>/sys/fs/cgroup/cpuset/AICPU/tasks</code>）或委托进程管理服务完成绑核，确保非规整算子与队列服务绝不漂移越界侵占邻居容器的 AI CPU。</li><li><strong>调度关键线程提升至实时先入先出策略（SCHED_FIFO）</strong>：在混部负载较高的设备上，如果负责搬运队列描述符与派发硬件任务的关键调度线程与其他普通后台日志、监控进程一起按 Linux 默认分时策略（CFS）竞争时间片，一旦发生几十毫秒的内核抢占延迟，就会立刻在性能时间线上制造出刺眼的“队列断流气泡”。因此，在硬件特征开关允许的平台上，队列调度服务会将关键调度线程的调度策略显式提升为最高优先级的 <code>SCHED_FIFO</code> 实时抢占策略，以亚微秒响应速度守护任务吞吐。</li><li><strong>设备侧用户内存控制组（Memory Cgroup）强制纳管与信号防坑</strong>：为了防止容器内进程在设备侧控制面或片上系统内存中失控膨胀，队列调度服务在初始化时会获取宿主机全局视角下的真实裸进程组 ID（BareTgid，避免容器 PID 命名空间内看到的虚拟 PID 1 与宿主机脱节），携带 <code>(memory, pid, deviceId, vfId)</code> 四元组调用设备侧控制组脚本将进程强行纳入对应设备或 VF 的内存控制组上限中！更有意思的是，开源源码在此处暗藏一条极其老道的 Linux 系统编程防坑技巧：当父进程此前将子进程退出信号设置为忽略时，直接调用 C 库命令执行接口会因回收子进程失败而误报“无子进程（ECHILD）”错误，因此源码在调用前先临时将子进程退出信号恢复为默认处理行为，执行完毕后再精准还原旧信号处理器，保证了高并发容器拉起时 cgroup 纳管的 100% 稳定性。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "双栈对照 · 云原生异构基础设施全链路选型与排障清单",
+      "title": "5. 昇腾 vs NVIDIA 云原生容器与集群调度全栈对照表",
+      "k_ids": [
+        "K1",
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>为了帮助基础设施与 MLOps 工程师在双平台混合集群中快速建立统一运维心智，下表将从 OCI 容器运行时到万卡集群调度器的全链路组件与排障切入点一一对齐：</p><table class=\"tb-table\"><thead><tr><th>云原生基础设施层级</th><th>华为昇腾（Ascend）生态</th><th>NVIDIA CUDA 生态</th><th>核心工程校验红线</th></tr></thead><tbody><tr><td><strong>K8s 设备发现与上报插件</strong></td><td>Ascend Device Plugin（支持整卡、vNPU 切分与故障隔离上报）</td><td>NVIDIA Device Plugin（支持整卡、MIG 与 Time-Slicing）</td><td>确认插件健康巡检频率与坏卡隔离污点（Taint）及时生效</td></tr><tr><td><strong>OCI 容器运行时拦截</strong></td><td>Ascend Docker Runtime（Prestart Hook：<code>ascend-docker-hook</code>）</td><td>NVIDIA Container Toolkit（Hook / 标准化 CDI）</td><td>镜像严禁打包宿主机驱动库；生产严禁开启特权容器模式</td></tr><tr><td><strong>必挂设备节点清单</strong></td><td><code>davinciX</code>/<code>vdavinciX</code> + <code>davinci_manager</code> + <code>devmm_svm</code> + <code>hisi_hdc</code></td><td><code>nvidiaX</code> + <code>nvidiactl</code> + <code>nvidia-uvm</code> + <code>nvidia-modeset</code></td><td>缺少 <code>devmm_svm</code>/<code>hisi_hdc</code> 或 <code>nvidia-uvm</code> 将致显存/通信初始化直接失败</td></tr><tr><td><strong>可见设备环境变量</strong></td><td><code>ASCEND_VISIBLE_DEVICES</code>（外层注入）/ <code>ASCEND_RT_VISIBLE_DEVICES</code></td><td><code>NVIDIA_VISIBLE_DEVICES</code>（外层注入）/ <code>CUDA_VISIBLE_DEVICES</code></td><td>严格区分容器物理可见编号与容器内 0 起始逻辑重排编号</td></tr><tr><td><strong>集群级成组与拓扑调度</strong></td><td>Volcano（含昇腾拓扑插件：HCCS 满环 / 双芯 / SuperPod 超节点）或 Koordinator</td><td>Volcano / Koordinator / Kueue（含 NVLink/NVSwitch/PCIe/NUMA 亲和）</td><td>分布式训练必开 Gang Scheduling；小任务用 Binpack、高可用推理用 Spread</td></tr><tr><td><strong>机内微隔离与亲和</strong></td><td>宿主 NUMA 绑核 + 设备侧 AI CPU cpuset + <code>SCHED_FIFO</code> + VF 内存 cgroup</td><td>宿主 NUMA/IRQ 绑核 + MPS 限额 / MIG 物理切分</td><td>容器内 PID 与宿主机 BareTgid 须区分，确保设备侧 cgroup 命中真实进程</td></tr></tbody></table>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "云原生异构容器与万卡拓扑调度沙盘：从集群提交到设备侧微隔离全链路推演",
+    "subtitle": "5 步交互追踪一个 2 节点 16 卡分布式训练作业如何跨越 Volcano 准入、HCCS 拓扑优选、Prestart Hook 挂载与设备侧 cgroup 闭环",
+    "steps": [
+      {
+        "badge": "步骤 1 · 成组原子准入",
+        "title": "Volcano PodGroup 成组调度（Gang Scheduling）：原子放行消灭分布式死锁",
+        "desc": "用户提交 2 节点 × 8 卡（16 卡）大模型训练作业。Volcano 将全部 Worker 纳入同一个 PodGroup（minAvailable=2），在调度周期先核算集群整机余量，满足则一次性放行，不足则暂缓排队绝不占半残坑位。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：提交 2 节点 16 卡训练作业——Volcano PodGroup 成组准入</text>\n\n  <rect x=\"22\" y=\"50\" width=\"216\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"130\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">作业队列（DRF / Capacity）</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• Job X：PodGroup(min=2 节点)</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 需求：2 × 8 卡（16 NPU）</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--warning)\">• 策略：All-or-Nothing 原子准入</text>\n\n  <line x1=\"238\" y1=\"104\" x2=\"294\" y2=\"104\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"300\" y=\"50\" width=\"278\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"439\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Volcano Enqueue &amp; Allocate</text>\n  <text x=\"316\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 预检集群空闲整机 ≥ 2 台</text>\n  <text x=\"316\" y=\"120\" font-size=\"12\" fill=\"var(--success)\">• 满足 minAvailable → 一次性放行</text>\n  <text x=\"316\" y=\"142\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 若仅剩 1 台则拒绝部分占坑防死锁</text>\n\n  <rect x=\"22\" y=\"174\" width=\"556\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"198\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">对比传统 kube-scheduler：逐 Pod 调度会导致多作业各占半数卡永久互锁</text>\n  <text x=\"300\" y=\"220\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">成组调度保障分布式 HCCL/NCCL World Size 一次性齐备，算力零空转</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "调度准入语义",
+            "value": "All-or-Nothing",
+            "tone": "success"
+          },
+          {
+            "label": "最小可用副本数",
+            "value": "minAvailable = 2",
+            "tone": "primary"
+          },
+          {
+            "label": "分布式互锁风险",
+            "value": "0%（彻底消除）",
+            "tone": "success"
+          },
+          {
+            "label": "队列公平策略",
+            "value": "DRF / 弹性借还",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "【准入通过】集群空闲整机数满足 PodGroup 最小需求，避免多作业半占卡位造成算力空转死锁！",
+        "points": [
+          "原生 kube-scheduler 逐 Pod 调度极易引发多作业各占一半算力互相等死的资源饥饿。",
+          "Volcano 通过 PodGroup 把分布式训练的多副本捆绑为不可分割的调度原子单元。",
+          "结合层级队列（Queue）与主导资源公平（DRF），可在保证核心部门保底配额的同时允许空闲算力弹性借用。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 拓扑亲和打分",
+        "title": "HCCS 满环 / 超节点与 NUMA 拓扑打分：拒绝跨 Socket 碎片，锁满高速总线",
+        "desc": "调度器对比候选节点拓扑画像：节点 A 剩余 4 张卡分散在两个 NUMA 且 HCCS 断环（仅得 25 分被淘汰）；节点 B 的 0~3 号卡完整落在同一 NUMA 与同一 HCCS 高速环且同属一个超节点域（得 98 分胜出）。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：拓扑感知打分——规避跨 NUMA 断环碎片，锁定满环亲和节点</text>\n\n  <rect x=\"22\" y=\"50\" width=\"268\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"156\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">候选节点 A（碎片卡 · 得分低）</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• NUMA 0 空闲：卡 0、卡 3</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• NUMA 1 空闲：卡 4、卡 7</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" fill=\"var(--error)\">• 4 卡请求被迫跨双 NUMA 且断 HCCS</text>\n  <text x=\"38\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">调度器打分：25 分（淘汰）</text>\n\n  <rect x=\"310\" y=\"50\" width=\"268\" height=\"132\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"444\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">候选节点 B（满环亲和 · 胜出）</text>\n  <text x=\"326\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• NUMA 0 完整空闲：卡 0, 1, 2, 3</text>\n  <text x=\"326\" y=\"120\" font-size=\"12\" fill=\"var(--success)\">• 4 卡同处一条完整 HCCS 高速环</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">• 同属一个超节点（SuperPod）域</text>\n  <text x=\"326\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">调度器打分：98 分（选中 ✓）</text>\n\n  <rect x=\"22\" y=\"196\" width=\"556\" height=\"46\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"224\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">配合 Binpack 紧凑装箱策略，尽量保留完整 8 卡整机留给后续千亿大模型任务！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "胜出节点拓扑",
+            "value": "同 NUMA + 满环",
+            "tone": "success"
+          },
+          {
+            "label": "卡间互联路径",
+            "value": "全速 HCCS 直连",
+            "tone": "success"
+          },
+          {
+            "label": "跨 Socket 转发惩罚",
+            "value": "0%（完全规避）",
+            "tone": "success"
+          },
+          {
+            "label": "整机防碎片策略",
+            "value": "Binpack 紧凑装箱",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "【优选锁定】成功避开断环碎片节点，4 卡/8 卡集合通信速率直达硬件理论线速！",
+        "points": [
+          "拓扑盲区一旦分配跨 NUMA 断环卡组，集合通信将退化走低速跨片总线，带宽暴跌 5~10 倍。",
+          "多机大规模训练还须优先将全部节点收敛至同一个超节点（SuperPod）与同框交换机内。",
+          "小规模单卡/双卡任务采用 Binpack 紧凑装箱，可为后续大作业持续保留完整干净的 8 卡整机。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · Prestart Hook 挂载",
+        "title": "Ascend Docker Runtime 拦截注入：字符设备、公共控制节点与宿主机 HDK 解耦",
+        "desc": "节点上 Ascend Device Plugin 注入 ASCEND_VISIBLE_DEVICES=4,5,6,7；runc 建好容器命名空间后触发 ascend-docker-hook，精准挂载卡 4~7 字符节点、三大公共管理节点与只读宿主机驱动库，并锁死 Device Cgroup 白名单。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：Prestart Hook 拦截挂载——设备节点、HDK 驱动库与 Cgroup 注入</text>\n\n  <rect x=\"20\" y=\"50\" width=\"166\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"103\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Ascend Device Plugin</text>\n  <text x=\"103\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">向 Pod 注入环境变量</text>\n  <text x=\"103\" y=\"120\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">VISIBLE_DEVICES</text>\n  <text x=\"103\" y=\"142\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">= \"4,5,6,7\"</text>\n\n  <line x1=\"186\" y1=\"107\" x2=\"216\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"222\" y=\"50\" width=\"356\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"400\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">ascend-docker-hook（Prestart Hook 精准注入）</text>\n  <text x=\"238\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. 挂载指定算力节点：/dev/davinci4 ~ /dev/davinci7</text>\n  <text x=\"238\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">2. 挂载公共控制节点：davinci_manager / devmm_svm / hisi_hdc</text>\n  <text x=\"238\" y=\"136\" font-size=\"12\" fill=\"var(--primary)\">3. 只读映射宿主机 HDK 驱动库与 npu-smi（镜像零耦合驱动）</text>\n  <text x=\"238\" y=\"156\" font-size=\"12\" fill=\"var(--success)\">4. 写入容器 Device Cgroup 白名单，严禁越权访问卡 0~3</text>\n\n  <rect x=\"20\" y=\"180\" width=\"558\" height=\"60\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"299\" y=\"204\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">生产红线：严禁把宿主机驱动库打包进容器镜像，也不得在生产乱开 --privileged</text>\n  <text x=\"299\" y=\"226\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">由 Hook 按宿主机真实 HDK 版本动态只读注入，一次构建镜像全集群平滑运行</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "挂载算力节点",
+            "value": "/dev/davinci4~7",
+            "tone": "primary"
+          },
+          {
+            "label": "公共控制节点",
+            "value": "manager/svm/hdc",
+            "tone": "success"
+          },
+          {
+            "label": "驱动库注入方式",
+            "value": "宿主机只读动态映射",
+            "tone": "success"
+          },
+          {
+            "label": "容器安全边界",
+            "value": "Device Cgroup 强锁",
+            "tone": "success"
+          }
+        ],
+        "status_line": "【容器就绪】镜像无需内嵌驱动且未开特权模式，卡 0~3 对本容器在内核层完全不可见！",
+        "points": [
+          "除了算力卡节点 /dev/davinciX，公共节点 davinci_manager、devmm_svm 与 hisi_hdc 缺一不可。",
+          "宿主机驱动库由 Hook 动态只读映射进容器，彻底解决容器镜像跨不同 HDK 驱动节点迁移的 ABI 冲突。",
+          "更新 Device Cgroup 白名单从内核态禁止容器越权 mknod 访问未分配的物理卡。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 三层 ID 映射与校验",
+        "title": "容器内三层设备 ID 转换与运行时双卡拓扑自检",
+        "desc": "容器启动后，宿主机物理槽位 4~7 在容器内被重排为连续逻辑设备 0~3。业务进程与通信库利用运行时三层 ID 转换接口回溯物理槽位，并调用卡间拓扑查询接口实时核验逻辑卡 0~3 间全为 HCCS 直连。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：容器内三层设备 ID 重映射与卡间直连拓扑实时核验</text>\n\n  <rect x=\"20\" y=\"52\" width=\"168\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"104\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">宿主机物理 ID</text>\n  <text x=\"104\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">phyDevId = 4, 5, 6, 7</text>\n  <text x=\"104\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">对应硬件槽位与</text>\n  <text x=\"104\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">HCCS 物理端口</text>\n\n  <line x1=\"188\" y1=\"113\" x2=\"214\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"220\" y=\"52\" width=\"168\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"304\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">容器内逻辑 ID</text>\n  <text x=\"304\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">logicDevId = 0, 1, 2, 3</text>\n  <text x=\"304\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">CANN 运行时屏蔽</text>\n  <text x=\"304\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">未挂载卡后的连续编号</text>\n\n  <line x1=\"388\" y1=\"113\" x2=\"414\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"420\" y=\"52\" width=\"160\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"500\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">框架用户视图 ID</text>\n  <text x=\"500\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">userDevId = 0..3</text>\n  <text x=\"500\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">支持三层互转 API</text>\n  <text x=\"500\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">与 HCCL Rank 对齐</text>\n\n  <rect x=\"20\" y=\"188\" width=\"560\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"210\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">运行时核验卡间拓扑（GetDevicesTopo）：确认逻辑卡 0~3 之间均为 HCCS 高速直连！</text>\n  <text x=\"300\" y=\"230\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">如遇告警或建环排障，通过 Logic↔Phy 转换接口即可精准回溯到宿主机物理槽位 4~7</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "物理设备号",
+            "value": "phyDevId = 4,5,6,7",
+            "tone": "warning"
+          },
+          {
+            "label": "容器内逻辑号",
+            "value": "logicDevId = 0,1,2,3",
+            "tone": "primary"
+          },
+          {
+            "label": "拓扑自检结果",
+            "value": "HCCS 直连校验 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "告警槽位回溯",
+            "value": "Logic→Phy 精准定位",
+            "tone": "success"
+          }
+        ],
+        "status_line": "【拓扑验真】容器内视角连续透明，告警上报又能一键还原到物理槽位 4~7，零误拔风险！",
+        "points": [
+          "三层编号（phyDevId / logicDevId / userDevId）解耦了业务代码对宿主机物理槽位的硬编码依赖。",
+          "aclrtGetDevicesTopo 可在进程启动期实时验证两两卡间拓扑是否符合预期（防止集群配置错乱）。",
+          "当发生硬件故障告警时，务必通过 Logic→Phy 转换还原真实物理槽位再派发换卡工单。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 设备侧微隔离收口",
+        "title": "芯片队列调度微隔离：AI CPU 位图绑核、SCHED_FIFO 提权与内存 Cgroup 纳管",
+        "desc": "任务下发至芯片队列调度服务后，系统按设备号识别物理/VF 模式、解析专属 AI CPU 核心位图写入 cpuset 绑核、将关键调度线程置为 SCHED_FIFO 最高优先级，并以宿主机裸进程号 BareTgid 纳入设备内存 cgroup。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：设备侧微隔离闭环——AI CPU 绑核、SCHED_FIFO 与内存 Cgroup</text>\n\n  <rect x=\"22\" y=\"52\" width=\"268\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"156\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">AI CPU 亲和与实时调度</text>\n  <text x=\"38\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">1. 查询 CCPU/DCPU/AICPU 核心位图</text>\n  <text x=\"38\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">2. 写入 cpuset/AICPU/tasks 绑核</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">3. 设置 SCHED_FIFO 最高实时优先级</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">消除后台调度抢占引发的排队抖动</text>\n\n  <rect x=\"310\" y=\"52\" width=\"268\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"444\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">容器/VF 内存 Cgroup 纳管</text>\n  <text x=\"326\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">1. 获取宿主机裸进程号 BareTgid</text>\n  <text x=\"326\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">2. 按 (pid, devId, vfId) 写入内存组</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">3. 临时恢复 SIGCHLD 防系统调用失败</text>\n  <text x=\"326\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">杜绝单容器超额挤占设备侧控制内存</text>\n\n  <rect x=\"22\" y=\"188\" width=\"556\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"210\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">端到端闭环达成：集群级拓扑亲和 ＋ 容器级 Hook 硬隔离 ＋ 芯片级 CPU/内存微隔离</text>\n  <text x=\"300\" y=\"230\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">千卡分布式训练通信带宽跑满硬件理论线速，多租户混部稳如磐石</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "AI CPU 核隔离",
+            "value": "cpuset 位图硬绑定",
+            "tone": "success"
+          },
+          {
+            "label": "调度线程策略",
+            "value": "SCHED_FIFO 最高优",
+            "tone": "primary"
+          },
+          {
+            "label": "内存控制组纳管",
+            "value": "BareTgid + (dev,vf)",
+            "tone": "success"
+          },
+          {
+            "label": "系统调用防坑",
+            "value": "SIGCHLD 临时还原",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "【全链路贯通】从 K8s 集群调度器到芯片片上 CPU/内存 cgroup，实现四层无死角隔离与亲和！",
+        "points": [
+          "容器内获取的虚拟 PID 无法直接用于宿主机设备侧 cgroup 纳管，必须调用 drvDeviceGetBareTgid 取真实裸进程号。",
+          "关键调度线程采用 SCHED_FIFO 实时优先级，可消除分时抢占带来的微秒级队列派发抖动。",
+          "调用外部脚本纳入内存 cgroup 前临时恢复 SIGCHLD 为 SIG_DFL，巧妙规避 SIG_IGN 引发的 ECHILD 失败。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了云原生容器 Prestart Hook 与集群拓扑调度的系统架构后，我们进入 cann-runtime 真实开源代码，核验容器内如何查询卡间物理互联拓扑、实现三层设备 ID 互转，以及设备侧队列调度服务如何解析 VF 位图、绑定片上 AI CPU、设置 SCHED_FIFO 并纳入设备内存控制组。",
+    "dictionary": [
+      {
+        "concept": "双卡物理互联拓扑查询接口",
+        "symbol": "aclrtGetDevicesTopoImpl",
+        "file": "cann-runtime/src/acl/aclrt_impl/device.cpp",
+        "note": "调用 rtsGetPairDevicesInfo(..., RT_DEVS_INFO_TYPE_TOPOLOGY, ...) 查询任意两张卡之间的硬件拓扑（如 HCCS 直连、PCIe 等）。"
+      },
+      {
+        "concept": "三层设备 ID（用户/逻辑/物理）双向映射接口",
+        "symbol": "aclrtGetLogicDevIdByPhyDevIdImpl / aclrtGetPhyDevIdByLogicDevIdImpl",
+        "file": "cann-runtime/src/acl/aclrt_impl/device.cpp",
+        "note": "提供 UserDevId ↔ LogicDevId ↔ PhyDevId 全套转换，打通容器内 0 起始逻辑视图与宿主机物理槽位的精准映射。"
+      },
+      {
+        "concept": "设备侧 AI CPU 位图解析与双芯 VF 裸片反查",
+        "symbol": "BindCpuUtils::GetDevCpuInfo",
+        "file": "cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp",
+        "note": "判断 VF/Die1 模式并反查物理裸片号，区分物理卡与 VF 读取 AI CPU 核占用位图（aicpuBitMap）提取专属核心 ID 列表。"
+      },
+      {
+        "concept": "关键调度线程实时优先级与 AI CPU 绑核",
+        "symbol": "BindCpuUtils::SetThreadFIFO / BindCpuUtils::BindAicpuBySelf",
+        "file": "cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp",
+        "note": "将线程写入 /sys/fs/cgroup/cpuset/AICPU/tasks 后调用 pthread_setaffinity_np 绑核，并按特征位设置最高 SCHED_FIFO 优先级。"
+      },
+      {
+        "concept": "容器裸进程纳管设备侧内存控制组（Memory Cgroup）",
+        "symbol": "BindCpuUtils::AddToCgroup",
+        "file": "cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp",
+        "note": "取宿主机真实裸进程号 drvDeviceGetBareTgid，临时恢复 SIGCHLD=SIG_DFL 后执行内存 cgroup 脚本按 (pid, devId, vfId) 隔离。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 拓扑查询与三层设备 ID",
+        "title": "device.cpp：卡间互联拓扑查询（aclrtGetDevicesTopo）与三层设备 ID 互转全链路",
+        "file": "cann-runtime/src/acl/aclrt_impl/device.cpp",
+        "lines": "L575-L651",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：在 Kubernetes 容器化部署多卡训练与推理服务时，业务进程如何验证集群调度器（Volcano/Koordinator）分配给自己的多张卡确实处于全速 HCCS 直连拓扑？又如何在容器内只见逻辑编号 <code>0~3</code> 的前提下，把异常卡准确映射回宿主机物理槽位号？这段 <code>device.cpp</code> 源码完整展示了 AscendCL 层的五大关键接口：（1）<code>aclrtGetDevicesTopoImpl</code> 封装了 <code>rtsGetPairDevicesInfo</code> 并传入 <code>RT_DEVS_INFO_TYPE_TOPOLOGY</code> 标志，返回两张设备间的底层拓扑位掩码；（2）紧随其后的四组转换函数构成了完整的 <strong>UserDevId ↔ LogicDevId ↔ PhyDevId</strong> 三层映射桥梁，每组接口均带空指针防御和剖析探针注册，确保容器内外视图严格对齐。</p>",
+        "code": "// 路径：cann-runtime/src/acl/aclrt_impl/device.cpp (L575-L651)\naclError aclrtGetDevicesTopoImpl(uint32_t deviceId, uint32_t otherDeviceId, uint64_t *value)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclrtGetDevicesTopo);  // 登记 msprof 剖析点\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(value);            // 空指针输入校验\n\n    // 向底层运行时查询两张卡之间的硬件互联拓扑属性（HCCS / PCIe / 跨片等）\n    const rtError_t rtErr = rtsGetPairDevicesInfo(deviceId, otherDeviceId,\n        static_cast<int32_t>(RT_DEVS_INFO_TYPE_TOPOLOGY), value);\n    if (rtErr != RT_ERROR_NONE) {\n        return ACL_GET_ERRCODE_RTS(rtErr);\n    }\n    return ACL_SUCCESS;\n}\n\n// 用户视图 ID → 容器内运行时逻辑 ID（适配容器内二次可见卡掩码）\naclError aclrtGetLogicDevIdByUserDevIdImpl(const int32_t userDevid, int32_t *const logicDevId)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclrtGetLogicDevIdByUserDevId);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(logicDevId);\n    const rtError_t rtErr = rtsGetLogicDevIdByUserDevId(userDevid, logicDevId);\n    return (rtErr == RT_ERROR_NONE) ? ACL_SUCCESS : ACL_GET_ERRCODE_RTS(rtErr);\n}\n\n// 容器内逻辑 ID → 用户视图 ID\naclError aclrtGetUserDevIdByLogicDevIdImpl(const int32_t logicDevId, int32_t *const userDevid)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclrtGetUserDevIdByLogicDevId);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(userDevid);\n    const rtError_t rtErr = rtsGetUserDevIdByLogicDevId(logicDevId, userDevid);\n    return (rtErr == RT_ERROR_NONE) ? ACL_SUCCESS : ACL_GET_ERRCODE_RTS(rtErr);\n}\n\n// 宿主机物理槽位 ID → 容器内逻辑 ID\naclError aclrtGetLogicDevIdByPhyDevIdImpl(int32_t phyDevId, int32_t *const logicDevId)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclrtGetLogicDevIdByPhyDevId);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(logicDevId);\n    const rtError_t rtErr = rtsGetLogicDevIdByPhyDevId(phyDevId, logicDevId);\n    return (rtErr == RT_ERROR_NONE) ? ACL_SUCCESS : ACL_GET_ERRCODE_RTS(rtErr);\n}\n\n// 容器内逻辑 ID → 宿主机物理槽位 ID（集群告警定界、拓扑对齐与运维换卡核心接口！）\naclError aclrtGetPhyDevIdByLogicDevIdImpl(int32_t logicDevId, int32_t *const phyDevId)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclrtGetPhyDevIdByLogicDevId);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(phyDevId);\n    const rtError_t rtErr = rtsGetPhyDevIdByLogicDevId(logicDevId, phyDevId);\n    return (rtErr == RT_ERROR_NONE) ? ACL_SUCCESS : ACL_GET_ERRCODE_RTS(rtErr);\n}"
+      },
+      {
+        "tab_label": "卡片 2 · 实时调度与 VF 核心位图解析",
+        "title": "bind_cpu_utils.cpp：SCHED_FIFO 实时提权与双芯/VF 模式片上 AI CPU 位图解析",
+        "file": "cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp",
+        "lines": "L259-L343",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：在云原生多容器和 vNPU（VF）混部环境中，昇腾芯片上的队列调度服务必须精确知道自己被允许使用哪些片上 AI CPU 核心，同时避免关键调度线程被普通后台任务抢占引发排队气泡。这段来自 <code>bind_cpu_utils.cpp</code> 的源码极为精彩：（1）<code>SetThreadFIFO</code> 在特征开关允许时查询 <code>SCHED_FIFO</code> 的最大实时优先级并调用 <code>sched_setscheduler</code> 立刻生效；（2）<code>GetDevCpuInfo</code> 首先检测 <code>IsVfModeDie1(deviceId)</code>，若是双芯二号裸片的 VF，先通过 HAL 接口反查物理裸片 ID（<code>INFO_TYPE_PHY_DIE_ID</code>）；接着汇总 CCPU、DCPU、AICPU、TSCPU 参与操作系统调度的核数；最后按是否处于 VF 模式分支，分别向驱动查询 <code>INFO_TYPE_PF_OCCUPY</code> 或 <code>INFO_TYPE_OCCUPY</code> 拿到 64 位核心占用位图 <code>aicpuBitMap</code>，逐位移位解析出归属本实例的精确 AI CPU 核列表。</p>",
+        "code": "// 路径：cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp (L259-L343)\nvoid BindCpuUtils::SetThreadFIFO(const uint32_t deviceId)\n{\n    if (QSFeatureCtrl::ShouldSetThreadFIFO(deviceId)) {\n        struct sched_param param;\n        // 获取 Linux 实时先入先出策略 SCHED_FIFO 的最高优先级（消除分时抢占抖动）\n        param.sched_priority = sched_get_priority_max(SCHED_FIFO);\n        if (param.sched_priority != -1) {\n            (void)sched_setscheduler(0, SCHED_FIFO, &param);   // 作用于当前队列调度线程\n        }\n    }\n}\n\nBqsStatus BindCpuUtils::GetDevCpuInfo(const uint32_t deviceId, std::vector<uint32_t> &aiCpuIds,\n                                      std::vector<uint32_t> &ctrlCpuIds, uint32_t &coreNumPerDev,\n                                      uint32_t &aicpuNum, uint32_t &aicpuBaseId)\n{\n    CpuInfo cpuInfo = {};\n    uint32_t deviceIdTmp = deviceId;\n    // 1. 若为双芯芯片 Die 1 上的 vNPU 虚拟设备（deviceId ∈ [48, 64)），先反查所属物理裸片号\n    if (FeatureCtrl::IsVfModeDie1(deviceId)) {\n        int64_t pfDeviceId = 0;\n        if (halGetDeviceInfo(deviceId, MODULE_TYPE_SYSTEM, INFO_TYPE_PHY_DIE_ID, &pfDeviceId) != DRV_ERROR_NONE) {\n            return BQS_STATUS_DRIVER_ERROR;\n        }\n        deviceIdTmp = static_cast<uint32_t>(pfDeviceId);\n    }\n    if (GetCpuInfo(deviceIdTmp, cpuInfo) != DRV_ERROR_NONE) {\n        return BQS_STATUS_DRIVER_ERROR;\n    }\n    // 2. 统计每颗物理芯片上由 OS 统一调度的总核心数（CCPU + DCPU + AICPU + TSCPU）\n    coreNumPerDev = static_cast<uint32_t>(cpuInfo.ccpuNum * cpuInfo.ccpuOsSched +\n                    cpuInfo.dcpuNum * cpuInfo.dcpuOsSched +\n                    cpuInfo.aicpuNum * cpuInfo.aicpuOsSched +\n                    cpuInfo.tscpuNum * cpuInfo.tscpuOsSched);\n\n    // 3. 区分 VF 虚拟化与物理整卡，从驱动拉取 AI CPU 核数量及 64 位占用位图（aicpuBitMap）\n    int64_t aicpuNumTmp = 0, aicpuBitMap = 0;\n    if (FeatureCtrl::IsVfModeCheckedByDeviceId(deviceId)) {\n        (void)halGetDeviceInfo(deviceId, MODULE_TYPE_AICPU, INFO_TYPE_PF_CORE_NUM, &aicpuNumTmp);\n        (void)halGetDeviceInfo(deviceId, MODULE_TYPE_AICPU, INFO_TYPE_PF_OCCUPY, &aicpuBitMap);\n    } else {\n        (void)halGetDeviceInfo(deviceId, MODULE_TYPE_AICPU, INFO_TYPE_CORE_NUM, &aicpuNumTmp);\n        (void)halGetDeviceInfo(deviceId, MODULE_TYPE_AICPU, INFO_TYPE_OCCUPY, &aicpuBitMap);\n    }\n    aicpuNum = static_cast<uint32_t>(aicpuNumTmp);\n    aiCpuIds.clear();\n    // 4. 逐位右移扫描位图，精准提取属于本设备/本 vNPU 的每一个 AI CPU 物理核心编号\n    for (uint32_t id = 0; aicpuBitMap != 0; id++) {\n        if ((static_cast<uint64_t>(aicpuBitMap) & 0x1ULL) != 0ULL) {\n            aiCpuIds.push_back(id);\n        }\n        aicpuBitMap = static_cast<uint64_t>(aicpuBitMap) >> 1;\n    }\n    return BQS_STATUS_OK;\n}"
+      },
+      {
+        "tab_label": "卡片 3 · cpuset 绑核与容器内存 Cgroup",
+        "title": "bind_cpu_utils.cpp：写入 AICPU cpuset、线程亲和校验与 BareTgid 内存 Cgroup 纳管",
+        "file": "cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp",
+        "lines": "L160-L192 & L345-L378",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：解析出目标核心编号后，如何把运行在设备侧的调度线程与容器进程牢牢锁在指定 CPU 与内存控制组里？这段源码展现了工业级系统编程的严谨细节：（1）<code>BindAicpuBySelf</code> 必须先将当前线程 TID 写入 <code>/sys/fs/cgroup/cpuset/AICPU/tasks</code> 加入片上 AI CPU 控制组，随后调用 <code>pthread_setaffinity_np</code> 绑定单核，并立刻再调用 <code>pthread_getaffinity_np</code> 配合 <code>CPU_ISSET</code> 反向验真；（2）<code>AddToCgroup</code> 通过 <code>drvDeviceGetBareTgid()</code> 获取穿透容器 PID 命名空间的宿主机真实裸进程号，并按 <code>memory &lt;pid&gt; &lt;deviceId&gt; &lt;vfId&gt;</code> 调用内存 cgroup 脚本；尤为精妙的是调用 <code>system()</code> 前显式把 <code>SIGCHLD</code> 临时设为 <code>SIG_DFL</code> 并在返回后恢复原句柄，彻底规避了父进程忽略 <code>SIGCHLD</code> 导致 <code>waitpid</code> 误报 <code>ECHILD</code> 错误的隐蔽生产陷阱！</p>",
+        "code": "// 路径：cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp (L160-L192 & L345-L378)\nBqsStatus BindCpuUtils::BindAicpuBySelf(uint32_t bindCpuIndex)\n{\n    // 1. 设备侧强前提：绑核前必须先将当前 TID 写入 /sys/fs/cgroup/cpuset/AICPU/tasks\n    (void)WriteTidToCpuSet();\n\n    cpu_set_t mask;\n    CPU_ZERO(&mask);\n    CPU_SET(bindCpuIndex, &mask);\n    // 2. 设置当前线程 CPU 亲和掩码锁定至指定片上 AI CPU 核\n    if (pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &mask) != 0) {\n        return BQS_STATUS_INNER_ERROR;\n    }\n    // 3. 防御式反向校验：回读亲和掩码确认目标核位确实已生效\n    CPU_ZERO(&mask);\n    if ((pthread_getaffinity_np(pthread_self(), sizeof(cpu_set_t), &mask) != 0) ||\n        (CPU_ISSET(bindCpuIndex, &mask) == 0U)) {\n        return BQS_STATUS_INNER_ERROR;\n    }\n    return BQS_STATUS_OK;\n}\n\nbool BindCpuUtils::AddToCgroup(const uint32_t deviceId, const uint32_t vfId)\n{\n    if (!QSFeatureCtrl::ShouldAddToCGroup(deviceId)) {\n        return true;\n    }\n    // 1. 获取宿主机视角下的真实裸进程组 ID（BareTgid），穿透容器 PID 命名空间隔离\n    const int32_t pid = drvDeviceGetBareTgid();\n    std::string command = (access(\"/var/tsdaemon_add_to_usermemory.sh\", F_OK) == 0)\n        ? \"cd /var/ && sudo ./tsdaemon_add_to_usermemory.sh\"\n        : \"cd /usr/local/Ascend/driver/tools/ && sudo ./tsdaemon_add_to_usermemory.sh\";\n    // 2. 拼装 memory cgroup 纳管参数：类型 + 真实裸 PID + 物理/逻辑设备号 + VF 切片号\n    command.append(\" memory \").append(std::to_string(pid)).append(\" \")\n           .append(std::to_string(deviceId)).append(\" \").append(std::to_string(vfId));\n\n    // 3. 经典 Linux 防坑：若父进程将 SIGCHLD 设为 SIG_IGN，system() 内部 waitpid 会报 ECHILD 失败\n    //    此处临时恢复为 SIG_DFL 执行命令，返回后再精确还原原有信号处理器\n    const sighandler_t oldHandler = signal(SIGCHLD, SIG_DFL);\n    const int32_t ret = system(command.c_str());\n    (void)signal(SIGCHLD, oldHandler);\n    return (ret == 0);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "使用 Ascend Docker Runtime 启动昇腾推理容器时，只需要通过 Prestart Hook 将分配给该容器的 /dev/davinciX 字符设备挂载进容器即可正常运行，无需挂载 /dev/davinci_manager、/dev/devmm_svm 和 /dev/hisi_hdc 等公共设备节点。",
+        "ans": "F",
+        "ok": "精准排雷！davinci_manager（设备管理）、devmm_svm（共享虚拟内存）与 hisi_hdc（主从高速通道）是昇腾运行时初始化不可或缺的公共控制面节点，缺一不可。",
+        "bad": "错误！除专属算力节点 /dev/davinciX 外，三个公共管理/虚存/通信设备节点必须一并由 Hook 挂载进容器。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "为了简化云原生镜像部署，最推荐将宿主机 /usr/local/Ascend/driver 下的 HDK 驱动用户态动态库直接 COPY 打包进业务的 Docker 镜像内部，这样容器无需依赖宿主机 Hook 注入即可在任意驱动版本的节点运行。",
+        "ans": "F",
+        "ok": "守住了云原生异构镜像的核心红线！宿主机驱动用户态库与内核态模块存在严格 ABI 配套契约，必须由宿主机 Prestart Hook 只读动态挂载，绝不能打包进业务镜像！",
+        "bad": "错误！将驱动库打进镜像会导致镜像漂移到其他驱动版本宿主机时爆发 ABI 失配崩溃，必须由宿主机运行时 Hook 只读注入。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在多租户共享的 Kubernetes 训练集群中，引入 Volcano 的成组调度（Gang Scheduling / PodGroup）并配置 minAvailable，可从根本上消除多个多机分布式作业互相占用部分空闲卡位却都无法启动导致的集群死锁。",
+        "ans": "T",
+        "ok": "直击成组调度的数学本质！All-or-Nothing 原子准入彻底杜绝了“各占半残坑位、谁也凑不齐 World Size”的死锁噩梦。",
+        "bad": "错误！该陈述完全正确：成组调度正是为了解决默认逐 Pod 调度引发的分布式资源死锁而生。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在一台 8 卡分属两个 NUMA 节点且呈双 4 卡半环/满环互联的服务器上调度一个 4 卡大模型作业时，只要 4 张卡位于同一台物理机内，无论选中 [0,1,2,3] 还是 [0,2,5,7]，卡间集合通信带宽都完全相同。",
+        "ans": "F",
+        "ok": "拓扑直觉非常敏锐！跨 NUMA 节点与断 HCCS 环的组合 [0,2,5,7] 会使卡间通信退化为经跨片总线的低速转发，带宽骤降数倍！",
+        "bad": "错误！[0,2,5,7] 跨越双 NUMA 且打破高速直连环，会导致通信带宽剧烈劣化，必须依靠拓扑感知调度收敛至同 NUMA 同高速环。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在开源队列调度服务的设备侧绑核与隔离实现中，容器内进程若要被正确加入宿主机设备侧内存控制组（cgroup），应直接把容器命名空间内部看到的虚拟 PID（如 PID 1）传给脚本，而不应获取宿主机裸进程号。",
+        "ans": "F",
+        "ok": "穿透容器 PID Namespace 陷阱！宿主机设备侧脚本运行在根命名空间，传入虚拟 PID 1 会误指向宿主机 init 进程；源码专门调用 drvDeviceGetBareTgid 获取真实裸进程号！",
+        "bad": "错误！容器内的虚拟 PID 无法在宿主机控制组生效，必须通过 drvDeviceGetBareTgid 获取宿主机视角的真实裸进程组 ID。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 cann-runtime 的 bind_cpu_utils.cpp 源码中，AddToCgroup 在调用 system() 执行内存控制组纳管脚本前，特意先保存原有信号处理并临时将 SIGCHLD 设为 SIG_DFL，这是为了防止父进程忽略 SIGCHLD 时导致 system() 内部的 waitpid 误报 ECHILD 失败。",
+        "ans": "T",
+        "ok": "老道 Linux 系统编程细节满分！这正是开源源码第 364~371 行注释与代码亲证的防坑技巧。",
+        "bad": "错误！该陈述完全符合 bind_cpu_utils.cpp 的真实源码实现：当 SIGCHLD 为 SIG_IGN 时内核自动回收子进程，会导致 system() 内部 waitpid 返回 ECHILD。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Kubernetes 节点上使用 Ascend Docker Runtime 拉起一个申请了 2 张昇腾卡的业务 Pod 时，从 Kubelet 调度落地到容器内主进程启动的完整 OCI 控制流顺序是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 容器主进程先启动并执行 Python 代码 → 发现无卡报错 → 触发 Kubelet 热插拔挂载 /dev/davinci"
+          },
+          {
+            "v": "B",
+            "t": "B. Ascend Device Plugin 注入 ASCEND_VISIBLE_DEVICES → ascend-docker-runtime 在 OCI spec 中插入 Prestart Hook → runc 建好命名空间后触发 ascend-docker-hook 挂载设备/驱动库/写 Device Cgroup → 启动容器主进程"
+          },
+          {
+            "v": "C",
+            "t": "C. Volcano 调度器直接通过 SSH 登录宿主机修改宿主机 /etc/fstab 将卡挂载到镜像层，随后由默认 runc 启动"
+          },
+          {
+            "v": "D",
+            "t": "D. Ascend Device Plugin 自动把宿主机 /dev 目录完整以特权模式暴露给容器，再由容器内 PyTorch 自行筛选卡号"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "流程滴水不漏！Device Plugin 写环境变量 → Runtime 封装层插 Hook → runc 建命名空间后、主进程运行前触发 Hook 完成最小权限注入。",
+        "bad": "解析：OCI Prestart Hook 的精髓正在于“命名空间已就绪、主进程未启动”的窗口期完成设备与只读驱动库及 cgroup 白名单注入，故 B 正确。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】宿主机 8 卡服务器上，Kubernetes 将物理槽位 4、5、6、7 四张昇腾卡分配给某推理容器。关于容器内三层设备 ID 映射及运维排障，以下哪些说法完全正确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 容器内运行时屏蔽了未挂载的卡 0~3，进程通过标准接口查询到的设备总数为 4，且容器内逻辑设备 ID（logicDevId）从 0 连续编号为 0、1、2、3"
+          },
+          {
+            "v": "B",
+            "t": "B. 若容器内逻辑卡 2 突发严重硬件 ECC 告警，运维工单必须通过 aclrtGetPhyDevIdByLogicDevId 转换为宿主机物理槽位 6 后再安排机房维护，绝不能直接操作物理槽位 2"
+          },
+          {
+            "v": "C",
+            "t": "C. AscendCL 同时支持用户视图 ID（userDevId）、逻辑设备 ID（logicDevId）与物理设备 ID（phyDevId）三层双向转换"
+          },
+          {
+            "v": "D",
+            "t": "D. 容器内必须把业务代码里的 SetDevice(0) 硬编码改成 SetDevice(4)，否则会报设备号非法错误"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 完整呈现了容器内逻辑重排、告警物理槽位回溯与三层映射接口；容器内从 0 连续编号正是为了让业务代码零硬编码修改（D 错）。",
+        "bad": "解析：正确选项 A、B、C。容器内逻辑 ID 从 0 开始连续编号，业务代码直接使用 0~3 即可，切勿硬编码宿主机物理卡号 4（D 错）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "某公司搭建了一套 64 台 8 卡服务器（共 512 卡）的训推混合集群，既要承载日常大量的 1 卡/2 卡算法调试与离线评估小作业，又要随时给核心大模型团队留出完整的 8 卡整机跑 16 机 128 卡分布式训练，同时在线推理多副本服务必须防范单台物理机故障。最科学的 Volcano/Koordinator 调度组合策略是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 对 1 卡/2 卡小作业全部开启 Spread 打散到 64 台机器上，对在线推理副本开启 Binpack 挤在同一台机器上"
+          },
+          {
+            "v": "B",
+            "t": "B. 关闭 Gang Scheduling 以提高每个小 Pod 的瞬时启动速度，且所有任务随机分配物理机"
+          },
+          {
+            "v": "C",
+            "t": "C. 对 128 卡大模型训练启用 Gang Scheduling（PodGroup）+ 超节点拓扑亲和；对 1~2 卡小作业启用 Binpack 紧凑装箱防整机碎片；对在线高可用推理多副本启用 Spread 跨主机/机架打散"
+          },
+          {
+            "v": "D",
+            "t": "D. 将全部 512 张卡静态切分为 2048 个 1/4 卡 vNPU，让 128 卡大模型训练也跑在 vNPU 切片上"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "顶配集群调度架构师水准！Gang 保多机无死锁、Binpack 治小任务碎片、Spread 护在线高可用，三策各司其职！",
+        "bad": "解析：A 将 Binpack 与 Spread 完全用反（小任务 Spread 会把 64 台整机全部污染成碎片）；B 会引发死锁；D 切分 vNPU 破坏大模型全速互联；故 C 唯一正确。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在容器启动初始化多卡分布式推理引擎时，工程师希望在代码层主动验证当前被分配的逻辑卡 0 与逻辑卡 1 之间是否具备高速 HCCS 互联而非退化为慢速跨片通信，在 cann-runtime/src/acl/aclrt_impl/device.cpp 中应调用哪个核心接口？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. aclrtGetDevicesTopo（底层透传 RT_DEVS_INFO_TYPE_TOPOLOGY 查询双卡拓扑属性）"
+          },
+          {
+            "v": "B",
+            "t": "B. aclrtSetDeviceSatMode（设置浮点溢出饱和模式）"
+          },
+          {
+            "v": "C",
+            "t": "C. aclrtGetGroupCount（查询硬件计算资源组总数）"
+          },
+          {
+            "v": "D",
+            "t": "D. aclrtResetDeviceForce（强制复位设备）"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "一击命中！aclrtGetDevicesTopoImpl 正是通过 rtsGetPairDevicesInfo(..., RT_DEVS_INFO_TYPE_TOPOLOGY, value) 实现任意双卡拓扑查询。",
+        "bad": "解析：device.cpp 中专门提供 aclrtGetDevicesTopoImpl 查询两张卡之间的硬件互联拓扑，选 A。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在昇腾开源队列调度服务（bind_cpu_utils.cpp）实现设备侧资源微隔离与低抖动调度时，以下哪些具体工程措施真实存在于源码之中？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 绑定片上 AI CPU 前先将当前线程 TID 写入 /sys/fs/cgroup/cpuset/AICPU/tasks，随后调用 pthread_setaffinity_np 并用 pthread_getaffinity_np 反向校验"
+          },
+          {
+            "v": "B",
+            "t": "B. 当硬件特性开关启用时，调用 sched_setscheduler 将队列调度线程设置为最高优先级的 SCHED_FIFO 实时调度策略"
+          },
+          {
+            "v": "C",
+            "t": "C. 通过读取驱动返回的 64 位 AI CPU 占用位图（aicpuBitMap）逐位扫描提取归属本设备或本 VF 切片的专属核心列表"
+          },
+          {
+            "v": "D",
+            "t": "D. 在容器启动时自动关闭 Linux 内核的虚拟内存页表以降低内存访问开销"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "源码细节全覆盖！A（cpuset + 绑核回读校验）、B（SCHED_FIFO 最高优）、C（位图逐位提取）均为 bind_cpu_utils.cpp 原厂实现；D 显然荒谬。",
+        "bad": "解析：正确选项 A、B、C。Linux 不可能在容器启动时关闭虚拟内存页表（D 错）。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "阅读 bind_cpu_utils.cpp 的 GetDevCpuInfo 源码时可以看到：当 FeatureCtrl::IsVfModeDie1(deviceId) 为真时，代码并未直接用该 deviceId 去查 CPU 核心总数，而是先调用 halGetDeviceInfo 查询 INFO_TYPE_PHY_DIE_ID。这一设计是为了：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 故意把二号裸片上的所有虚拟设备强制迁回零号裸片执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 在双芯封装芯片上，先将位于二号裸片 VF 号段 [48, 64) 的虚拟设备号还原为其归属的物理裸片号，从而准确获取对应裸片的 CCPU/DCPU/AICPU 拓扑规格"
+          },
+          {
+            "v": "C",
+            "t": "C. 销毁该虚拟设备并重新在宿主机创建一个物理整卡节点"
+          },
+          {
+            "v": "D",
+            "t": "D. 绕过容器 Device Cgroup 白名单限制获取宿主机 root 权限"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "源码脉络了如指掌！双芯封装（如 910C/A3）上 Die 1 的 VF 落在 [48, 64)，必须先反查真实物理裸片号再拉取该裸片的 CPU 核心规格。",
+        "bad": "解析：IsVfModeDie1 识别双芯二号裸片 VF 后，反查 INFO_TYPE_PHY_DIE_ID 以读取对应物理裸片的 CPU 核心数与 OS 调度掩码，选 B。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "Ascend Docker Runtime 通过在 OCI 容器配置中注入 ______ 钩子（对应 ascend-docker-hook），在容器主进程启动前按环境变量挂载指定卡节点、三大公共控制节点（davinci_manager、 ______ 与 hisi_hdc）以及只读宿主机驱动库。",
+        "blanks": [
+          {
+            "ph": "空1：OCI 启动前钩子英文术语",
+            "std": "Prestart Hook",
+            "accept": [
+              "Prestart Hook",
+              "Prestart",
+              "prestart",
+              "prestart hook",
+              "启动前钩子"
+            ]
+          },
+          {
+            "ph": "空2：共享虚拟内存公共设备节点名",
+            "std": "devmm_svm",
+            "accept": [
+              "devmm_svm",
+              "/dev/devmm_svm",
+              "devmm"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在云原生容器化昇腾集群中，Ascend Device Plugin 向容器注入的设备可见性环境变量为 ______ ；为了防止容器内进程绕过限制越权访问宿主机未分配的物理卡，Hook 必须在内核态更新该容器的 ______ Cgroup 白名单。",
+        "blanks": [
+          {
+            "ph": "空1：昇腾容器可见设备环境变量",
+            "std": "ASCEND_VISIBLE_DEVICES",
+            "accept": [
+              "ASCEND_VISIBLE_DEVICES",
+              "ascend_visible_devices"
+            ]
+          },
+          {
+            "ph": "空2：限制设备主次号访问的 cgroup 子系统",
+            "std": "Device（devices）",
+            "accept": [
+              "Device",
+              "device",
+              "devices",
+              "Devices",
+              "设备"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "Volcano 为彻底解决多机分布式训练的资源死锁问题，引入了基于 PodGroup 原子准入的 ______ 调度机制；同时，针对单卡/双卡小作业容易污染整机形成碎片的问题，应配置 ______ 装箱策略将小任务紧凑收敛。",
+        "blanks": [
+          {
+            "ph": "空1：成组调度英文/中文术语",
+            "std": "Gang Scheduling（成组）",
+            "accept": [
+              "Gang",
+              "Gang Scheduling",
+              "成组",
+              "成组调度",
+              "gang"
+            ]
+          },
+          {
+            "ph": "空2：紧凑装箱策略英文术语",
+            "std": "Binpack",
+            "accept": [
+              "Binpack",
+              "binpack",
+              "紧凑装箱",
+              "装箱"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在大规模训推集群的拓扑感知调度中，多卡作业机内应优先收敛至同一 ______ 节点与完整的 ______ 高速互联环（NVIDIA 平台对标 NVLink/NVSwitch），避免通信被迫跨 CPU Socket 降速数倍。",
+        "blanks": [
+          {
+            "ph": "空1：非统一内存访问架构简称",
+            "std": "NUMA",
+            "accept": [
+              "NUMA",
+              "numa"
+            ]
+          },
+          {
+            "ph": "空2：昇腾片间高速互联总线简称",
+            "std": "HCCS",
+            "accept": [
+              "HCCS",
+              "hccs",
+              "HCCS环",
+              "HCCS满环"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在昇腾队列调度服务源码中，为了消除普通分时调度抢占引发的队列派发抖动，关键调度线程会被设置为最高优先级的 ______ 实时调度策略；在纳管设备侧内存控制组时，须调用 drvDeviceGetBareTgid 获取宿主机视角的真实 ______ 进程号。",
+        "blanks": [
+          {
+            "ph": "空1：Linux 实时先入先出策略宏名",
+            "std": "SCHED_FIFO",
+            "accept": [
+              "SCHED_FIFO",
+              "sched_fifo",
+              "FIFO"
+            ]
+          },
+          {
+            "ph": "空2：穿透 PID Namespace 的进程号称谓",
+            "std": "裸（BareTgid / 宿主机真实）",
+            "accept": [
+              "裸",
+              "BareTgid",
+              "宿主机",
+              "真实",
+              "裸进程",
+              "物理"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 cann-runtime 的 device.cpp 中，调用 ______ 接口可查询两张卡之间的底层硬件拓扑关系；而 bind_cpu_utils.cpp 在调用 system() 执行内存 cgroup 脚本前，需先临时将 ______ 信号设为 SIG_DFL 以防止误报 ECHILD 错误。",
+        "blanks": [
+          {
+            "ph": "空1：查询双卡拓扑的 AscendCL 接口名",
+            "std": "aclrtGetDevicesTopo",
+            "accept": [
+              "aclrtGetDevicesTopo",
+              "aclrtGetDevicesTopoImpl",
+              "rtsGetPairDevicesInfo"
+            ]
+          },
+          {
+            "ph": "空2：子进程状态改变信号宏名",
+            "std": "SIGCHLD",
+            "accept": [
+              "SIGCHLD",
+              "sigchld"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "pts": 10,
+        "title": "OCI 容器运行时注入原理剖析：对比 Ascend Docker Runtime 与 NVIDIA Container Toolkit 并排雷",
+        "prompt": "某团队准备将千卡昇腾与 GPU 混合推理平台迁移至 Kubernetes，开发同学提出“为了省事，把宿主机驱动库打包进 Docker 镜像，并且给所有推理 Pod 开启 privileged 特权模式直接访问 /dev”。请你从（1）Ascend Docker Runtime 与 NVIDIA Container Toolkit 的 Prestart Hook 标准工作流、（2）昇腾容器必须挂载的四类核心资产、（3）镜像打包驱动与开启特权模式的两大生产灾难隐患三个方面系统反驳并给出标准改造方案。",
+        "demo": "1. 标准 Prestart Hook 注入工作流：\n   - 设备插件（Ascend/NVIDIA Device Plugin）为 Pod 分配卡资源并注入可见环境变量（ASCEND_VISIBLE_DEVICES / NVIDIA_VISIBLE_DEVICES）；\n   - OCI 运行时封装层（ascend-docker-runtime / nvidia-container-runtime）拦截 OCI spec，插入 Prestart Hook（NVIDIA 亦支持 CDI 声明式规范）；\n   - 当 runc 创建好容器隔离命名空间但容器主进程尚未执行时，Hook 自动运行，按最小权限完成设备节点挂载、宿主机驱动库映射与 Device Cgroup 更新。\n2. 昇腾容器 Hook 精准注入的四类核心资产：\n   - ① 授权算力字符设备（/dev/davinciX 或 vNPU 虚拟节点 /dev/vdavinciX）；\n   - ② 三大公共控制面设备节点（/dev/davinci_manager 设备管理、/dev/devmm_svm 共享虚存、/dev/hisi_hdc 高速通道；对标 NVIDIA 的 nvidiactl 与 nvidia-uvm）；\n   - ③ 宿主机只读映射的 HDK 驱动用户态库与 npu-smi；\n   - ④ 容器 Device Cgroup 白名单授权规则。\n3. 坚决否决原方案的两大生产灾难隐患：\n   - 隐患一（驱动库打进镜像）：HDK 用户态动态库与宿主机 Linux 内核驱动模块存在强 ABI 契约，打进镜像后一旦跨驱动版本节点调度将直接崩溃；必须镜像仅留 CANN 与框架，驱动库由宿主机 Hook 动态只读注入。\n   - 隐患二（开启 privileged 特权模式）：彻底击穿 Device Cgroup 边界，使单个故障或恶意容器可越权访问、复位同机其他租户的 NPU/GPU，存在极其严重的安全与稳定性连坐风险。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "清晰串联 Device Plugin → 运行时封装层改写 spec → runc 建命名空间后触发 Prestart Hook 的完整控制流（3分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K1",
+            "pts": 3,
+            "label": "完整列举昇腾四类注入资产（davinciX、davinci_manager/devmm_svm/hisi_hdc、只读 HDK 驱动库、Device Cgroup）并准确对标 NVIDIA（3分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 2,
+            "label": "精准指出驱动打进镜像破坏 HDK 内核/用户态 ABI 契约，阐明动态只读注入实现跨节点可移植性（2分）"
+          },
+          {
+            "id": "r1_4",
+            "k": "K2",
+            "pts": 2,
+            "label": "精准指出特权模式击穿 Device Cgroup 隔离导致跨租户越权操作与安全风险（2分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "pts": 12,
+        "title": "万卡集群调度事故诊断：破解分布式训练死锁与跨 NUMA 断环通信劣化",
+        "prompt": "某 AI 平台运维发现两个怪象：（现象一）集群尚有 50% 以上算力被占用，但提交的 3 个 4 机 32 卡训练任务全部卡在 Pending/Init 状态连续数小时不动，算力利用率为 0；（现象二）某次 4 卡微调任务好不容易启动后，实测 HCCL AllReduce 通信带宽仅为标称值的 1/6，训练步时暴涨 3 倍。请分别诊断两大现象的底层系统根因，并基于 Volcano/Koordinator 给出一整套包含准入机制、拓扑打分与防碎片策略的根治方案。",
+        "demo": "1. 现象一根因与根治（分布式互锁死锁 → 成组调度 Gang Scheduling）：\n   - 根因：使用了原生 Kubernetes 默认逐 Pod 调度器，3 个 4 机任务各自抢到了 1~2 台节点并启动了部分 Pod 占住卡位，却都凑不齐所需的全部 4 台节点来建立分布式通信组（World Size），导致彼此永久死锁空转。\n   - 根治：切换至 Volcano（或 Koordinator）调度器，为每个分布式训练作业创建 PodGroup 并设置 minAvailable 等于作业总节点数，执行 All-or-Nothing 原子准入——资源足够则整组放行，不足则暂缓排队绝不占半残坑位；同时配合层级队列（Queue）与 DRF 公平共享实现空闲算力借还与高优抢占。\n2. 现象二根因与根治（跨 NUMA 断环碎片 → 多级拓扑感知 + Binpack 防碎片）：\n   - 根因：集群被零散 1~2 卡小任务打碎成碎片，调度器缺乏拓扑感知能力，将该 4 卡作业跨双 NUMA 分配到了断环的物理卡（如卡 0、2、5、7），导致卡间集合通信无法走片内全速 HCCS 直连环，被迫退化经跨 CPU Socket 的低速 PCIe/系统总线转发，带宽骤降数倍。\n   - 根治：① 启用拓扑感知调度插件（Topology-Aware Scheduling），在优选阶段对“同 NUMA + 完整 HCCS 满环/半环”及“多机同超节点（SuperPod）域”赋予最高权重，严禁 4 卡作业跨环拼凑；② 对单卡/双卡小作业开启 Binpack（紧凑装箱）策略集中压实到少数节点，持续保鲜完整 8 卡整机与满环半环；③ 在容器启动自检阶段调用 aclrtGetDevicesTopo 验真双卡互联拓扑，发现退化立即拦截告警。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 3,
+            "label": "准确诊断现象一为默认逐 Pod 调度引发的分布式互锁死锁（各占半残卡位无法建环）（3分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "给出 Volcano PodGroup + minAvailable 原子成组调度及队列 DRF 借还根治方案（3分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确诊断现象二为拓扑盲区导致跨 NUMA 与断 HCCS 环，通信退化走跨 Socket 低速路径（3分）"
+          },
+          {
+            "id": "r2_4",
+            "k": "K4",
+            "pts": 3,
+            "label": "完整提出机内同 NUMA/满环、机间同超节点亲和打分、Binpack 治碎片及启动期 aclrtGetDevicesTopo 验真（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "ks": [
+          "K2",
+          "K4",
+          "K6"
+        ],
+        "pts": 12,
+        "title": "容器内外视图对齐实战：三层设备 ID 体系与多卡排障链路设计",
+        "prompt": "在一台 8 卡昇腾 910B 宿主机上，容器 A 分得物理卡 [0,1,2,3]，容器 B 分得物理卡 [4,5,6,7]。半夜监控系统收到容器 B 内部进程日志报错：“Device 2 触发严重硬件错误，且 Device 0 与 Device 3 之间实测通信异常慢”。请你结合 device.cpp 开源接口，回答：（1）容器 B 报错的 Device 2 究竟对应宿主机的哪张物理卡？监控告警 Agent 应如何在代码层面自动消除此类编号歧义？（2）如何利用三层 ID 与拓扑查询接口排查“Device 0 与 Device 3 通信慢”是否源于容器挂载错误或宿主机物理链路降级？",
+        "demo": "1. 物理槽位定位与告警消歧设计：\n   - 容器 B 仅可见宿主机物理卡 [4, 5, 6, 7]，CANN 运行时屏蔽不可见卡后将其连续重排为容器内逻辑设备 ID [0, 1, 2, 3]。因此容器 B 报错的逻辑 Device 2 真实对应的宿主机物理槽位是 **物理卡 6**（绝不是容器 A 正在使用的物理卡 2！）。\n   - 自动化消歧设计：告警上报组件在捕获容器内异常逻辑卡号（logicDevId）或用户卡号（userDevId）后，应主动调用 cann-runtime device.cpp 提供的三层转换接口——先经 aclrtGetLogicDevIdByUserDevId 归一到逻辑 ID，再经 aclrtGetPhyDevIdByLogicDevId 精准翻译出宿主机物理槽位号 phyDevId，连同宿主机节点名与设备 UUID（aclrtDeviceGetUuid）一并上报运维平台，从根源杜绝“拔错邻居卡”的 P0 运维事故。\n2. 排查 Device 0 与 Device 3 通信慢的量化验证路径：\n   - 第一步（查逻辑→物理归属）：对容器内逻辑卡 0、1、2、3 分别调用 aclrtGetPhyDevIdByLogicDevId，核实它们是否确实对应同一 NUMA/同一 HCCS 环的物理槽位 [4, 5, 6, 7]（排除编排层错误拼装跨环碎片卡）；\n   - 第二步（查卡间硬件拓扑）：调用 aclrtGetDevicesTopo(0, 3, &topoVal)（底层透传 RT_DEVS_INFO_TYPE_TOPOLOGY），验证逻辑卡 0 与 3 的硬件互联掩码是否报告 HCCS 直连；若返回已降级为 PCIe 转发或非直连，则立即定界为宿主机 HCCS 物理链路故障或设备插件拓扑上报失真，无需浪费时间盲调上层框架代码。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确换算出容器 B 的逻辑 Device 2 对应宿主机物理槽位 6，并警示误操作物理卡 2 将波及容器 A（3分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "准确运用 aclrtGetLogicDevIdByUserDevId、aclrtGetPhyDevIdByLogicDevId 与 UUID 构建无歧义告警上报链路（3分）"
+          },
+          {
+            "id": "r3_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "设计第一步核对逻辑卡对应的物理槽位集合是否同 NUMA/同环，排除编排错配（3分）"
+          },
+          {
+            "id": "r3_4",
+            "k": "K6",
+            "pts": 3,
+            "label": "设计第二步调用 aclrtGetDevicesTopo（RT_DEVS_INFO_TYPE_TOPOLOGY）直接定界硬件互联是否降级（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "pts": 12,
+        "title": "穿透设备侧微隔离源码：解析 bind_cpu_utils.cpp 中的四大生产级系统工程精髓",
+        "prompt": "云原生混部不仅需要容器外的 cgroup 与 Hook，还强依赖芯片队列调度服务的精细控制。请结合 cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp 真实源码，逐一深入剖析其四大系统工程设计：（1）双芯芯片 VF 虚拟设备的片上 CPU 拓扑与 AI CPU 位图解析逻辑；（2）为什么绑定片上 AI CPU 时必须先写 cpuset 任务文件再调 pthread_setaffinity_np 并做回读校验；（3）启用 SCHED_FIFO 实时优先级的调度意义；（4）AddToCgroup 中获取 BareTgid 与临时修改 SIGCHLD 信号处理器的深层原理。",
+        "demo": "1. 双芯 VF 拓扑与 AI CPU 位图解析（GetDevCpuInfo）：\n   - 先用 IsVfModeDie1(deviceId) 判定是否属于双芯二号裸片 VF（[48, 64)），若是则调用 HAL 查询 INFO_TYPE_PHY_DIE_ID 反查所属物理裸片号，以准确读取该裸片上 CCPU/DCPU/AICPU/TSCPU 的核心数与 OS 调度掩码；\n   - 随后区分 VF 模式（查 INFO_TYPE_PF_OCCUPY）与物理整卡模式（查 INFO_TYPE_OCCUPY）拉取 64 位 AI CPU 占用位图 aicpuBitMap，通过循环右移检测最低位精确提取归属本实例的专属 AI CPU 核列表。\n2. 先写 cpuset 再设亲和并反向校验（BindAicpuBySelf）：\n   - 设备侧 Linux 内核将片上 AI CPU 划归专属 cpuset 控制组管理；若未先将当前线程 TID 写入 /sys/fs/cgroup/cpuset/AICPU/tasks，直接调用 pthread_setaffinity_np 绑核会因目标核心不在当前进程允许的 cpuset 掩码内而失败；绑定后立刻再调 pthread_getaffinity_np + CPU_ISSET 反向验真，保证绑核结果确定无误。\n3. 启用 SCHED_FIFO 实时优先级（SetThreadFIFO）：\n   - 队列调度线程承担高频任务搬运与硬件派发职责；在多业务混部节点上，将其提升至 SCHED_FIFO 最高实时优先级可免受普通 CFS 分时后台进程（日志/监控/IO）的抢占延迟，将队列调度抖动压至微秒级。\n4. BareTgid 与 SIGCHLD 防坑机制（AddToCgroup）：\n   - 容器内 PID 命名空间会虚拟化进程号，必须通过 drvDeviceGetBareTgid 获取宿主机全局视角的真实裸进程号，才能按 (memory, pid, deviceId, vfId) 准确纳入设备侧内存控制组；\n   - 当父进程将 SIGCHLD 设为 SIG_IGN 时，Linux 内核会自动静默回收子进程，导致标准库 system() 内部调用 waitpid 时误报 ECHILD 错误；因此源码在调用 system() 前先临时将 SIGCHLD 恢复为 SIG_DFL，待脚本返回后再精准恢复原信号处理器，彻底消除隐蔽的纳管失败 Bug。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 3,
+            "label": "准确阐述 Die1 VF 反查 PHY_DIE_ID 与区分 VF/整卡逐位扫描 aicpuBitMap 的解析逻辑（3分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确解释先写 /sys/fs/cgroup/cpuset/AICPU/tasks 的内核前提及回读校验防御逻辑（3分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确阐明 SCHED_FIFO 最高实时优先级消除 CFS 混部抢占抖动的调度价值（3分）"
+          },
+          {
+            "id": "r4_4",
+            "k": "K6",
+            "pts": 3,
+            "label": "精准点出 BareTgid 穿透容器 PID Namespace 与临时恢复 SIGCHLD=SIG_DFL 规避 system() 报 ECHILD 失败的底层原理（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：OCI Prestart Hook 注入链与三层设备 ID 映射红线（覆盖 Q1、Q2、Q7、Q8、Q13、Q14、Q19、Q21）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解一】Ascend Docker Runtime 必挂设备与宿主机驱动解耦红线图</text>\n\n  <rect x=\"26\" y=\"54\" width=\"262\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"157\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">一、必须挂载的字符设备</text>\n  <text x=\"42\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 专属卡节点：/dev/davinciX</text>\n  <text x=\"42\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">  （vNPU 场景为 /dev/vdavinciX）</text>\n  <text x=\"42\" y=\"150\" font-size=\"12\" fill=\"var(--primary)\">• 公共管理：/dev/davinci_manager</text>\n  <text x=\"42\" y=\"172\" font-size=\"12\" fill=\"var(--primary)\">• 共享虚存：/dev/devmm_svm</text>\n  <text x=\"42\" y=\"194\" font-size=\"12\" fill=\"var(--primary)\">• 高速通道：/dev/hisi_hdc</text>\n\n  <rect x=\"309\" y=\"54\" width=\"262\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"440\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">二、宿主机动态注入（零耦合）</text>\n  <text x=\"325\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 镜像内：仅含业务代码 + CANN</text>\n  <text x=\"325\" y=\"126\" font-size=\"12\" fill=\"var(--success)\">• Hook 只读注入：宿主机 HDK 驱动</text>\n  <text x=\"325\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">  用户态动态库与 npu-smi</text>\n  <text x=\"325\" y=\"172\" font-size=\"12\" fill=\"var(--error)\">✗ 严禁把 driver .so 打进镜像！</text>\n  <text x=\"325\" y=\"194\" font-size=\"12\" fill=\"var(--muted-foreground)\">避免跨节点内核 ABI 失配崩溃</text>\n\n  <rect x=\"592\" y=\"54\" width=\"262\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"723\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">三、安全与三层设备 ID 视图</text>\n  <text x=\"608\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• Device Cgroup 仅放行授权主次号</text>\n  <text x=\"608\" y=\"126\" font-size=\"12\" fill=\"var(--error)\">✗ 生产严禁 --privileged 裸跑</text>\n  <text x=\"608\" y=\"150\" font-size=\"12\" fill=\"var(--primary)\">• phyDevId：宿主机物理槽位号</text>\n  <text x=\"608\" y=\"172\" font-size=\"12\" fill=\"var(--primary)\">• logicDevId：容器内 0 起始编号</text>\n  <text x=\"608\" y=\"194\" font-size=\"12\" fill=\"var(--primary)\">• userDevId：上层用户逻辑视图</text>\n</svg>",
+      "svg_caption": "图解一：Ascend Docker Runtime 必挂设备资产、宿主机驱动解耦与三层设备 ID 视图全景",
+      "body_html": "<p><strong>云原生容器高频必考三铁律</strong>：</p><ul><li><strong>铁律一（四个必须）</strong>：Ascend Docker Runtime 的 Prestart Hook（<code>ascend-docker-hook</code>）在 <code>runc</code> 建好命名空间、主进程启动前（Q7 选 B、Q13 填 Prestart Hook / devmm_svm），必须挂载专属 <code>/dev/davinciX</code>、三大公共控制节点（<code>davinci_manager</code> / <code>devmm_svm</code> / <code>hisi_hdc</code>，Q1 错）、宿主机只读 HDK 驱动库，并更新 <code>Device</code> Cgroup 白名单（Q14 填 ASCEND_VISIBLE_DEVICES / Device）。</li><li><strong>铁律二（两个严禁）</strong>：严禁把宿主机驱动库打包进业务镜像（破坏 HDK 内核/用户态 ABI 契约，Q2 错）；严禁生产容器滥用 <code>--privileged</code> 击穿隔离（Q19 解答）。</li><li><strong>铁律三（三层编号消歧）</strong>：容器内逻辑编号永远从 0 连续排布（[4,5,6,7] → [0,1,2,3]），告警运维必须用 <code>aclrtGetPhyDevIdByLogicDevId</code> 反查物理槽位 6（Q8 选 ABC、Q21 解答）。</li></ul>"
+    },
+    {
+      "title": "专题二：Volcano / Koordinator 成组调度、拓扑亲和与碎片治理（覆盖 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解二】Volcano / Koordinator 集群拓扑感知与碎片治理决策矩阵</text>\n\n  <rect x=\"26\" y=\"54\" width=\"264\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. 成组调度（Gang Scheduling）</text>\n  <text x=\"42\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 解决：多分布式作业互相半占死锁</text>\n  <text x=\"42\" y=\"128\" font-size=\"12\" fill=\"var(--success)\">• 机制：PodGroup minAvailable</text>\n  <text x=\"42\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 原则：All-or-Nothing 原子准入</text>\n  <text x=\"42\" y=\"178\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 场景：多机训练、多机 PD 推理</text>\n\n  <rect x=\"308\" y=\"54\" width=\"264\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">2. 拓扑亲和打分（Topo-Aware）</text>\n  <text x=\"324\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 机内：同 NUMA + HCCS 满环/半环</text>\n  <text x=\"324\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 机间：同 SuperPod 超节点高速域</text>\n  <text x=\"324\" y=\"152\" font-size=\"12\" fill=\"var(--primary)\">• N 卡对标：同 NVSwitch / 同 PCIe 树</text>\n  <text x=\"324\" y=\"178\" font-size=\"12\" fill=\"var(--error)\">• 严防：跨 Socket 通信降速 5~10×</text>\n\n  <rect x=\"590\" y=\"54\" width=\"264\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"722\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">3. Binpack vs Spread 策略选型</text>\n  <text x=\"606\" y=\"104\" font-size=\"12\" fill=\"var(--success)\">• 训推混部小作业 → Binpack 紧凑</text>\n  <text x=\"606\" y=\"126\" font-size=\"12\" fill=\"var(--muted-foreground)\">  腾出完整 8 卡整机供大模型使用</text>\n  <text x=\"606\" y=\"154\" font-size=\"12\" fill=\"var(--primary)\">• 高可用多副本在线推理 → Spread</text>\n  <text x=\"606\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">  跨机架打散防单机宕机服务中断</text>\n</svg>",
+      "svg_caption": "图解二：Volcano/Koordinator 集群级成组准入、HCCS/NUMA 拓扑打分与 Binpack/Spread 策略全景",
+      "body_html": "<p><strong>万卡集群架构题速解框架</strong>：</p><ul><li><strong>治死锁靠 Gang Scheduling</strong>：多机分布式作业统一收编进 PodGroup 设 <code>minAvailable</code> 执行 All-or-Nothing 原子准入（Q3 对、Q15 空1=Gang）。</li><li><strong>治通信劣化靠拓扑感知</strong>：4 卡/8 卡任务严禁跨 NUMA 与断 HCCS 环分配（Q4 错、Q16 填 NUMA / HCCS），多机收敛至同 SuperPod 超节点，并在容器启动期用 <code>aclrtGetDevicesTopo</code> 自检拓扑（Q10 选 A、Q18 空1=aclrtGetDevicesTopo）。</li><li><strong>治碎片靠 Binpack，保高可用靠 Spread</strong>：1~2 卡小任务走 <code>Binpack</code> 紧凑装箱把整机留给大模型，在线多副本服务走 <code>Spread</code> 防单机宕机（Q9 选 C、Q15 空2=Binpack、Q20 解答）。</li></ul>"
+    },
+    {
+      "title": "专题三：开源设备侧微隔离源码精粹（覆盖 Q5、Q6、Q11、Q12、Q17、Q18、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解三】开源源码控制面闭环：device.cpp 三层映射与 bind_cpu_utils.cpp 微隔离</text>\n\n  <rect x=\"26\" y=\"54\" width=\"406\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"229\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">cann-runtime/src/acl/aclrt_impl/device.cpp</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• aclrtGetDevicesTopoImpl：经 RT_DEVS_INFO_TYPE_TOPOLOGY</text>\n  <text x=\"44\" y=\"124\" font-size=\"12\" fill=\"var(--success)\">  查询两张卡间真实互联类型（HCCS / PCIe / 无直连）</text>\n  <text x=\"44\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">• 四组三层 ID 互转接口：UserDevId ↔ LogicDevId ↔ PhyDevId</text>\n  <text x=\"44\" y=\"172\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 打通容器内逻辑编号与宿主机物理槽位及运维监控告警</text>\n  <text x=\"44\" y=\"192\" font-size=\"12\" fill=\"var(--primary)\">• 保障通信建环与故障定位 100% 精准对应物理卡</text>\n\n  <rect x=\"448\" y=\"54\" width=\"406\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"651\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">cann-runtime/src/queue_schedule/server/bind_cpu_utils.cpp</text>\n  <text x=\"466\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• GetDevCpuInfo：Die1 VF 反查 PHY_DIE_ID，按 VF 查 PF 位图</text>\n  <text x=\"466\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• BindAicpuBySelf：写 tid 入 /sys/fs/cgroup/cpuset/AICPU/tasks</text>\n  <text x=\"466\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">• SetThreadFIFO：设为 SCHED_FIFO 最高优先级降调度抖动</text>\n  <text x=\"466\" y=\"170\" font-size=\"12\" fill=\"var(--success)\">• AddToCgroup：取 BareTgid 传入 (pid, devId, vfId) 纳管内存</text>\n  <text x=\"466\" y=\"192\" font-size=\"12\" fill=\"var(--warning)\">• 关键防坑：调用 system() 前临时恢复 SIGCHLD=SIG_DFL 防 ECHILD</text>\n</svg>",
+      "svg_caption": "图解三：device.cpp 与 bind_cpu_utils.cpp 核心控制流与系统编程防坑要点汇总",
+      "body_html": "<p><strong>穿透开源源码的高阶采分点</strong>：</p><ul><li><strong>VF 与双芯裸片解析（Q11 选 ABC、Q12 选 B）</strong>：<code>GetDevCpuInfo</code> 对双芯 Die1 VF（<code>[48, 64)</code>）先反查 <code>INFO_TYPE_PHY_DIE_ID</code>，再按是否 VF 查专属 AI CPU 位图逐位右移提取核号；绑核须先写 <code>/sys/fs/cgroup/cpuset/AICPU/tasks</code> 再调 <code>pthread_setaffinity_np</code> 并回读校验。</li><li><strong>实时提权与容器内存 cgroup 纳管（Q5 错、Q6 对、Q17 填 SCHED_FIFO / 裸、Q18 空2=SIGCHLD、Q22 解答）</strong>：关键线程升 <code>SCHED_FIFO</code> 最高实时优先级防 CFS 抢占；纳管内存 cgroup 须用 <code>drvDeviceGetBareTgid</code> 穿透容器 PID Namespace 取宿主机真实裸进程号，且调用 <code>system()</code> 前务必临时将 <code>SIGCHLD</code> 还原为 <code>SIG_DFL</code> 规避 <code>ECHILD</code> 失败！</li></ul>"
+    }
+  ]
+}

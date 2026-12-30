@@ -1,0 +1,897 @@
+{
+  "id": "ch11_04",
+  "chapter": 11,
+  "section": "11.4",
+  "title": "静态模型整体下沉（MODEL_MAINTANCE / MODEL_EXECUTE）与 RDMA/HIXL 跨机单边传输",
+  "subtitle": "打通昇腾推理零发射气泡与超大规模跨机 P/D 分离的最后一块拼图：解码静态模型两阶段整体下沉协议、TS/AI CPU 双执行器、故障原地重建 ReBuild、FFTS+ RDMA 门铃 PI 芯片内硬件自增，以及 HIXL 单边直传与 UB Jetty 队列。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "9.2 SQ/CQ（提交/完成队列）与 RTSQ 双环机制",
+    "10.2 FFTS+ 子任务上下文（Sub-Task Context）与硬件核间同步",
+    "11.3 SOMA（静态卸载内存分配）与流内存池"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "逐算子发射墙与静态模型整体下沉（Model Sink）范式",
+      "summary": "理解大模型逐算子跨越 PCIe 敲门导致的 Host Bound 瓶颈，以及静态模型准备期一次性装载下沉、执行期单条指令触发整模自驱的本质跃迁。"
+    },
+    {
+      "id": "K2",
+      "name": "MODEL_MAINTANCE 全生命周期控制面协议",
+      "summary": "掌握流绑定（MMT_STREAM_ADD 区分头流与待激活流）、装载预处理（MMT_MODEL_PRE_PROC 绑定 endGraphNotify）、解绑（MMT_STREAM_DEL）与超时中止（MMT_MODEL_ABORT）及其 CtrlSQ/TSCPU 路由。"
+    },
+    {
+      "id": "K3",
+      "name": "MODEL_EXECUTE 单次整模触发与 TS/AI CPU 双执行器架构",
+      "summary": "理解 Stars 条件函数调用 SQE（RT_STARS_SQE_TYPE_COND + CONDS_SUB_TYPE_MODEL_EXEC）拉起整图与 NtyWait 收尾机制、AI CPU 执行器打包流程，以及单流最多复用 256 模型约束。"
+    },
+    {
+      "id": "K4",
+      "name": "高可用自愈：Model::ReBuild 七步原地重建与 SQ 健康双门禁",
+      "summary": "掌握芯片复位或异常后按原 ID 复原模型与流、批量恢复二级 SQ 备份任务、校验 enable==false 且 sqHead==0 双门禁以及延迟校验 tail 的完整自愈流水线。"
+    },
+    {
+      "id": "K5",
+      "name": "FFTS+ RDMA 跨机单边传输与图重放门铃 PI 硬件原位自增",
+      "summary": "理解单边 RDMA 零远端 CPU 原理、静态图重放时网卡门铃 PI 静态卡死困境，以及 RDMA_PI_VALUE_MODIFY 通过 256B 对齐 Stars 条件指令原位递增 [47:32] PI 字段的硬件破局机制。"
+    },
+    {
+      "id": "K6",
+      "name": "HIXL 跨机高速单边传输栈与超节点 UB 异步 Jetty 队列协同",
+      "summary": "掌握面向 910B/950/CloudV5 的设备侧下沉传输组件 HIXL（支持 P/D 分离 KV Cache 单边直传）及新一代 950 模型 H2D/D2D 异步 Jetty（深度 2048）硬件队列协同机理。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块 1 · 静态模型整体下沉与 MODEL_MAINTANCE 控制面",
+      "title": "从“千次 PCIe 敲门”到“整模下沉”：静态模型双阶段生命周期与 MODEL_MAINTANCE 维护协议",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在第 5 章研究大模型推理的 Decode 阶段时，我们曾揭示过一个令人触目惊心的性能墙——<strong>Host Bound 发射墙</strong>：当模型单层矩阵乘在强大加速核上只需 5~10 微秒即可算完时，如果宿主 CPU 每算一个算子都要经历“参数校验 → 组装任务描述符 → 写提交队列 → 跨越 PCIe 敲击硬件门铃”的漫长链路，几百层算子累加起来的宿主发射延迟会远超芯片真实计算时间，导致昂贵的 AIC 与 AIV 算力核大量空转冒气泡。</p>\n<p>华为昇腾自研体系早在动态流捕获图（第 12 章 ACLGraph）之前，就在运行时底层原生打造了一套极具工业成熟度的<strong>静态模型整体下沉（Model Sink）执行架构</strong>——它把整个神经网络的执行生涯清晰地劈为<strong>“准备装载期（一次下沉）”</strong>与<strong>“高频执行期（单次触发）”</strong>两大阶段：</p>\n<ul>\n<li><strong>准备期：用 <code>MODEL_MAINTANCE</code> 控制面把全图静态拓扑沉淀到设备侧</strong>。应用先创建模型句柄并向底层申请全局唯一的硬件模型编号（ModelId）；接着将参与计算的若干条计算流绑定至该模型——这里严格区分<strong>头流（Head Stream）</strong>与<strong>待激活从流（Wait Active Stream）</strong>（只有头流会在整模启动时第一时间激活，其余从流由图内硬件流激活指令按分支条件唤醒，且单条流在开启复用时最多允许绑定 <strong>256 个模型</strong>，但 AI CPU 流严禁复用）。</li>\n<li>随后，运行时在 Stars 平台上将这一系列管理操作统一编码为 <strong><code>MODEL_MAINTANCE</code> 维护任务</strong>（在硬件提交队列中采用占位描述符 <code>PlaceHolder SQE</code>，置位前置中断位定向路由至芯片侧任务调度微核 TSCPU；在支持专属控制队列 <code>CtrlSQ</code> 的新芯片上则直接走控制通道免占默认流）：\n  <ol>\n    <li><strong><code>MMT_STREAM_ADD</code> / <code>MMT_STREAM_DEL</code></strong>：向芯片登记或解绑模型名下的下沉流（Sink Stream）；</li>\n    <li><strong>全图 SQE 沉淀下沉</strong>：绑定完成后，向模型下沉流发射的数百上千条算子、内存搬运与通信任务都不会立即启动执行，而是被批量装填进设备侧的二级下沉提交队列中（大深度模型还支持 <code>AutoSplitSq</code> 自动多队列切分与批量流切换）；</li>\n    <li><strong><code>MMT_MODEL_PRE_PROC</code> 与 <code>LoadComplete</code> 封版</strong>：所有算子装填完毕且在末尾插入端图收尾标记后，运行时下发预处理维护任务，向芯片注册模型执行器类型与<strong>端图完成通知号（<code>endGraphNotify_</code>）</strong>，并同步轮询确认所有下沉二级 SQ 的设备尾指针刷新到位（最长容忍 5000 毫秒等待）。至此，整张静态计算图已在芯片 HBM 中固化待命；</li>\n    <li><strong><code>MMT_MODEL_ABORT</code> 紧急熔断</strong>：一旦后续同步执行超时，运行时立刻下发模型中止维护任务，强制停掉芯片上卡死的在途模型，守住服务可用性底线。</li>\n  </ol>\n</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 920 395\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"静态模型整体下沉准备期MODEL_MAINTANCE与执行期MODEL_EXECUTE单次触发架构图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"379\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">静态模型整体下沉架构：一次性 MODEL_MAINTANCE 装载沉淀 vs 高频单条 MODEL_EXECUTE 自驱触发</text>\n\n  <!-- Phase 1: Prepare / Sink Phase (MODEL_MAINTANCE) -->\n  <rect x=\"24\" y=\"52\" width=\"872\" height=\"148\" rx=\"9\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"42\" y=\"74\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">阶段一：准备期（仅执行一次 · MODEL_MAINTANCE 维护协议经 CtrlSQ / TSCPU 沉淀全图）</text>\n\n  <rect x=\"42\" y=\"88\" width=\"186\" height=\"94\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"135\" y=\"112\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">① Setup &amp; 绑流</text>\n  <text x=\"135\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">分配全局 ModelId</text>\n  <text x=\"135\" y=\"154\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">MMT_STREAM_ADD</text>\n  <text x=\"135\" y=\"173\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">头流 + 待激活从流</text>\n\n  <line x1=\"228\" y1=\"135\" x2=\"264\" y2=\"135\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"268\" y=\"88\" width=\"212\" height=\"94\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"374\" y=\"112\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">② 全图 SQE 批量下沉</text>\n  <text x=\"374\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">百层算子写入设备 Sink SQ</text>\n  <text x=\"374\" y=\"154\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">支持 AutoSplitSq 自动切分</text>\n  <text x=\"374\" y=\"173\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">此时仅装载 · 暂不启动计算</text>\n\n  <line x1=\"480\" y1=\"135\" x2=\"516\" y2=\"135\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"520\" y=\"88\" width=\"356\" height=\"94\" rx=\"7\" fill=\"rgba(16,185,129,0.10)\" stroke=\"var(--success)\"/>\n  <text x=\"698\" y=\"112\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">③ LoadComplete 封版（MMT_MODEL_PRE_PROC）</text>\n  <text x=\"698\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">登记 endGraphNotify 收尾通知号与首任务号</text>\n  <text x=\"698\" y=\"154\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">轮询确认二级 SQ 尾指针刷新完毕（最长 5s）</text>\n  <text x=\"698\" y=\"173\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">异常处理：MMT_MODEL_ABORT / MMT_STREAM_DEL</text>\n\n  <!-- Phase 2: Execution Phase (MODEL_EXECUTE) -->\n  <rect x=\"24\" y=\"216\" width=\"872\" height=\"156\" rx=\"9\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"42\" y=\"238\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">阶段二：高频推理期（重复执行 N 次 · Host 仅发 1 条 MODEL_EXECUTE 敲门，设备全图自驱）</text>\n\n  <rect x=\"42\" y=\"254\" width=\"218\" height=\"100\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"151\" y=\"278\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Host CPU（极简发射）</text>\n  <text x=\"151\" y=\"300\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">① 仅发 1 条 MODEL_EXECUTE</text>\n  <text x=\"151\" y=\"322\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">（Stars 条件函数调用 SQE）</text>\n  <text x=\"151\" y=\"344\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">② 紧接 NtyWait(endGraph)</text>\n\n  <line x1=\"260\" y1=\"304\" x2=\"314\" y2=\"304\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"287\" y=\"292\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">1次敲门</text>\n\n  <rect x=\"320\" y=\"254\" width=\"322\" height=\"100\" rx=\"7\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\"/>\n  <text x=\"481\" y=\"278\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">设备 Stars 硬件自驱执行全图</text>\n  <text x=\"481\" y=\"300\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">激活头流 Sink SQ → 硬件自推千条算子</text>\n  <text x=\"481\" y=\"322\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">流间事件/标签/激活从流全在片上闭环</text>\n  <text x=\"481\" y=\"344\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">零 Host CPU 往返 · 压碎发射墙！</text>\n\n  <line x1=\"642\" y1=\"304\" x2=\"684\" y2=\"304\" stroke=\"var(--warning)\" stroke-width=\"2.2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"690\" y=\"254\" width=\"186\" height=\"100\" rx=\"7\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\"/>\n  <text x=\"783\" y=\"278\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">整模完工收尾</text>\n  <text x=\"783\" y=\"302\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">末任务触发 endGraph</text>\n  <text x=\"783\" y=\"324\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">唤醒执行流 NtyWait</text>\n  <text x=\"783\" y=\"344\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">准备下一轮重放</text>\n</svg>",
+      "svg_caption": "图 11.4-1：静态模型准备期（MODEL_MAINTANCE 全图沉淀）与推理期（单条 MODEL_EXECUTE 自驱触发）双阶段架构"
+    },
+    {
+      "badge": "板块 2 · MODEL_EXECUTE 与双执行器分流",
+      "title": "单条硬件条件指令点燃千核：MODEL_EXECUTE 触发机制与 TS / AI CPU 双执行器分流",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>当静态模型完成 <code>LoadComplete</code> 封版进入高频推理热路径后，如何用极低成本反复重放整张模型？答案就在开源 <code>model.cc</code> 与 <code>model_execute_task_v100.cc</code> 的 <strong><code>MODEL_EXECUTE</code></strong> 任务设计之中！</p>\n<p>在运行时的模型对象内部，系统会根据模型头流的属性自动判别并路由至<strong>两类截然不同的硬件执行器</strong>：</p>\n<ul>\n<li><strong>高性能硬件主路径——TS / Stars 执行器（<code>EXECUTOR_TS</code>）</strong>：当模型头流属于常规硬件流时，运行时仅需在调用方指定的执行流上压入<strong>仅仅 1 条 <code>MODEL_EXECUTE</code> 任务</strong>！在 Stars 芯片上，这条任务被编码为一条极其紧凑的<strong>硬件条件函数调用描述符（<code>RT_STARS_SQE_TYPE_COND</code>，子类型 <code>CONDS_SUB_TYPE_MODEL_EXEC</code>）</strong>，内部仅携带模型编号、以及指向设备 SVM 内存中预编译好的 Stars 函数调用指令段首地址与指令字长。Host 敲下这唯一一次门铃后，Stars 硬件引擎直接取指执行设备侧指令段，瞬间激活模型的全部头流下沉队列，驱动数百个 AIC、AIV、SDMA 与 FFTS+ 算子在芯片内全速接力奔跑！而在 Host 侧提交 <code>MODEL_EXECUTE</code> 之后，运行时紧跟着在执行流上顺手插入一条轻量级的硬件<strong>等待通知任务（等待 <code>endGraphNotify_</code>）</strong>——整张图末尾算子完工触发该通知，唤醒执行流继续往后推进，既完美支持非阻塞异步重放，也支持带超时保护的同步执行。</li>\n<li><strong>片上控制流路径——AI CPU 执行器（<code>EXECUTOR_AICPU</code>）</strong>：若模型头流带有 AI CPU 专属标志（典型场景如整图依赖复杂数据队列驱动或大量片上动态控制流），模型在准备期会先把所有绑定流的清单（<code>streamInfoPtr_</code>）、AI CPU 任务列表（<code>aicpuTaskInfoPtr_</code>）与数据队列映射（<code>queueInfoPtr_</code>）序列化拷贝到设备 HBM 并刷缓存，执行期则提交 <code>TS_TASK_TYPE_MODEL_TO_AICPU</code> 消息交由片上 AI CPU 调度守护进程接管执行（注意：绑定了输入输出数据队列的队列驱动型 AI CPU 模型仅允许启动一次常驻循环，重复触发执行会直接报错拦截）。</li>\n</ul>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n<thead><tr><th>执行模式对比</th><th>Host 每轮敲门次数</th><th>硬件任务编排主体</th><th>典型发射开销</th><th>适用场景</th></tr></thead>\n<tbody>\n<tr><td><strong>动态单算子发射</strong></td><td>N 次（每算子 1 次）</td><td>Host CPU 逐条拼装 SQE</td><td>百微秒~毫秒级（易遇发射墙）</td><td>形状频繁剧变、调试开发期</td></tr>\n<tr><td><strong>静态下沉（EXECUTOR_TS）</strong></td><td><strong>1 次（单条 MODEL_EXECUTE）</strong></td><td>Stars 硬件条件函数调用自驱</td><td>微秒级（零逐核气泡）</td><td>固定/分档静态图推理、ACLGraph 底座</td></tr>\n<tr><td><strong>静态下沉（EXECUTOR_AICPU）</strong></td><td>1 次（或队列常驻自驱）</td><td>片上 AI CPU 调度守护进程</td><td>微秒级（零 PCIe 往返）</td><td>队列流式数据驱动、复杂非规整控制流图</td></tr>\n</tbody></table></div>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 3 · 算力集群高可用原地重建",
+      "title": "千卡推理节点局部故障免重编译：Model::ReBuild 七步原地自愈流水线",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>在千卡乃至万卡级大模型集群中，硬件瞬时 ECC 告警、算子超时触发单卡复位或链路闪断是不可避免的常态。在传统运行架构下，一旦某张卡经历复位，上面加载好的几十个静态模型和编译图全部灰飞烟灭，上层推理引擎不得不重启整个进程、花费数分钟重新编译算子和下沉全图，造成惨痛的服务 SLA 中断。</p>\n<p>开源 <code>cann-runtime</code> 在 <code>model_rebuild.cc</code> 中内置了一套极其硬核的<strong>静态模型原地重建（<code>Model::ReBuild</code>）与二级 SQ 快照恢复机制</strong>。在正常运行期，运行时允许通过 <code>SinkSqTasksBackup</code> 预先调用驱动将模型下沉的所有二级提交队列任务内容完整备份保存；一旦芯片经历异常复位并恢复健康后，无需上层业务销毁重建模型对象，运行时可在毫秒级内严格按以下<strong>七步流水线</strong>让整座静态模型原地满血复活：</p>\n<ol>\n<li><strong><code>ReSetup</code> 按原 ID 复原硬件身份</strong>：调用驱动重分配接口，精准抢回故障前完全相同的原 <code>ModelId</code> 与全部原 <code>StreamId</code>，并将模型编号、<code>endGraph</code> 与 <code>activeEntryStream</code> 标记字符串重新写入设备显存，保证上层已缓存的所有句柄与偏移零失效；</li>\n<li><strong><code>ResetForRestore</code> 清理旧设备元数据</strong>：安全释放并置空故障前残留的流信息、AI CPU 任务信息、函数调用指令区与维测指针，杜绝内存泄漏或引用脏地址；</li>\n<li><strong><code>ReBindStreams</code> 重建模型-流绑定关系</strong>：遍历名下所有非 AI CPU 流，区分头流与待激活从流，重新发送 <code>MODEL_MAINTANCE</code> 绑定任务至芯片侧；</li>\n<li><strong><code>SinkSqTasksRestore</code> 批量恢复二级 SQ 快照</strong>：收集全部下沉流的硬件 <code>sqId</code> 数组，一次性调用驱动 <code>SqRestore</code> 接口把先前备份好的数百条算子 SQE 批量灌回设备下沉队列；</li>\n<li><strong><code>CheckRestoredSqStatus</code> 双健康门禁严苛核验</strong>：逐一查询每条已恢复 SQ 的硬件寄存器状态，强制校验两条不可逾越的底线——<strong>① <code>enable == false</code></strong>（下沉队列此时必须处于未提前激活的静止待命态，否则可能引发失控乱跑）与 <strong>② <code>sqHead == 0</code></strong>（硬件读头指针必须严格归零，确保下一次从第 0 号任务完整执行）。特别值得一提的是，由于驱动对二级 SQ 的任务灌注可能是异步推进的，此时硬件尾指针 <code>tail</code> 尚处于推进中间态，因此绝不在本步过早卡死 <code>tail</code>，而是将其最终核验优雅地后置到第 6 步！</li>\n<li><strong><code>LoadCompleteByStream</code> 重新封版与尾指针确认</strong>：重新执行模型装载收尾并确认各下沉 SQ 尾指针全部追平总任务数；</li>\n<li><strong><code>UpdateSnapShotSqe</code> 刷新快照元数据</strong>：更新每条流的快照 SQE 记录，整模即刻恢复对外提供高频 <code>MODEL_EXECUTE</code> 推理服务！</li>\n</ol>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 4 · FFTS+ RDMA 单边传输与图重放门铃自增",
+      "title": "攻克静态图重放的网卡“哑火”绝境：FFTS+ RDMA 单边传输与芯片内门铃 PI 硬件自增",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>进入超大规模集群分布式推理（尤其是 Prefill 与 Decode 物理分离的 <strong>P/D 分离架构</strong>）与多机集合通信时代，跨机数据传输的瓶颈从物理网卡带宽转移到了<strong>“双端 CPU 协同与内核协议栈开销”</strong>。传统双边通信（Send/Recv）需要发送端和接收端 CPU 同步介入、历经多次内存拷贝与中断上下文切换；而<strong>跨机 RDMA 单边传输（One-Sided RDMA Write / Read）</strong>允许发送端硬件网卡携带远端内存虚拟地址与访问密钥（RKey），直接把本机昇腾 HBM 中的 KV Cache 或梯度张量跨越 RoCE/IB 高速网络<strong>零拷贝直写进远端节点昇腾芯片的 HBM 显存中</strong>——全过程<strong>远端 Host CPU 干预次数严格为 0</strong>，时延直降至数微秒！</p>\n<p>然而，当工程师试图把“静态模型整体下沉 / ACLGraph 整图重放”与“芯片自主触发跨机单边 RDMA 发送”强强结合时，撞上了一个极其诡异而致命的底层硬件冲突：<strong>网卡门铃生产者索引（PI，Producer Index）必须随每轮发送单调递增，但静态下沉图里的指令数据却是静态冻结不变的！</strong>具体而言，在昇腾 FFTS+ 硬件子图引擎中，设备不经 Host CPU、直接触发网卡发包的方式是配置一个名为 <strong><code>RT_CTX_TYPE_WRITE_VALUE_RDMA</code></strong> 的写值子上下文——当本卡算子算完 KV Cache 后，FFTS+ 自动把该子上下文中的 64 位 <code>writeValue</code>（其中比特位 <strong><code>[47:32]</code></strong> 存放着 16 位网卡发送队列门铃生产者索引 PI）直接写进网卡的硬件门铃寄存器，敲醒网卡发起单边 RDMA 搬运。第 1 轮执行时，门铃 PI=1 正常发包；可等到静态模型第 2 轮重放时，如果 <code>writeValue</code> 里的 PI 依然停留在静态固化的旧值 1，网卡硬件一对比“新门铃 PI == 旧门铃 PI”，立刻判定队列里没有新增请求，直接<strong>彻底哑火卡死</strong>！</p>\n<p>如果为了改这 16 个比特位而每轮退回宿主 CPU 跨越 PCIe 修改设备显存，整模下沉的“零 Host 干预”神话就会瞬间破灭！开源 <code>cann-runtime/src/runtime/feature/ffts/rdma_task.cc</code> 与 <code>stars_cond_isa_helper.cc</code> 给出了一记堪称芯片微架构教科书级别的破局绝招——<strong>芯片内硬件条件指令自增门铃（<code>RDMA_PI_VALUE_MODIFY</code>）</strong>：</p>\n<ul>\n<li><strong>建图期精准扫描定址</strong>：下沉或捕获 FFTS+ 任务时，运行时按固定上下文对齐长度扫描主机侧子上下文缓冲区，筛选出所有类型为 <code>RT_CTX_TYPE_WRITE_VALUE_RDMA</code> 的子上下文，并精确算出每个子上下文中 <code>writeValue</code> 字段在设备端显存中的绝对地址，收集进地址数组；</li>\n<li><strong>自动生成 256 字节对齐的 Stars 条件微指令段</strong>：运行时在设备内存分配一块严格按 <strong>256 字节对齐</strong>（低 8 位清零）的空间，调用指令辅助器生成一段自包含循环的 Stars 条件 ISA 指令程序，将地址数组长度、设备地址表与维测回读区 <code>dfxAddr</code> 一起烧入设备内存，并封装为一条 <code>RT_STARS_SQE_TYPE_COND</code>（子类型 <code>CONDS_SUB_TYPE_PI_VALUE_MODIFY</code>）任务插入模型流中；</li>\n<li><strong>重放期全硬件原位自增 + 维测留痕</strong>：每当静态模型重放执行到该任务时，Stars 硬件引擎在芯片内部自动遍历每一个 RDMA 子上下文的 <code>writeValue</code>：先将旧值备份写入 <code>dfxAddr</code> 供故障调试回读，再用位掩码 <code>0xFFFF0000FFFFFFFF</code> 完好保留高 16 位与低 32 位控制元数据，用掩码 <code>0x0000FFFF00000000</code> 精准剥离出 16 位 <strong>PI 字段 <code>[47:32]</code></strong> 加上本轮步长，最后拼接回写原位！紧随其后的 FFTS+ 子图随即把崭新递增的门铃 PI 敲向网卡，驱动单边 RDMA 无限次全速零 Host 干预发射！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 920 355\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"FFTS+ RDMA门铃PI硬件原位自增与HIXL跨机单边传输架构图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"339\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">静态图重放 + 跨机单边传输：FFTS+ RDMA 门铃 PI 硬件自增与 HIXL 零远端 CPU 直写</text>\n\n  <!-- Left: Node A Ascend NPU -->\n  <rect x=\"24\" y=\"54\" width=\"496\" height=\"274\" rx=\"9\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"272\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">节点 A（Prefill / 发送端昇腾芯片 · 静态下沉图每轮自驱重放）</text>\n\n  <rect x=\"42\" y=\"92\" width=\"218\" height=\"96\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"151\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">① Stars 条件指令自增 PI</text>\n  <text x=\"151\" y=\"136\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">RDMA_PI_VALUE_MODIFY</text>\n  <text x=\"151\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">掩码提取 16 位 PI [47:32]</text>\n  <text x=\"151\" y=\"176\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">芯片内原位加步长回写</text>\n\n  <line x1=\"260\" y1=\"140\" x2=\"296\" y2=\"140\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"302\" y=\"92\" width=\"200\" height=\"96\" rx=\"7\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"402\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">② FFTS+ RDMA 写门铃</text>\n  <text x=\"402\" y=\"136\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">WRITE_VALUE_RDMA 子块</text>\n  <text x=\"402\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">向网卡敲入递增后的新 PI</text>\n  <text x=\"402\" y=\"176\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同步落盘 dfxAddr 维测区</text>\n\n  <rect x=\"42\" y=\"206\" width=\"460\" height=\"106\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"272\" y=\"228\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">③ 本端 HBM（KV Cache）+ HIXL 设备下沉传输库 / UB 异步 Jetty</text>\n  <text x=\"272\" y=\"252\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">网卡 / HIXL 硬件引擎直接从本端 HBM 抓取 KV 块，按单边写封装发出</text>\n  <text x=\"272\" y=\"276\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">950 超节点进一步协同 H2D / D2D Jetty 队列（深度 2048）卸载搬运</text>\n  <text x=\"272\" y=\"298\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">✓ 无需 Host CPU 介入修改门铃，静态图可无限次高速循环重放</text>\n\n  <!-- Network Arrow -->\n  <line x1=\"520\" y1=\"258\" x2=\"606\" y2=\"258\" stroke=\"var(--success)\" stroke-width=\"2.6\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"563\" y=\"236\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">RoCE / UB</text>\n  <text x=\"563\" y=\"251\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">单边直写</text>\n  <text x=\"563\" y=\"278\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">零远端 CPU</text>\n\n  <!-- Right: Node B Ascend NPU -->\n  <rect x=\"612\" y=\"54\" width=\"284\" height=\"274\" rx=\"9\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"754\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">节点 B（Decode / 接收端昇腾节点）</text>\n\n  <rect x=\"630\" y=\"96\" width=\"248\" height=\"72\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"754\" y=\"122\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">远端 Host CPU（全程旁路）</text>\n  <text x=\"754\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">● 0 次中断 · 0 次内核协议栈拷贝</text>\n\n  <rect x=\"630\" y=\"190\" width=\"248\" height=\"122\" rx=\"7\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"754\" y=\"216\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">远端 NPU HBM 显存</text>\n  <text x=\"754\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">网卡 DMA 凭远端密钥直写落盘</text>\n  <text x=\"754\" y=\"266\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">写完置位远端完成通知标志</text>\n  <text x=\"754\" y=\"294\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Decode 算子微秒级接力解码</text>\n</svg>",
+      "svg_caption": "图 11.4-2：静态模型重放期 Stars 条件指令芯片内原位自增 RDMA 门铃 PI（[47:32]）与 HIXL 跨机单边直写全链路"
+    },
+    {
+      "badge": "板块 5 · HIXL 高速单边传输与超节点 UB Jetty 演进",
+      "title": "大模型 P/D 分离的传输高速公路：HIXL 设备侧下沉引擎与 950 超节点 UB 异步 Jetty 队列",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>站在大模型推理系统架构的最高处回望，单机 8 卡早就无法容纳万亿参数 MoE 模型与百万级并发上下文，工业界已全面转向 <strong>Prefill（首字算密计算节点）与 Decode（逐字访存带宽节点）物理分离部署</strong>的分布式架构。在 P/D 分离体系中，Prefill 节点刚算完一条请求的几十层 KV Cache，必须在毫秒甚至亚毫秒级时间内跨越服务器边界，精准、异步、零拷贝地直塞进远端 Decode 节点的显存池中。</p>\n<p>华为昇腾开源生态为此构建了面向单边高速互联的两代递进技术底座，两者均已在开源 <code>cann-runtime</code> 源码中清晰落地：</p>\n<ul>\n<li><strong>HIXL（Huawei Interconnect Xfer Library，高速互联单边传输库）</strong>：在开源 <code>tsd/tsdclient/src/process_mode_manager.cpp</code> 中可以看到，<code>cann-hixl-compat.tar.gz</code> 作为核心设备侧协同运行包被明确注册支持 <strong>Ascend 910B、Ascend 950 与 Cloud V5</strong> 全线云端主力芯片，在进程初始化时由 TSD 守护进程自动下沉托管至设备侧。HIXL 向上层推理引擎（如 SGLang / vLLM 昇腾后端）屏蔽底层 HCCS 片间总线、RoCE/RDMA 网卡与超节点高速织网的物理差异，提供统一的<strong>单边 Read / Write 零拷贝张量直传原语</strong>：发送端或拉取端只需提前交换一次内存注册元数据，热路径传输完全绕过远端 Host CPU 协议栈与中间内存拷贝，直接打通两台节点 NPU HBM 之间的点对点单边通道，把 P/D 分离的 TTFT（首字时延）与 KV 迁移开销压至极致。</li>\n<li><strong>Ascend 950 超节点 UB 统一总线异步 Jetty 硬件队列</strong>：伴随第 7.2 节剖析过的 Ascend 950（David）迈向超节点大互联架构，开源 <code>model_c.cc</code> 进一步揭示了静态模型与新一代 <strong>UB（Unified Bus）异步 Jetty 队列</strong>的深度融合——当模型中包含异步 H2D 或 D2D 搬运任务时，运行时通过底层队列属性查询接口自动提取并保存每个下沉 SQ 关联的 <strong>H2D 与 D2D <code>UbAsyncJettyInfo</code></strong>（包含 <code>jettyId</code>、<code>dieId</code>、<code>functionId</code>、队列深度达 <strong>2048</strong> 的生产者指针 <code>piValue</code> 以及 <code>sqId</code>；其中 D2D Jetty 还采用按需懒创建策略，首次下发任务时才真正初始化，无任务时静默忽略未初始化状态）。由此，静态模型整体下沉从片内计算核一路延伸至超节点级单边通信硬件队列，构成了真正端到端全硬件自驱的 AI 超级计算机运行时底座！</li>\n</ul>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "静态模型整体下沉、RDMA 门铃 PI 硬件自增与故障原地重建推演沙盘",
+    "subtitle": "5 步全链路演练：从 MODEL_MAINTANCE 绑定下沉与 LoadComplete 封版，到单条 MODEL_EXECUTE 点燃 600 算子、Stars 硬件原位递增 RDMA 门铃 PI 触发 HIXL 跨机单边直写，直至芯片复位后 Model::ReBuild 毫秒复活。",
+    "steps": [
+      {
+        "badge": "步骤 1 · MODEL_MAINTANCE 绑定下沉",
+        "title": "创建 ModelId，下发 MMT_STREAM_ADD 绑定头流并沉淀 600 条算子 SQE",
+        "desc": "准备期启动：Model::Setup 申请全局 ModelId=7，校验单流复用模型数未达 256 上限；运行时经 CtrlSQ 或置 pre_p 中断定向 TSCPU 发送 MMT_STREAM_ADD 绑定头流与从流，随即把 600 条算子 SQE 批量沉淀进设备侧下沉二级队列（Sink SQ），暂不执行。",
+        "metrics": [
+          {
+            "label": "控制面任务类型",
+            "value": "MODEL_MAINTANCE",
+            "tone": "primary"
+          },
+          {
+            "label": "操作码",
+            "value": "MMT_STREAM_ADD",
+            "tone": "primary"
+          },
+          {
+            "label": "已下沉算子数",
+            "value": "600 条（未启动）",
+            "tone": "warning"
+          },
+          {
+            "label": "单流复用上限",
+            "value": "<= 256 模型",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：全部 600 条算子描述符已下沉驻留设备 HBM 二级队列，等待封版预处理。",
+        "points": [
+          "头流（RT_HEAD_STREAM）在整模启动时直接激活，从流则处于待激活状态由图内硬件指令按需唤醒。",
+          "AI CPU 流严禁多模型复用，否则 CheckBindStream 会直接拦截返回特性不支持错误。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤1：MODEL_MAINTANCE流绑定与下沉\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"268\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"32\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：模型准备期——下发 MODEL_MAINTANCE (MMT_STREAM_ADD) 绑定头流并下沉算子</text>\n\n  <rect x=\"28\" y=\"56\" width=\"246\" height=\"132\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"151\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">① Model::Setup 建号</text>\n  <text x=\"151\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">分配 ModelId = 7</text>\n  <text x=\"151\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">校验单流模型数 &lt; 256</text>\n  <text x=\"151\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">划定头流与待激活子流</text>\n\n  <line x1=\"274\" y1=\"122\" x2=\"320\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"326\" y=\"56\" width=\"256\" height=\"132\" rx=\"8\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\"/>\n  <text x=\"454\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">② MODEL_MAINTANCE</text>\n  <text x=\"454\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">操作码：MMT_STREAM_ADD</text>\n  <text x=\"454\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">置 pre_p 中断定向至 TSCPU</text>\n  <text x=\"454\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">或经专属 CtrlSQ 通道直发</text>\n\n  <line x1=\"582\" y1=\"122\" x2=\"626\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"632\" y=\"56\" width=\"200\" height=\"132\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\"/>\n  <text x=\"732\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">③ 下沉 Sink SQ</text>\n  <text x=\"732\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">批量填装 600 条 SQE</text>\n  <text x=\"732\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">驻留设备 HBM 队列</text>\n  <text x=\"732\" y=\"160\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">○ 蓄势待发（未启动）</text>\n\n  <rect x=\"28\" y=\"210\" width=\"804\" height=\"44\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"430\" y=\"237\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">核心机理：准备期将全模型数百个算子描述符一次性下沉到设备侧，推理热路径不再逐个组装下发任务</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · LoadComplete 封版收尾",
+        "title": "下发 MMT_MODEL_PRE_PROC 注册 endGraphNotify 并轮询确认 SQ 尾指针刷新",
+        "desc": "所有算子尾部插入端图标记后调用 LoadComplete：强校验 endGraphNotify_ 非空，下发 MMT_MODEL_PRE_PROC 上报执行器类型（TS/AI CPU）与端图通知号，并轮询确认各下沉 SQ 设备尾指针追平 600 条（最长 5000 ms），置 isModelComplete_=true。",
+        "metrics": [
+          {
+            "label": "封版控制操作",
+            "value": "MMT_MODEL_PRE_PROC",
+            "tone": "primary"
+          },
+          {
+            "label": "收尾同步锚点",
+            "value": "endGraphNotify_",
+            "tone": "success"
+          },
+          {
+            "label": "尾指针校验超时",
+            "value": "5000 ms 上限",
+            "tone": "warning"
+          },
+          {
+            "label": "模型就绪态",
+            "value": "已封版可触发",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：模型加载封版彻底完成，可反复接受高频微秒级单条触发重放。",
+        "points": [
+          "若忘记在调用 LoadComplete 前提交端图标记（endGraph），Stars 平台会直接抛出 EE1018 报错拦截。",
+          "开启 AutoSplitSq 时，LoadComplete 还会先自动完成多队列切分与批量 Stream-to-SQ 切换。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤2：LoadComplete封版与endGraphNotify注册\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"268\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"32\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：LoadComplete 封版——下发 MMT_MODEL_PRE_PROC 绑定 endGraphNotify 并校验尾指针</text>\n\n  <rect x=\"28\" y=\"56\" width=\"258\" height=\"132\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"157\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">① 校验端图收尾标志</text>\n  <text x=\"157\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">强检 endGraphNotify_ 非空</text>\n  <text x=\"157\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">若走 AutoSplitSq 则批量填队列</text>\n  <text x=\"157\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同步拷贝 labelCount 至设备</text>\n\n  <line x1=\"286\" y1=\"122\" x2=\"330\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"336\" y=\"56\" width=\"256\" height=\"132\" rx=\"8\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\"/>\n  <text x=\"464\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">② MMT_MODEL_PRE_PROC</text>\n  <text x=\"464\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">上报 endgraph_notify_id</text>\n  <text x=\"464\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">标明执行器：TS 或 AI CPU</text>\n  <text x=\"464\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">同步等待 TSCPU 预处理完成</text>\n\n  <line x1=\"592\" y1=\"122\" x2=\"636\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"642\" y=\"56\" width=\"190\" height=\"132\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"737\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">③ 尾指针就绪态</text>\n  <text x=\"737\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">轮询 devTail &gt;= total</text>\n  <text x=\"737\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">isModelComplete_=true</text>\n  <text x=\"737\" y=\"160\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">模型可接受高频触发</text>\n\n  <rect x=\"28\" y=\"210\" width=\"804\" height=\"44\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"237\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">核心机理：LoadComplete 是准备期到执行期的分水岭，必须在所有下沉任务尾部插入端图通知后再封版</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 单条 MODEL_EXECUTE 点燃全图",
+        "title": "Host 仅发射 1 条 Stars 条件函数调用 SQE，硬件全速自驱 600 算子",
+        "desc": "进入高频推理热路径：Host 在执行流仅提交 1 条 MODEL_EXECUTE（编码为 RT_STARS_SQE_TYPE_COND + CONDS_SUB_TYPE_MODEL_EXEC），指向预编译好的设备侧函数调用指令段；随后执行流挂接 NtyWait(endGraphNotify_) 等待整模完工。600 次 PCIe 敲门直接压碎为 1 次！",
+        "metrics": [
+          {
+            "label": "Host 敲门次数",
+            "value": "1 次（降 600×）",
+            "tone": "success"
+          },
+          {
+            "label": "SQE 硬件类型",
+            "value": "COND 函数调用",
+            "tone": "primary"
+          },
+          {
+            "label": "执行流收尾原语",
+            "value": "NtyWait(endGraph)",
+            "tone": "primary"
+          },
+          {
+            "label": "超时保护机制",
+            "value": "自动发 MODEL_ABORT",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：Stars 硬件引擎正在芯片内零气泡自驱执行全图 600 算子，Host CPU 彻底解放。",
+        "points": [
+          "如果同步执行触发超时，运行时自动发送 MMT_MODEL_ABORT 中止在途硬件模型防止卡死。",
+          "若头流为 AI CPU 流，模型自动路由至 EXECUTOR_AICPU 打包流/任务/队列交片上 AI CPU 调度。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤3：单条MODEL_EXECUTE点燃整模自驱\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"268\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"32\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：推理热路径——Host 仅提交 1 条 MODEL_EXECUTE 条件函数调用 SQE 点燃 600 算子</text>\n\n  <rect x=\"28\" y=\"56\" width=\"234\" height=\"132\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"145\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Host 提交单条 SQE</text>\n  <text x=\"145\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">TYPE_COND + MODEL_EXEC</text>\n  <text x=\"145\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">指向 funcCallSvmMem</text>\n  <text x=\"145\" y=\"158\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">敲门次数：600 → 1！</text>\n\n  <line x1=\"262\" y1=\"122\" x2=\"314\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2.2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"320\" y=\"56\" width=\"276\" height=\"132\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"458\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Stars 全硬件片上自驱执行</text>\n  <text x=\"458\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">拉起头流 → 逐层触发 AIC/AIV/SDMA</text>\n  <text x=\"458\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">全图 600 算子微秒级零间隙衔接</text>\n  <text x=\"458\" y=\"160\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">发射开销压低两个数量级</text>\n\n  <line x1=\"596\" y1=\"122\" x2=\"640\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"646\" y=\"56\" width=\"186\" height=\"132\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"739\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">执行流异步收口</text>\n  <text x=\"739\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">流上插入 NtyWait</text>\n  <text x=\"739\" y=\"136\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">等待 endGraphNotify</text>\n  <text x=\"739\" y=\"162\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">支持异步/超时同步</text>\n\n  <rect x=\"28\" y=\"210\" width=\"804\" height=\"44\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"237\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">核心机理：若同步执行发生超时，运行时自动发送 MMT_MODEL_ABORT 中止硬件图，防止卡死计算单元</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · RDMA 门铃自增与 HIXL 单边直写",
+        "title": "Stars 硬件指令原位递增 16 位门铃 PI [47:32]，驱动跨机零远端 CPU 直传",
+        "desc": "第 N 轮图重放需要把本机 KV Cache 跨机直写给远端 Decode 节点。图内预插的 RDMA_PI_VALUE_MODIFY（256B 对齐条件指令段）在芯片内用位掩码取出 FFTS+ RDMA 写值子上下文的 [47:32] PI 字段加上步长并原位回写（同步写入 dfxAddr 留痕），随即由 FFTS+ 敲响网卡最新门铃，经 RDMA/HIXL 单边直写远端 HBM！",
+        "metrics": [
+          {
+            "label": "自增目标位段",
+            "value": "16 位 PI [47:32]",
+            "tone": "warning"
+          },
+          {
+            "label": "指令对齐约束",
+            "value": "256 字节对齐",
+            "tone": "primary"
+          },
+          {
+            "label": "远端 CPU 干预",
+            "value": "0 次（单边直写）",
+            "tone": "success"
+          },
+          {
+            "label": "重放 Host 介入",
+            "value": "0 次（全硬件自驱）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：KV Cache 已零拷贝单边直达远端 Decode 节点 HBM，第 N 轮静态重放畅通无阻。",
+        "points": [
+          "不原位自增门铃 PI 会导致静态图从第 2 轮重放起网卡误判无新请求而彻底哑火。",
+          "HIXL（cann-hixl-compat）支持 910B/950/CloudV5 设备侧下沉托管，950 进一步协同 UB 2048 深度 Jetty 队列。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤4：FFTS+ RDMA门铃PI硬件自增与HIXL单边直写\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"268\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"32\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：跨机单边传输——Stars 原位自增 FFTS+ RDMA 门铃 PI 字段 [47:32] 并经 HIXL 直写远端</text>\n\n  <rect x=\"28\" y=\"56\" width=\"246\" height=\"132\" rx=\"8\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\"/>\n  <text x=\"151\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">① RDMA_PI_VALUE_MODIFY</text>\n  <text x=\"151\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">256B 对齐条件指令段执行</text>\n  <text x=\"151\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">读出 writeValue，保留其余位</text>\n  <text x=\"151\" y=\"158\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">16 位 PI [47:32] += 步长</text>\n\n  <line x1=\"274\" y1=\"122\" x2=\"318\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"324\" y=\"56\" width=\"246\" height=\"132\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"447\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">② FFTS+ 敲响网卡新门铃</text>\n  <text x=\"447\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">WRITE_VALUE_RDMA 生效</text>\n  <text x=\"447\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">网卡 / HIXL 触发单边 RDMA</text>\n  <text x=\"447\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同步备份旧值至 dfxAddr</text>\n\n  <line x1=\"570\" y1=\"122\" x2=\"616\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"622\" y=\"56\" width=\"210\" height=\"132\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"727\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">③ 远端 HBM 单边直落</text>\n  <text x=\"727\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">直写对端 KV Cache HBM</text>\n  <text x=\"727\" y=\"136\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">远端 CPU 干预 = 0 次</text>\n  <text x=\"727\" y=\"162\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">第 N 轮图重放绝不哑火!</text>\n\n  <rect x=\"28\" y=\"210\" width=\"804\" height=\"44\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"430\" y=\"237\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">核心机理：用设备侧条件指令在芯片内自动推进网卡门铃 PI，攻克静态图重放与 RDMA 递增门铃的天然冲突</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 故障自愈 Model::ReBuild",
+        "title": "芯片复位后七步原地复活：复原 ID → 恢复二级 SQ 快照 → 过双门禁重新封版",
+        "desc": "遭遇异常复位后，运行时调用 Model::ReBuild 免重编译自愈：ReSetup 按原 ModelId 与 StreamId 复原身份 → ResetForRestore 清旧态 → ReBindStreams 重绑流 → SinkSqTasksRestore 批量灌回二级 SQ 备份 → CheckRestoredSqStatus 严检 enable==false 且 sqHead==0 → LoadComplete 封版校验 tail → UpdateSnapShotSqe 恢复运行！",
+        "metrics": [
+          {
+            "label": "模型/流编号",
+            "value": "保持原 ID 不变",
+            "tone": "success"
+          },
+          {
+            "label": "SQ 健康门禁 1",
+            "value": "enable == false",
+            "tone": "warning"
+          },
+          {
+            "label": "SQ 健康门禁 2",
+            "value": "sqHead == 0",
+            "tone": "warning"
+          },
+          {
+            "label": "恢复形态",
+            "value": "免重编译原地复活",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：静态模型已通过全部双健康门禁并刷新快照，毫秒级恢复在线推理服务。",
+        "points": [
+          "CheckRestoredSqStatus 刻意不检查 tail，因为异步二级 SQ 恢复时 tail 仍在推进，最终校验留给 LoadCompletePostp。",
+          "原 ID 复原机制让上层推理框架持有的模型指针和静态地址映射完全无需重新构建。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 280\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤5：Model::ReBuild故障快照原地复活\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"268\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"32\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：高可用自愈——芯片复位后执行 Model::ReBuild 七步流水毫秒级原地复活下沉模型</text>\n\n  <rect x=\"28\" y=\"56\" width=\"182\" height=\"132\" rx=\"8\" fill=\"rgba(239,68,68,0.10)\" stroke=\"var(--error)\"/>\n  <text x=\"119\" y=\"82\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">① ReSetup 重建号</text>\n  <text x=\"119\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按原 ID 重申 ModelId</text>\n  <text x=\"119\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">重申原 StreamId</text>\n  <text x=\"119\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">清旧态 ResetForRestore</text>\n\n  <line x1=\"210\" y1=\"122\" x2=\"240\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"244\" y=\"56\" width=\"186\" height=\"132\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\"/>\n  <text x=\"337\" y=\"82\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">② 重绑与快照恢复</text>\n  <text x=\"337\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">ReBindStreams 重绑流</text>\n  <text x=\"337\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">SinkSqTasksRestore</text>\n  <text x=\"337\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">批量恢复二级 SQ 备份</text>\n\n  <line x1=\"430\" y1=\"122\" x2=\"460\" y2=\"122\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"464\" y=\"56\" width=\"182\" height=\"132\" rx=\"8\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\"/>\n  <text x=\"555\" y=\"82\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">③ 健康核验防脏态</text>\n  <text x=\"555\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">CheckRestoredSqStatus</text>\n  <text x=\"555\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">校验 enable == false</text>\n  <text x=\"555\" y=\"158\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">校验 sqHead == 0</text>\n\n  <line x1=\"646\" y1=\"122\" x2=\"674\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"678\" y=\"56\" width=\"154\" height=\"132\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"755\" y=\"82\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">④ 封版满血复活</text>\n  <text x=\"755\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">LoadComplete 封版</text>\n  <text x=\"755\" y=\"136\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">UpdateSnapShotSqe</text>\n  <text x=\"755\" y=\"162\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 免重编译秒恢复</text>\n\n  <rect x=\"28\" y=\"210\" width=\"804\" height=\"44\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"237\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">核心机理：无需销毁重建上层 Python/框架图对象，仅凭驱动二级 SQ 备份即可在设备复位后原地无损复活整模</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了静态模型整体下沉（MODEL_MAINTANCE / MODEL_EXECUTE）、Model::ReBuild 原地自愈、FFTS+ RDMA 门铃 PI 芯片内硬件自增以及 HIXL/UB Jetty 跨机单边传输的全部原理后，下面直接精读开源 cann-runtime 四份核心源码，逐行验证。",
+    "dictionary": [
+      {
+        "concept": "静态模型生命周期：流绑定维护、装载封版与单次触发执行",
+        "symbol": "Model::BindStream() / LoadCompleteByStream() / SubmitExecuteTask()",
+        "file": "cann-runtime/src/runtime/feature/model/model.cc",
+        "note": "控制单流最多 256 模型复用、提交 MODEL_MAINTANCE 与 MODEL_EXECUTE 及 NtyWait(endGraphNotify_)"
+      },
+      {
+        "concept": "MODEL_MAINTANCE 与 MODEL_EXECUTE 硬件 SQE 编码器",
+        "symbol": "ConstructSqeForModelMaintainceTask() / ConstructSqeForModelExecuteTask()",
+        "file": "cann-runtime/src/runtime/core/src/task/task_info/model/model_execute_task_v100.cc",
+        "note": "分别编码 PlaceHolder SQE (pre_p→TSCPU) 与 RT_STARS_SQE_TYPE_COND 函数调用触发整模"
+      },
+      {
+        "concept": "故障自愈静态模型七步原地重建与 SQ 健康双门禁",
+        "symbol": "Model::ReBuild() / ReSetup() / SinkSqTasksRestore() / CheckRestoredSqStatus()",
+        "file": "cann-runtime/src/runtime/feature/model/model_rebuild.cc",
+        "note": "按原 ModelId/StreamId 复原，批量恢复二级 SQ 备份并严检 enable==false 且 sqHead==0"
+      },
+      {
+        "concept": "FFTS+ RDMA 子上下文扫描与门铃 PI 芯片内硬件自增任务",
+        "symbol": "GetRdmaTaskInfoFromFftsPlusTask() / RdmaPiValueModifyTaskInit() / ConstructSqeRdmaPiValueModifyTask()",
+        "file": "cann-runtime/src/runtime/feature/ffts/rdma_task.cc",
+        "note": "扫描 RT_CTX_TYPE_WRITE_VALUE_RDMA 定位 writeValue 偏移，构造 256B 对齐条件指令自增 PI [47:32]"
+      },
+      {
+        "concept": "HIXL 设备侧高速单边互联兼容包托管注册",
+        "symbol": "HIXL_PKG_NAME (\"cann-hixl-compat.tar.gz\") / PKG_CHIP_SUPPORT_MAP",
+        "file": "cann-runtime/src/tsd/tsdclient/src/process_mode_manager.cpp",
+        "note": "面向 Ascend 910B / 950 / Cloud V5 注册下沉 HIXL 设备侧高速单边传输组件"
+      },
+      {
+        "concept": "Ascend 950 超节点静态模型 H2D/D2D 异步 Jetty 队列查询",
+        "symbol": "GetAndSaveH2dJettyInfo() / GetAndSaveD2dJettyInfo() / UbAsyncJettyInfo",
+        "file": "cann-runtime/src/runtime/feature/model/model_c.cc",
+        "note": "查询并保存静态模型关联的 UB 统一总线 Jetty 队列（深度 2048，D2D 支持按需懒创建）"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · 模型下沉绑定与单次触发",
+        "title": "Model 核心控制面：MODEL_MAINTANCE 绑定下沉流与 MODEL_EXECUTE 单条触发全图",
+        "file": "cann-runtime/src/runtime/feature/model/model.cc",
+        "lines": "L396-L460, L1115-L1225",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>把几百个算子的逐次 Host 发射拆解为“准备期一次维护下沉”+“推理期单条指令点燃整模”，既适配 Stars 硬件直接执行，又兼容片上 AI CPU 执行器与异步/同步多流收尾。</p><p><strong>核心控制流：</strong>在 <code>EnterBindStream</code> 中，Stars 平台优先通过专属 <code>CtrlSQ</code> 发送绑定消息，否则在默认流提交 <code>TS_TASK_TYPE_MODEL_MAINTAINCE</code>（<code>MMT_STREAM_ADD</code>）并同步确认（失败立即回滚 <code>DelModel</code>）；在推理热路径 <code>SubmitExecuteTask</code> 中，依据 <code>ModelExecuteType()</code> 分流：<code>EXECUTOR_TS</code> 仅发射 1 条 <code>TS_TASK_TYPE_MODEL_EXECUTE</code>，随后 <code>GetStreamToAsyncExecute</code> 紧跟一条 <code>NtyWait(endGraphNotify_)</code> 等待整模完工信号，实现零 Host 往返异步闭环。</p>",
+        "code": "// 准备期：Stars 平台将下沉流（头流/待激活从流）绑定到模型（优先走 CtrlSQ，否则发 MODEL_MAINTANCE）\nrtError_t Model::EnterBindStream(Stream * const streamIn, const uint32_t flag)\n{\n    Device * const dev = context_->Device_();\n    if (dev->IsStarsPlatform()) {\n        streamIn->SetBindFlag(false);\n        streamIn->SetModel(this);                              // 标记该流归属当前静态模型\n        streamIn->SetBindFlag(true);                           // 开启下沉任务资源池模式\n        rtError_t error = RT_ERROR_NONE;\n        if (dev->IsSupportFeature(RtOptionalFeatureType::RT_FEATURE_DEVICE_CTRL_SQ)) {\n            error = dev->GetCtrlSQ().SendModelBindMsg(this, streamIn, flag); // 新芯片走专属控制通道\n        } else {\n            Stream * const execStream = context_->DefaultStream_();\n            // 封装 TS_TASK_TYPE_MODEL_MAINTAINCE (MMT_STREAM_ADD) 并提交给默认流同步确认\n            error = ModelBindTaskSubmit(execStream, streamIn, flag);\n            ERROR_RETURN_MSG_INNER(error, \"Failed to submit model bind task\");\n            error = execStream->Synchronize();\n        }\n        if (error != RT_ERROR_NONE) {\n            streamIn->DelModel(this); streamIn->SetBindFlag(false); // 失败立刻原子回滚流状态\n            return error;\n        }\n        return RT_ERROR_NONE;\n    }\n    // ... 旧款非 Stars 平台直接在本流提交维护任务\n}\n\n// 推理热路径：Host 仅提交 1 条 MODEL_EXECUTE 点燃全图，并按执行器类型分流（TS vs AI CPU）\nrtError_t Model::SubmitExecuteTask(Stream * const streamIn)\n{\n    Device * const dev = context_->Device_();\n    uint32_t executeType = ModelExecuteType();                 // 依据头流属性判别 TS 还是 AI CPU 执行器\n    TaskInfo submitTask = {};\n    TaskInfo *exeTask = &submitTask;\n    exeTask->stream = streamIn;\n    rtError_t error = RT_ERROR_NONE, errorReason;\n    if (executeType == EXECUTOR_TS) {\n        // 主路径：分配单条 TS_TASK_TYPE_MODEL_EXECUTE（底层编码为 Stars COND 函数调用 SQE）\n        TaskInfo *modelExeTask = streamIn->AllocTask(exeTask, TS_TASK_TYPE_MODEL_EXECUTE, errorReason);\n        NULL_PTR_RETURN_MSG(modelExeTask, errorReason);\n        exeTask = modelExeTask;\n        error = ModelExecuteTaskInit(modelExeTask, this, Id_(), firstTaskId_);\n    } else if (executeType == EXECUTOR_AICPU) {\n        // AI CPU 路径：打包流/任务/队列元数据地址，发送 TS_AICPU_MODEL_EXECUTE 交片上 AI CPU 调度\n        TaskInfo *modelToAicpuExeTask = streamIn->AllocTask(exeTask, TS_TASK_TYPE_MODEL_TO_AICPU, errorReason);\n        NULL_PTR_RETURN_MSG(modelToAicpuExeTask, errorReason);\n        exeTask = modelToAicpuExeTask;\n        error = ModelToAicpuTaskInit(modelToAicpuExeTask, Id_(),\n            static_cast<uint32_t>(TS_AICPU_MODEL_EXECUTE), executorFlag_, RtPtrToValue(aicpuModelInfo_));\n    }\n    // 敲下唯一一次门铃点燃设备侧数百条下沉算子；随后由外层在 streamIn 上紧跟 NtyWait(endGraphNotify_)\n    return dev->SubmitTask(exeTask);\n}"
+      },
+      {
+        "tab_label": "卡 2 · 静态模型七步原地重建",
+        "title": "集群高可用核心：Model::ReBuild 恢复二级 SQ 快照与双健康门禁校验",
+        "file": "cann-runtime/src/runtime/feature/model/model_rebuild.cc",
+        "lines": "L72-L201",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>当昇腾卡因瞬时故障复位后，传统方案必须重启进程重新构图编译长达数分钟；<code>Model::ReBuild</code> 借助驱动层二级 SQ 备份与原 ID 重分配机制，实现毫秒级免重编译原地复活。</p><p><strong>核心控制流：</strong><code>ReBuild</code> 严格串联七步流水——先 <code>ReSetup</code> 精准复原故障前的 <code>ModelId</code> 与 <code>StreamId</code>，再 <code>ResetForRestore</code> 清旧态防泄漏，再 <code>ReBindStreams</code> 重建绑定，再 <code>SinkSqTasksRestore</code> 批量调用 <code>NpuDriver::SqRestore</code> 灌回下沉队列备份；最精妙的是 <code>CheckRestoredSqStatus</code> 双健康门禁，强制核验每条 SQ 满足 <code>enable == false</code>（未提前误激活）且 <code>sqHead == 0</code>（读头归零），同时特意注明因驱动二级 SQ 异步恢复中不在此处卡死 <code>tail</code>，留待随后 <code>LoadCompleteByStream</code> 封版阶段统一验证 <code>tail</code> 并更新快照。</p>",
+        "code": "// 第 5 步双健康门禁：核验每条已恢复的下沉 SQ 均处于静止未激活且读头归零的健康态\nrtError_t Model::CheckRestoredSqStatus(void)\n{\n    Device * const dev = context_->Device_();\n    const uint32_t tsId = dev->DevGetTsId(), deviceId = dev->Id_();\n    for (Stream *s : streams_) {\n        bool enable = false;\n        uint16_t sqHead = 0U;\n        const uint32_t sqId = s->GetSqId();\n        // 门禁 1：下沉 SQ 此时绝不能提前使能（enable 必须为 false），防止未封版失控乱跑\n        rtError_t ret = dev->Driver_()->GetSqEnable(deviceId, tsId, sqId, enable);\n        ERROR_RETURN(ret, \"Get SQ status failed\");\n        COND_RETURN_ERROR(enable, RT_ERROR_STREAM_INVALID, \"The stream status exception.\");\n        // 门禁 2：硬件读头指针 sqHead 必须严格归零，确保下次执行从第 0 号下沉算子起步\n        ret = dev->Driver_()->GetSqHead(deviceId, tsId, sqId, sqHead);\n        ERROR_RETURN(ret, \"Get SQ head failed\");\n        COND_RETURN_ERROR(sqHead != 0U, RT_ERROR_STREAM_INVALID, \"The SQ head is invalid.\");\n        // 注：驱动异步灌注二级 SQ 期间 tail 处于中间态，最终校验延后至 LoadCompleteByStreamPostp\n    }\n    return RT_ERROR_NONE;\n}\n\n// 静态模型原地重建总编排：七步严格保序实现故障复位后免重编译复活\nrtError_t Model::ReBuild(void)\n{\n    rtError_t error = ReSetup();              // 1. 按原 ID 重分配 ModelId/StreamId 并重写设备元串\n    ERROR_RETURN_MSG_INNER(error, \"ReSetup model failed.\");\n    ResetForRestore();                        // 2. 释放故障前残留的旧设备端辅助内存防泄漏\n    error = ReBindStreams();                  // 3. 重新向芯片提交 MODEL_MAINTANCE 绑定所有非 AICPU 流\n    ERROR_RETURN_MSG_INNER(error, \"ReBind stream failed.\");\n    error = SinkSqTasksRestore();             // 4. 调用 NpuDriver::SqRestore 批量恢复二级 SQ 备份任务\n    ERROR_RETURN_MSG_INNER(error, \"Restore tasks failed.\");\n    error = CheckRestoredSqStatus();          // 5. 执行 enable==false 与 sqHead==0 双门禁检查\n    ERROR_RETURN_MSG_INNER(error, \"Check SQ status failed.\");\n    // 6. 重新封版并确认所有下沉 SQ 设备尾指针刷新完毕\n    error = context_->Device_()->IsSupportFeature(RtOptionalFeatureType::RT_FEATURE_TASK_ALLOC_FROM_STREAM_POOL)\n            ? ModelLoadCompleteByStream(this) : LoadCompleteByStream();\n    ERROR_RETURN_MSG_INNER(error, \"ReLoad complete failed.\");\n    error = UpdateSnapShotSqe();              // 7. 刷新快照 SQE 元数据，恢复在线推理服务\n    return error;\n}"
+      },
+      {
+        "tab_label": "卡 3 · FFTS+ RDMA 门铃硬件自增",
+        "title": "跨机单边传输静态图重放破局：扫描 RDMA 子上下文并生成 Stars 条件指令自增 PI",
+        "file": "cann-runtime/src/runtime/feature/ffts/rdma_task.cc",
+        "lines": "L148-L243",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>静态图/ACLGraph 重放时，FFTS+ 中用于敲响网卡发送单边 RDMA 的 <code>RT_CTX_TYPE_WRITE_VALUE_RDMA</code> 子上下文包含静态固化的门铃生产者索引（PI）；若每轮不递增 PI，网卡从第 2 轮起就会判定无新任务而彻底哑火；若退回 Host CPU 修改，则会摧毁整图下沉零主机干预的优势。</p><p><strong>核心控制流：</strong><code>GetRdmaTaskInfoFromFftsPlusTask</code> 按 <code>CONTEXT_ALIGN_LEN</code> 逐个扫描 FFTS+ 上下文，命中 <code>RT_CTX_TYPE_WRITE_VALUE_RDMA</code> 时用 <code>offsetof(rtFftsPlusWriteValueCtx_t, writeValue)</code> 算出精确的设备显存地址；<code>RdmaPiValueModifyTaskInit</code> 分配 256 字节对齐的设备内存并填充 Stars 条件指令段（配合 <code>stars_cond_isa_helper.cc</code> 用位掩码精准递增 16 位 PI <code>[47:32]</code> 且将旧值落盘 <code>dfxAddr</code>）；最后 <code>ConstructSqeRdmaPiValueModifyTask</code> 将其编码为 <code>RT_STARS_SQE_TYPE_COND</code> 任务提交至模型流，实现全硬件芯片内自动递增门铃 PI。</p>",
+        "code": "// 建图期扫描 FFTS+ 上下文数组，精准提取全部 RDMA 写门铃子上下文中 writeValue 的设备显存地址\nvoid GetRdmaTaskInfoFromFftsPlusTask(const rtFftsPlusTaskInfo_t *const fftsPlusTaskInfo,\n    const void *deviceDescAlignBuf, std::vector<uint64_t> &rdmaPiValueDeviceAddrVec)\n{\n    if (fftsPlusTaskInfo->descAddrType != RT_FFTS_PLUS_CTX_DESC_ADDR_TYPE_HOST) { return; }\n    if (fftsPlusTaskInfo->descBufLen % CONTEXT_ALIGN_LEN != 0) { return; } // 校验上下文总长对齐\n\n    const size_t contextNum = fftsPlusTaskInfo->descBufLen / CONTEXT_ALIGN_LEN;\n    const uint8_t *hostTotalContextAddr = static_cast<const uint8_t *>(fftsPlusTaskInfo->descBuf);\n    const uint64_t deviceTotalContextAddr = RtPtrToValue<const void *>(deviceDescAlignBuf);\n    for (size_t i = 0; i < contextNum; i++) {\n        const uint64_t contextOffset = i * CONTEXT_ALIGN_LEN;\n        const uint16_t contextType = *(RtPtrToPtr<const uint16_t *>(hostTotalContextAddr + contextOffset));\n        // 精准命中 FFTS+ 网卡门铃 RDMA 写值子上下文\n        if (contextType == static_cast<uint16_t>(RT_CTX_TYPE_WRITE_VALUE_RDMA)) {\n            constexpr size_t offset = offsetof(rtFftsPlusWriteValueCtx_t, writeValue);\n            // 计算该 writeValue 字段在设备端对齐缓冲区的绝对虚拟地址，供 Stars 条件指令原位修改\n            rdmaPiValueDeviceAddrVec.push_back(deviceTotalContextAddr + contextOffset + offset);\n        }\n    }\n}\n\n// 将 256 字节对齐的 PI 自增微指令段编码为 Stars 硬件条件函数调用 SQE，随静态图每轮自驱执行\nvoid ConstructSqeRdmaPiValueModifyTask(TaskInfo *taskInfo, rtStarsSqe_t *const command)\n{\n    Stream *const stream = taskInfo->stream;\n    RtStarsFunctionCallSqe &sqe = command->fuctionCallSqe;\n    (void)memset_s(&sqe, sizeof(rtStarsSqe_t), 0, sizeof(rtStarsSqe_t));\n    sqe.kernel_credit = RT_STARS_DEFAULT_KERNEL_CREDIT;\n    sqe.csc = 1U;\n    sqe.sqeHeader.type = RT_STARS_SQE_TYPE_COND;               // 硬件条件指令 SQE\n    sqe.sqeHeader.rt_stream_id = static_cast<uint16_t>(stream->Id_());\n    sqe.sqeHeader.task_id = taskInfo->id;\n    sqe.conds_sub_type = CONDS_SUB_TYPE_PI_VALUE_MODIFY;       // 标识为 RDMA 门铃 PI 原位自增子类型\n\n    RdmaPiValueModifyInfo &info = taskInfo->u.rdmaPiValueModifyInfo;\n    const uint64_t funcAddr = RtPtrToValue<void*>(info.funCallMemAddrAlign); // 严格 256 字节对齐首址\n    constexpr uint64_t funcCallSize = static_cast<uint64_t>(sizeof(RtStarsPivalueModifyFuncCall));\n    // 填入指令首址与 4 字节字长：执行时硬件自动把 16 位 PI [47:32] 加上步长写回，零 Host 介入！\n    ConstructFunctionCallInstr(funcAddr, (funcCallSize / 4UL), sqe);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "静态模型整体下沉的核心价值在于将数百上千个算子的描述装载一次性沉淀在准备期完成，使得高频推理期 Host CPU 只需发送单条触发指令即可由芯片硬件自驱跑完全图，从根源上破除 Host Bound 发射墙。",
+        "ans": "T",
+        "ok": "抓住了静态模型下沉的第一性原理！把千次跨 PCIe 敲门压碎为 1 次硬件自驱触发。",
+        "bad": "该说法是正确的。静态模型整体下沉将任务装填前置到准备期，推理热路径仅需单次触发，彻底消灭逐算子发射气泡。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在昇腾静态模型绑定计算流（CheckBindStream）时，开启流复用特性后单条常规流最多可复用 256 个模型，但带有 RT_STREAM_AICPU 标志的 AI CPU 流严格禁止多模型复用。",
+        "ans": "T",
+        "ok": "源码细节精确无误！model.cc 的 CheckBindStream 明确校验模型数上限 256，且一旦检测到 AI CPU 流被重复绑定即报特性不支持。",
+        "bad": "该说法是正确的。单条常规流最多支持 256 个模型复用，但 AI CPU 流严禁多模型复用。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 Stars 芯片架构下，每次执行静态模型（EXECUTOR_TS）时，Host 必须将整张模型中的几百条算子 SQE 通过 PCIe 重新拷一遍到设备端，不能直接复用已下沉的二级提交队列。",
+        "ans": "F",
+        "ok": "判断准确！全图算子 SQE 在准备期已下沉固化在设备侧二级队列，每次推理只需发送 1 条 RT_STARS_SQE_TYPE_COND 条件函数调用 SQE（MODEL_EXECUTE）即可原地激活重放。",
+        "bad": "该说法错误。执行期绝不重新逐条拷贝全图算子 SQE，而是仅发射单条 MODEL_EXECUTE 条件函数调用 SQE 直接点燃已下沉的二级队列。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Model::ReBuild 恢复二级 SQ 快照后的健康校验（CheckRestoredSqStatus）中，代码会强制检查每条 SQ 的 enable 为 false 且 sqHead 为 0，而将 tail 的最终核验推迟至后续的 LoadCompleteByStreamPostp 阶段。",
+        "ans": "T",
+        "ok": "极其硬核的源码记忆！因为驱动异步灌注二级 SQ 期间 tail 尚处于推进中间态，此时校验 enable==false 与 sqHead==0 才是科学防线。",
+        "bad": "该说法是正确的。CheckRestoredSqStatus 严检 enable==false 和 sqHead==0 双门禁，并将异步恢复中的 tail 校验留给 LoadCompleteByStreamPostp。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "当静态图或 ACLGraph 中包含 FFTS+ 单边 RDMA 写门铃任务（RT_CTX_TYPE_WRITE_VALUE_RDMA）时，多次重放该静态图无需更新门铃生产者索引（PI），网卡看到相同的旧 PI 值仍会自动重复发包。",
+        "ans": "F",
+        "ok": "一针见血破除误区！网卡门铃 PI 必须单调递增，静态旧 PI 会导致第 2 轮重放彻底哑火；开源 rdma_task.cc 正是用 Stars 条件指令 RDMA_PI_VALUE_MODIFY 在芯片内原位自增 16 位 PI [47:32] 解决这一痛点。",
+        "bad": "该说法错误。网卡依赖单调递增的生产者索引 PI 识别新请求，因此昇腾通过 RDMA_PI_VALUE_MODIFY 硬件条件指令在每轮重放时芯片内原位自增 [47:32] 的 PI 值。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "跨机单边 RDMA / HIXL 传输的核心优势在于无需远端节点 Host CPU 介入协议栈收包与内存拷贝，由发送端直接把张量数据零拷贝写入远端节点 NPU 的 HBM 显存。",
+        "ans": "T",
+        "ok": "完全正确！零远端 CPU 干预的跨机单边直写正是大模型 P/D 分离 KV Cache 高速迁移的核心底座。",
+        "bad": "该说法是正确的。RDMA/HIXL 单边传输旁路远端 CPU 与协议栈拷贝，实现端到端 HBM 零拷贝跨机直传。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某千层大模型 Decode 推理在单算子模式下，Host 每层发射耗时 15 us、芯片实际计算耗时 8 us（合计 23 us/层）；改用静态模型整体下沉后，单条 MODEL_EXECUTE 触发耗时 12 us 且片上算子间衔接零气泡。运行 100 层单步推理，下沉前后的端到端耗时约分别为？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 下沉前 2,300 us，下沉后约 812 us（提速近 2.83×）"
+          },
+          {
+            "v": "B",
+            "t": "B. 下沉前 800 us，下沉后 2,300 us"
+          },
+          {
+            "v": "C",
+            "t": "C. 下沉前 1,500 us，下沉后 1,512 us"
+          },
+          {
+            "v": "D",
+            "t": "D. 下沉前后耗时完全一致，均为 812 us"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "定量直觉精准！单算子模式 100 × 15 us = 1,500 us 发射开销 + 800 us 算力 = 2,300 us（甚至即使流式重叠也严重被 1,500 us Host 发射墙锁死）；整模下沉后 12 + 100 × 8 = 812 us，彻底释放芯片真实算力！",
+        "bad": "正确答案为 A。整模下沉将 100 次发射压为 1 次 12 us 触发，端到端时间由 2,300 us 骤降至约 812 us。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "在开源 model.cc 与 model_maintaince_task_v100.cc 中，关于 MODEL_MAINTANCE 控制面维护任务的操作码与硬件传递机制，以下说法正确的有？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通过 MMT_STREAM_ADD 与 MMT_STREAM_DEL 向芯片维护模型的流绑定与解绑，且区分头流与待激活从流"
+          },
+          {
+            "v": "B",
+            "t": "B. MMT_MODEL_PRE_PROC 负责将执行器标志与 endGraphNotify 通知编号上报给 TSCPU 完成装载预处理"
+          },
+          {
+            "v": "C",
+            "t": "C. 当同步模型执行发生超时时，运行时通过提交 MMT_MODEL_ABORT 强制中止卡死的在途硬件模型"
+          },
+          {
+            "v": "D",
+            "t": "D. 绑定流维护任务在任何芯片上都绝对禁止走专属 CtrlSQ 控制通道"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部命中真实源码！A、B、C 完整概括了 MODEL_MAINTANCE 的四大核心操作；D 错在支持 RT_FEATURE_DEVICE_CTRL_SQ 的芯片正优先走专属 CtrlSQ 发送维护消息。",
+        "bad": "正确答案为 A、B、C。支持 CtrlSQ 特性的芯片会优先通过专属控制通道发送模型绑定、装载完成与中止消息。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Stars 芯片架构下，当应用在执行流 streamIn 上异步触发一个由 EXECUTOR_TS 执行的静态模型时，开源运行时在 streamIn 上依次压入的两项关键硬件任务是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 逐条压入模型内部的全部 600 个算子 SQE + 一条主机回调"
+          },
+          {
+            "v": "B",
+            "t": "B. 1 条 RT_STARS_SQE_TYPE_COND（MODEL_EXECUTE 条件函数调用 SQE）+ 1 条等待 endGraphNotify_ 的 NtyWait 通知任务"
+          },
+          {
+            "v": "C",
+            "t": "C. 1 条 MMT_MODEL_ABORT 任务 + 1 条整卡复位指令"
+          },
+          {
+            "v": "D",
+            "t": "D. 1 条拷贝全部权重的 SDMA 任务 + 1 条清零 HBM 任务"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "对 model.cc (L1207-L1220) 与 model_execute_task_v100.cc 的逻辑了如指掌！单条 COND 函数调用触发全图，紧跟 NtyWait(endGraphNotify_) 优雅收口。",
+        "bad": "正确答案为 B。运行时先提交单条 MODEL_EXECUTE 条件函数调用 SQE 点燃下沉全图，紧跟 NtyWait(endGraphNotify_) 等待整图完成信号。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在芯片发生故障复位后调用 Model::ReBuild 原地重建静态模型时，以下哪一执行顺序完全符合开源 model_rebuild.cc 的真实状态机？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. UpdateSnapShotSqe → SinkSqTasksRestore → ReSetup → ReBindStreams"
+          },
+          {
+            "v": "B",
+            "t": "B. CheckRestoredSqStatus → LoadComplete → ReSetup → ResetForRestore"
+          },
+          {
+            "v": "C",
+            "t": "C. ReSetup → ResetForRestore → ReBindStreams → SinkSqTasksRestore → CheckRestoredSqStatus → LoadComplete → UpdateSnapShotSqe"
+          },
+          {
+            "v": "D",
+            "t": "D. 直接跳过 ReSetup 与流重绑，仅调用一次 MODEL_EXECUTE 即可自动重建"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "七步流水倒背如流！先复原原 ID、清旧态、重绑流、恢复二级 SQ 备份、过双门禁校验、封版验尾指针，最后刷新快照 SQE。",
+        "bad": "正确答案为 C。Model::ReBuild 严格遵循 ReSetup → ResetForRestore → ReBindStreams → SinkSqTasksRestore → CheckRestoredSqStatus → LoadComplete → UpdateSnapShotSqe 七步顺序。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "阅读开源 rdma_task.cc 与 stars_cond_isa_helper.cc 后，关于芯片内硬件指令自增 FFTS+ RDMA 门铃 PI（RDMA_PI_VALUE_MODIFY）的真实实现细节，以下正确的有？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 建图期扫描 FFTS+ 上下文数组，匹配 RT_CTX_TYPE_WRITE_VALUE_RDMA 并定位 writeValue 的设备显存偏移"
+          },
+          {
+            "v": "B",
+            "t": "B. 生成的 Stars 条件指令段首地址必须严格按 256 字节对齐（addr & 0xFF == 0）"
+          },
+          {
+            "v": "C",
+            "t": "C. 硬件指令用掩码保留 [63:48] 与 [31:0]，仅对 [47:32] 的 16 位 PI 字段加上步长回写，并把原值存入 dfxAddr 留痕"
+          },
+          {
+            "v": "D",
+            "t": "D. 每轮图重放时必须中断唤醒 Host CPU，由 Linux 内核驱动手动修改每个 RDMA 子上下文"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部精准击中源码硬细节！A、B、C 是 rdma_task.cc 与 stars_cond_isa_helper.cc 的三大核心设计；D 恰好是该技术要彻底消灭的 Host 干预瓶颈。",
+        "bad": "正确答案为 A、B、C。RDMA_PI_VALUE_MODIFY 全程在昇腾芯片 Stars 硬件内自主完成原位自增，零 Host CPU 介入。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "关于开源 cann-runtime 中 HIXL 设备侧传输包（process_mode_manager.cpp）与 Ascend 950 模型 UB 异步 Jetty 队列（model_c.cc），以下表述最准确的是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. HIXL（cann-hixl-compat）仅支持旧款 Ascend 310 边缘芯片，不支持 910B 与 950"
+          },
+          {
+            "v": "B",
+            "t": "B. HIXL 注册支持 Ascend 910B、950 与 Cloud V5 设备侧托管以提供高速单边传输；950 静态模型进一步查询并保存关联的 H2D/D2D UB Jetty（深度 2048，D2D 懒创建）信息"
+          },
+          {
+            "v": "C",
+            "t": "C. UB D2D Jetty 队列在模型尚未下发任何 D2D 任务时返回未初始化（DRV_ERROR_UNINIT），运行时会立刻崩溃退出"
+          },
+          {
+            "v": "D",
+            "t": "D. HIXL 必须依赖远端节点 CPU 将数据先落盘 SSD 再转发给远端 NPU"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "源码理解通透！process_mode_manager.cpp 明确将 HIXL 映射至 910B/950/CloudV5；model_c.cc 对 D2D Jetty 返回 DRV_ERROR_UNINIT 优雅返回 RT_ERROR_NONE（懒创建机制）。",
+        "bad": "正确答案为 B。HIXL 覆盖 910B/950/CloudV5 云端主力芯片；950 模型记录深度 2048 的 H2D/D2D UB Jetty 信息，且 D2D Jetty 采用懒创建策略。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fill1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "静态模型整体下沉将全图数百个算子描述符在准备期一次性加载沉淀至设备侧下沉提交队列（Sink SQ），在推理热路径上仅需 Host 发送 [空1] 条触发任务即可点燃整模自驱，从而根治大模型 Decode 阶段的 [空2] 发射墙。",
+        "blanks": [
+          {
+            "ph": "空1：推理期每轮 Host 发射的触发任务条数",
+            "std": "1（单条）",
+            "accept": [
+              "1",
+              "一",
+              "单",
+              "单条",
+              "1条",
+              "一条"
+            ]
+          },
+          {
+            "ph": "空2：CPU 发射慢于硬件计算形成的瓶颈术语",
+            "std": "Host Bound（宿主发射墙 / Host）",
+            "accept": [
+              "Host Bound",
+              "HostBound",
+              "Host",
+              "宿主",
+              "主机",
+              "Host发射"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在昇腾静态模型控制面中，负责流绑定、装载预处理与超时中止的维护任务类型称为 [空1]；当开启流复用时，单条常规流最多可绑定 [空2] 个模型。",
+        "blanks": [
+          {
+            "ph": "空1：模型资源维护任务类型名",
+            "std": "MODEL_MAINTANCE（TS_TASK_TYPE_MODEL_MAINTAINCE）",
+            "accept": [
+              "MODEL_MAINTANCE",
+              "MODEL_MAINTAINCE",
+              "TS_TASK_TYPE_MODEL_MAINTAINCE",
+              "模型维护"
+            ]
+          },
+          {
+            "ph": "空2：单流允许复用的最大模型数量",
+            "std": "256",
+            "accept": [
+              "256",
+              "256个"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 Stars 平台上，[空1] 任务底层编码为硬件条件函数调用 SQE，提交后运行时紧跟着在执行流上插入等待 [空2] 的通知任务，以同步整张模型末尾算子完工。",
+        "blanks": [
+          {
+            "ph": "空1：单次触发整模执行的任务类型名",
+            "std": "MODEL_EXECUTE（TS_TASK_TYPE_MODEL_EXECUTE）",
+            "accept": [
+              "MODEL_EXECUTE",
+              "TS_TASK_TYPE_MODEL_EXECUTE",
+              "模型执行"
+            ]
+          },
+          {
+            "ph": "空2：标记静态模型整图结束的硬件通知对象名",
+            "std": "endGraphNotify（endGraph 通知）",
+            "accept": [
+              "endGraphNotify",
+              "endGraphNotify_",
+              "endGraph",
+              "端图通知",
+              "endGraph通知"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "芯片异常复位后调用 Model::ReBuild 批量恢复二级 SQ 备份任务后，必须通过双健康门禁核验：每条下沉 SQ 的使能标志 enable 必须为 [空1]，且硬件读头指针 sqHead 必须严格等于 [空2]。",
+        "blanks": [
+          {
+            "ph": "空1：恢复后尚未封版前 SQ 的合法 enable 状态",
+            "std": "false（未使能 / 0）",
+            "accept": [
+              "false",
+              "False",
+              "0",
+              "未使能",
+              "关闭",
+              "未激活"
+            ]
+          },
+          {
+            "ph": "空2：恢复后硬件读头指针 sqHead 的合法初值",
+            "std": "0",
+            "accept": [
+              "0",
+              "零"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "为了解决静态图重放时 FFTS+ 网卡门铃生产者索引（PI）静态卡死问题，开源 rdma_task.cc 构造了严格按 [空1] 字节对齐的 Stars 条件指令段，每轮在芯片内原位递增 64 位 writeValue 中的 [空2] 位段（16 位 PI）。",
+        "blanks": [
+          {
+            "ph": "空1：Stars 条件函数调用指令段的地址对齐字节数",
+            "std": "256",
+            "accept": [
+              "256",
+              "256B",
+              "256字节"
+            ]
+          },
+          {
+            "ph": "空2：16 位网卡门铃 PI 在 64 位值中占据的比特位范围",
+            "std": "[47:32]（第 32~47 位）",
+            "accept": [
+              "[47:32]",
+              "47:32",
+              "32~47",
+              "32-47",
+              "47-32"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "昇腾面向 910B/950 跨机 P/D 分离 KV Cache 单边直传的设备侧下沉高速传输组件简称为 [空1]；演进至 950 超节点 UB 统一总线时，静态模型还协同深度为 2048 的 H2D/D2D 异步 [空2] 硬件队列加速数据搬运。",
+        "blanks": [
+          {
+            "ph": "空1：昇腾高速互联单边传输库简称",
+            "std": "HIXL（cann-hixl-compat）",
+            "accept": [
+              "HIXL",
+              "hixl",
+              "cann-hixl-compat"
+            ]
+          },
+          {
+            "ph": "空2：950 超节点 UB 异步通信硬件队列名称",
+            "std": "Jetty（UbAsyncJetty）",
+            "accept": [
+              "Jetty",
+              "jetty",
+              "UbAsyncJetty",
+              "UB Jetty"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "静态模型下沉全生命周期控制流拆解：MODEL_MAINTANCE 与 MODEL_EXECUTE 如何无缝咬合？",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "请以 Stars 硬件平台（Ascend 910B）上一个包含 1 条头流、2 条待激活从流、共 400 个算子的静态推理模型为例，完整写出从准备期创建到执行期反复异步重放、再到同步超时容错中止的全链路控制面交互细节，并说明单流复用模型的数量红线与 AI CPU 流的特殊限制。",
+        "demo": "1. 准备期（MODEL_MAINTANCE 沉淀建图）：\n   - 建号初始化：Model::Setup 分配硬件 ModelId 及设备侧元信息（endGraph 字符串、labelCountPtr 等）。\n   - 绑定下沉流：依次绑定 1 条头流（RT_HEAD_STREAM）与 2 条待激活从流（RT_MODEL_WAIT_ACTIVE_STREAM）。运行时先经 CheckBindStream 核验单条常规流复用模型数未超 256 上限、且非 AI CPU 流（AI CPU 流严禁多模型复用），随后通过专属 CtrlSQ 或在默认流提交 MODEL_MAINTANCE（MMT_STREAM_ADD，PlaceHolder SQE 置 pre_p 中断送 TSCPU）完成芯片侧绑定。\n   - 算子下沉与封版：400 个算子 SQE 批量沉淀写入 3 条流的设备侧 Sink SQ，末尾插入端图标记关联 endGraphNotify_；调用 LoadComplete 提交 MMT_MODEL_PRE_PROC 上报执行器类型（EXECUTOR_TS）与 endGraphNotify 编号，并轮询确认各下沉 SQ 设备尾指针刷新到位（最长等 5000 ms），置 isModelComplete_=true。\n2. 高频推理期（MODEL_EXECUTE 单条点燃）：\n   - 每次异步推理，Host 仅在执行流 streamIn 上提交 1 条 TS_TASK_TYPE_MODEL_EXECUTE（编码为 RT_STARS_SQE_TYPE_COND + CONDS_SUB_TYPE_MODEL_EXEC 函数调用 SQE，指向设备 SVM 指令段），紧随其后在 streamIn 上插入 NtyWait(endGraphNotify_)。\n   - Stars 硬件接管激活头流、按需硬件拉起两条从流，零 Host 干预跑完 400 算子后触发 endGraphNotify_ 唤醒执行流收尾。\n3. 超时中止容错：若采用同步执行且超过设定 timeout，运行时立即下发 MODEL_MAINTANCE（MMT_MODEL_ABORT）强制中止在途卡死模型并清理同步状态，防止算力核永久锁死。",
+        "rubric": [
+          {
+            "id": "r_es1_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "完整写出准备期 MMT_STREAM_ADD（区分头流/待激活从流、CtrlSQ/TSCPU 路由）与 LoadComplete（MMT_MODEL_PRE_PROC + 尾指针 5s 确认）（4分）"
+          },
+          {
+            "id": "r_es1_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确阐明执行期单条 RT_STARS_SQE_TYPE_COND (MODEL_EXECUTE) 触发全图自驱 + NtyWait(endGraphNotify_) 收口及超时 MMT_MODEL_ABORT 熔断（4分）"
+          },
+          {
+            "id": "r_es1_3",
+            "k": "K1",
+            "pts": 4,
+            "label": "清晰说明单流最多复用 256 模型、AI CPU 流禁复用规则以及压碎 Host Bound 发射墙的本质收益（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "千卡集群故障秒级自愈：Model::ReBuild 源码级健壮性设计剖析",
+        "pts": 11,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某千卡大模型推理集群在运行过程中，7 号节点 3 号卡因瞬时硬件异常触发芯片软复位。平台采用开源 cann-runtime 的 Model::ReBuild 机制在数百毫秒内原地复活了该卡上 12 个已下沉的静态模型，免去了数分钟的进程重启与算子重编译。请：（1）按严格先后顺序写出 Model::ReBuild 的七大步骤；（2）重点解释为何第 5 步 CheckRestoredSqStatus 必须强制校验 enable==false 与 sqHead==0，却刻意不对 tail 进行强校验？",
+        "demo": "1. Model::ReBuild 七步原地复活流水线：\n   - 步骤① ReSetup：向驱动按故障前原编号重分配完全相同的 ModelId 与所有 StreamId，并将 modelId、endGraph、activeEntryStream 字符串重写回设备显存。\n   - 步骤② ResetForRestore：释放并置空故障前遗留的流元数据、AI CPU 任务缓冲、函数调用指令区等旧设备内存，防泄漏与脏引用。\n   - 步骤③ ReBindStreams：遍历名下所有非 AI CPU 流，恢复头流/从流属性并重发 MODEL_MAINTANCE 绑定任务。\n   - 步骤④ SinkSqTasksRestore：收集全部下沉流的 sqId 数组，调用 NpuDriver::SqRestore 批量恢复先前经 SinkSqTasksBackup 备份的二级 SQ 下沉任务。\n   - 步骤⑤ CheckRestoredSqStatus：逐流执行双健康门禁核验。\n   - 步骤⑥ LoadCompleteByStream：重新走装载收尾流程，完成最终预处理与尾指针就绪确认。\n   - 步骤⑦ UpdateSnapShotSqe：刷新所有流的快照 SQE 元数据，正式恢复对外推理。\n2. 第 5 步校验规则的深层硬件原因：\n   - 必须校验 enable == false：此时下沉模型尚未完成第 6 步 LoadComplete 封版，二级 SQ 必须处于静止待命态；若 enable 为 true 说明队列被异常提前激活，可能已在执行未就绪的残缺任务。\n   - 必须校验 sqHead == 0：复原后的下沉队列必须确保下次 MODEL_EXECUTE 从第 0 号任务完整起跑；若 sqHead 非零意味着硬件读指针偏移脏乱，重放会跳过模型前半部分算子。\n   - 刻意不校验 tail 的原因：驱动层恢复二级 SQ 任务队列（SqRestore）是异步推进过程，在第 5 步查询时硬件 tail 可能仍处于不断增长的中间状态，若此时强检 tail == totalTask 会引发大量误报失败；因此将 tail 追平总任务数的最终校验（带 5000 ms 轮询上限）优雅后置到第 6 步 LoadCompleteByStreamPostp 完成。",
+        "rubric": [
+          {
+            "id": "r_es2_1",
+            "k": "K4",
+            "pts": 5,
+            "label": "按严格顺序准确列出 Model::ReBuild 全部七个核心步骤及每步职责（5分）"
+          },
+          {
+            "id": "r_es2_2",
+            "k": "K4",
+            "pts": 3,
+            "label": "深刻解释 enable==false（防未封版提前乱跑）与 sqHead==0（确保从第 0 号任务完整起步）的必要性（3分）"
+          },
+          {
+            "id": "r_es2_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "精准点出驱动二级 SQ 异步恢复导致 tail 处于中间态，故将 tail 最终核验延迟至 LoadCompleteByStreamPostp 的源码级设计（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "芯片内自增门铃破局：静态图重放如何驱动跨机单边 RDMA 零 Host 干预无限发射？",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某团队在昇腾集群上将包含跨机 RDMA 单边 KV 发送的推理子图捕获/下沉为静态模型，结果发现第 1 轮推理正常把 KV Cache 发往对端，但第 2 轮重放时远端永远收不到新数据，全链路卡死。请：（1）从网卡门铃生产者索引（PI）工作原理揭示第 2 轮哑火的根本原因；（2）结合开源 rdma_task.cc 与 stars_cond_isa_helper.cc，详述昇腾如何用 RDMA_PI_VALUE_MODIFY 在芯片内零 Host 介入破除这一死局（须写清扫描条件、对齐约束、位掩码操作与维测留痕）。",
+        "demo": "1. 第 2 轮静态图重放 RDMA 哑火根因：\n   - RDMA 网卡采用生产者/消费者环形提交队列，靠写入硬件门铃寄存器的生产者索引（PI）单调递增来感知新发送请求。\n   - 静态下沉图中，FFTS+ 的 RT_CTX_TYPE_WRITE_VALUE_RDMA 子上下文固化了第 1 轮的 64 位 writeValue（内含静态 PI 值）。第 1 轮敲响门铃发包正常；第 2 轮原样重放时，FFTS+ 把完全相同的旧 PI 再次写进门铃寄存器，网卡对比发现 PI 未递增，判定无新工作请求而静默忽略，导致远端永久死等。\n2. 昇腾芯片内全硬件破局机理（RDMA_PI_VALUE_MODIFY）：\n   - 建图扫描定址：GetRdmaTaskInfoFromFftsPlusTask 按 CONTEXT_ALIGN_LEN 遍历 FFTS+ 上下文，精准捕获所有类型为 RT_CTX_TYPE_WRITE_VALUE_RDMA 的子上下文，按 offsetof(rtFftsPlusWriteValueCtx_t, writeValue) 算出所有待改写字段的设备显存地址数组。\n   - 生成 256B 对齐条件指令段：RdmaPiValueModifyTaskInit 申请设备内存并严格向上对齐至 256 字节边界（低 8 位清零），填入 Stars 条件 ISA 循环微程序、设备地址表与维测留痕区 dfxAddr，编码为 RT_STARS_SQE_TYPE_COND（子类型 CONDS_SUB_TYPE_PI_VALUE_MODIFY）任务插入模型流。\n   - 重放期位掩码原位自增：每轮静态图重放前，Stars 硬件引擎在芯片内自动遍历各 RDMA 子上下文：先读取旧 64 位 writeValue 并保存一份到 dfxAddr 供故障回读；接着用掩码 0xFFFF0000FFFFFFFF 保留高 16 位 [63:48] 与低 32 位 [31:0] 网卡控制位，用掩码 0x0000FFFF00000000 提取 16 位 PI 字段 [47:32] 加上本轮步长，合并后原位写回设备内存。紧接着 FFTS+ 把最新递增的 PI 敲入网卡门铃，全程零 Host CPU 干预、零 PCIe 往返，支持无限次高速循环重放！",
+        "rubric": [
+          {
+            "id": "r_es3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确剖析网卡门铃靠 PI 单调递增触发发包，静态重放固化旧 PI 导致网卡判定无新请求而哑火（4分）"
+          },
+          {
+            "id": "r_es3_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "写清建图期扫描 RT_CTX_TYPE_WRITE_VALUE_RDMA、计算 writeValue 偏移、256B 对齐与 RT_STARS_SQE_TYPE_COND 封装（4分）"
+          },
+          {
+            "id": "r_es3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "精准写出位掩码保留 [63:48]/[31:0]、仅原位递增 16 位 PI [47:32] 及写入 dfxAddr 留痕的全硬件闭环（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "大规模 P/D 分离分布式推理系统综合架构设计：整模下沉 + HIXL 单边直传 + 950 UB Jetty",
+        "pts": 11,
+        "ks": [
+          "K1",
+          "K5",
+          "K6"
+        ],
+        "prompt": "某互联网大厂在昇腾 910B/950 混合超节点集群上部署万亿参数 MoE 模型在线推理，采用 Prefill（P 节点）与 Decode（D 节点）物理分离架构。上线初期采用传统 TCP/Host 中转搬运 KV Cache 叠加单算子逐层发射，导致首字时延 TTFT 与单 Token 生成时延 TPOT 均远超 SLA 红线。请融合本章 11.4 节全部核心技术，设计一套端到端全硬件卸载的跨机推理运行时方案，并说明在 950 超节点上如何进一步协同 UB 异步 Jetty 队列。",
+        "demo": "1. 压碎 Decode 节点 TPOT 发射墙（静态模型下沉 + MODEL_EXECUTE）：\n   - 对 Decode 节点高频重复的定长/分档 Batch 子图采用静态模型整体下沉（或 ACLGraph 底座），准备期经 MODEL_MAINTANCE 绑定头流/从流并将百层算子 SQE 沉淀至设备二级 Sink SQ，封版注册 endGraphNotify_。\n   - 推理期 Host CPU 每步仅发射 1 条 MODEL_EXECUTE 条件函数调用 SQE，彻底消除逐层 PCIe 发射气泡，将 TPOT 压至纯 HBM 带宽极限；同时预先对关键下沉队列执行 SinkSqTasksBackup，遭遇单卡软复位时借 Model::ReBuild 毫秒自愈。\n2. 压碎跨机 KV 传输 TTFT 瓶颈（HIXL 单边直传 + RDMA 门铃自增）：\n   - 彻底抛弃 TCP/Host 中转双边拷贝，启用 TSD 下沉托管至 910B/950 设备侧的 HIXL（cann-hixl-compat）高速单边传输栈。P 节点与 D 节点在服务启动期一次性完成 HBM 内存注册与元数据交换；每次 Prefill 层算完后，直接由本端硬件发起单边 RDMA/HIXL Write 将 KV Cache 零拷贝直写进 D 节点目标 HBM 槽位，全程零远端 CPU 干预、零协议栈拷贝。\n   - 若把跨机 KV 单边写并入静态下沉图流水中，结合 FFTS+ 的 RT_CTX_TYPE_WRITE_VALUE_RDMA 与 RDMA_PI_VALUE_MODIFY 硬件条件指令实现芯片内自动递增门铃 PI，让“层内计算 + 跨机单边发送”形成零 Host 干预的全硬件重叠流水。\n3. 面向 Ascend 950 超节点 UB 统一总线演进：\n   - 在 950 超节点上，利用 model_c.cc 揭示的模型级 UB 异步 Jetty 协同机制，将模型内的异步 H2D/D2D 大块张量搬运卸载至深度达 2048 的硬件 Jetty 队列（D2D 队列按需懒创建免空闲开销），实现算力下沉与超节点高速互联搬运的全栈硬件化闭环。",
+        "rubric": [
+          {
+            "id": "r_es4_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "用静态模型整体下沉（MODEL_MAINTANCE/MODEL_EXECUTE）+ Model::ReBuild 解决 Decode TPOT 发射墙与集群高可用（3分）"
+          },
+          {
+            "id": "r_es4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "采用设备侧下沉托管的 HIXL 单边直传替代 TCP/Host 中转，实现零远端 CPU 干预的 P→D 跨机 KV HBM 直写（4分）"
+          },
+          {
+            "id": "r_es4_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "合理结合 FFTS+ RDMA_PI_VALUE_MODIFY 支撑图内重放重叠，并阐明 950 超节点深度 2048 UB 异步 Jetty 队列的懒创建演进（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：静态模型双阶段下沉与 MODEL_MAINTANCE / MODEL_EXECUTE 协议（对应判断 1-3、单选 1/3、多选 2、填空 1-3、解答 1）",
+      "svg": "<svg viewBox=\"0 0 880 240\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图1：MODEL_MAINTANCE五类操作码与MODEL_EXECUTE双执行器映射图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"224\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：MODEL_MAINTANCE 维护控制面五类操作码 vs MODEL_EXECUTE 双执行器分流</text>\n\n  <rect x=\"26\" y=\"54\" width=\"424\" height=\"158\" rx=\"8\" fill=\"rgba(109,40,217,0.07)\" stroke=\"var(--primary)\"/>\n  <text x=\"238\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">MODEL_MAINTANCE（PlaceHolder SQE · 控制面）</text>\n  <text x=\"238\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">MMT_STREAM_ADD / DEL：流与模型绑定/解绑（pre_p→TSCPU）</text>\n  <text x=\"238\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">MMT_MODEL_PRE_PROC：传执行器标志与 endGraphNotifyId</text>\n  <text x=\"238\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">MMT_MODEL_LOAD_COMPLETE：旧架构流加载收尾通知</text>\n  <text x=\"238\" y=\"176\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">MMT_MODEL_ABORT：同步执行超时时强制中止在途图</text>\n  <text x=\"238\" y=\"198\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">新芯片还支持经专属 CtrlSQ 直接下发免占默认流</text>\n\n  <rect x=\"470\" y=\"54\" width=\"384\" height=\"158\" rx=\"8\" fill=\"rgba(16,185,129,0.07)\" stroke=\"var(--success)\"/>\n  <text x=\"662\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">MODEL_EXECUTE（单条触发 · 执行面双分流）</text>\n  <rect x=\"488\" y=\"94\" width=\"348\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"662\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">分支 A：EXECUTOR_TS（默认高性能硬件路径）</text>\n  <text x=\"662\" y=\"133\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">RT_STARS_SQE_TYPE_COND + 函数调用 → 硬件自驱 + NtyWait</text>\n  <rect x=\"488\" y=\"152\" width=\"348\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"662\" y=\"172\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">分支 B：EXECUTOR_AICPU（含 AI CPU 头流）</text>\n  <text x=\"662\" y=\"191\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">打包流/任务/队列至 HBM → 发 TS_AICPU_MODEL_EXECUTE</text>\n</svg>",
+      "svg_caption": "解析图 1：MODEL_MAINTANCE 五类维护操作码与 MODEL_EXECUTE 的 TS/AI CPU 双执行器分流全景",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K1</code>、<code>K2</code>、<code>K3</code>，务必厘清“准备期维护”与“执行期触发”两条清晰界线：</p><ul><li><strong>准备期（判断 2、多选 2、填空 2）</strong>：<code>MODEL_MAINTANCE</code> 负责建图控制面——<code>MMT_STREAM_ADD/DEL</code> 绑流（常规流上限 256 模型、AI CPU 流禁复用）、<code>MMT_MODEL_PRE_PROC</code> 上报执行器与 <code>endGraphNotify</code>、<code>MMT_MODEL_ABORT</code> 超时熔断；新芯片走专属 <code>CtrlSQ</code> 免占默认流。</li><li><strong>执行期（判断 1/3、单选 1/3、填空 1/3、解答 1）</strong>：<code>EXECUTOR_TS</code> 主路径仅发 <strong>1 条</strong> <code>RT_STARS_SQE_TYPE_COND</code> 条件函数调用 SQE（<code>MODEL_EXECUTE</code>）点燃百层下沉算子，紧跟 <code>NtyWait(endGraphNotify_)</code> 异步收口，把 100 层推理从 2,300 us 压至约 812 us。</li></ul>"
+    },
+    {
+      "title": "专题解析二：高可用自愈 Model::ReBuild 七步流水与双门禁（对应判断 4、单选 4、填空 4、解答 2）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图2：Model::ReBuild原地重建七步状态机\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：故障自愈 Model::ReBuild（model_rebuild.cc）严格七步顺序与双健康门禁</text>\n\n  <rect x=\"26\" y=\"64\" width=\"112\" height=\"58\" rx=\"7\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"82\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. ReSetup</text>\n  <text x=\"82\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">复原原 ID</text>\n\n  <line x1=\"138\" y1=\"93\" x2=\"158\" y2=\"93\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"162\" y=\"64\" width=\"124\" height=\"58\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"224\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. ResetRestore</text>\n  <text x=\"224\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">释旧设备缓冲</text>\n\n  <line x1=\"286\" y1=\"93\" x2=\"306\" y2=\"93\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"310\" y=\"64\" width=\"124\" height=\"58\" rx=\"7\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"372\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">3. ReBindStream</text>\n  <text x=\"372\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">重绑非AICPU流</text>\n\n  <line x1=\"434\" y1=\"93\" x2=\"454\" y2=\"93\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"458\" y=\"64\" width=\"126\" height=\"58\" rx=\"7\" fill=\"rgba(245,158,11,0.14)\" stroke=\"var(--warning)\"/>\n  <text x=\"521\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">4. SqRestore</text>\n  <text x=\"521\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">批量恢复 SQ</text>\n\n  <line x1=\"584\" y1=\"93\" x2=\"604\" y2=\"93\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"608\" y=\"64\" width=\"120\" height=\"58\" rx=\"7\" fill=\"rgba(239,68,68,0.12)\" stroke=\"var(--error)\"/>\n  <text x=\"668\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">5. CheckSq</text>\n  <text x=\"668\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">双门禁校验</text>\n\n  <line x1=\"728\" y1=\"93\" x2=\"746\" y2=\"93\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"750\" y=\"64\" width=\"104\" height=\"58\" rx=\"7\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"802\" y=\"88\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">6~7. 封版</text>\n  <text x=\"802\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">刷新快照</text>\n\n  <rect x=\"26\" y=\"144\" width=\"828\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"440\" y=\"169\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">第 5 步 CheckRestoredSqStatus 双门禁：强制 enable == false（不可提前激活）且 sqHead == 0（头指针归零）</text>\n  <text x=\"440\" y=\"192\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">注：此时异步恢复二级 SQ 的 tail 可能仍在推进中，因此 tail 最终校验延迟至第 6 步 LoadCompleteByStreamPostp 完成</text>\n</svg>",
+      "svg_caption": "解析图 2：Model::ReBuild 严格七步顺序与 CheckRestoredSqStatus 双健康门禁设计精髓",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K4</code>，最考验对真实源码边界条件的洞察：</p><ul><li><strong>七步顺序口诀（单选 4、解答 2）</strong>：<strong>复原原 ID（ReSetup）→ 清旧态（ResetForRestore）→ 重绑流（ReBindStreams）→ 恢快照（SinkSqTasksRestore）→ 过门禁（CheckRestoredSqStatus）→ 封版验尾（LoadComplete）→ 刷快照（UpdateSnapShotSqe）</strong>。</li><li><strong>为何验 head 不验 tail（判断 4、填空 4、解答 2）</strong>：恢复二级 SQ 后，强制 <code>enable == false</code>（未提前误跑）与 <code>sqHead == 0</code>（确保从头起跑）；但驱动异步灌注期间 <code>tail</code> 仍在推进，因此将 <code>tail</code> 追平总任务数的最终校验延至第 6 步 <code>LoadCompleteByStreamPostp</code>（带 5000 ms 超时保护）。</li></ul>"
+    },
+    {
+      "title": "专题解析三：FFTS+ RDMA 门铃 PI 芯片内硬件自增与 HIXL/UB Jetty 跨机单边传输（对应判断 5-6、多选 5、单选 6、填空 5-6、解答 3-4）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"解析图3：RDMA_PI_VALUE_MODIFY位掩码原位递增原理图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：Stars 条件指令（stars_cond_isa_helper.cc）如何原位修改 RDMA 门铃 64 位 writeValue</text>\n\n  <!-- 64-bit register layout -->\n  <rect x=\"44\" y=\"60\" width=\"196\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"142\" y=\"83\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">高 16 位 [63:48]</text>\n  <text x=\"142\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">掩码保留不动</text>\n\n  <rect x=\"246\" y=\"60\" width=\"232\" height=\"54\" rx=\"6\" fill=\"rgba(245,158,11,0.18)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"362\" y=\"83\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">16 位 PI 字段 [47:32]</text>\n  <text x=\"362\" y=\"103\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">&amp; 0x0000FFFF00000000 + 步长</text>\n\n  <rect x=\"484\" y=\"60\" width=\"352\" height=\"54\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"660\" y=\"83\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">低 32 位 [31:0]（网卡 QP/控制元数据）</text>\n  <text x=\"660\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">&amp; 0xFFFF0000FFFFFFFF 原样保留不动</text>\n\n  <rect x=\"44\" y=\"136\" width=\"792\" height=\"72\" rx=\"8\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\"/>\n  <text x=\"440\" y=\"162\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">指令段地址必须 256 字节对齐（addr &amp; 0xFF == 0），并循环处理 FFTS+ 内全部 RT_CTX_TYPE_WRITE_VALUE_RDMA 子上下文</text>\n  <text x=\"440\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">修改前先将原 64 位值写入 dfxAddr 留痕供排障回读；修改后直接由 FFTS+ 触发网卡单边 RDMA / HIXL 传输</text>\n</svg>",
+      "svg_caption": "解析图 3：Stars 条件指令 RDMA_PI_VALUE_MODIFY 按位掩码原位递增 [47:32] PI 字段底层原理",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K5</code> 与 <code>K6</code>，直击超大规模 P/D 分离推理最前沿的硬核微架构机制：</p><ul><li><strong>门铃 PI 原位自增（判断 5、多选 5、填空 5、解答 3）</strong>：静态图重放会因门铃 PI 冻结而从第 2 轮起哑火。开源 <code>rdma_task.cc</code> 扫描 FFTS+ 中所有 <code>RT_CTX_TYPE_WRITE_VALUE_RDMA</code> 子上下文定位 <code>writeValue</code>，生成 <strong>256 字节对齐</strong>的 Stars 条件微指令段，每轮在芯片内零 Host 介入地原位递增 <strong>[47:32]</strong> 16 位 PI（保留 [63:48]/[31:0] 并把原值写入 <code>dfxAddr</code> 维测留痕）。</li><li><strong>HIXL 与 950 UB Jetty（判断 6、单选 6、填空 6、解答 4）</strong>：<code>cann-hixl-compat</code> 经 TSD 下沉支持 910B/950/CloudV5 零远端 CPU 单边直传；950 静态模型进一步集成深度 2048 的 H2D/D2D UB 异步 Jetty 队列（D2D 按需懒创建），构成全栈硬件化超节点传输底座。</li></ul>"
+    }
+  ]
+}

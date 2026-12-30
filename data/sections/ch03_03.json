@@ -1,0 +1,889 @@
+{
+  "id": "ch03_03",
+  "chapter": 3,
+  "section": "3.3",
+  "title": "CUDA Event 硬件信号量、跨流依赖、主机回调（LaunchHostFunc）与精确计时",
+  "subtitle": "穿透 CUDA Event 的设备侧硬件信号量本质，精通非阻塞跨流等待与标志位降噪、生产级冷 L2 双事件微基准计时、LaunchHostFunc 死锁铁律及事件池化",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "2.2 两级命令提交微架构：Pushbuffer、GPFIFO 与用户态直写 Doorbell",
+    "3.1 CUDA Stream 语义、非阻塞流与默认流（Legacy vs Per-Thread）隐式同步陷阱"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "Event 硬件信号量与异步记录本质",
+      "summary": "理解 CUDA Event 底层对应 GPU 硬件信号量（Semaphore Release/Acquire），掌握异步 Record 的内存可见性语义。"
+    },
+    {
+      "id": "K2",
+      "name": "跨流等待 vs 主机同步 vs 轻量查询",
+      "summary": "精准区分 StreamWaitEvent（设备侧非阻塞）、EventSynchronize（主机阻塞）与 EventQuery（瞬间探测）的适用边界。"
+    },
+    {
+      "id": "K3",
+      "name": "Event 创建标志位治理与代价权衡",
+      "summary": "掌握 DisableTiming 降同步开销、BlockingSync 权衡 CPU 占用与延迟，以及跨进程 IPC 事件对禁用计时的强制约束。"
+    },
+    {
+      "id": "K4",
+      "name": "设备侧精确计时范式与四大误差源",
+      "summary": "规避 CPU 墙钟异步失真与热 L2 虚高带宽，掌握冷 L2 只读冲刷、双事件计时与 CUDA Graph 批量降噪（SGLang 实战）。"
+    },
+    {
+      "id": "K5",
+      "name": "主机回调（LaunchHostFunc）与重入死锁",
+      "summary": "理解驱动后台回调线程的执行流阻塞代价，严守回调内绝对禁止直接或间接调用任何 CUDA API 的死锁铁律。"
+    },
+    {
+      "id": "K6",
+      "name": "事件池化复用与跨平台（昇腾）对照",
+      "summary": "掌握 PyTorch CUDAEvent 懒创建与 CUDAEventPool 防缓存行伪共享设计，对比昇腾 Event 与跨卡硬件 Notify 双轨机制。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 同步硬件本质",
+      "title": "CUDA Event 的第一性原理：不是软件锁，而是设备侧硬件信号量（Hardware Semaphore）",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p>在多流并发系统中，我们一方面希望计算流、数据搬运流与通信流彼此独立并发，另一方面又必须在存在真实数据依赖的节点上建立精确的“先写后读”因果关系——例如：H2D 拷贝流把输入张量搬入显存完毕后，计算流才能开始跑矩阵乘；矩阵乘算完激活值后，通信流才能开始做 All-Reduce。如何在<strong>不打断主机 CPU 高速发射节奏</strong>的前提下，让不同流之间在微秒级内精准交接棒？答案就是 <strong>CUDA 事件（Event）</strong>。</p>\n<p>许多初学者误以为 CUDA Event 只是 CPU 内存里的一个软件时间戳变量，这完全低估了它的底层含金量。从 GPU 命令处理器（Host/Front-End）的微架构来看，<strong>一个 CUDA Event 的物理本体是一块由驱动维护的设备侧硬件信号量（Hardware Semaphore）状态字</strong>（在开启计时模式时还附带一个硬件高精度时钟时间戳槽位）。围绕该硬件信号量，存在四项核心原语：</p>\n<ul>\n  <li><strong>异步事件记录（Event Record）：</strong>主机线程调用记录接口时，CPU 并不会停下来等 GPU 算完！它只是向生产者流的 GPFIFO 尾部压入一条<strong>硬件信号量释放指令（Semaphore Release）</strong>并立刻返回。直到 GPU 硬件把该流中排在这条指令之前的所有核函数与拷贝全部执行完毕、且所有显存写入全局可见之后，GPU 引擎才会自动把目标信号量更新为“已就绪”值（若启用计时，同时抓取此刻 GPU 内部硬件时钟值写入时间戳槽）。</li>\n  <li><strong>设备侧非阻塞跨流等待（Stream Wait Event）：</strong>这是高性能异步系统的灵魂！当消费者流需要等待上述 Event 时，调用跨流等待接口并不会挂起主机 CPU 线程——驱动仅向消费者流的 GPFIFO 压入一条<strong>硬件信号量获取指令（Semaphore Acquire）</strong>并毫秒不差地立即返回给 CPU！主机线程可以立刻继续向前发射后续大批任务。等 GPU 推进消费者流到达该 Acquire 节点时，由 GPU 硬件前端自行监控信号量：若已就绪则零停顿直通；若尚未就绪则仅暂停该消费者流自身的推进（不影响卡上其他无关流），一旦生产者释放信号量，硬件前端在 1~2 微秒内瞬时唤醒消费者流后续核函数，全程<strong>零 CPU 介入、零 PCIe 中断往返、零 Host 发射气泡</strong>！此外，一条生产者事件可以被多条消费者流同时等待（实现一写多读的 DAG 分叉），且支持跨同机不同 GPU 设备同步。</li>\n  <li><strong>主机阻塞同步（Event Synchronize）：</strong>直接挂起当前主机 CPU 线程，直到该 Event 对应的硬件信号量变为就绪状态才放行 CPU。与全流同步或全设备同步相比，它粒度更细（只等到流中插入该 Event 的精确位置，不必等该 Event 之后同流新提交的任务完工），但仍会中断主机发射节奏，因此仅应放在主机必须消费 GPU 最终结果或读取耗时统计的收敛边界。</li>\n  <li><strong>非阻塞状态探测（Event Query）：</strong>CPU 直接读取映射到主机可见空间的硬件信号量状态字，瞬间返回“已就绪”或“尚未就绪（Not Ready）”，绝不阻塞线程，极其适合框架显存池（CachingAllocator）在回收跨流复用内存块时探测消费者是否已读完。</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 880 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"317\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">设备侧非阻塞跨流同步（StreamWaitEvent）vs 主机阻塞等待（EventSynchronize）双轨对比</text>\n\n  <!-- Panel A: EventSynchronize -->\n  <rect x=\"20\" y=\"44\" width=\"840\" height=\"126\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"34\" y=\"66\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例 A：使用 EventSynchronize 做跨流依赖——CPU 线程被迫休眠空等，产生巨大 Host 发射气泡</text>\n\n  <text x=\"34\" y=\"96\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">CPU 主机线程</text>\n  <text x=\"34\" y=\"128\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU Stream 1</text>\n  <text x=\"34\" y=\"158\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU Stream 2</text>\n\n  <line x1=\"138\" y1=\"92\" x2=\"844\" y2=\"92\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"138\" y1=\"124\" x2=\"844\" y2=\"124\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"138\" y1=\"154\" x2=\"844\" y2=\"154\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n\n  <rect x=\"148\" y=\"79\" width=\"128\" height=\"24\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">发 K1 ＋ Record</text>\n\n  <rect x=\"282\" y=\"79\" width=\"236\" height=\"24\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"400\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">CPU 阻塞死等 EventSynchronize！</text>\n\n  <rect x=\"524\" y=\"79\" width=\"110\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"579\" y=\"95\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">此时才发 K2</text>\n\n  <rect x=\"186\" y=\"111\" width=\"320\" height=\"24\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"346\" y=\"127\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">K1 计算中 → 写回硬件信号量 E1</text>\n\n  <line x1=\"506\" y1=\"111\" x2=\"520\" y2=\"103\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"556\" y=\"141\" width=\"210\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"661\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">K2 延迟启动（白白增加往返气泡）</text>\n\n  <!-- Panel B: StreamWaitEvent -->\n  <rect x=\"20\" y=\"182\" width=\"840\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"34\" y=\"204\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">正例 B：使用 StreamWaitEvent 硬件信号量——CPU 零阻塞一路狂发，GPU 前端微秒级自唤醒</text>\n\n  <text x=\"34\" y=\"234\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">CPU 主机线程</text>\n  <text x=\"34\" y=\"266\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU Stream 1</text>\n  <text x=\"34\" y=\"296\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU Stream 2</text>\n\n  <line x1=\"138\" y1=\"230\" x2=\"844\" y2=\"230\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"138\" y1=\"262\" x2=\"844\" y2=\"262\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"138\" y1=\"292\" x2=\"844\" y2=\"292\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n\n  <rect x=\"148\" y=\"217\" width=\"128\" height=\"24\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"212\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">发 K1 ＋ Record</text>\n\n  <rect x=\"282\" y=\"217\" width=\"166\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"365\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">发 WaitEvent ＋ K2 (秒返)</text>\n\n  <rect x=\"454\" y=\"217\" width=\"210\" height=\"24\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.15\" stroke=\"var(--warning)\"/>\n  <text x=\"559\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">CPU 立即继续发射后续批次！</text>\n\n  <rect x=\"186\" y=\"249\" width=\"260\" height=\"24\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"316\" y=\"265\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">K1 计算 → 硬件 Release 信号量 E1</text>\n\n  <rect x=\"186\" y=\"279\" width=\"154\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"263\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">独立前置核 (并发)</text>\n\n  <rect x=\"346\" y=\"279\" width=\"98\" height=\"24\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"395\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">Acquire 等待</text>\n\n  <line x1=\"446\" y1=\"273\" x2=\"454\" y2=\"282\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"456\" y=\"279\" width=\"260\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"586\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU 硬件秒醒 K2（零 CPU 介入无缝衔接）</text>\n</svg>",
+      "svg_caption": "图 3.3-1：反例 EventSynchronize 制造 Host 发射气泡 vs 正例 StreamWaitEvent 纯设备侧硬件信号量微秒级自唤醒"
+    },
+    {
+      "badge": "模块二 · 标志位性能治理",
+      "title": "Event 创建标志深度治理：DisableTiming 降开销、BlockingSync 权衡与跨进程 IPC 约束",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "\n<p>在真实生产框架（如 PyTorch、TensorRT、SGLang）中，一次训练迭代可能创建或复用成百上千次跨流同步事件。如果不加甄别地使用默认参数创建事件，隐藏在背后的硬件时间戳采样与主机自旋开销会悄悄吞噬宝贵的端到端性能。CUDA 为事件创建提供了四类核心标志位，其底层硬件行为与适用场景截然不同：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>创建标志</th>\n        <th>底层硬件与操作系统行为</th>\n        <th>性能 / 资源代价特征</th>\n        <th>典型生产适用场景</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>默认模式（Default，值为 0）</strong></td>\n        <td>记录硬件信号量 ＋ 额外采集 GPU 硬件时间戳；主机同步采用 CPU 自旋忙等（Spin-Wait）</td>\n        <td>支持精确耗时计算；但每次 Record 需额外写入时间戳，且同步时把单核 CPU 跑满 100%</td>\n        <td>仅用于离线算子性能剖析与精确微基准计时（Benchmark）</td>\n      </tr>\n      <tr>\n        <td><strong>禁用计时（DisableTiming）</strong></td>\n        <td>彻底关闭 GPU 时间戳采集逻辑，仅保留最精简的硬件信号量释放与获取机制</td>\n        <td><strong>大幅降低事件记录与跨流同步延迟</strong>；但严禁再对该事件调用耗时差值接口（会直接报错）</td>\n        <td><strong>常规跨流依赖、框架显存池防踩踏（recordStream）首选</strong>；PyTorch 默认即启用此标志！</td>\n      </tr>\n      <tr>\n        <td><strong>阻塞休眠同步（BlockingSync）</strong></td>\n        <td>当主机调用 EventSynchronize 等待未就绪事件时，CPU 线程主动让出时间片进入内核休眠，等待 GPU 硬件中断唤醒</td>\n        <td>大幅降低主机 CPU 占用率与多进程 CPU 争抢功耗；代价是中断上下文切换使唤醒延迟从约 1~3 微秒增至数十微秒</td>\n        <td>CPU 核心紧张的多卡训练进程、推理网关中需要为网络与分词留出 CPU 算力的后台等待线程</td>\n      </tr>\n      <tr>\n        <td><strong>跨进程共享（Interprocess）</strong></td>\n        <td>允许将事件导出为跨进程句柄（IPC Handle），供同一主机上的另一个独立 OS 进程打开并执行跨进程跨流同步</td>\n        <td><strong>硬性约束：必须同时组合启用 DisableTiming 标志！</strong>（不可跨进程传递计时时间戳语义）</td>\n        <td>多进程推理引擎（如独立 Worker 进程与共享 KV Cache 管理器）之间的零拷贝跨进程 GPU 同步</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n<div class=\"tb-callout tint-primary\">\n  <strong>黄金工程法则：</strong>只要一个 Event 的目的不是“测量耗时”，就务必带上 <code>DisableTiming</code> 标志！特别注意事件句柄支持<strong>重复记录（Re-record）</strong>：如果对同一个已经记录过的 Event 再次调用 Record，它会把信号量重置并绑定到新的流位置（旧位置上尚未开始的等待者将会等待新的记录点，因此在高并发循环中务必确保旧依赖已满足或使用事件池隔离复用）。\n</div>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块三 · 精准微基准计时",
+      "title": "设备侧精确计时范式：击碎 CPU 墙钟失真、热 L2 幻觉与微内核发射墙三大陷阱",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n<p>在算子优化与大模型内核研发中，“如何测准一个核函数到底跑了多少微秒”是最容易翻车的基础功。把 CPU 墙钟直接套在核函数调用前后，往往会测出荒谬的虚假数据。生产级 GPU 微基准计时（例如 SGLang 内核测试框架 <code>timing.py</code>）必须同时跨过四道技术深坑：</p>\n<ol>\n  <li><strong>陷阱一——CPU 异步墙钟假象：</strong>核函数发射是主机异步操作！若在 Python 或 C++ 中记录 CPU 墙钟起点，发射核函数后不加任何同步就记录墙钟终点，测到的只是主机把命令塞进 Pushbuffer 的 5~10 微秒，完全漏掉了 GPU 上真正长达数毫秒的算力执行！即便前后加上全流同步，CPU 墙钟依然混入了操作系统调度、主机中断唤醒与 PCIe 往返延迟（数十微秒噪声）。<strong>正解：使用一对开启计时的 GPU 硬件事件（<code>tic</code> 与 <code>toc</code>）紧贴包裹目标核函数，在同步完成后读取两枚硬件时间戳的精确差值</strong>（由 GPU 内部高精度硬件时钟直接结算，分辨率可达约 0.5 微秒）。</li>\n  <li><strong>陷阱二——热 L2 缓存制造的虚高带宽：</strong>在循环中反复对同一组中小尺寸张量测速时，第 1 次迭代把权重和输入加载进 GPU 庞大的片上二级缓存（如 H100 高达 50 MB、B200 更高），后续所有迭代几乎全部命中 L2，测出的“显存带宽”甚至能超过芯片 HBM 物理峰值！更隐蔽的坑在于：如果为了清空 L2 而向一块大缓冲区狂写数据（如归零操作），那些滞留在缓存控制器中的<strong>在途写回流量（In-flight Writebacks）</strong>会在被测核函数启动后继续偷偷占用显存总线，反倒引入巨大噪声。<strong>正解（SGLang 实战智慧）：开辟容量约为 L2 缓存 5 倍的冲刷缓冲区，每次计时前仅执行只读归约操作逐出旧缓存行（无脏行写回噪声）</strong>，或者在 CUDA Graph 内部准备多份输入张量副本轮转读取（Buffer Rotation），确保每次迭代都面对真实的冷 L2 显存访存！</li>\n  <li><strong>陷阱三——微内核遭遇 CPU 发射墙：</strong>面对执行时间仅 3~15 微秒的融合小核函数，单次逐核发射的 CPU 驱动调度耗时可能比核函数本身还长，甚至相邻两次迭代之间出现空转断层。<strong>正解：先充分预热（Warmup）让 GPU 升至稳定 Boost 频率并完成上下文懒初始化，再将几十到上百次迭代（配合多份轮转张量）捕获进一张 CUDA Graph，用双 Event 紧贴包裹整图单次重放，同步后除以循环次数并取中位数（P50）</strong>，彻底滤除宿主发射墙与偶发毛刺。</li>\n  <li><strong>陷阱四——取差值前忘记等待完成或混用禁用计时标志：</strong>调用硬件耗时差值接口前，必须保证起点与终点事件均已开启计时、均已记录到流中，且终点事件已经彻底完工（同步或查询确认），否则驱动立即抛出未就绪或非法句柄错误。</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块四 · 主机回调与跨平台池化",
+      "title": "流上主机回调（LaunchHostFunc）死锁铁律、事件池防伪共享与昇腾 Notify 双轨对照",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>除了让 GPU 流等待另一条 GPU 流，有时我们还希望在 GPU 完成某段异步计算后，由设备自动触发一段主机 CPU 回调逻辑（例如异步释放锁页主机缓冲区、更新监控指标或向网络层投递响应包），而无需主控线程阻塞死等。现代 CUDA 提供了<strong>流上主机函数发射接口（LaunchHostFunc）</strong>（已全面替代早期废弃的旧式回调接口）。但这项特性堪称运行时里的“双刃剑”，必须敬畏它的两条铁律：</p>\n<ul>\n  <li><strong>后台驱动线程执行与同流阻塞代价：</strong>当 GPU 硬件流推进到 HostFunc 节点时，GPU 会发出信号唤醒 CUDA 驱动内部维护的一条专用后台回调线程来运行用户提供的 CPU 函数。在你的 CPU 回调函数彻底返回之前，<strong>同一条 GPU 流中排在该回调节点之后的所有核函数与拷贝都会被死死卡住无法启动</strong>！因此回调函数体必须极度短小精悍（仅微秒级内存状态更新），绝不能在其中做文件读写、网络发包或睡眠等待。</li>\n  <li><strong>绝对死锁红线——回调内严禁直接或间接调用任何 CUDA API：</strong>CUDA 驱动的回调守护线程在派发回调时处于特殊的运行时内部锁保护状态。一旦你的回调函数内部（包括它调用的第三方库析构函数、或 Python 垃圾回收触发的张量释放！）试图调用哪怕最简单的 CUDA 运行时或驱动接口，就会立刻与驱动内部锁构成<strong>不可恢复的重入死锁（Re-entrancy Deadlock）</strong>或导致未定义崩溃！如果确实需要在 GPU 完工后发起新的 CUDA 任务，唯一合法的架构是：在回调内仅将一条极轻量任务令牌推入无锁队列并唤醒一个<strong>独立的外部主机工作线程</strong>，由该外部线程安全发起后续 CUDA 调用。</li>\n</ul>\n<p>最后，从工业级框架实现与双平台对比维度收束全节：</p>\n<ul>\n  <li><strong>PyTorch 事件懒创建与防伪共享池化（<code>CUDAEventPool</code>）：</strong>阅读 <code>pytorch/c10/cuda/CUDAEvent.h</code> 可知，高频多线程并发调用底层事件创建接口开销显著。PyTorch 一方面采取<strong>懒创建（Lazy Creation）</strong>——构造对象时不调驱动接口，直到首次 <code>record(stream)</code> 才按流所属设备绑定创建且默认携带 <code>cudaEventDisableTiming</code>；另一方面引入分设备事件池 <code>CUDAEventPool</code>，借出事件时绑定自定义智能指针删除器以便析构自动归还复用，并且刻意用<strong>硬件缓存行大小对齐（<code>alignas(hardware_destructive_interference_size)</code>）</strong>隔离每张 GPU 的互斥锁与空闲数组，彻底杜绝多卡并发借还事件时的 CPU 缓存行伪共享（False Sharing）！</li>\n  <li><strong>跨平台对照（NVIDIA CUDA Event vs 华为开源昇腾 CANN Event / Notify）：</strong>在昇腾 CANN Runtime 中，同步原语明确演化为清晰的<strong>双轨硬件体系</strong>：单卡内部不同流之间的轻量依赖采用 <strong>Event</strong>（同样具备硬件信号量与计时开关语义）；而面向多卡集群集合通信与片外远端协同，昇腾在硬件 Stars 引擎中专门配备了独立的高速硬件同步原语 <strong>Notify（及计数型 <code>cntnotify</code>）</strong>，允许远端卡通过片间高速互联直接向本地芯片的硬件 Notify 槽位写入脉冲信号唤醒本地流任务，彻底绕开主机 CPU 中转，这将在下卷第 8 章展开源码级剖析。</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"242\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">流上主机回调（LaunchHostFunc）后台线程调度路径与“严禁重入 CUDA API”死锁防线</text>\n\n  <!-- GPU Stream lane -->\n  <rect x=\"22\" y=\"48\" width=\"836\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"36\" y=\"70\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 流执行轨（GPFIFO 硬件序列）：</text>\n  <rect x=\"40\" y=\"78\" width=\"150\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"115\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">1. 前置核函数 K1</text>\n  <line x1=\"190\" y1=\"92\" x2=\"226\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"232\" y=\"78\" width=\"190\" height=\"28\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"327\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. HostFunc 节点 (触发中断)</text>\n\n  <line x1=\"422\" y1=\"92\" x2=\"594\" y2=\"92\" stroke=\"var(--error)\" stroke-width=\"1.6\" stroke-dasharray=\"5 3\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"508\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">回调未返前同流挂起！</text>\n\n  <rect x=\"600\" y=\"78\" width=\"236\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"718\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">4. 收到完成信号后才放行后续核 K2</text>\n\n  <!-- Vertical arrow down to callback thread -->\n  <line x1=\"327\" y1=\"106\" x2=\"327\" y2=\"140\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"650\" y1=\"142\" x2=\"650\" y2=\"108\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Host Callback Thread -->\n  <rect x=\"22\" y=\"144\" width=\"440\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"242\" y=\"166\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">CUDA 驱动内部后台回调线程（持有运行时内部锁）</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">• 合法动作：极轻量释放主机缓冲、写原子计数、唤醒外部工作线程</text>\n  <text x=\"38\" y=\"214\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 绝对禁止：调用任何 CUDA API（立即触发重入死锁或未定义崩溃）</text>\n\n  <line x1=\"462\" y1=\"187\" x2=\"504\" y2=\"187\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"510\" y=\"144\" width=\"348\" height=\"86\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"684\" y=\"166\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">正确解耦范式：外部独立 CPU 线程接力</text>\n  <text x=\"524\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">1. 回调内仅 push 任务至无锁队列并通知条件变量</text>\n  <text x=\"524\" y=\"214\" font-size=\"12\" fill=\"var(--foreground)\">2. 回调微秒级秒返放行 K2，外部线程安全调 CUDA API</text>\n</svg>",
+      "svg_caption": "图 3.3-2：LaunchHostFunc 驱动后台线程执行链路、同流后续阻塞窗口与重入 CUDA API 死锁防线"
+    }
+  ],
+  "sandbox": {
+    "title": "CUDA Event 硬件信号量跨流同步与冷 L2 双事件精确计时动态沙盘",
+    "subtitle": "5 步交互式推演：直击硬件信号量 Release/Acquire 如何在 GPU 芯片内部零 CPU 介入无缝衔接双流，以及生产级冷 L2 基准计时闭环",
+    "steps": [
+      {
+        "badge": "步骤 1 · 信号量释放入队",
+        "title": "生产者流 Stream 1 发射 K1 并插入 EventRecord（Release 命令）",
+        "desc": "主机线程向 Stream 1 发射生产核 K1 后，立刻调用 EventRecord(E1, Stream 1)。注意：该事件按默认同步配置开启 DisableTiming，主机线程仅向 Stream 1 的 GPFIFO 末尾压入一条硬件信号量释放指令即刻返回。",
+        "metrics": [
+          {
+            "label": "硬件信号量 E1 值",
+            "value": "0 (未就绪)",
+            "tone": "warning"
+          },
+          {
+            "label": "计时标志配置",
+            "value": "DisableTiming ✓",
+            "tone": "success"
+          },
+          {
+            "label": "CPU 阻塞时长",
+            "value": "0 μs (全异步)",
+            "tone": "success"
+          },
+          {
+            "label": "GPFIFO 写入指令",
+            "value": "SEM_RELEASE",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：K1 正在 Stream 1 执行，SEM_RELEASE 静静排在 K1 之后，保证结果全部落盘才释放信号量。",
+        "points": [
+          "EventRecord 绝不会在 CPU 端立刻把信号量置 1，而是严格服从 Stream 1 内部的 FIFO 序。",
+          "关闭时间戳采集（DisableTiming）消除了硬件额外读时钟寄存器与写时间戳槽的同步开销。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 1：生产者流 Stream 1 发射核函数 K1 并插入 EventRecord（硬件信号量 Release）</text>\n\n  <rect x=\"24\" y=\"50\" width=\"210\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"129\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">CPU 主机线程</text>\n  <text x=\"129\" y=\"96\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 发 K1 至 Stream 1</text>\n  <text x=\"129\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② Record(E1, Stream 1)</text>\n\n  <line x1=\"234\" y1=\"88\" x2=\"288\" y2=\"88\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"294\" y=\"50\" width=\"330\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"459\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Stream 1 硬件队列（GPFIFO）</text>\n  <rect x=\"310\" y=\"82\" width=\"136\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"378\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">K1 (计算激活值)</text>\n  <rect x=\"454\" y=\"82\" width=\"154\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.18\" stroke=\"var(--warning)\"/>\n  <text x=\"531\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SEM_RELEASE(E1=1)</text>\n\n  <rect x=\"646\" y=\"50\" width=\"210\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"751\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">硬件信号量 E1 内存字</text>\n  <text x=\"751\" y=\"104\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"800\" fill=\"var(--warning)\">当前值 = 0 (未就绪)</text>\n\n  <rect x=\"20\" y=\"148\" width=\"840\" height=\"62\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"172\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核心认知：EventRecord 也是完全异步的！它只是向流尾写入一条“等 K1 彻底算完后再将信号量写 1”的硬件指令</text>\n  <text x=\"440\" y=\"194\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">创建同步事件时默认启用 DisableTiming，硬件无需采集额外时钟，省去不必要的时间戳落盘延迟</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 硬件等待入队",
+        "title": "消费者流 Stream 2 发射 StreamWaitEvent(E1) 与 K2，主机零停顿",
+        "desc": "主机线程毫不犹豫地向 Stream 2 发射前置独立核 P0、跨流等待指令 StreamWaitEvent(S2, E1) 以及依赖 K1 输出的消费核 K2。驱动向 Stream 2 的 GPFIFO 写入硬件 SEM_ACQUIRE 指令后瞬间返回，CPU 立刻奔赴下一微批次的发射。",
+        "metrics": [
+          {
+            "label": "主机发射状态",
+            "value": "全速前冲 (零气泡)",
+            "tone": "success"
+          },
+          {
+            "label": "Stream 2 队列状态",
+            "value": "P0 → ACQUIRE → K2",
+            "tone": "primary"
+          },
+          {
+            "label": "PCIe 往返中断数",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "是否阻挡 P0 启动",
+            "value": "否 (排在 Wait 之前)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：双流 DAG 依赖关系已在 GPU 硬件队列中完整搭建完毕，主机 CPU 彻底解放。",
+        "points": [
+          "对比 EventSynchronize：若此处在 CPU 端阻塞等待 E1，不仅拖慢了 K2 的发射，还连带阻塞了无关的下一微批次发射。",
+          "排在 StreamWaitEvent 之前的独立核 P0 完全不受 E1 约束，立刻与 K1 并发运行。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 2：消费者流 Stream 2 发射 StreamWaitEvent(E1) 与 K2——CPU 瞬间返回毫不停顿！</text>\n\n  <rect x=\"24\" y=\"50\" width=\"220\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"134\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CPU 主机线程（零阻塞）</text>\n  <text x=\"134\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ WaitEvent(S2, E1)</text>\n  <text x=\"134\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">④ 发 K2 至 Stream 2</text>\n  <text x=\"134\" y=\"152\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">已全速发射下一微批次！</text>\n\n  <line x1=\"244\" y1=\"112\" x2=\"288\" y2=\"112\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"294\" y=\"50\" width=\"562\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"575\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">GPU 双流硬件队列实时快照</text>\n\n  <text x=\"310\" y=\"104\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Stream 1:</text>\n  <rect x=\"380\" y=\"86\" width=\"170\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.20\" stroke=\"var(--primary)\"/>\n  <text x=\"465\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">K1 (SM 正在计算)</text>\n  <rect x=\"558\" y=\"86\" width=\"160\" height=\"28\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"638\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">SEM_RELEASE(E1=1)</text>\n\n  <text x=\"310\" y=\"148\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Stream 2:</text>\n  <rect x=\"380\" y=\"130\" width=\"130\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"445\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">前置独立核 P0</text>\n  <rect x=\"518\" y=\"130\" width=\"156\" height=\"28\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"596\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">SEM_ACQUIRE(E1==1)</text>\n  <rect x=\"682\" y=\"130\" width=\"156\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"760\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">K2 (消费 K1 输出)</text>\n\n  <rect x=\"20\" y=\"192\" width=\"840\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">StreamWaitEvent 仅向 Stream 2 压入硬件 Acquire 指令，主机线程绝不停车等待，彻底消除 Host Bubble</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 硬件前端自旋守门",
+        "title": "Stream 2 完成 P0，在 Acquire 处由 GPU 前端硬件守候 E1",
+        "desc": "Stream 2 上的前置独立核 P0 率先跑完。GPU 前端调度器读到 SEM_ACQUIRE(E1==1) 指令，探测内存中的硬件信号量仍为 0，于是原地挂起 Stream 2 的进一步派发，绝不让 K2 提前抢跑读到半成品脏数据。",
+        "metrics": [
+          {
+            "label": "Stream 1 K1 进度",
+            "value": "80% 执行中",
+            "tone": "primary"
+          },
+          {
+            "label": "Stream 2 状态",
+            "value": "前端硬件等待 E1",
+            "tone": "warning"
+          },
+          {
+            "label": "CPU 介入程度",
+            "value": "0% (毫无惊动)",
+            "tone": "success"
+          },
+          {
+            "label": "卡上其他无关流",
+            "value": "照常全速并发",
+            "tone": "success"
+          }
+        ],
+        "status_line": "硬件守门：数据竞争被硬件信号量彻底杜绝，且无需中断主机操作系统，其他硬件队列不受丝毫牵连。",
+        "points": [
+          "如果此时有 Stream 3 也在等待同一枚 E1，多条消费者流可以安全共享同一个信号量条件。",
+          "与全设备同步不同，只有被显式挂上 Acquire 指令的 Stream 2 暂停推进。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 3：GPU 硬件自编排——Stream 2 跑完前置独立核 P0，在 Acquire 处自动硬件自旋等待 E1</text>\n\n  <text x=\"26\" y=\"78\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Stream 1</text>\n  <line x1=\"106\" y1=\"74\" x2=\"852\" y2=\"74\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <rect x=\"116\" y=\"58\" width=\"330\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"281\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">K1 仍在执行（已完成 80%，即将落盘结果）</text>\n\n  <text x=\"26\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Stream 2</text>\n  <line x1=\"106\" y1=\"134\" x2=\"852\" y2=\"134\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <rect x=\"116\" y=\"118\" width=\"170\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"201\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">前置独立核 P0 (已完工)</text>\n  <rect x=\"294\" y=\"118\" width=\"152\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.20\" stroke=\"var(--warning)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"370\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">硬件轮询 E1==1 ?</text>\n  <rect x=\"454\" y=\"118\" width=\"190\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"549\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">K2 待命（零数据竞争）</text>\n\n  <rect x=\"668\" y=\"58\" width=\"180\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"758\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">信号量 E1 = 0</text>\n  <text x=\"758\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">完全不中断 CPU！</text>\n  <text x=\"758\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不影响其他流并发运行</text>\n\n  <rect x=\"20\" y=\"192\" width=\"840\" height=\"24\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">硬件前端仅暂停 Stream 2 自身的命令推进；Stream 3/4 等其他无关硬件队列照常满速派发</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 微秒级设备自唤醒",
+        "title": "K1 完工并写入 E1 ← 1，GPU 前端瞬时放行 Stream 2 的 K2",
+        "desc": "Stream 1 的 K1 全部线程块执行完毕且显存写回全局可见后，硬件引擎自动执行 SEM_RELEASE 将信号量 E1 置 1。Stream 2 的硬件前端瞬间捕获状态翻转，无需任何 CPU 介入，在 1~2 微秒内直接把 K2 派发上 SM！",
+        "metrics": [
+          {
+            "label": "硬件信号量 E1 值",
+            "value": "1 (已就绪 ✓)",
+            "tone": "success"
+          },
+          {
+            "label": "跨流交接唤醒延迟",
+            "value": "< 2 μs (纯设备侧)",
+            "tone": "success"
+          },
+          {
+            "label": "K1→K2 内存可见性",
+            "value": "硬件严格保证 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "主机中断开销",
+            "value": "0 μs",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "无缝交接：K2 瞬间上 SM 安全消费 K1 的输出张量，跨流同步效率达到物理极限！",
+        "points": [
+          "相比主机 EventSynchronize 动辄 15~50 微秒的 PCIe 中断与线程唤醒开销，纯设备侧硬件信号量压缩了一个数量级以上。",
+          "该机制同时也是 CUDA Graph 捕获跨流分叉（Fork）与汇聚（Join）DAG 拓扑的核心基石。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 4：K1 完工并释放硬件信号量（E1 ← 1），GPU 前端微秒级瞬时唤醒 Stream 2 的 K2！</text>\n\n  <text x=\"26\" y=\"78\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Stream 1</text>\n  <line x1=\"106\" y1=\"74\" x2=\"852\" y2=\"74\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <rect x=\"116\" y=\"58\" width=\"270\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"251\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">K1 执行完毕 (写结果全局可见)</text>\n  <rect x=\"392\" y=\"58\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"456\" y=\"77\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">写入 E1 = 1 ✓</text>\n\n  <path d=\"M 456 88 L 456 116\" fill=\"none\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n\n  <text x=\"26\" y=\"138\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Stream 2</text>\n  <line x1=\"106\" y1=\"134\" x2=\"852\" y2=\"134\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <rect x=\"116\" y=\"118\" width=\"170\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"201\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">前置独立核 P0</text>\n  <rect x=\"292\" y=\"118\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"367\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Acquire 放行 ✓</text>\n  <rect x=\"448\" y=\"118\" width=\"276\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.24\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"586\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">K2 立刻上 SM 安全消费 K1 产出！</text>\n\n  <rect x=\"738\" y=\"58\" width=\"114\" height=\"90\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"795\" y=\"86\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">E1 = 1</text>\n  <text x=\"795\" y=\"110\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">延迟 &lt; 2 μs</text>\n  <text x=\"795\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">零 PCIe 往返</text>\n\n  <rect x=\"20\" y=\"192\" width=\"840\" height=\"24\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">全链路在 GPU 硬件芯片内部闭环完成，既满足严格内存可见性，又免去了高达数十微秒的主机中断往返</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 生产级精确计时闭环",
+        "title": "冷 L2 只读冲刷 ＋ 双计时 Event ＋ CUDA Graph 批量降噪测速",
+        "desc": "当需要对核心算子进行微秒级精准压测时（参考 SGLang timing.py）：必须专门创建开启计时的双事件（tic/toc），先用 5 倍 L2 容量的缓冲区只读归约冲刷冷缓存，再将轮转张量的批量迭代捕获进 CUDA Graph，双事件包裹重放后同步取均值！",
+        "metrics": [
+          {
+            "label": "计时事件标志",
+            "value": "enable_timing=True",
+            "tone": "primary"
+          },
+          {
+            "label": "L2 冲刷方式",
+            "value": "5×L2 只读 sum()",
+            "tone": "success"
+          },
+          {
+            "label": "发射墙消除手段",
+            "value": "Graph 批量重放",
+            "tone": "success"
+          },
+          {
+            "label": "结算前提铁律",
+            "value": "先 sync 再取差值",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "测速收官：同步事件禁用计时省开销，压测事件开启计时＋冷 L2＋图重放榨出真实硬件算力耗时！",
+        "points": [
+          "冲刷 L2 切忌使用大面积写操作（如 memset/zero），否则在途写回流量会在测试核启动后污染 HBM 带宽。",
+          "最后必须调用 stream.synchronize() 或 toc.synchronize() 后，再计算 tic.elapsed_time(toc) / loop_count。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 5：生产级精确微基准计时闭环（冷 L2 只读冲刷 ＋ 双 Event ＋ Graph 批量重放）</text>\n\n  <rect x=\"24\" y=\"56\" width=\"144\" height=\"76\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"96\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 预热 ＋ L2 冲刷</text>\n  <text x=\"96\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">5×L2 缓冲只读求和</text>\n  <text x=\"96\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无在途写回噪声</text>\n\n  <line x1=\"168\" y1=\"94\" x2=\"196\" y2=\"94\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"202\" y=\"56\" width=\"128\" height=\"76\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"266\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② tic.record()</text>\n  <text x=\"266\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">enable_timing=True</text>\n  <text x=\"266\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">打入 GPU 硬件时钟</text>\n\n  <line x1=\"330\" y1=\"94\" x2=\"358\" y2=\"94\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"364\" y=\"56\" width=\"166\" height=\"76\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"447\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ Graph 批量重放</text>\n  <text x=\"447\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">循环 N 次 ＋ 张量轮转</text>\n  <text x=\"447\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">消除 CPU 发射墙误差</text>\n\n  <line x1=\"530\" y1=\"94\" x2=\"558\" y2=\"94\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"564\" y=\"56\" width=\"128\" height=\"76\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"628\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ toc.record()</text>\n  <text x=\"628\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">＋ stream.sync()</text>\n  <text x=\"628\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">确保双事件全部落盘</text>\n\n  <line x1=\"692\" y1=\"94\" x2=\"720\" y2=\"94\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"726\" y=\"56\" width=\"130\" height=\"76\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"791\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">⑤ 精确单次耗时</text>\n  <text x=\"791\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">elapsed(tic,toc)</text>\n  <text x=\"791\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">÷ loop_count</text>\n\n  <rect x=\"20\" y=\"156\" width=\"840\" height=\"54\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.08\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">SGLang 基准框架实证：仅对计时事件开启 enable_timing=True；常规跨流同步一律沿用默认 DisableTiming 省开销！</text>\n  <text x=\"440\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">在调用 elapsed_time 之前必须通过 synchronize() 确保 toc 已彻底完成，否则会抛出 cudaErrorNotReady 异常</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底建立起 Event 硬件信号量、DisableTiming 治理、事件池防伪共享以及冷 L2 精确计时的系统模型后，我们来真实精读 PyTorch 底层头文件 c10/cuda/CUDAEvent.h 与 SGLang 生产级微基准框架 timing.py 的关键源码。",
+    "dictionary": [
+      {
+        "concept": "默认禁用计时的轻量 Event 封装",
+        "symbol": "CUDAEvent::flags_ = cudaEventDisableTiming",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "note": "PyTorch 事件默认开启禁用计时标志并采用懒创建，直到首次 record() 才按目标流所属卡号创建底层事件，避免无谓开销与跨卡上下文污染。"
+      },
+      {
+        "concept": "设备侧非阻塞跨流等待原语",
+        "symbol": "CUDAEvent::block() → cudaStreamWaitEvent",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "note": "向目标流压入硬件信号量等待指令（图捕获模式下自动切换 cudaEventWaitExternal/Default），主机线程立即返回绝不阻塞。"
+      },
+      {
+        "concept": "非阻塞状态轮询与粘滞错误清除",
+        "symbol": "CUDAEvent::query() → cudaEventQuery",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "note": "瞬时检测事件信号量是否就绪；捕获 cudaErrorNotReady 后主动调用 cudaGetLastError() 清除粘滞状态并返回 false。"
+      },
+      {
+        "concept": "分设备防伪共享事件对象池",
+        "symbol": "CUDAEventPool / alignas(hardware_destructive_interference_size)",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "note": "为每张 GPU 维护缓存行对齐的独立互斥锁与事件向量，借助 unique_ptr 自定义删除器实现零销毁自动归还，规避高频并发创建开销。"
+      },
+      {
+        "concept": "冷 L2 只读冲刷与双事件图重放计时",
+        "symbol": "_L2FlushBuffer / _do_bench_internal_graph",
+        "file": "sglang/python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "note": "开辟 5 倍 L2 缓冲只读 sum() 清空冷缓存（规避写回在途噪声），使用 enable_timing=True 的 tic/toc 包裹 CUDA Graph 批量重放精准测速。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · PyTorch CUDAEvent 信号量与懒创建",
+        "title": "CUDAEvent 默认 DisableTiming、懒创建、非阻塞 query 与跨流 block",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "lines": "L101-L191, L245-L269",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>深度学习框架中大量事件仅用于跨流依赖与显存块回收探测，如果默认开启计时或在构造时立即绑定当前卡，既会引入额外时间戳硬件成本，又容易在多卡环境下意外在错误设备上触发主上下文初始化。</p><p><strong>核心设计逻辑：</strong>（1）成员变量默认将 <code>flags_</code> 初始化为 <code>cudaEventDisableTiming</code>，且构造函数不创建底层句柄，推迟到首次 <code>record(stream)</code> 时根据流所属的 <code>stream.device_index()</code> 懒创建；（2）<code>block(stream)</code> 封装 <code>cudaStreamWaitEvent</code> 实现纯设备侧跨流等待，并在 CUDA Graph 捕获期间智能注入外部同步标志；（3）<code>query()</code> 遵循与流查询相同的铁律——遇到 <code>cudaErrorNotReady</code> 必须立刻调用 <code>cudaGetLastError()</code> 清理错误状态。</p>",
+        "code": "// 1. 非阻塞轮询事件完成状态：绝不挂起主机线程，遇 NotReady 主动清粘滞错误\nbool query() const {\n  if (!is_created_) {\n    return true;                                                   // 从未记录过的空事件默认视为已完成\n  }\n  cudaError_t err = cudaEventQuery(event_);                        // 瞬间读取硬件信号量内存状态字\n  if (err == cudaSuccess) {\n    return true;                                                   // 信号量已释放，前置 GPU 操作全完工\n  } else if (err != cudaErrorNotReady) {\n    C10_CUDA_CHECK(err);                                           // 遇真实异步硬件错误则立刻抛异常\n  } else {\n    (void)cudaGetLastError();                                      // 清除 NotReady 粘滞错误，防误伤后续调用\n  }\n  return false;\n}\n\n// 2. 异步向生产者流压入硬件信号量释放指令（懒创建绑定流所属设备）\nvoid record(const CUDAStream& stream) {\n  if (!is_created_) {\n    createEvent(stream.device_index());                            // 首次记录时才按流的卡号懒创建底层 Event\n  }\n  TORCH_CHECK(device_index_ == stream.device_index(), \"Event device mismatch\");\n  CUDAGuard guard(device_index_);                                  // 切卡保护\n  unsigned int flags = (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=\n                            c10::cuda::CaptureStatus::None && external_)\n      ? cudaEventRecordExternal : cudaEventRecordDefault;          // 图捕获模式自动适配外部事件语义\n  C10_CUDA_CHECK(cudaEventRecordWithFlags(event_, stream, flags)); // 向流尾写入 SEM_RELEASE 指令\n  was_recorded_ = true;\n}\n\n// 3. 设备侧非阻塞跨流等待：向消费者流压入硬件信号量 Acquire 指令，CPU 立即返回！\nvoid block(const CUDAStream& stream) {\n  if (is_created_) {\n    CUDAGuard guard(stream.device_index());                        // 切至消费者流所属设备（支持跨卡等待）\n    unsigned int flags = (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=\n                              c10::cuda::CaptureStatus::None && external_)\n        ? cudaEventWaitExternal : cudaEventWaitDefault;\n    C10_CUDA_CHECK(cudaStreamWaitEvent(stream, event_, flags));    // 纯 GPU 端硬件等待，零 CPU 气泡\n  }\n}\n\n// 4. 默认关闭时间戳记录：同步型事件省去硬件时钟开销\nunsigned int flags_ = cudaEventDisableTiming;                      // PyTorch 黄金默认配置"
+      },
+      {
+        "tab_label": "卡片 2 · 计时校验与防伪共享 CUDAEventPool",
+        "title": "elapsed_time 严苛前置检查与缓存行对齐的多卡事件池 CUDAEventPool",
+        "file": "pytorch/c10/cuda/CUDAEvent.h",
+        "lines": "L193-L226, L294-L368",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>（1）开发者常误对默认 <code>DisableTiming</code> 事件调用耗时计算，或未同步就直接读耗时导致静默失败；（2）在多卡高频异步调度中，并发调用 <code>cudaEventCreate</code> 驱动成本极高，且多线程争用相邻设备的池结构体极易触发 CPU L1/L2 缓存行伪共享（False Sharing）。</p><p><strong>核心设计逻辑：</strong><code>elapsed_time()</code> 先后严检“均未禁用计时 → 均已记录创建 → 均已完成 <code>query()</code>”三道门槛再调 <code>cudaEventElapsedTime</code>；<code>CUDAEventPool</code> 为每张 GPU 准备独立 <code>PerDevicePool</code>，通过 <code>alignas(c10::hardware_destructive_interference_size)</code> 按 64 字节缓存行强制对齐隔离，并用自定义 <code>unique_ptr</code> 删除器在事件离开作用域时自动归还池中零成本复用。</p>",
+        "code": "// 1. 硬件精确计时结算：三道硬性前置校验防误用\nfloat elapsed_time(const CUDAEvent& other) const {\n  TORCH_CHECK_VALUE(\n      !(flags_ & cudaEventDisableTiming) && !(other.flags_ & cudaEventDisableTiming),\n      \"Both events must be created with argument 'enable_timing=True'.\"); // 必须双双开启硬件时间戳\n  TORCH_CHECK_VALUE(\n      is_created_ && other.isCreated(),\n      \"Both events must be recorded before calculating elapsed time.\");   // 必须均已入流记录\n  TORCH_CHECK(\n      query() && other.query(),\n      \"Both events must be completed before calculating elapsed time.\");  // 必须均已完工（先同步！）\n\n  float time_ms = 0;\n  CUDAGuard guard(device_index_);                                         // 切至事件所属设备防建多余上下文\n  C10_CUDA_CHECK(cudaEventElapsedTime(&time_ms, event_, other.event_));   // 读取 GPU 硬件时钟精确差值(ms)\n  return time_ms;\n}\n\n// 2. 分设备线程安全事件池：规避高频并发 cudaEventCreate 开销与缓存行伪共享\nclass CUDAEventPool {\n public:\n  using Event = std::unique_ptr<c10::cuda::CUDAEvent, std::function<void(c10::cuda::CUDAEvent*)>>;\n\n  Event get(const DeviceIndex device) {\n    auto& pool = pools_[device];\n    // 自定义 RAII 删除器：用户用完释放智能指针时，不真销毁底层事件，而是加锁归还至原设备池！\n    auto destructor = [&pool](CUDAEvent* event) noexcept {\n      if (event != nullptr) {\n        std::lock_guard<std::mutex> lock(pool.mutex_);\n        pool.event_pool_.emplace_back(event);\n      }\n    };\n    {\n      std::lock_guard<std::mutex> lock(pool.mutex_);\n      if (!pool.event_pool_.empty()) {\n        auto event = std::move(pool.event_pool_.back());           // O(1) 复用池中既有事件\n        pool.event_pool_.pop_back();\n        return Event(event.release(), destructor);\n      }\n    }\n    return Event(std::make_unique<CUDAEvent>().release(), destructor); // 池空时按需新建并托管归还\n  }\n\n private:\n  // 关键微架构优化：按 CPU 硬件缓存行边界（通常 64B）对齐，彻底消除多卡并发借还时的伪共享！\n  struct alignas(c10::hardware_destructive_interference_size) PerDevicePool {\n    alignas(c10::hardware_destructive_interference_size) std::mutex mutex_;\n    std::vector<std::unique_ptr<CUDAEvent>> event_pool_;\n  };\n  std::vector<PerDevicePool> pools_;\n};"
+      },
+      {
+        "tab_label": "卡片 3 · SGLang 冷 L2 ＋ 双事件图重放精确计时",
+        "title": "SGLang 生产级微基准计时框架：只读冲刷 L2 与双计时 Event 包裹 Graph 重放",
+        "file": "sglang/python/sglang/kernels/jit/benchmark/marker/timing.py",
+        "lines": "L81-L92, L168-L188, L256-L260",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>直接用 Python 墙钟测微秒级融合核函数，会同时遭受 CPU 异步发射失真、热 L2 缓存虚高带宽以及宿主发射墙三大误差污染。</p><p><strong>核心设计逻辑：</strong>（1）<code>_L2FlushBuffer</code> 开辟 <code>5 × l2_cache_bytes</code> 缓冲区，且注释明确警告<strong>只做只读归约 <code>self.buffer.sum()</code> 而非写清零</strong>，防止滞留写回流量污染下一个核函数的 HBM 访存带宽；（2）在 <code>do_bench</code> 入口调用 <code>stream.wait_stream(old_current_stream)</code>（底层正是 <code>EventRecord</code> ＋ <code>StreamWaitEvent</code> 硬件信号量！）安全承接上游张量初始化；（3）将 <code>loop_count</code> 次轮转不同输入副本的核调用捕获入 CUDA Graph，预热后用 <code>enable_timing=True</code> 的 <code>tic</code>/<code>toc</code> 双事件夹住 <code>graph.replay()</code>，经 <code>stream.synchronize()</code> 落盘后除以 <code>loop_count</code> 得到纳秒级稳定单核耗时。</p>",
+        "code": "# 1. 冷 L2 缓存冲刷器：开辟 5 倍 L2 容量的缓冲区，采用纯只读求和操作逐出缓存\nclass _L2FlushBuffer:\n    def __init__(self) -> None:\n        device = torch.device(f\"cuda:{torch.cuda.current_device()}\")\n        l2_size = current_arch().l2_cache_bytes                    # 查询当前 GPU 架构物理 L2 缓存字节数\n        safe_size = int(l2_size * _L2_SAFE_RATIO)                  # 保守取 5 倍 L2 容量覆盖 LRU 渐进逐出与组相联\n        self.buffer = torch.empty(safe_size // 8, device=device, dtype=torch.int64)\n\n    def flush_l2_cache(self) -> None:\n        # 关键系统细节：绝不能用大量写操作冲刷 L2，否则在途脏行写回会与下一核竞争显存总线！\n        # 纯只读 sum() 既逐出 L2 旧数据，又不会制造额外在途写噪声\n        self.buffer.sum()\n\n# 2. 图捕获批量降噪 ＋ GPU 硬件双事件精准计时主循环\n    with graph_context:\n        with torch.cuda.graph(graph, stream=stream):               # 捕获 loop_count 次轮转张量调用，消除发射墙\n            for i in range(loop_count):\n                args = input_args_list[i % rotate_count]           # 轮换多份输入副本防止图内循环命中热 L2\n                kwargs = input_kwargs_list[i % rotate_count]\n                fn(*args, **kwargs)\n\n    graph.replay()                                                 # 先预热重放 1 次，稳定频率与运行态\n    tic = torch.cuda.Event(enable_timing=True)                     # 显式关闭 DisableTiming，开启硬件时钟！\n    toc = torch.cuda.Event(enable_timing=True)\n    for _ in range(max(replay_iters // loop_count, 10)):\n        buffer.flush_l2_cache()                                    # 每轮前只读冲刷 L2 确保冷缓存基线\n        sync_multigpu_fn()                                         # 多卡基准前做 GPU 端同步对齐\n        tic.record(stream)                                         # 写入起点硬件时间戳信号量\n        graph.replay()                                             # 极速单次重放整图（屏蔽 CPU 发射开销）\n        toc.record(stream)                                         # 写入终点硬件时间戳信号量\n        stream.synchronize()                                       # 阻塞等待终点事件落盘（elapsed_time 前提！）\n        result.append(tic.elapsed_time(toc) / loop_count)          # 读取精确硬件耗时并折算单次执行均时"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "调用事件记录接口（cudaEventRecord）时，主机 CPU 线程会立即原地阻塞，直到目标流之前发射的所有核函数全部执行完毕才返回。",
+        "ans": "F",
+        "ok": "精准！EventRecord 完全是主机侧异步操作，它仅仅向流尾压入一条硬件信号量释放指令（SEM_RELEASE）并立刻返回。",
+        "bad": "切记：cudaEventRecord 绝不阻塞 CPU！它只是往流的 GPFIFO 末尾排队写入一条异步硬件信号量释放命令。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "使用 cudaStreamWaitEvent 建立流 2 对流 1 某事件的依赖时，主机 CPU 线程不会阻塞，等待逻辑完全在 GPU 硬件前端按信号量自动完成。",
+        "ans": "T",
+        "ok": "完全正确！这就是设备侧非阻塞跨流同步的核心优势——零 Host 发射气泡、纯 GPU 硬件微秒级自唤醒。",
+        "bad": "正确！cudaStreamWaitEvent 只向消费者流写入硬件 Acquire 指令并立即返回 CPU，真正阻塞 CPU 的是 cudaEventSynchronize。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "若要将一个 CUDA Event 导出为跨进程 IPC 句柄（cudaEventInterprocess）供另一进程同步使用，可以同时开启高精度计时功能以便跨进程统计耗时。",
+        "ans": "F",
+        "ok": "细节满分！CUDA 硬性规定跨进程 IPC 事件（cudaEventInterprocess）必须同时组合指定 cudaEventDisableTiming 标志，禁止携带计时功能。",
+        "bad": "注意硬性规范：跨进程事件必须搭配 cudaEventDisableTiming 使用，不支持跨进程硬件时间戳差值计算。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 GPU 微基准测试中，为了清空 L2 缓存避免热缓存干扰，向大块显存缓冲区写入大量零值通常比只读归约（如 sum）更加干净准确。",
+        "ans": "F",
+        "ok": "洞悉底层缓存机制！大量写操作会产生在途脏行写回（In-flight Writebacks），可能延绵至被测核函数启动后继续抢占显存带宽；SGLang 专门采用纯只读 sum() 冲刷 L2。",
+        "bad": "恰恰相反！大量写操作会在测试核启动时留下在途脏行写回噪声，纯只读大缓冲遍历（如 SGLang 的 buffer.sum()）才是更干净的冷 L2 冲刷方案。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "通过 cudaLaunchHostFunc 注册到流上的主机回调函数，可以在回调体内部安全地调用 cudaMalloc 或 cudaEventRecord 来异步续发下一轮 GPU 任务。",
+        "ans": "F",
+        "ok": "死锁红线牢记于心！LaunchHostFunc 由驱动后台回调线程执行，内部直接或间接调用任何 CUDA API 都会触发重入死锁或未定义行为。",
+        "bad": "绝对红线！主机回调函数内严禁直接或间接调用任何 CUDA API，否则将触发不可恢复的重入死锁！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "PyTorch 的 CUDAEvent 对象在默认构造时会开启 cudaEventDisableTiming 标志，并且推迟到首次调用 record(stream) 时才真正向驱动申请底层事件句柄。",
+        "ans": "T",
+        "ok": "源码细节 100% 准确！默认禁用计时省开销，懒创建则确保事件自动绑定至首次记录流所在的 GPU，避免多卡误建多余上下文。",
+        "bad": "正确！阅读 pytorch/c10/cuda/CUDAEvent.h 可直接印证：默认 flags_ = cudaEventDisableTiming，且 is_created_ 初始为 false，首次 record 才创建。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 CUDA Event 硬件信号量的重复记录与一对多跨流等待特性，以下表述最准确的是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 一枚 Event 被流 1 记录后，最多只能被另一条流调用一次 StreamWaitEvent，第二次等待会报错"
+          },
+          {
+            "v": "B",
+            "t": "B. 一枚 Event 被流 1 记录后，可以被多条不同消费者流（甚至跨同机多张 GPU）同时调用 StreamWaitEvent，实现 DAG 扇出依赖"
+          },
+          {
+            "v": "C",
+            "t": "C. 一旦向流 1 记录了某枚 Event，即使流 1 前序任务已完成，也绝不能在后续迭代中重复对该 Event 调用 Record"
+          },
+          {
+            "v": "D",
+            "t": "D. Event 信号量只保证控制流先后启动，绝不保证生产者核对全局显存的写入对消费者核可见"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "完全正确！单枚 Event 可被多流甚至跨卡安全等待（扇出同步），支持在旧依赖完成后重复 Record 复用，且严格保证生产者全局显存写入可见性。",
+        "bad": "正确答案为 B。Event 支持多消费者扇出等待与复用重记录，且硬件信号量 Release 严格保证前序所有全局显存写对等待者可见。"
+      },
+      {
+        "id": "mc2",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "【看图诊病】如图所示，工程师用 CPU 墙钟测得一个 1.2 ms 核函数耗时仅为 0.008 ms。下列关于该误差根因以及改用双 CUDA Event 计时的必备前提，说法完全正确的是（ ）。",
+        "svg": "<svg viewBox=\"0 0 820 175\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"167\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"26\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">看图诊病：某工程师用 Python 测量一个真实耗时 1.2 ms 的 GPU 核函数，写出如下时序链路</text>\n\n  <rect x=\"24\" y=\"46\" width=\"160\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"104\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">t0 = CPU 墙钟起点</text>\n  <text x=\"104\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">time.perf_counter()</text>\n\n  <line x1=\"184\" y1=\"68\" x2=\"216\" y2=\"68\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"222\" y=\"46\" width=\"180\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"312\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">异步发射核函数 K1</text>\n  <text x=\"312\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅入队耗时 0.008 ms</text>\n\n  <line x1=\"402\" y1=\"68\" x2=\"434\" y2=\"68\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"440\" y=\"46\" width=\"160\" height=\"44\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"520\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">t1 = CPU 墙钟终点</text>\n  <text x=\"520\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（未调用任何同步！）</text>\n\n  <line x1=\"600\" y1=\"68\" x2=\"632\" y2=\"68\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"638\" y=\"46\" width=\"158\" height=\"44\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"717\" y=\"65\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">输出：0.008 ms ?!</text>\n  <text x=\"717\" y=\"83\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">严重偏离 1.2 ms</text>\n\n  <rect x=\"24\" y=\"108\" width=\"772\" height=\"44\" rx=\"6\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">问题：造成测得耗时缩水 150 倍的直接根因是什么？若改用双 CUDA Event 计时，哪项配置遗漏同样会导致报错？</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 根因是核函数发射为主机异步操作，未同步导致墙钟仅测到入队开销；改用双 Event 计时时必须关闭 DisableTiming（即开启计时）且取差前先同步终点事件"
+          },
+          {
+            "v": "B",
+            "t": "B. 根因是 GPU 主频太高导致 1.2 ms 被加速成了 0.008 ms；改用双 Event 计时必须开启 DisableTiming 以减少测量抖动"
+          },
+          {
+            "v": "C",
+            "t": "C. 根因是 Python 墙钟精度不够；只要换成 C++ 高精度墙钟，不加同步也能测出准确的 1.2 ms"
+          },
+          {
+            "v": "D",
+            "t": "D. 改用双 Event 计时后，无需调用任何 synchronize 接口，在 toc.record() 下一行立刻调 elapsed_time 就能拿到 1.2 ms"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "诊断与处方双双满分！异步发射不加同步只测到入队耗时；用 GPU 双 Event 计时必须开启计时（不带 DisableTiming）并在调用 elapsed_time 前同步终点事件！",
+        "bad": "正确答案为 A。B 错在 DisableTiming 会禁止计时直接报错；C 错在任何语言的 CPU 墙钟不同步都只测到入队；D 错在未完工调 elapsed_time 会报 cudaErrorNotReady。"
+      },
+      {
+        "id": "mc3",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在推理引擎的异步显存池中，每当张量在消费者流 B 中不再被需要时，框架在其后记录一枚事件 E。当后续分配请求试图复用该显存块时，为了绝不阻塞主发射线程、仅快速探测消费者流 B 是否已读完，最应调用的原语是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. cudaDeviceSynchronize()"
+          },
+          {
+            "v": "B",
+            "t": "B. cudaEventSynchronize(E)"
+          },
+          {
+            "v": "C",
+            "t": "C. cudaEventQuery(E)（若返回 cudaErrorNotReady 则清粘滞错误并跳过该块）"
+          },
+          {
+            "v": "D",
+            "t": "D. cudaLaunchHostFunc() 在回调里直接调用 cudaFree()"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "极其地道！这正是 PyTorch CUDACachingAllocator 处理跨流事件回收的真实策略：用非阻塞 cudaEventQuery 探测，未就绪则暂不回收、绝不卡主线程！",
+        "bad": "正确答案为 C。A/B 会阻塞主发射线程破坏异步吞吐；D 在回调中调用 CUDA API 直接引发重入死锁！"
+      },
+      {
+        "id": "mc4",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于 CUDA Event 创建标志 `cudaEventDisableTiming` 与 `cudaEventBlockingSync` 的系统权衡，以下说法正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 纯跨流同步场景开启 DisableTiming 可关闭硬件时间戳采样，从而降低事件记录与同步延迟"
+          },
+          {
+            "v": "B",
+            "t": "B. 开启 BlockingSync 后，调用 EventSynchronize 时主机线程会让出 CPU 进入休眠而非自旋忙等，能显著降低 CPU 占用率"
+          },
+          {
+            "v": "C",
+            "t": "C. 开启 BlockingSync 后，主机从同步返回时的唤醒延迟通常会比默认自旋等待（Spin-Wait）更低"
+          },
+          {
+            "v": "D",
+            "t": "D. 对同时指定了 DisableTiming 的两个事件调用 cudaEventElapsedTime 会直接返回错误"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "全对拿下！C 正好说反：BlockingSync 用“数十微秒中断休眠唤醒延迟”换取“极低 CPU 占用率”，而默认自旋等待才是延迟最低但最耗 CPU 核的策略！",
+        "bad": "正确答案为 A、B、D。C 错误：休眠等中断涉及操作系统内核调度切换，唤醒延迟显著高于默认自旋忙等。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于使用 `cudaLaunchHostFunc` 在流上插入主机回调的运行时行为与工程规范，以下说法正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 在主机回调函数执行完毕返回之前，同一条流中排在该回调之后发射的 GPU 任务将被阻塞挂起"
+          },
+          {
+            "v": "B",
+            "t": "B. 主机回调函数由 CUDA 驱动维护的内部后台线程调用，而非调用 cudaLaunchHostFunc 的原始主线程同步执行"
+          },
+          {
+            "v": "C",
+            "t": "C. 若需在 GPU 完成后再发起新的 CUDA API 调用，正确模式是在回调中仅唤醒外部独立工作线程，由外部线程执行 CUDA API"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要在回调中调用的是只读类 CUDA API（如 cudaStreamQuery 或 cudaGetDevice），就不会发生死锁风险"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "滴水不漏！D 是致命幻觉：CUDA 规范严禁在主机回调内直接或间接调用**任何** CUDA API（包括查询类接口），必须由外部工作线程接力执行。",
+        "bad": "正确答案为 A、B、C。D 错误：禁止调用“任何”CUDA API，哪怕查询类接口也会破坏驱动内部锁契约引发死锁或崩溃。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 PyTorch `c10/cuda/CUDAEvent.h` 的 `CUDAEventPool` 实现中，研发团队特意为每个设备池结构体 `PerDevicePool` 加上了 `alignas(c10::hardware_destructive_interference_size)`，其核心目的是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 满足 GPU 全局显存 128 字节合并访存对齐要求"
+          },
+          {
+            "v": "B",
+            "t": "B. 强制将不同 GPU 设备的事件池互斥锁与元数据隔离到不同的 CPU 硬件缓存行中，消除多卡并发借还事件时的缓存行伪共享（False Sharing）"
+          },
+          {
+            "v": "C",
+            "t": "C. 增大事件结构体内存体积以便多存储一份硬件高精度时间戳"
+          },
+          {
+            "v": "D",
+            "t": "D. 让事件对象自动支持跨进程 IPC 句柄共享"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "微架构功力尽显！`hardware_destructive_interference_size`（典型为 64 字节）正是 C++17 标准提供的 CPU 缓存行防伪共享利器，彻底消灭多卡多线程争锁时的缓存行乒乓失效！",
+        "bad": "正确答案为 B。`PerDevicePool` 位于主机 CPU 内存中，对齐 CPU 缓存行大小是为了消除多卡线程分别加锁各自池子时产生的缓存行伪共享。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "CUDA Event 的硬件底层本质是设备侧【空1】；调用 EventRecord 实质上是向流中插入释放（Release）指令，调用 StreamWaitEvent 则是向目标流插入【空2】（英文原词或中文）指令。",
+        "blanks": [
+          {
+            "ph": "空1：硬件同步机制",
+            "std": "硬件信号量（Semaphore）",
+            "accept": [
+              "硬件信号量",
+              "信号量",
+              "Semaphore",
+              "Hardware Semaphore",
+              "硬件信号量（Semaphore）"
+            ]
+          },
+          {
+            "ph": "空2：等待侧指令动作",
+            "std": "Acquire（获取）",
+            "accept": [
+              "Acquire",
+              "获取",
+              "Acquire（获取）",
+              "等待",
+              "SEM_ACQUIRE"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "要实现零主机停顿的纯设备侧跨流依赖，应使用【空1】接口；若主机 CPU 线程必须挂起等待该事件彻底完成才能读取结果，则应使用【空2】接口。",
+        "blanks": [
+          {
+            "ph": "空1：跨流非阻塞接口",
+            "std": "cudaStreamWaitEvent",
+            "accept": [
+              "cudaStreamWaitEvent",
+              "StreamWaitEvent",
+              "wait_event",
+              "CUDAEvent::block"
+            ]
+          },
+          {
+            "ph": "空2：主机阻塞接口",
+            "std": "cudaEventSynchronize",
+            "accept": [
+              "cudaEventSynchronize",
+              "EventSynchronize",
+              "synchronize"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "对于仅用于同步、无需计时的事件，创建时应指定【空1】标志以消除时间戳采集开销；若希望同步等待期间释放 CPU 核以降低占用率，则应附加【空2】标志。",
+        "blanks": [
+          {
+            "ph": "空1：禁用计时标志",
+            "std": "cudaEventDisableTiming",
+            "accept": [
+              "cudaEventDisableTiming",
+              "DisableTiming",
+              "禁用计时"
+            ]
+          },
+          {
+            "ph": "空2：休眠阻塞标志",
+            "std": "cudaEventBlockingSync",
+            "accept": [
+              "cudaEventBlockingSync",
+              "BlockingSync",
+              "阻塞同步"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 SGLang 微基准计时框架中，为确保冷缓存测速且避免在途脏行写回污染总线，冲刷 L2 缓冲区时只执行纯【空1】操作；同时为消除微秒级小核的 CPU 发射墙误差，将多次迭代捕获进【空2】后用双计时事件统一测速。",
+        "blanks": [
+          {
+            "ph": "空1：访存操作类型",
+            "std": "只读（sum 归约）",
+            "accept": [
+              "只读",
+              "读",
+              "读取",
+              "sum",
+              "只读归约",
+              "只读（sum 归约）",
+              "buffer.sum()"
+            ]
+          },
+          {
+            "ph": "空2：消除发射墙技术",
+            "std": "CUDA Graph",
+            "accept": [
+              "CUDA Graph",
+              "CUDAGraph",
+              "静态图",
+              "图捕获"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "现代 CUDA 用于向流中插入主机回调函数的接口为【空1】；在其回调函数内部直接或间接调用任何 CUDA API 将引发不可恢复的【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：现代回调接口名",
+            "std": "cudaLaunchHostFunc",
+            "accept": [
+              "cudaLaunchHostFunc",
+              "LaunchHostFunc"
+            ]
+          },
+          {
+            "ph": "空2：致命故障后果",
+            "std": "重入死锁",
+            "accept": [
+              "死锁",
+              "重入死锁",
+              "Deadlock",
+              "未定义行为"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "华为开源昇腾 CANN Runtime 将同步原语划分为双轨：单卡流间同步沿用【空1】，而跨卡多芯片高速硬件同步则提供片间直连计数原语【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：卡内流间原语",
+            "std": "Event",
+            "accept": [
+              "Event",
+              "事件",
+              "aclrtEvent"
+            ]
+          },
+          {
+            "ph": "空2：跨卡硬件原语",
+            "std": "Notify（cntnotify）",
+            "accept": [
+              "Notify",
+              "cntnotify",
+              "Notify（cntnotify）",
+              "硬件Notify",
+              "aclrtNotify"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "异步流水线重构：用硬件信号量彻底消除跨流同步中的 Host Bubble",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某多流视频解码与 AI 推理管线包含预处理流 S_pre、主推理流 S_inf 和后处理流 S_post。原代码在每个微批次循环中先向 S_pre 提交预处理并记录事件 E1，接着在 CPU 端调用 cudaEventSynchronize(E1)，再向 S_inf 提交模型推理并记录事件 E2，接着调用 cudaEventSynchronize(E2) 再提交 S_post。实测 GPU 利用率不足 55%，Nsight Systems 出现大片周期性空白。（1）剖析原代码 GPU 利用率低下的底层根因；（2）给出完整的无主机停顿重构方案（说明所用 API、Event 标志位选择以及对相邻微批次重叠的收益）。",
+        "svg": null,
+        "demo": "（1）根因剖析：原代码在主机发射循环内对每一阶段都调用了阻塞式的 cudaEventSynchronize，强迫 CPU 主线程停下来等待 GPU 完成预处理、再等 GPU 完成推理。每次同步不仅白白引入数十微秒的 PCIe 中断与线程唤醒延迟（Host Bubble），更致命的是 CPU 无法超前发射下一个微批次的 S_pre 任务，导致三条硬件流丧失流水线重叠，同一时刻整张 GPU 仅有一条流在干活，利用率暴跌。\n（2）无主机停顿重构方案：① 为所有跨流同步事件显式指定 cudaEventDisableTiming 标志创建（关闭硬件时间戳采样，降低同步开销），并可通过事件池复用避免频繁创建；② 将全部中间同步点的 cudaEventSynchronize 替换为纯设备侧非阻塞原语 cudaStreamWaitEvent——即 S_pre 发射预处理并 Record(E1) 后，立刻对 S_inf 调用 StreamWaitEvent(S_inf, E1) 并直接发射推理与 Record(E2)，随即对 S_post 调用 StreamWaitEvent(S_post, E2) 并直接发射后处理；③ 仅在最终需要把后处理结果交回 CPU 输出的边界才做按需同步（或延迟 N 拍异步取回）。重构后 CPU 一路超前发射多批任务，GPU 前端通过硬件信号量 Release/Acquire 在芯片内部微秒级无缝接力，S_pre(batch i+2)、S_inf(batch i+1)、S_post(batch i) 实现三路满载流水重叠。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "指出 EventSynchronize 阻塞 CPU 发射循环、引发中断延迟气泡并彻底阻断下一微批次提前发射的根因（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "准确用 EventRecord（SEM_RELEASE）＋ StreamWaitEvent（SEM_ACQUIRE）构建设备侧零 CPU 介入的跨流流水链（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "明确要求为纯同步事件启用 cudaEventDisableTiming 降低开销并建议池化复用（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "微基准设计实战：为 8 微秒 Blackwell 融合核函数构建零失真计时方案",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "prompt": "你需要为一个在 B200 上真实执行耗时仅约 8 μs、主要受显存带宽制约（Memory-Bound）的融合算子编写高精度基准测试脚本。请系统设计一套完整的精确测速协议，必须明确回答：（1）为何不能用 CPU 墙钟直接计时，Event 必须如何配置？（2）如何同时攻克“热 L2 缓存虚高带宽”与“清 L2 引入在途脏行写回噪声”这对矛盾？（3）如何消除 8 μs 短核遭遇的 CPU 发射墙误差并完成最终统计？",
+        "svg": null,
+        "demo": "（1）摒弃 CPU 墙钟与配置双计时 Event：核函数发射是异步操作，CPU 墙钟不同步仅测到入队时间，即便同步也混入数十微秒主机中断与驱动往返噪声，相对 8 μs 的目标耗时误差高达数倍。必须创建两枚显式启用计时（不带 cudaEventDisableTiming，如 PyTorch enable_timing=True）的 GPU Event（tic 和 toc），由 GPU 硬件高精度时钟直接定标。\n（2）攻克冷 L2 与写回噪声矛盾（参考 SGLang timing.py）：① 开辟至少 5 倍于物理 L2 缓存容量的独立冲洗缓冲区，每轮测试前执行纯只读归约（如 buffer.sum()）逐出全部旧缓存行，绝不使用大面积写清零操作，避免在途脏行写回在被测核启动后抢占 HBM 带宽；② 对于批量重放循环，在图内准备多份独立克隆的只读输入张量副本进行轮转（Buffer Rotation），确保相邻两次迭代之间累计访存量远超 L2 容量，每次执行均为真实冷 HBM 访存。\n（3）破除 8 μs 短核发射墙与统计结算：先执行足量预热迭代（Warmup）完成上下文懒初始化并稳定 GPU Boost 频率；再将例如 loop_count = 100 次轮转张量的核函数调用捕获进单张 CUDA Graph；测试循环中冲刷 L2 后，用 tic.record(stream) → graph.replay() → toc.record(stream) 紧贴包裹整图单次重放，随即调用 stream.synchronize() 确保 toc 硬件时间戳彻底落盘，再计算 tic.elapsed_time(toc) / loop_count，多轮采样后取 P50 中位数消除偶发抖动。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K4",
+            "pts": 4,
+            "label": "讲清异步墙钟失真与同步主机噪声问题，并明确使用不带 DisableTiming 的双 GPU Event 且先同步再算 elapsed_time（4分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "精准答出 5×L2 只读冲刷（规避脏行写回噪声）以及输入张量多副本轮转防止循环热缓存命中（4分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K3",
+            "pts": 4,
+            "label": "完整给出预热稳频＋CUDA Graph 批量捕获重放除以 loop_count 消除 8 μs 发射墙，以及中位数滤波方案（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "死锁排查与高并发回调架构：LaunchHostFunc 踩坑复盘",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K2"
+        ],
+        "prompt": "某推理服务为了在 GPU 算完后异步回收资源并立刻触发下一轮显存拷贝，开发者通过 cudaLaunchHostFunc 向推理流 S1 插入了一个 C++ 回调函数，并在回调中顺手调用了 cudaMemcpyAsync 与日志落盘。上线后系统不仅吞吐大幅下降，还在高并发下频繁彻底假死（Hang）。（1）请从底层线程模型精准指出导致“假死”与“吞吐下降”的两大罪魁祸首；（2）给出既能实现异步通知主机、又绝对零死锁且不卡住 S1 后续 GPU 任务的正规替代架构。",
+        "svg": null,
+        "demo": "（1）两大罪魁祸首拆解：① 彻底假死（重入死锁）：cudaLaunchHostFunc 注册的函数由 CUDA 驱动内部专用的后台回调线程调用，该线程在调度回调时持有内部运行时锁/上下文状态；回调体内直接调用 cudaMemcpyAsync（任何 CUDA API 均严禁调用！）违反重入约束，立即触发驱动内部锁自死锁导致全进程 Hang 死。② 吞吐下降（同流阻塞）：在主机回调函数体返回之前，S1 流中排在回调节点之后的所有 GPU 任务都会被迫挂起停滞；开发者在回调内执行耗时的磁盘日志 IO，相当于把慢速磁盘延迟直接串联进了高速 GPU 执行流水线，制造出巨大的流内停顿气泡。\n（2）正规替代架构：方案一（回调＋外部工作线程解耦）：保留极轻量的 LaunchHostFunc，但回调函数内严禁做任何磁盘 IO 与任何 CUDA API 调用，仅在 1 微秒内将一条完成消息压入线程安全的无锁队列并唤醒一个独立外部 CPU 工作线程立即返回（瞬间放行 S1 后续任务）；由该外部独立线程安全执行日志落盘和发起新的 cudaMemcpyAsync。方案二（纯 GPU 端事件链）：如果目标只是让显存拷贝紧接计算完成，根本无需绕道主机回调——直接通过 EventRecord ＋ cudaStreamWaitEvent 在 GPU 设备侧建立跨流硬件信号量依赖，完全零 CPU 介入、零死锁风险、延迟最低。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 5,
+            "label": "精准指出驱动后台回调线程重入调用 cudaMemcpyAsync 违反“严禁调用任何 CUDA API”铁律触发重入死锁（5分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 3,
+            "label": "指出日志落盘等慢速阻塞操作拉长回调耗时、导致同流 S1 后续 GPU 任务被迫挂起拉低吞吐（3分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "给出“回调微秒级唤醒外部独立线程”以及“跨流拷贝直接改用 StreamWaitEvent 设备侧衔接”两套正规解法（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "框架事件池源码剖析与双平台（CUDA Event vs 昇腾 Event/Notify）架构对比",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "结合 PyTorch `c10/cuda/CUDAEvent.h` 源码与跨平台异构运行时视野回答：（1）PyTorch 为什么要同时采用“CUDAEvent 懒创建＋默认 DisableTiming”以及“缓存行对齐的 CUDAEventPool”这两层工程设计？（2）对比 NVIDIA CUDA 与华为开源昇腾 CANN Runtime 在同步原语分层（单卡内 vs 跨卡协同）以及多卡等待开销治理上的异同。",
+        "svg": null,
+        "demo": "（1）PyTorch 两层事件工程设计价值：① 懒创建＋默认 DisableTiming：构造时不立刻调 cudaEventCreateWithFlags，推迟到首次 record(stream) 按流的 device_index 创建，既避免了多卡场景下误在未初始化设备上拉起昂贵的主上下文，又通过默认关闭计时消除了大规模同步场景下的硬件时间戳开销；② CUDAEventPool 缓存行对齐复用：高频异步算子与显存池频繁创建/销毁事件会触发驱动锁竞争开销，通过按设备分池＋自定义 unique_ptr 删除器实现离开作用域自动归还零成本复用；进一步利用 alignas(hardware_destructive_interference_size) 将各卡 PerDevicePool 与互斥锁隔离在不同 CPU 缓存行，彻底杜绝多卡多线程并发操作不同设备池时的缓存行伪共享（False Sharing）性能塌方。\n（2）双平台同步原语分层对照：① 单卡内流间同步高度同构：CUDA Event 与昇腾 CANN Event 均基于设备侧硬件信号量实现异步记录与流间非阻塞等待，且均区分“纯同步低开销模式”与“使能计时模式”；② 跨卡集群同步架构分野：CUDA 主要通过同一 Event 跨卡 StreamWaitEvent（或借助 NCCL 核内片间轮询）完成多卡协同；而昇腾 CANN 在硬件调度引擎 Stars 中专门拆分出独立的跨卡硬件脉冲同步原语 Notify（及计数型 cntnotify），支持远端 NPU 通过片间高速互联直接写本地硬件 Notify 槽位唤醒本地流队列，将卡内依赖与跨卡硬同步在控制面与硬件队列层解耦得更加彻底。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确阐明懒创建防多卡误建上下文＋默认 DisableTiming 降低同步硬件开销（4分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 4,
+            "label": "准确阐明 CUDAEventPool 自定义删除器归还复用＋alignas 缓存行对齐消除多卡 CPU 伪共享（4分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "清晰对比 CUDA Event 与昇腾 CANN Event（单卡流间）＋ Notify/cntnotify（跨卡硬件 Stars 脉冲）双轨异同（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：硬件信号量三原语辨析与标志位性能治理解析（覆盖 Q1~Q3, Q7, Q9~Q10, Q13~Q15, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】CUDA Event 三大同步原语控制面归属与阻塞边界速查图</text>\n\n  <rect x=\"24\" y=\"50\" width=\"260\" height=\"148\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"154\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">1. StreamWaitEvent（首选跨流）</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 等待主体：GPU 消费者流硬件前端</text>\n  <text x=\"38\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• CPU 是否阻塞：绝不阻塞（立刻返回）</text>\n  <text x=\"38\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件指令：GPFIFO 写入 SEM_ACQUIRE</text>\n  <text x=\"38\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">适用：多流 DAG 编排、跨卡流水衔接</text>\n\n  <rect x=\"310\" y=\"50\" width=\"260\" height=\"148\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"440\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">2. EventSynchronize（主机收敛）</text>\n  <text x=\"324\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 等待主体：当前 CPU 主机线程</text>\n  <text x=\"324\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• CPU 是否阻塞：挂起等待（自旋/休眠）</text>\n  <text x=\"324\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 标志调优：BlockingSync 可降 CPU 占用</text>\n  <text x=\"324\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">适用：主机读输出、计时后取 elapsedTime</text>\n\n  <rect x=\"596\" y=\"50\" width=\"260\" height=\"148\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"726\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">3. EventQuery（非阻塞探测）</text>\n  <text x=\"610\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 等待主体：无等待（瞬时读信号量字）</text>\n  <text x=\"610\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• CPU 是否阻塞：否（立即返回状态码）</text>\n  <text x=\"610\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 防踩坑：未就绪后须清粘滞错误码</text>\n  <text x=\"610\" y=\"174\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适用：显存池异步回收、多请求轮询</text>\n</svg>",
+      "svg_caption": "图 3.3-解1：StreamWaitEvent / EventSynchronize / EventQuery 三大同步原语控制面边界总图",
+      "body_html": "\n<p><strong>核心辨析与高分口诀：</strong></p>\n<ul>\n  <li><strong>Q1 (F) &amp; Q2 (T) &amp; Q7 (B) &amp; Q13~Q14：</strong>一句话锚定本质——<strong>Record 写 Release，WaitEvent 写 Acquire，二者均是向 GPFIFO 异步压指令、CPU 秒返零气泡！</strong>只有 <code>EventSynchronize</code> 才会真正把 CPU 线程按停等待；而 <code>EventQuery</code> 则是零阻塞瞬时查状态字，用于 Q9 (C) 显存池异步复用探测。</li>\n  <li><strong>Q3 (F) &amp; Q10 (A,B,D) &amp; Q15：</strong>牢记两大标志权衡与一道硬规范：① 纯同步一律开 <code>DisableTiming</code>（PyTorch 默认即如此），但开了它绝不能再调 <code>elapsed_time</code>；② <code>BlockingSync</code> 是用“数十微秒中断休眠唤醒延迟”换“极低 CPU 核占用”，绝不是为了降延迟（故 Q10 的 C 项错误！）；③ 跨进程 IPC 事件强制必须同时组合 <code>DisableTiming</code>。</li>\n  <li><strong>Q19 重构采分核心：</strong>必须同时答出“消除 Host 阻塞使下一微批次提前重叠发射”＋“用 <code>StreamWaitEvent</code> 替换中间所有 <code>EventSynchronize</code>”＋“开启 <code>DisableTiming</code> 减负”，缺一不可。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：微基准精确计时四大误差拆解与 SGLang 实战方案（覆盖 Q4, Q8, Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】GPU 精确微基准计时四大误差源拆解与 SGLang 工程消除对策</text>\n\n  <rect x=\"24\" y=\"50\" width=\"200\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"124\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">误差 1：异步发射伪耗时</text>\n  <text x=\"36\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">CPU 墙钟未同步只测到入队</text>\n  <text x=\"36\" y=\"126\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">对策：双 GPU Event 计时</text>\n  <text x=\"36\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">enable_timing=True</text>\n  <text x=\"36\" y=\"174\" font-size=\"12\" fill=\"var(--muted-foreground)\">且取差前必须 synchronize</text>\n\n  <rect x=\"236\" y=\"50\" width=\"200\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"336\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">误差 2：热 L2 虚高带宽</text>\n  <text x=\"248\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">重复读同张量全命中 L2</text>\n  <text x=\"248\" y=\"126\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">对策：冷 L2 只读冲刷</text>\n  <text x=\"248\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">5×L2 缓冲只读 sum()</text>\n  <text x=\"248\" y=\"174\" font-size=\"12\" fill=\"var(--muted-foreground)\">或图内多份输入张量轮转</text>\n\n  <rect x=\"448\" y=\"50\" width=\"200\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"548\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">误差 3：发射墙吞没短核</text>\n  <text x=\"460\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">核耗时 5μs 低于 CPU 发射</text>\n  <text x=\"460\" y=\"126\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">对策：CUDA Graph 批量测</text>\n  <text x=\"460\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">单图内捕获 loop_count 次</text>\n  <text x=\"460\" y=\"174\" font-size=\"12\" fill=\"var(--muted-foreground)\">整图计时再除迭代次数</text>\n\n  <rect x=\"660\" y=\"50\" width=\"196\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"758\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">误差 4：冷启升频与异常</text>\n  <text x=\"672\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">首次加载、GPU 频率爬坡</text>\n  <text x=\"672\" y=\"126\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">对策：预热 ＋ 中位数统计</text>\n  <text x=\"672\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">warmup_iters 充分稳频</text>\n  <text x=\"672\" y=\"174\" font-size=\"12\" fill=\"var(--muted-foreground)\">取 P50 中位数滤除毛刺</text>\n</svg>",
+      "svg_caption": "图 3.3-解2：四大计时误差源（异步墙钟、热 L2、发射墙、冷启抖动）与 SGLang 工程对策全览",
+      "body_html": "\n<p><strong>测速排雷核心要点：</strong></p>\n<ul>\n  <li><strong>Q8 (A) 看图诊病：</strong>0.008 ms 对应的是 CPU 把命令写入推流缓冲区的异步发射耗时，而不是 GPU 上 1.2 ms 的真实算力耗时。切换双 GPU Event 计时后，切记三步闭环：① 创建时必须开启计时（不带 <code>DisableTiming</code>）；② 双事件紧贴包裹目标核或 CUDA Graph 重放；③ 调用 <code>elapsed_time</code> 之前<strong>必须先 synchronize</strong> 保证终点硬件时钟落盘。</li>\n  <li><strong>Q4 (F) &amp; Q16 &amp; Q20 生产级细节：</strong>SGLang <code>timing.py</code> 藏着极易被忽略的缓存微架构洞察——冲刷冷 L2 时若用写清零，大量脏缓存行会在下一个核启动后继续回写 HBM 污染带宽，因此必须用 5 倍 L2 缓冲区的<strong>纯只读归约 <code>sum()</code></strong> 逐出旧数据，并结合 CUDA Graph 批量重放与输入张量多副本轮转，把 8 微秒极短核的发射墙误差压缩到近乎为零！</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：LaunchHostFunc 死锁红线、PyTorch 防伪共享事件池与跨平台对照（覆盖 Q5~Q6, Q11~Q12, Q17~Q18, Q21~Q22）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】LaunchHostFunc 重入死锁机理 vs PyTorch CUDAEventPool 缓存行防伪共享</text>\n\n  <!-- Left: Re-entrancy Deadlock -->\n  <rect x=\"24\" y=\"48\" width=\"408\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"228\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">红线警示：LaunchHostFunc 回调内调用 CUDA API</text>\n  <rect x=\"40\" y=\"84\" width=\"168\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"124\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">驱动后台回调线程</text>\n  <text x=\"124\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">已持内部全局锁 L</text>\n\n  <line x1=\"208\" y1=\"106\" x2=\"248\" y2=\"106\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"254\" y=\"84\" width=\"162\" height=\"44\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.16\" stroke=\"var(--error)\"/>\n  <text x=\"335\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">回调误调 CUDA API</text>\n  <text x=\"335\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">再次请求锁 L → 死锁！</text>\n\n  <text x=\"228\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">同时阻塞同流后续所有 GPU 任务直至回调结束</text>\n  <text x=\"228\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解法：回调仅推消息唤醒外部线程，由外部线程调 CUDA</text>\n\n  <!-- Right: CUDAEventPool -->\n  <rect x=\"452\" y=\"48\" width=\"404\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"654\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">PyTorch CUDAEventPool 多卡池化防伪共享架构</text>\n  <rect x=\"470\" y=\"86\" width=\"174\" height=\"50\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"557\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 0 Pool (64B 对齐)</text>\n  <text x=\"557\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">独立 mutex_ ＋ 缓存行</text>\n\n  <rect x=\"664\" y=\"86\" width=\"174\" height=\"50\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"751\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">GPU 1 Pool (64B 对齐)</text>\n  <text x=\"751\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">独立 mutex_ ＋ 缓存行</text>\n\n  <text x=\"654\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">自定义 unique_ptr 删除器：析构自动归还事件至原设备池</text>\n  <text x=\"654\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">规避高频并发 cudaEventCreate 开销 ＋ 杜绝缓存行乒乓</text>\n</svg>",
+      "svg_caption": "图 3.3-解3：LaunchHostFunc 驱动后台锁重入死锁路径 vs PyTorch CUDAEventPool 64B 缓存行对齐隔离",
+      "body_html": "\n<p><strong>并发红线与源码深度提炼：</strong></p>\n<ul>\n  <li><strong>Q5 (F) &amp; Q11 (A,B,C) &amp; Q17 &amp; Q21：</strong><code>cudaLaunchHostFunc</code> 有两条高压线绝不可触碰：① 回调运行于驱动内部后台线程，<strong>严禁直接或间接调用任何 CUDA API</strong>（哪怕看似无害的查询接口，都会触碰内部锁触发重入死锁）；② 回调返回前同流后续 GPU 任务全线停摆，严禁塞入磁盘 IO 或长阻塞。正规解耦永远是“回调微秒级推消息唤醒外部独立线程”，或直接用 GPU 侧 <code>StreamWaitEvent</code> 免去主机中转。</li>\n  <li><strong>Q6 (T) &amp; Q12 (B) &amp; Q18 &amp; Q22：</strong>PyTorch <code>CUDAEvent.h</code> 用懒创建＋默认 <code>DisableTiming</code>＋64 字节缓存行对齐的 <code>CUDAEventPool</code> 把框架级同步开销压到了极致；而迁移至华为昇腾 CANN 时，牢记其“单卡内 Event ＋ 跨卡硬件脉冲 Notify/cntnotify”双轨演进设计。</li>\n</ul>\n"
+    }
+  ]
+}

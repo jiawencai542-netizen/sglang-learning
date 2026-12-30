@@ -1,0 +1,907 @@
+{
+  "id": "ch05_04",
+  "chapter": 5,
+  "section": "5.4",
+  "title": "设备侧自主编排：CUDA Graph 条件节点（IF/WHILE/SWITCH）与设备侧图启动",
+  "subtitle": "突破纯静态 DAG 无数据依赖分支的终极天花板：深入解剖条件句柄与三大家族条件节点、PyTorch 嵌套条件捕获内存作用域铁律，以及设备侧双模式图启动与实例化硬红线",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "3.3 CUDA Event 硬件信号量、跨流依赖、主机回调（LaunchHostFunc）与精确计时",
+    "5.2 CUDA Graph 全生命周期：流捕获、跨流分叉汇聚 DAG、实例化与整图重放",
+    "5.3 可执行图原位更新（GraphExecUpdate）、专属内存池与分段捕获（Piecewise）策略"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "主机控制流往返瓶颈与设备自主编排本质",
+      "summary": "理解传统静态图无法表达数据依赖分支与动态循环导致频繁 D2H 同步断流的痛点，明确设备侧自主控制流的核心价值。"
+    },
+    {
+      "id": "K2",
+      "name": "CUDA 12.4+/12.8+ 条件节点三大家族与句柄机制",
+      "summary": "掌握条件句柄创建与默认自动重置策略，精通 IF/IF-ELSE、WHILE 先判循环与 SWITCH 多路索引分支的设备端零往返语义。"
+    },
+    {
+      "id": "K3",
+      "name": "嵌套条件捕获与 CaptureTracker 内存作用域铁律",
+      "summary": "基于 PyTorch 真实源码掌握父子捕获树、子主流复用别名、存活块归属上移，以及严禁子分支释放父捕获内存的安全法则。"
+    },
+    {
+      "id": "K4",
+      "name": "设备侧图启动与双模式（Fire-and-Forget / Tail）",
+      "summary": "掌握 GPU 核内直发可执行图的原理，准确辨析即发即忘（并发）与尾部启动（串行接力及无栈尾自递归）的同步语义与场景。"
+    },
+    {
+      "id": "K5",
+      "name": "设备启动图与条件节点的五大硬性实例化红线",
+      "summary": "牢记驱动级硬约束：严禁包含动态内存分配节点（MEM_ALLOC）与主机回调节点、必须带专用标志实例化、必须显式预上传且限单卡闭环。"
+    },
+    {
+      "id": "K6",
+      "name": "五层动态图选型阶梯与昇腾（AI CPU / FFTS+）对照",
+      "summary": "构建从分桶填充、节点启停、Breakable 分段到条件节点与设备图启动的选型体系，前瞻对照昇腾片上 AI CPU 与 FFTS+ 控制流卸载。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 打破静态 DAG 枷锁",
+      "title": "为何静态图会被“一个 if 判断”击穿？CUDA 条件节点（IF / WHILE / SWITCH）硬件闭环",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p>经过 5.1 至 5.3 节的系统打磨，我们已经用分桶静态图、原位更新与免编译分段彻底降服了主机发射墙。然而有一类普遍存在于前沿人工智能与科学计算中的任务模式，依然让传统静态有向无环图（DAG）束手无策——<strong>运行时数据依赖控制流（Data-Dependent Control Flow）</strong>。典型场景比比皆是：大模型<strong>投机解码（Speculative Decoding）</strong>每步生成若干草稿词元后，必须根据验证核在 GPU 显存里算出的接受数量决定“立刻早停输出”还是“继续迭代修正”；<strong>稀疏混合专家（MoE）</strong>路由核在 GPU 上算完路由分数后，某些零激活专家分支理应彻底跳过；<strong>物理仿真与稀疏矩阵迭代求解器</strong>需要不断循环计算残差，直到残差范数低于阈值才停止。</p>\n<p>在传统静态图范式下，所有分支走向必须在主机 CPU 敲下门铃之前就已经尘埃落定。一旦下一次该走哪条分支、还要循环几轮取决于 GPU 上一步刚算出来的数值，程序就别无选择——只能先结束当前小图，执行一次阻塞式的<strong>设备到主机标量拷贝（D2H）与流同步</strong>，把区区 4 字节的布尔标志跨过 PCIe 总线拉回 CPU 内存；CPU 读出数字做完判断后，再重新敲门铃启动下一张静态图！每一次看似微不足道的 4 字节回传，都会把整条高速流转的 GPU 流水线彻底抽干清场，凭空制造出 <strong>30 至 80 微秒的昂贵空转断层</strong>，将好不容易用静态图省下的微秒红利挥霍殆尽。</p>\n<p>为了彻底斩断这条“GPU 算完 → 停机回传 CPU 裁决 → 再发回 GPU”的畸形回路，NVIDIA 从 <strong>CUDA 12.4</strong> 起正式引入了革命性的<strong>图条件节点（Graph Conditional Nodes）</strong>，并在 <strong>CUDA 12.8</strong> 进一步扩充完备，构筑起三大硬件原生控制流家族：</p>\n<ul>\n  <li><strong>核心纽带——设备侧条件句柄（Conditional Handle）与自动重置契约：</strong>在构造外层图时，用户先向图注册一枚专属的设备侧条件句柄。当外层图中的某个上游 GPU 判定核函数运行完毕时，无需任何主机拷贝，直接在核函数内部把判定整数写入该条件句柄！硬件前端调度器读取该片上条件句柄后，毫秒级之内零延迟决定后续子图的命运。这里暗藏一个极易踩坑的工程细节：在反复重放同一张含循环或分支的静态图时，如果上一轮循环结束时把条件句柄置为了 <strong>0（终止态）</strong>，而句柄创建时没有开启<strong>“启动默认赋值（Default Launch Value）”</strong>标志，那么下一轮重放开始时硬件读到的依然是上轮残留的 0，整个循环体就会被彻底静默跳过！因此对可重复执行的循环图，务必配置默认自动重置标志（如每轮重放自动复位为 1）或由循环前的前置核函数显式重设条件值。</li>\n  <li><strong>条件家族一：条件分支节点（IF / IF-ELSE，CUDA 12.4 引入 IF，12.8 新增双体 ELSE）。</strong>节点内部封装 1 个（或 2 个）完整的嵌入式条件子图。当硬件读取到关联条件句柄非零时，无缝调度“真分支子图”执行；若条件句柄为零，单分支模式下直接零开销跳过整个子图，双分支模式下则调度“假分支（Else）子图”。非常契合稀疏路由按需跳算与早停旁路清理。</li>\n  <li><strong>条件家族二：条件循环节点（WHILE，CUDA 12.4 引入）。</strong>遵循严格的<strong>先判后执行（Entry-Controlled）</strong>循环语义：每次进入循环体前，GPU 硬件前端都检查条件句柄是否非零；只要非零就发射一次循环子图，而在循环子图尾部的收敛判定核函数中，一旦满足退出条件便直接把同一枚句柄改写为 0，硬件在下次检验时便优雅跳出循环、继续推进外层图后续节点。整场数十轮乃至上百轮的动态迭代，主机 CPU 从头到尾仅仅敲响了<strong>1 次门铃</strong>！</li>\n  <li><strong>条件家族三：多路选择节点（SWITCH，CUDA 12.8 引入）。</strong>允许单个条件节点挂载 <strong>N</strong> 个有序子图分支（编号 0 至 N−1）。上游路由核直接把无符号整型分支索引写入条件句柄：若索引落入有效区间 [0, N−1]，硬件单步精准跃迁至对应分支执行；若索引越界（≥ N），则安全等价为空操作不触发越界崩溃。相比手搭层层嵌套的 IF 树，SWITCH 大幅压平了多路算子路由的硬件调度深度。</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 880 345\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"337\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">主机往返同步（D2H 断流）vs CUDA Graph 设备侧条件节点（IF / WHILE / SWITCH）硬件闭环</text>\n\n  <!-- Panel A: Legacy Host D2H -->\n  <rect x=\"20\" y=\"44\" width=\"840\" height=\"100\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.06\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"36\" y=\"66\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">传统方案：数据依赖分支/早停被迫 D2H 回传 CPU 决策——流水线每轮抽干断流</text>\n\n  <rect x=\"36\" y=\"80\" width=\"142\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"107\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">GPU 判定核</text>\n\n  <line x1=\"178\" y1=\"102\" x2=\"216\" y2=\"102\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"222\" y=\"80\" width=\"212\" height=\"44\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"328\" y=\"99\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">D2H 同步拷回标量 (抽干队列)</text>\n  <text x=\"328\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨 PCIe ＋ 主机阻塞数十微秒</text>\n\n  <line x1=\"434\" y1=\"102\" x2=\"472\" y2=\"102\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"478\" y=\"80\" width=\"154\" height=\"44\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"555\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">CPU if/while 判定</text>\n\n  <line x1=\"632\" y1=\"102\" x2=\"670\" y2=\"102\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"676\" y=\"80\" width=\"168\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"760\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">再次敲门发下轮图</text>\n\n  <!-- Panel B: Conditional Nodes -->\n  <rect x=\"20\" y=\"158\" width=\"840\" height=\"170\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.06\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"180\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA 12.4+/12.8+ 条件节点：上游核直写设备侧条件句柄（零 D2H），硬件前端自主决策控制流</text>\n\n  <!-- Upstream decision kernel -->\n  <rect x=\"36\" y=\"206\" width=\"170\" height=\"80\" rx=\"7\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"121\" y=\"230\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">上游 GPU 决策核</text>\n  <text x=\"121\" y=\"252\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">设备端直写条件句柄</text>\n  <text x=\"121\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">0 次主机往返同步</text>\n\n  <line x1=\"206\" y1=\"246\" x2=\"246\" y2=\"246\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Three conditional node families -->\n  <rect x=\"252\" y=\"196\" width=\"188\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"346\" y=\"218\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">IF / IF-ELSE 节点</text>\n  <text x=\"346\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">句柄 ≠ 0 → 跑分支体 0</text>\n  <text x=\"346\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">句柄 == 0 → 跳过/跑 Else</text>\n  <text x=\"346\" y=\"292\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：MoE 稀疏专家门控</text>\n\n  <rect x=\"456\" y=\"196\" width=\"192\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"552\" y=\"218\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">WHILE 循环节点</text>\n  <text x=\"552\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先判非零再执行循环体</text>\n  <text x=\"552\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">体内尾核置 0 自主停机</text>\n  <text x=\"552\" y=\"292\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：投机早停/迭代收敛</text>\n\n  <rect x=\"664\" y=\"196\" width=\"180\" height=\"114\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"754\" y=\"218\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">SWITCH 多路节点</text>\n  <text x=\"754\" y=\"242\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按整数值 v 索引 0..N-1</text>\n  <text x=\"754\" y=\"264\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">越界 v ≥ N 安全空操作</text>\n  <text x=\"754\" y=\"292\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">适用：CUDA 12.8+ 多路由</text>\n</svg>",
+      "svg_caption": "图 5.4-1：传统 D2H 主机往返同步断流 vs CUDA 12.4+/12.8+ 条件节点（IF / WHILE / SWITCH）零主机往返硬件控制流闭环"
+    },
+    {
+      "badge": "模块二 · 嵌套捕获内存暗礁",
+      "title": "条件子图捕获的隐秘红线：为何严禁在子分支内释放父图内存？（PyTorch CaptureTracker 深度剖析）",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "\n<p>条件节点虽然赋予了静态图梦寐以求的动态分支与循环能力，却也立刻给底层框架的显存缓存分配器出了一道足以让整个系统崩溃的世纪难题：<strong>当条件子图通过流捕获嵌套构造时，父图与子分支之间的显存生命周期应该如何界定？</strong></p>\n<p>试想这样一个极具诱惑力的写代码场景：外层父图在进入 IF 分支之前分配了一块临时激活显存块 A；随后程序进入 IF 条件子图的嵌套流捕获，在子分支里用完 A 之后，开发者顺手释放（覆盖或回收）了这块显存 A；紧接着回到外层父图继续捕获后续算子，缓存分配器如果天真地以为“A 在前面已经释放了”，便顺手把 A 对应的固定虚拟地址又分配给了外层后续张量 B！现在请推演真实运行时的灾难现场：假设线上某条请求运行时，上游核判定条件为 0，<strong>整个 IF 分支根本没有执行</strong>（释放逻辑被跳过）——或者换作 WHILE 循环，分支被执行了 5 次！父图里依赖 A 的其他逻辑与抢占了 A 地址的 B 立刻在显存上发生无法预测的<strong>悬空覆写与静默数据踩踏</strong>！同理，如果在分支一里分配一块内存、又跑到互斥的兄弟分支二里去释放它，同样会彻底摧毁缓存分配器对静态虚拟地址寿命的确定性假设。</p>\n<p>为了在根源上消灭这类致命的内存安全漏洞，PyTorch 在其核心内存运行时模块（<code>CUDAGraphMemory</code>）中设计了一套精密的<strong>嵌套条件捕获追踪器（CaptureTracker）</strong>，确立了四条铁铸的内存作用域定律：</p>\n<ol>\n  <li><strong>父子捕获树登记（Capture Tree）：</strong>每当在活跃的父图捕获期间嵌套启动一个条件子图捕获，运行时必须提交一份捕获注册记录，明确标出“当前子捕获标识、父捕获标识、子捕获主工作流、以及该条件节点插入在父图中的依赖流”。追踪器会严格断言父捕获当前必须处于活跃状态，并让子捕获继承同一棵捕获树的根标识，从而将同一张外层图下的多层嵌套条件节点编织成一棵清晰的祖先—后代树，而彼此无关的独立图捕获树则互不干扰。</li>\n  <li><strong>子主流复用域名别名（Stream Reuse Alias）：</strong>嵌套条件子图在底层的流捕获是在一条全新创建的子主工作流上进行的。如果不做特殊处理，缓存分配器看到子分支里读写了父流分配的张量，会误以为这是一次“跨独立异步流消费”，进而试图记录跨流事件生命周期追踪，不仅白增开销，在流捕获态下还会惹出非法同步麻烦！实际上，硬件已经保证了条件子图严格镶嵌在父依赖流的先后顺序之中。因此追踪器专门把子主工作流<strong>别名映射</strong>到父依赖流的复用域上，让分配器无缝复用安全地址，无需多此一举做跨流隔离。</li>\n  <li><strong>释放权严格向上锁定铁律（Ancestor-Only Free Rule）：</strong>追踪器为捕获期间分配的每一块显存登记“出生捕获标识”。每当捕获期发生显存释放，追踪器立即向上追溯分配块的祖先链，核对一条生死铁律：<strong>在同一棵捕获树内，一块显存只允许由“分配它的那个捕获本身”或者“它的直系祖先捕获”释放！</strong>凡是试图在子条件分支里释放父捕获分配的显存，或者在兄弟分支间交叉释放的行为，追踪器都会立刻累加“非法条件作用域释放计数”，并在子捕获结束时层层上报给父捕获抛出致命异常，把隐患彻底扼杀在捕获阶段！</li>\n  <li><strong>子捕获存活块归属自动上移：</strong>反过来，如果在子捕获内部新分配了一块显存、且直到子捕获结束时依然存活（例如分支向外返回的输出缓冲），那么在子捕获关闭的瞬间，追踪器会自动把这块存活显存的“出生归属”<strong>向上移交给外层父捕获</strong>，同时撤销子主工作流的流别名。这样外层父图或更外层祖先在后续逻辑中就能合法且安全地接管并最终释放它！这四条定律严丝合缝，堪称动态图内存治理的教科书级范本。</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块三 · 设备侧图启动与硬性红线",
+      "title": "把图调度权彻底交给 GPU：设备侧图启动双模式（Fire-and-Forget vs Tail Launch）与五大红线",
+      "k_ids": [
+        "K4",
+        "K5"
+      ],
+      "body_html": "\n<p>条件节点（IF/WHILE/SWITCH）虽然强大，但它的所有分支子图必须在建图阶段就静态内嵌进同一棵父图树中，无法在运行期动态从几十个预先准备好的独立可执行图表中任意挑选目标，也不便表达复杂的图间递归调度。为此，CUDA 提供了更深一层的终极自主编排武器——<strong>设备侧图启动（Device-Side Graph Launch）</strong>：允许正在 GPU 流多处理器（SM）上运行的核函数，直接向 GPU 硬件工作队列发射另一张已经实例化并上传到设备上的可执行图，全程零 CPU 参与！</p>\n<p>与主机端在任意自定义流上发射图不同，设备侧核函数发起图启动时，必须显式传入两类具有截然不同硬件并发语义的<strong>专用内置设备流常量</strong>：</p>\n<ul>\n  <li><strong>模式一：即发即忘启动（Fire-and-Forget Launch）。</strong>当父图中的某个 GPU 核函数以即发即忘模式发射子图时，硬件前端会立刻把子图派发到独立的设备工作通道上，<strong>立即与父图中排在后面的其他节点并发执行</strong>！父图本身既不等待该子图完工才继续推进，父图的图内完成事件也不受其阻塞（但在外层主机流视角上，宿主流的后续常规同步会等待所有衍生的即发即忘工作全部落幕）。该模式适合毫无数据写冲突的旁路异步任务（如后台异步统计、独立子任务扇出并行）；但也暗藏两大风险——若子图与父图后续节点读写同一片显存必酿数据竞争，且无节制地爆发式扇出可能撑爆硬件有限的设备侧在途启动队列深度。</li>\n  <li><strong>模式二：尾部启动（Tail Launch）与无栈尾自递归（Tail Self-Launch）。</strong>当父图中的核函数以尾部启动模式登记子图时，该子图<strong>绝不会立刻抢跑</strong>，而是安安静静地排入父图专属的“尾部启动先入先出队列（Tail Launch FIFO）”。GPU 硬件前端会耐心等待<strong>当前父图内的全部节点、所有边以及早先派生的工作彻底执行完毕并清空现场后</strong>，才按登记顺序逐一无缝启动尾队列里的接力子图！这种严谨的串行接力屏障彻底杜绝了父子并发写冲突，更解锁了一项惊艳特性——<strong>尾部自启动（Tail Self-Launch）</strong>：当前正在运行的图可以在末尾校验核中通过内置句柄获取“自身可执行图”，若尚未收敛就将“自己”排入自己的尾启动队列！由于硬件把上一代彻底清场后才唤醒下一代，这种机制类似编译原理里的“尾递归优化（Tail Call Optimization）”，<strong>完全不消耗嵌套调用栈深度</strong>，能够支撑任意长步数（成百上千步）的纯 GPU 自主动态迭代，直到收敛核不再发起尾启动，整条链条瞬间自然停机！</li>\n</ul>\n<p>然而，把控制面权力下放到 GPU 硬件微控制器上并非没有代价。无论是设备侧启动图还是条件节点子图，在实例化与部署前都必须严守 NVIDIA 驱动层铁面无私的<strong>五大硬性红线</strong>：</p>\n<ol>\n  <li><strong>红线一：严禁包含动态内存分配与释放节点（MEM_ALLOC / MEM_FREE）。</strong>GPU 硬件前端在片上自主发射子图或循环展开时，无法回调主机侧操作系统与复杂内存分配器去动态修改多级页表。因此，只要图模板中夹带了任意一个图内动态显存分配节点，在以设备启动标志调用实例化接口（或作为条件子图实例化）的那一刻，驱动就会当场拒收报错，并在底层驱动错误日志中明确写入拒收原因——<em>“设备启动图与条件节点不支持动态内存分配（MEM_ALLOC）节点”</em>（PyTorch 官方单元测试 <code>CUDATest.cpp</code> 专门对此做过端到端断言验证！）。所有数据缓冲必须提前在静态私有内存池中固定预分配。</li>\n  <li><strong>红线二：严禁包含主机回调函数节点（HostFunc）。</strong>同理，纯设备侧自主循环与子图启动绝不可能跨 PCIe 暂停并回调宿主 CPU 上的 C/C++ 函数指针，否则不仅彻底背离零主机往返的初衷，更会引入不可解的硬件死锁。</li>\n  <li><strong>红线三：必须携带专属设备启动标志实例化。</strong>普通主机实例化生成的可执行图缺少设备侧元数据描述符与片上工作队列元数据，绝不能直接传给 GPU 核函数启动；必须显式启用设备启动实例化标志（<code>DeviceLaunch</code> Flag）。</li>\n  <li><strong>红线四：必须先显式预上传（Upload）至设备。</strong>一张刚刚在主机内存中实例化好的设备启动图尚未完成设备侧内存映射与片上调度槽位注册；在任何 GPU 核函数首次试图启动它之前，主机必须先对其执行一次显式预上传（或完成一次主机端发起的预跑装载），否则设备侧触发将直接引发硬件非法状态。</li>\n  <li><strong>红线五：严格限定单卡设备闭环与有限嵌套深度。</strong>设备侧自主启动图与条件节点目前仅允许全部节点驻留在同一张物理 GPU 内闭环调度，无法在片上跨卡直接驱动另一张 GPU 的硬件引擎；同时硬件对条件节点与设备图的最大嵌套层数以及单次在途启动队列容量均有物理上限约束。</li>\n</ol>\n",
+      "svg": "<svg viewBox=\"0 0 880 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"332\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">设备侧图启动（Device-Side Graph Launch）双模式执行时序与实例化硬红线</text>\n\n  <!-- Left side: Dual Launch Modes -->\n  <!-- Track 1: Fire-and-Forget -->\n  <rect x=\"20\" y=\"46\" width=\"584\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">模式 A：即发即忘（Fire-and-Forget）——子图与父图后续节点并发异步推进</text>\n\n  <text x=\"36\" y=\"106\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">父图轨</text>\n  <rect x=\"92\" y=\"88\" width=\"136\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"160\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">触发核 (触发子图)</text>\n  <line x1=\"228\" y1=\"103\" x2=\"256\" y2=\"103\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"262\" y=\"88\" width=\"160\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"342\" y=\"107\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">父图后续节点继续并发</text>\n\n  <!-- Diagonal trigger arrow -->\n  <line x1=\"214\" y1=\"118\" x2=\"258\" y2=\"136\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <text x=\"36\" y=\"152\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子图轨</text>\n  <rect x=\"262\" y=\"132\" width=\"224\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"374\" y=\"151\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子图立刻独立并发执行（互不等）</text>\n\n  <!-- Track 2: Tail Launch -->\n  <rect x=\"20\" y=\"186\" width=\"584\" height=\"136\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"208\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">模式 B：尾部启动（Tail Launch）——等父图彻底完工后无缝接力，支持自递归</text>\n\n  <text x=\"36\" y=\"246\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">父图轨</text>\n  <rect x=\"92\" y=\"228\" width=\"128\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"156\" y=\"247\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">核登记 Tail 句柄</text>\n  <line x1=\"220\" y1=\"243\" x2=\"244\" y2=\"243\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"250\" y=\"228\" width=\"126\" height=\"30\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"313\" y=\"247\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">父图尾节点完工</text>\n\n  <!-- Vertical barrier line -->\n  <line x1=\"386\" y1=\"222\" x2=\"386\" y2=\"306\" stroke=\"var(--success)\" stroke-width=\"2\" stroke-dasharray=\"4 3\"/>\n\n  <text x=\"36\" y=\"294\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">接力轨</text>\n  <rect x=\"92\" y=\"276\" width=\"284\" height=\"30\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"234\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">挂起在父图尾队列等待全父图清场</text>\n\n  <line x1=\"376\" y1=\"291\" x2=\"396\" y2=\"291\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"402\" y=\"276\" width=\"184\" height=\"30\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"494\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">子图/自启动接力执行</text>\n\n  <!-- Right Panel: Hard Instantiation Red Lines -->\n  <rect x=\"620\" y=\"46\" width=\"240\" height=\"276\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"740\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">设备启动图五大硬性红线</text>\n\n  <rect x=\"634\" y=\"88\" width=\"212\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"740\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 严禁 MEM_ALLOC 节点</text>\n\n  <rect x=\"634\" y=\"134\" width=\"212\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"740\" y=\"157\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">✗ 严禁 HostFunc 主机回调</text>\n\n  <rect x=\"634\" y=\"180\" width=\"212\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"740\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">! 必须带设备启动标志实例化</text>\n\n  <rect x=\"634\" y=\"226\" width=\"212\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"740\" y=\"249\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">! 必须先显式 Upload 上设备</text>\n\n  <rect x=\"634\" y=\"272\" width=\"212\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"740\" y=\"295\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">! 仅限单 GPU 内闭环编排</text>\n</svg>",
+      "svg_caption": "图 5.4-2：设备侧图启动双模式（Fire-and-Forget 并发 vs Tail Launch 全清场接力与自递归）时序与五大驱动硬红线"
+    },
+    {
+      "badge": "模块四 · 五层选型阶梯与双平台前瞻",
+      "title": "生产级动态控制流五级选型阶梯，及与华为昇腾片上 AI CPU / FFTS+ 的异构殊途同归",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n<p>至此，第 5 章关于 CUDA Graph 从“纯静态捕获”到“设备侧完全自主编排”的演进拼图已经全部完整。但在真实生产系统（如 SGLang、vLLM、TensorRT-LLM 与大型科学仿真引擎）中，<strong>绝不是越新的特性就越应该盲目乱用</strong>。高阶系统架构师面对动态需求时，应当严格遵循<strong>“由轻到重、够用即止”的五级动态图选型阶梯</strong>：</p>\n<ul>\n  <li><strong>第一级（最轻 · 首选基准）：静态分桶 ＋ 固定缓冲槽尾部安全填充（5.1 节）。</strong>只要动态性仅来源于批大小（Batch Size）或规整维度波动，优先采用离线离散分桶＋头部批量拷贝＋尾部清零/哨兵。它兼容性最广、零额外硬件约束，稳坐 LLM Decode 阶段头把交椅。</li>\n  <li><strong>第二级（亚微秒开关/刷参）：单节点启停（NodeSetEnabled）与原位更新（GraphExecUpdate）（5.3 节）。</strong>当动态性在<strong>主机发射前已经知晓</strong>（例如本次请求是否开启额外采样尾段、切换相邻同构批大小桶、或热换绑异步 HiCache 加载事件），直接调用亚微秒级节点启停或微秒级原位刷参，完全没必要引入沉重的条件捕获复杂度。</li>\n  <li><strong>第三级（绕过不可捕算子）：免编译分段捕获（Breakable）或编译分段（Piecewise）（5.3 节）。</strong>当模型中存在必须由主机重算变长元信息、或者底层算子根本不支持图捕获的动态层（如变长 Prefill FlashAttention 或 Mamba 状态层）时，果断在断点切开静态图，段间共用唯一私有图池并用弱引用粘合，既保住 90% 发射墙红利又免去编译冷启动。</li>\n  <li><strong>第四级（设备数据依赖分支/定界循环）：条件节点 IF / WHILE / SWITCH（本节）。</strong>一旦分支走向或早停退出条件<strong>仅在 GPU 算完前一个核函数后才知道</strong>、且所有可能执行的子图集合在建图期已知，首选条件节点！相比设备侧图启动，条件节点内嵌于单一父图，硬件前瞻调度开销更低、无需管理多张外部图表的显式上传与设备队列防爆，是投机解码早停、MoE 稀疏跳算与收敛迭代的首选利器。</li>\n  <li><strong>第五级（动态多图调度/无栈自递归）：设备侧图启动 Tail Launch / Fire-and-Forget（本节）。</strong>仅当需要在设备端从庞大预上传图表中动态择一执行、发起独立异步并发子图、或构建无上限步数的复杂尾自递归状态机时，才启用设备侧图启动，并严防 MEM_ALLOC、HostFunc 与设备队列溢出红线。</li>\n</ul>\n<p>放眼全书双平台对照版图，<strong>华为昇腾（Ascend）达芬奇架构</strong>在消除“动态控制流被迫往返宿主 CPU”这一共同瓶颈时，走出了另一条同样闪耀体系结构智慧的异构演进路径：NVIDIA 凭借极强的 GPU 硬件前端调度器，把条件分支与图发射指令直接融入了 GPU 计算核与静态图节点内部；而华为昇腾芯片在物理硅片上直接集成了专职控制面协同的<strong>片上 AI CPU 处理器核</strong>与<strong>固定功能任务调度增强引擎（FFTS+）</strong>！在昇腾运行时中，复杂的非规整控制流、动态张量切片（Sharder）与条件判定可直接卸载到与 AI Core 共享片上高速内存的 <strong>AI CPU 调度子系统（aicpu_sched）</strong>上就近裁决，再配合 <strong>Stars / FFTS+</strong> 硬件子任务上下文触发 AIC（矩阵核）与 AIV（向量核）之间的微秒级片上流水衔接——同样达成了“<strong>控制流决策留在芯片内部，零宿主主机 CPU 往返同步</strong>”的终极架构目标（我们将在下卷第 10 章与第 12 章结合开源 CANN Runtime C++ 源码逐行揭秘）。</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>动态控制流层级</th>\n        <th>决策发生位置</th>\n        <th>典型切换开销</th>\n        <th>核心约束与红线</th>\n        <th>最佳工程落地场景</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>1. 分桶 ＋ 尾部填充</strong></td>\n        <td>主机发射前</td>\n        <td>~10 μs（单门铃）</td>\n        <td>尾部须 ZERO/哨兵防越界</td>\n        <td>LLM Decode 常规动态 Batch Size</td>\n      </tr>\n      <tr>\n        <td><strong>2. NodeSetEnabled / ExecUpdate</strong></td>\n        <td>主机发射前</td>\n        <td>&lt; 1 μs ~ 20 μs</td>\n        <td>拓扑同构；仅限核/拷贝/清零开关</td>\n        <td>可选尾段跳过、多桶去重、事件换绑</td>\n      </tr>\n      <tr>\n        <td><strong>3. Breakable / Piecewise 分段</strong></td>\n        <td>主机段间断点</td>\n        <td>少量段门铃 ＋ Eager</td>\n        <td>须共 PrivatePool＋自动汇流防呆</td>\n        <td>Prefill 变长注意力、Mamba 混合层</td>\n      </tr>\n      <tr>\n        <td><strong>4. 条件节点（IF/WHILE/SWITCH）</strong></td>\n        <td><strong>GPU 片上（0 D2H）</strong></td>\n        <td>硬件微秒级自驱</td>\n        <td>子分支禁释父内存；禁 MEM_ALLOC</td>\n        <td>投机解码早停、MoE 稀疏跳算、收敛循环</td>\n      </tr>\n      <tr>\n        <td><strong>5. 设备侧图启动（Tail / F&amp;F）</strong></td>\n        <td><strong>GPU 核内（0 D2H）</strong></td>\n        <td>硬件队列微秒级</td>\n        <td>须 DeviceLaunch 实例化＋预 Upload；限单卡</td>\n        <td>多图动态路由、无栈尾自递归搜索</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "GPU 设备侧自主编排：从 D2H 同步断流到条件节点（WHILE/IF）与 Tail Launch 收敛推演",
+    "subtitle": "5 步全链路推演：剖析主机往返同步气泡、CaptureTracker 嵌套内存审计、DeviceLaunch 红线拦截，到零主机往返自主循环停机",
+    "steps": [
+      {
+        "badge": "步骤 1 · D2H 断流痛点",
+        "title": "投机解码遇数据依赖早停：每步被迫 D2H 同步抽干 GPU 流水线",
+        "desc": "草稿解码验证核在 GPU 上产出是否提前终止的 4 字节标量。纯静态图无法在设备端做分支决策，只能每轮停机拷贝回 CPU 并阻塞同步，单次往返造成 45 μs 空白断层。",
+        "metrics": [
+          {
+            "label": "每轮 D2H 同步气泡",
+            "value": "~45 μs / 步",
+            "tone": "warning"
+          },
+          {
+            "label": "控制流决策位置",
+            "value": "宿主 CPU（跨 PCIe）",
+            "tone": "warning"
+          },
+          {
+            "label": "主机干预频次",
+            "value": "每轮 1 次阻塞＋重启",
+            "tone": "warning"
+          },
+          {
+            "label": "设备流水线状态",
+            "value": "频繁抽干停摆",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "严重断流：即便每步草稿计算本身都在静态图内，高频 D2H 同步依然彻底摧毁了端到端流水重叠！",
+        "points": [
+          "数据依赖分支结果在主机发射前未知，因此无法靠 NodeSetEnabled 或 GraphExecUpdate 预先设定。",
+          "只要存在一次跨 PCIe 同步拷贝回读标量，GPU 硬件提交队列在途任务就会瞬间清零产生长气泡。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 1：投机解码/动态早停痛点——静态图无分支能力，被迫每步 D2H 同步回主机判定</text>\n\n  <rect x=\"24\" y=\"54\" width=\"174\" height=\"96\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"111\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">静态草稿图重放</text>\n  <text x=\"111\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">校验草稿词元接受率</text>\n  <text x=\"111\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">产出设备标量 done</text>\n\n  <line x1=\"198\" y1=\"102\" x2=\"238\" y2=\"102\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"244\" y=\"54\" width=\"214\" height=\"96\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"351\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">被迫 D2H ＋ StreamSync</text>\n  <text x=\"351\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GPU 彻底停摆干等 45 μs</text>\n  <text x=\"351\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">队列排空，所有重叠清零</text>\n\n  <line x1=\"458\" y1=\"102\" x2=\"498\" y2=\"102\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"504\" y=\"54\" width=\"154\" height=\"96\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"581\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">CPU 读 done</text>\n  <text x=\"581\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">决定停机还是</text>\n  <text x=\"581\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">继续下轮重放</text>\n\n  <line x1=\"658\" y1=\"102\" x2=\"696\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"702\" y=\"54\" width=\"154\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"779\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">重新敲门发射</text>\n  <text x=\"779\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">每轮叠加往返气泡</text>\n  <text x=\"779\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">高并发吞吐腰斩</text>\n\n  <rect x=\"24\" y=\"176\" width=\"832\" height=\"34\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.09\"/>\n  <text x=\"440\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">病灶根源：控制流决策权停留在主机 CPU，每次数据依赖分支都强行把整个 GPU 流水线拉回起跑线！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 嵌套捕获与内存审计",
+        "title": "嵌套捕获 WHILE/IF 条件子图：PyTorch CaptureTracker 建立内存作用域护栏",
+        "desc": "在活跃父捕获内嵌套创建条件句柄（配置默认自动复位=1）并开启子分支捕获。PyTorch CaptureTracker 把子主流别名到父依赖流，并严密拦截任何“子分支释放父捕获内存”的危险越界行为。",
+        "metrics": [
+          {
+            "label": "父子捕获树关系",
+            "value": "Root(101) → Child(102)",
+            "tone": "primary"
+          },
+          {
+            "label": "条件句柄自动重置",
+            "value": "AssignDefault = 1",
+            "tone": "success"
+          },
+          {
+            "label": "子分支释放父内存",
+            "value": "严格拦截报错",
+            "tone": "warning"
+          },
+          {
+            "label": "子内存存活结束",
+            "value": "归属自动上移父捕获",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "捕获安全锁就绪：父子嵌套捕获的内存生命周期严格沿树向上收敛，绝不发生条件跳过导致的地址踩踏！",
+        "points": [
+          "启用默认重置标志确保每次重放开始时 WHILE 条件句柄自动复位为 1，不会受上一轮停机残留 0 的污染。",
+          "子主流别名到父依赖流使缓存分配器识别同一复用域，避免了非法跨流事件记录。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 2：嵌套条件捕获与 PyTorch CaptureTracker 内存作用域护栏构建</text>\n\n  <rect x=\"24\" y=\"48\" width=\"236\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"142\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">父捕获 Root (id=101)</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 创建条件句柄 H_while</text>\n  <text x=\"40\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 启用默认赋值自动重置=1</text>\n  <text x=\"40\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 分配父级常驻缓冲 Block_P</text>\n\n  <line x1=\"260\" y1=\"109\" x2=\"302\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"308\" y=\"48\" width=\"260\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"438\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">子条件捕获 Child (id=102)</text>\n  <text x=\"324\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 子主流别名映射到父依赖流</text>\n  <text x=\"324\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 子内分配临时块 Block_C 合法释放</text>\n  <text x=\"324\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 存活块结束时自动上移归属父捕获</text>\n\n  <line x1=\"568\" y1=\"109\" x2=\"608\" y2=\"109\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"614\" y=\"48\" width=\"242\" height=\"122\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"735\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">跨作用域释放审计拦截</text>\n  <text x=\"630\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">✗ 严禁在子分支里释放 Block_P！</text>\n  <text x=\"630\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">原因：IF 可能 0 次、WHILE 多次</text>\n  <text x=\"630\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">违例累加 invalid_free_count 报错</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.09\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">作用域铁律：同一捕获树中，内存块仅允许由“分配它的捕获本身”或“它的祖先捕获”释放！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 实例化红线核验",
+        "title": "设备启动图实例化强检：拒收 MEM_ALLOC 节点并完成显式 Upload 上设备",
+        "desc": "若条件子图或设备启动图误含动态分配节点（MEM_ALLOC），带 DeviceLaunch 标志实例化瞬间被驱动拒收并写入错误日志；替换为预分配私有池缓冲后通过实例化，并显式调用 cudaGraphUpload 装载至设备。",
+        "metrics": [
+          {
+            "label": "MEM_ALLOC 节点检测",
+            "value": "驱动直接拒收拦截",
+            "tone": "warning"
+          },
+          {
+            "label": "实例化模式标志",
+            "value": "DeviceLaunch 专属",
+            "tone": "primary"
+          },
+          {
+            "label": "设备侧显式预上传",
+            "value": "cudaGraphUpload 完成",
+            "tone": "success"
+          },
+          {
+            "label": "HostFunc 回调检查",
+            "value": "0 个（严格合规）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "合规通关：设备侧图映像已完整映射并注册到 GPU 硬件调度槽位，具备片上零主机启动资格！",
+        "points": [
+          "GPU 硬件前端无法在片上直接执行操作系统级页表动态分配，因此条件图与设备启动图一律禁含 MEM_ALLOC。",
+          "任何供设备侧核函数发射的可执行图，必须先完成显式 Upload 上设备才能被核内合法调用。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 3：设备启动图实例化红线核验——拦截 MEM_ALLOC 节点并完成显式预上传</text>\n\n  <rect x=\"24\" y=\"50\" width=\"268\" height=\"118\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.09\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"158\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">反例：子图混入 MEM_ALLOC 节点</text>\n  <text x=\"40\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 带 DeviceLaunch 标志实例化</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 驱动当场拦截并记录错误日志：</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--muted-foreground)\">  条件节点/设备启动图不支持动态分配</text>\n\n  <line x1=\"292\" y1=\"109\" x2=\"332\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"338\" y=\"50\" width=\"248\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"462\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">整改：改用静态预分配池</text>\n  <text x=\"354\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 彻底剔除动态分配与 Host 回调</text>\n  <text x=\"354\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 全节点限定单 GPU 静态算子</text>\n  <text x=\"354\" y=\"144\" font-size=\"12\" fill=\"var(--success)\">• DeviceLaunch 实例化顺利通过</text>\n\n  <line x1=\"586\" y1=\"109\" x2=\"626\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"632\" y=\"50\" width=\"224\" height=\"118\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"744\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">强制显式 Upload 上设备</text>\n  <text x=\"648\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 调用 cudaGraphUpload 预装</text>\n  <text x=\"648\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• 分配设备侧工作队列句柄</text>\n  <text x=\"648\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 就绪：可供 GPU 核内直启</text>\n\n  <rect x=\"24\" y=\"184\" width=\"832\" height=\"30\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">硬性契约：未经显式 Upload（或首次主机发射预装）的设备启动图，绝不可直接被 GPU 核函数启动！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 片上 WHILE / IF 闭环",
+        "title": "主机仅敲 1 次门铃：GPU 自主推进多轮 WHILE 迭代与 IF 稀疏专家跳算",
+        "desc": "CPU 敲响外层图唯一门铃后彻底释放去处理其他请求；GPU 硬件前端按条件句柄自主进入 WHILE 循环，嵌套 IF 节点对零激活专家零耗时跳过，尾核满足早停条件后直写句柄=0 优雅退出。",
+        "metrics": [
+          {
+            "label": "D2H 主机往返次数",
+            "value": "0 次（彻底归零）",
+            "tone": "success"
+          },
+          {
+            "label": "主机门铃发射次数",
+            "value": "1 次（覆全循环）",
+            "tone": "success"
+          },
+          {
+            "label": "迭代间硬件衔接",
+            "value": "< 2 μs 片上自驱",
+            "tone": "success"
+          },
+          {
+            "label": "空闲专家分支耗时",
+            "value": "0 μs（硬件跳过）",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "极致片上自驱：整轮多步验证与稀疏分支决策在 GPU 内部闭环完成，45 μs 往返气泡灰飞烟灭！",
+        "points": [
+          "WHILE 为先判后执行循环，体内收敛核通过设备侧函数把条件句柄写为 0 即可让硬件平稳结束迭代。",
+          "若存在多路互斥分支（N > 2），CUDA 12.8+ 的 SWITCH 节点可直接用无符号整数一步路由，比多层 IF 更平更轻。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 4：主机仅敲 1 次门铃——GPU 硬件前端自主循环 WHILE 与按需跳过 IF 分支</text>\n\n  <rect x=\"20\" y=\"54\" width=\"136\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"88\" y=\"82\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">CPU 唯一门铃</text>\n  <text x=\"88\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">启动外层图</text>\n  <text x=\"88\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">自动重置 H=1</text>\n\n  <line x1=\"156\" y1=\"107\" x2=\"188\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"194\" y=\"48\" width=\"464\" height=\"120\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"426\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">GPU 片上 WHILE 自主闭环（第 1..k 轮零主机介入）</text>\n\n  <rect x=\"212\" y=\"84\" width=\"136\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"280\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">前向计算核</text>\n  <text x=\"280\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">产出路由掩码</text>\n\n  <line x1=\"348\" y1=\"106\" x2=\"372\" y2=\"106\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"378\" y=\"84\" width=\"126\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"441\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">嵌套 IF 专家</text>\n  <text x=\"441\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无活则零耗时跳过</text>\n\n  <line x1=\"504\" y1=\"106\" x2=\"528\" y2=\"106\" stroke=\"var(--success)\" stroke-width=\"1.5\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"534\" y=\"84\" width=\"110\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"589\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">收敛判定核</text>\n  <text x=\"589\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写句柄 1 或 0</text>\n\n  <text x=\"426\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">若句柄仍为 1 → 硬件直接回跳循环头（微秒级衔接，0 次 PCIe 往返）</text>\n\n  <line x1=\"658\" y1=\"107\" x2=\"692\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"698\" y=\"54\" width=\"162\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"779\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">满足早停条件</text>\n  <text x=\"779\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">尾核写 H_while=0</text>\n  <text x=\"779\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">平滑跳出循环</text>\n\n  <rect x=\"20\" y=\"182\" width=\"840\" height=\"32\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">整段动态迭代与条件分支完全留在 GPU 片上高速流转，彻底消灭了每步 45 μs 的 D2H 停顿断层！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · Tail Launch 无栈自接力",
+        "title": "尾部启动（Tail Launch）全清场无栈自递归与双平台控制流闭环",
+        "desc": "面对需从多张预上传图表中动态路由或无上限步数的复杂任务，末核通过 Tail Launch 把下轮目标图排入父图尾队列——等当前整图彻底清场再无缝接力，零栈溢且零写冲突，达成五级动态图全栈掌控。",
+        "metrics": [
+          {
+            "label": "父子数据写冲突",
+            "value": "0（等全父图清场）",
+            "tone": "success"
+          },
+          {
+            "label": "自递归栈深度消耗",
+            "value": "O(1)（尾调用无栈）",
+            "tone": "success"
+          },
+          {
+            "label": "并发旁路可选模式",
+            "value": "Fire-and-Forget",
+            "tone": "primary"
+          },
+          {
+            "label": "昇腾对等卸载单元",
+            "value": "AI CPU ＋ FFTS+",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "终极闭环：控制面调度权成功下放至加速器片上，无论是 CUDA 还是昇腾均迈入零主机往返新时代！",
+        "points": [
+          "Tail Launch 保证串行全清场接力与无栈自递归；Fire-and-Forget 则立即并发跑旁路且父图不等待，切勿混用导致竞态。",
+          "实际工程坚持由轻到重五级选型：主机已知选 NodeSetEnabled/分桶，设备数据依赖才上条件节点或设备图启动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 5：Tail Launch 尾部自启动接力与五层动态图选型闭环达成</text>\n\n  <rect x=\"24\" y=\"52\" width=\"194\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"121\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">第 t 代图执行结束前</text>\n  <text x=\"121\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">调度核从预上传图表中</text>\n  <text x=\"121\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">动态挑选下轮目标图句柄</text>\n  <text x=\"121\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">排入 Tail Launch 队列</text>\n\n  <line x1=\"218\" y1=\"107\" x2=\"256\" y2=\"107\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"262\" y=\"52\" width=\"218\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"371\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">第 t+1 代无栈接力执行</text>\n  <text x=\"371\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">严格等第 t 代全图清场后启动</text>\n  <text x=\"371\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">可自启动自身实现无上限迭代</text>\n  <text x=\"371\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">不耗嵌套栈深度，安全收敛</text>\n\n  <line x1=\"480\" y1=\"107\" x2=\"518\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"524\" y=\"52\" width=\"332\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"690\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">动态控制流五级阶梯（由轻到重按需选型）</text>\n  <text x=\"540\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">1. 分桶＋尾部填充  → 2. NodeSetEnabled 启停</text>\n  <text x=\"540\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">3. Breakable 分段  → 4. IF/WHILE/SWITCH 节点</text>\n  <text x=\"540\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">5. Device-Side Tail/Fire-and-Forget 自主编排</text>\n\n  <rect x=\"24\" y=\"182\" width=\"832\" height=\"32\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.09\"/>\n  <text x=\"440\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">跨平台对照：华为昇腾以片上 AI CPU 调度器 ＋ FFTS+ 硬件子图卸载动态控制流，异构殊途同归！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "将设备侧条件节点、嵌套捕获内存作用域安全审计、设备启动图驱动红线，以及主机轻量节点开关逐一锚定到 PyTorch 与 SGLang 的真实生产源码。",
+    "dictionary": [
+      {
+        "concept": "嵌套条件捕获注册描述",
+        "symbol": "CaptureRegistration / markCaptureBegin / markCaptureEnd",
+        "file": "pytorch/c10/cuda/CUDAGraphMemory.h",
+        "note": "声明条件子捕获与父捕获的父子 ID、子主工作流及父依赖流绑定契约，返回非法作用域释放数。"
+      },
+      {
+        "concept": "条件捕获树与跨分支释放审计",
+        "symbol": "CaptureTracker::captureBegin / captureEnd / recordFree / isFreeInAllocationCaptureOrAncestor",
+        "file": "pytorch/c10/cuda/CUDAGraphMemory.cpp",
+        "note": "维护父子捕获树与流别名映射，强制校验释放只能发生在分配捕获或其祖先，并在子结束时上移存活块归属。"
+      },
+      {
+        "concept": "设备启动图实例化标志与 MEM_ALLOC 禁令实测",
+        "symbol": "cudaGraphInstantiateFlagDeviceLaunch / cudaGraphAddMemAllocNode",
+        "file": "pytorch/c10/cuda/test/impl/CUDATest.cpp",
+        "note": "真实端到端测试：向图添加 MEM_ALLOC 节点后以设备启动标志实例化，验证驱动日志明确拒绝并返回详细报错。"
+      },
+      {
+        "concept": "流捕获三态查询与用户对象托管",
+        "symbol": "CaptureStatus / captureInfoMayInitCtx() / retainGraphUserObject()",
+        "file": "pytorch/c10/cuda/CUDAGraphsC10Utils.h",
+        "note": "CaptureTracker 查询当前流捕获状态与 CaptureId 的核心底盘，同时支持在图析构时自动回收外部对象。"
+      },
+      {
+        "concept": "主机轻量单图节点启停开关",
+        "symbol": "SkippableGraphNodes / cudaGraphNodeSetEnabled",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py",
+        "note": "与设备侧条件节点形成阶梯对照：对主机发射前已知的可选尾段，直接亚微秒级动态开关节点而不必建条件图。"
+      },
+      {
+        "concept": "双阶段动态图后端选型配置",
+        "symbol": "Phase / Backend / PhaseConfig / CudaGraphConfig",
+        "file": "sglang/python/sglang/srt/model_executor/cuda_graph_config.py",
+        "note": "统筹 Decode（默认 FULL）与 Prefill（CUDA 默认 BREAKABLE）及动态尺寸上限的统一生产配置模型。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · PyTorch 嵌套条件捕获内存审计",
+        "title": "嵌套条件捕获树、流别名映射与祖先释放铁律（CUDAGraphMemory.cpp）",
+        "file": "pytorch/c10/cuda/CUDAGraphMemory.cpp",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>当 CUDA 12.4+ 条件节点（IF/WHILE/SWITCH）在 PyTorch 中通过嵌套流捕获构建时，若子分支内误释放了外层父图分配的显存块，缓存分配器会在运行时分支跳过或多次循环时发生灾难性地址重用踩踏。<code>CUDAGraphMemory.cpp</code> 中的 <code>CaptureTracker</code> 正是守护条件捕获内存安全的铁闸。</p>\n<p><strong>核心控制流：</strong>① <code>captureBegin</code> 核验父捕获活跃后将子捕获挂入 <code>capture_tree_</code>，并把子主工作流别名映射至父依赖流的复用域（<code>reuse_stream_aliases_</code>）；② <code>recordFree</code> 在释放任意块时调用 <code>isFreeInAllocationCaptureOrAncestor</code> 沿父指针链向上排查，若释放方既不是原分配捕获也不是其祖先（即父分、子释或跨兄弟分支释放），立即递增 <code>invalid_capture_free_count</code>；③ <code>captureEnd</code> 结束子捕获时，把所有在子分支内新分配且依然存活的显存块归属统一上移给 <code>parent_capture_id</code>，汇总违例计数并撤销子流别名。</p>\n",
+        "code": "// 真实源码精编：pytorch/c10/cuda/CUDAGraphMemory.cpp (L11-74, L107-150)\nvoid CaptureTracker::captureBegin(const CaptureRegistration& registration) {\n  TORCH_INTERNAL_ASSERT(registration.capture_id != 0);\n  TORCH_INTERNAL_ASSERT(!capture_tree_.count(registration.capture_id));\n\n  CaptureId_t root_capture_id = registration.capture_id;\n  if (registration.parent_capture_id.has_value()) {\n    // 嵌套条件捕获启动前，强制校验外层父捕获必须依然处于活跃态\n    auto parent_it = capture_tree_.find(*registration.parent_capture_id);\n    TORCH_INTERNAL_ASSERT(\n        parent_it != capture_tree_.end(),\n        \"Conditional capture parent is not active\");\n    root_capture_id = parent_it->second.root_capture_id; // 继承同一棵捕获树根标识\n  }\n\n  capture_tree_.emplace(\n      registration.capture_id,\n      CaptureTreeNode{registration.parent_capture_id, root_capture_id,\n                      registration.primary_stream});\n  captureBegin();\n  if (registration.parent_capture_id.has_value()) {\n    // 将条件子图的新建主工作流别名映射到父依赖流的复用域，免除多余跨流事件追踪\n    reuse_stream_aliases_.emplace(\n        registration.primary_stream,\n        reuseStream(registration.parent_dependency_stream));\n  }\n}\n\nsize_t CaptureTracker::captureEnd(CaptureId_t capture_id) {\n  auto capture_it = capture_tree_.find(capture_id);\n  const CaptureTreeNode ended_capture = capture_it->second;\n\n  if (ended_capture.parent_capture_id.has_value()) {\n    auto parent_it = capture_tree_.find(*ended_capture.parent_capture_id);\n    // 核心法则：子条件分支内分配且存活到结束的显存块，归属权自动上移给外层父捕获！\n    for (auto& [_, allocation_capture_id] : block_allocation_captures_) {\n      if (allocation_capture_id == capture_id) {\n        allocation_capture_id = *ended_capture.parent_capture_id;\n      }\n    }\n    // 将子捕获期间观测到的非法作用域释放次数汇总上报给父捕获\n    parent_it->second.invalid_capture_free_count +=\n        ended_capture.invalid_capture_free_count;\n    reuse_stream_aliases_.erase(ended_capture.primary_stream); // 撤销子流复用别名\n    capture_tree_.erase(capture_it);\n    captureEnd();\n  } else {\n    const int erased = eraseCaptureTree(ended_capture.root_capture_id);\n    active_captures_ -= erased;\n  }\n  return ended_capture.invalid_capture_free_count;\n}\n\nvoid CaptureTracker::recordFree(const void* block, cudaStream_t free_stream) {\n  auto allocation_it = block_allocation_captures_.find(block);\n  if (allocation_it == block_allocation_captures_.end()) return;\n\n  const AllocationContext free_context = allocationContext(free_stream);\n  if (free_context.tracked_capture_id.has_value()) {\n    const auto alloc_it = capture_tree_.find(allocation_it->second);\n    const auto free_it = capture_tree_.find(*free_context.tracked_capture_id);\n    // 同一棵捕获树内，若释放方不是原分配捕获或其直系祖先，立即计入非法释放违例！\n    if (alloc_it != capture_tree_.end() && free_it != capture_tree_.end() &&\n        alloc_it->second.root_capture_id == free_it->second.root_capture_id &&\n        !isFreeInAllocationCaptureOrAncestor(\n            allocation_it->second, *free_context.tracked_capture_id)) {\n      ++free_it->second.invalid_capture_free_count;\n    }\n  }\n  block_allocation_captures_.erase(allocation_it);\n}\n\nbool CaptureTracker::isFreeInAllocationCaptureOrAncestor(\n    CaptureId_t allocation_capture_id, CaptureId_t free_capture_id) const {\n  // 从分配捕获沿 parent_capture_id 链向上追溯：只认可自身或祖先释放！\n  while (true) {\n    if (allocation_capture_id == free_capture_id) return true;\n    auto it = capture_tree_.find(allocation_capture_id);\n    if (it == capture_tree_.end() || !it->second.parent_capture_id.has_value())\n      return false;\n    allocation_capture_id = *it->second.parent_capture_id;\n  }\n}"
+      },
+      {
+        "tab_label": "卡片 2 · PyTorch 设备启动图红线实测",
+        "title": "cudaGraphInstantiateFlagDeviceLaunch 拒收 MEM_ALLOC 节点端到端验证",
+        "file": "pytorch/c10/cuda/test/impl/CUDATest.cpp",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>很多开发者误以为图内异步内存分配节点（<code>cudaGraphAddMemAllocNode</code>）可以无缝放进条件节点或设备侧启动图中随循环动态申请显存。PyTorch 官方 C++ 底层测试 <code>CUDATest.cpp</code> 精准再现并断言了 NVIDIA 驱动层的硬性红线与驱动日志诊断能力。</p>\n<p><strong>核心控制流：</strong>① 先显式创建一张空模板图 <code>cudaGraphCreate</code>，并向其中添加一个 4 字节的设备内存分配节点 <code>cudaGraphAddMemAllocNode</code>；② 随后尝试以 <code>cudaGraphInstantiateFlagDeviceLaunch</code> 标志调用 <code>cudaGraphInstantiateWithFlags</code> 进行设备侧启动实例化；③ NVIDIA 驱动当场拒绝该实例化并抛出异常，同时通过 CUDA 12.9+ 驱动错误日志回调注入铁证级错误信息——<code>\"Device-launched graphs and conditional nodes do not support MEM_ALLOC nodes\"</code>，向开发者清晰揭示“设备自主编排图必须全部使用预先静态分配的固定显存池”这一硬性底层契约。</p>\n",
+        "code": "// 真实源码精编：pytorch/c10/cuda/test/impl/CUDATest.cpp (L51-87)\n  // 1. 显式创建一张空白 CUDA Graph 模板\n  cudaGraph_t graph = nullptr;\n  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);\n\n  // 2. 构造一个设备侧异步内存分配节点（MEM_ALLOC）并加入该模板图\n  cudaMemAllocNodeParams params{};\n  params.poolProps.allocType = cudaMemAllocationTypePinned;\n  params.poolProps.location.type = cudaMemLocationTypeDevice;\n  params.poolProps.location.id = device;\n  params.bytesize = 4;\n  cudaGraphNode_t node = nullptr;\n  ASSERT_EQ(\n      cudaGraphAddMemAllocNode(&node, graph, nullptr, 0, &params), cudaSuccess);\n\n  // 3. 尝试以“设备侧图启动”标志实例化：必然被 NVIDIA 驱动当场拦截！\n  bool threw = false;\n  cudaGraphExec_t graph_exec = nullptr;\n  try {\n    C10_CUDA_CHECK(cudaGraphInstantiateWithFlags(\n        &graph_exec, graph, cudaGraphInstantiateFlagDeviceLaunch));\n  } catch (const c10::AcceleratorError& error) {\n    threw = true;\n    // 4. 校验 PyTorch 捕获到了 NVIDIA 驱动主动回传的详细底层报错日志\n    EXPECT_NE(\n        std::string(error.what_without_backtrace())\n            .find(\"The CUDA driver logged these messages, which may provide useful details:\"),\n        std::string::npos);\n    // 5. 核心底层硬红线实证：设备启动图与条件节点均明确不支持 MEM_ALLOC 动态分配节点！\n    EXPECT_NE(\n        std::string(error.what_without_backtrace())\n            .find(\"Device-launched graphs and conditional nodes do not support MEM_ALLOC nodes\"),\n        std::string::npos);\n  }\n\n  EXPECT_TRUE(threw); // 断言必须抛出异常，禁止含动态分配节点的图进入设备侧启动\n  if (graph_exec) {\n    EXPECT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);\n  }\n  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);"
+      },
+      {
+        "tab_label": "卡片 3 · SGLang 轻量单图节点跳过对照",
+        "title": "主机已知分支的极简替代：SkippableGraphNodes 与 cudaGraphNodeSetEnabled",
+        "file": "sglang/python/sglang/srt/model_executor/runner_backend_utils/skippable_graph_nodes.py",
+        "explain_html": "\n<p><strong>解决什么瓶颈：</strong>理解完重量级的设备侧条件节点后，必须在源码层建立“杀鸡不用牛刀”的工程权衡意识：如果某段尾处理逻辑（如 <code>epilogue</code>）在主机侧发起重放之前就已经知道要不要跳过，完全不需要搭建复杂的嵌套条件子图或设备启动图！SGLang 的 <code>SkippableGraphNodes</code> 正是利用 <code>cudaGraphNodeSetEnabled</code> 实现单图亚微秒级分支跳过的典范。</p>\n<p><strong>核心控制流：</strong>① <code>region(group)</code> 上下文管理器在进入目标区域前调用 <code>cudaStreamGetCaptureInfo</code> 与 <code>cudaGraphGetNodes</code> 快照已有节点集合 <code>before</code>，退出时取差集筛出新增的 <code>Kernel/Memcpy/Memset</code> 节点（严格要求不同组互不重叠嵌套），并绑定 <code>(raw_graph, capture_id)</code> 防止裸图指针地址复用误伤；② 每次重放前调用 <code>apply(graph)</code> 比对缓存状态字典 <code>self._state</code>，仅当某组开关状态真正翻转时，才逐节点调用 <code>cudaGraphNodeSetEnabled(graph_exec, node, int(want))</code>，做到状态不变时零驱动调用、状态翻转时亚微秒生效！</p>\n",
+        "code": "# 真实源码精编：sglang/.../runner_backend_utils/skippable_graph_nodes.py (L68-133)\n@contextlib.contextmanager\ndef region(self, group: str = DEFAULT) -> Iterator[bool]:\n    # 注意约束：不同 group 的可跳过区域必须互不相交，绝不可嵌套或跨流重叠！\n    before = None\n    if self._capturing.get() and self.supported and torch.cuda.is_current_stream_capturing():\n        # 查询当前捕获流正在构建的原始模板图句柄与唯一 capture_id\n        info = checkCudaErrors(\n            rt.cudaStreamGetCaptureInfo(torch.cuda.current_stream().cuda_stream)\n        )\n        status, capture_id, graph = info[0], int(info[1]), info[2]\n        if status == rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive and graph and int(graph):\n            # 进入区域前，快照模板图里已经存在的全部节点指针集合\n            before = {int(n) for n in _graph_nodes(graph)}\n    yield before is not None\n    if before is None:\n        return\n    # 退出区域后做差集，仅收集支持动态启停的 Kernel / Memcpy / Memset 三类节点\n    added = [\n        n for n in _graph_nodes(graph)\n        if int(n) not in before and checkCudaErrors(rt.cudaGraphNodeGetType(n)) in _NODE_KINDS\n    ]\n    if not added:\n        return\n    raw = int(graph)\n    # 结合 capture_id 防止多次重捕时底层驱动复用相同的 raw_graph 内存地址造成脏数据\n    if self._capture_id.get(raw) != capture_id:\n        self._nodes[raw] = {}\n        self._capture_id[raw] = capture_id\n    self._nodes[raw].setdefault(group, []).extend(added)\n\ndef apply(self, graph: torch.cuda.CUDAGraph) -> None:\n    raw, graph_exec = int(graph.raw_cuda_graph()), int(graph.raw_cuda_graph_exec())\n    groups = self._nodes.get(raw) if raw and graph_exec else None\n    if not groups:\n        return\n    # 仅在开关状态发生实际翻转时才下发 cudaGraphNodeSetEnabled，稳态零驱动开销！\n    state = self._state.setdefault((graph_exec, self._capture_id.get(raw, 0)), {})\n    for group, nodes in groups.items():\n        want = self.enabled.get(group, True)\n        if not nodes or state.get(group, True) == want:\n            continue\n        for node in nodes:\n            checkCudaErrors(rt.cudaGraphNodeSetEnabled(graph_exec, node, int(want)))\n        state[group] = want"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "若某动态分支的走向依赖 GPU 上游核函数刚刚算出的结果，传统纯静态 CUDA Graph 必须先执行一次设备到主机（D2H）同步拷贝将判定标量拉回 CPU，从而抽干硬件提交队列并引入数十微秒级断层气泡。",
+        "ans": "T",
+        "ok": "一针见血！传统静态图无片上决策能力，任何数据依赖分支都被迫回传主机同步，正是条件节点与设备侧图启动诞生的核心动力。",
+        "bad": "正确！纯静态图的分支拓扑在敲门铃前已定死，数据依赖分支只能退化为阻塞 D2H 同步回主机判定。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在使用 CUDA Graph 的 WHILE 条件节点构建可反复重放的收敛循环图时，即便句柄创建时不开启默认自动重置（AssignDefault），每次重放开始硬件也会自动把上次退出时写成的 0 复位为 1，绝不会跳过循环。",
+        "ans": "F",
+        "ok": "抓坑神准！如果不开启默认自动赋值标志（cudaGraphCondAssignDefault）且前序无显式重设核，上一轮循环停机写入的 0 会一直残留，导致下一轮重放直接跳过整个 WHILE 循环体！",
+        "bad": "经典大坑！必须配置默认自动重置标志（默认置 1）或靠前置核显式重设，否则上轮退出留下的 0 会让后续重放永远进不去循环。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 PyTorch 的嵌套条件捕获内存追踪器（CaptureTracker）中，如果外层父捕获分配了一块显存，然后在内层 IF 条件子图捕获期间顺手释放了这块显存，分配器会自动接受该释放并立刻将其地址安全复用给父图后续节点。",
+        "ans": "F",
+        "ok": "安全铁律烂熟于心！运行时 IF 分支可能根本不执行（或 WHILE 执行多次），子分支释放父捕获内存会酿成地址踩踏，因此 CaptureTracker 会将其记为非法释放违例并报错拦截！",
+        "bad": "严厉禁止！同一捕获树中，内存块只允许由“原分配捕获”或其“祖先捕获”释放，绝不允许由子条件分支释放父捕获分配的内存！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在设备侧图启动（Device-Side Graph Launch）中，使用尾部启动模式（Tail Launch）发射的子图会与当前父图中排在后面的节点立即并发运行，父图不需要等待全部节点完工。",
+        "ans": "F",
+        "ok": "双模式分辨清晰！“立即与父图后续并发”的是即发即忘（Fire-and-Forget）；而尾部启动（Tail Launch）会老老实实等待整个父图彻底清场完工后再无缝串行接力！",
+        "bad": "张冠李戴！Tail Launch 严格等待当前父图全员完工后才启动（零写冲突且支持无栈自递归）；立即并发的是 Fire-and-Forget。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "根据 NVIDIA 驱动硬性规范与 PyTorch CUDATest 实测验证，设备侧启动图（DeviceLaunch）与条件节点子图中可以自由嵌入 MEM_ALLOC 图内动态内存分配节点，以便循环每轮按需动态申请显存。",
+        "ans": "F",
+        "ok": "铁证牢记！PyTorch CUDATest.cpp 直接实测断言了 NVIDIA 驱动日志报错——设备启动图与条件节点明确不支持 MEM_ALLOC 动态分配节点！",
+        "bad": "硬红线踩雷！GPU 硬件前端自主编排时无法回调主机改页表，驱动在实例化阶段即直接拒绝含 MEM_ALLOC 的设备启动图与条件子图！"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "只要业务存在可选执行的计算分支——哪怕该分支开与关在主机发射重放之前就已经完全确定——也应当优先使用嵌套 CUDA 条件节点或设备侧图启动，而不应使用更轻量的单节点启停开关（NodeSetEnabled）。",
+        "ans": "F",
+        "ok": "架构权衡极佳！主机发射前已知的开关应首选极简的 cudaGraphNodeSetEnabled（亚微秒开关，零嵌套捕获复杂度）；只有依赖 GPU 算出的动态数据时，才需动用条件节点或设备侧图启动！",
+        "bad": "过度设计！工程选型应坚持由轻到重：主机已知选 NodeSetEnabled，GPU 数据依赖才上条件节点或设备启动图。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "某大模型投机解码系统每次验证最多迭代 6 步，每步计算耗时仅 25 μs，但每步结束是否提前收敛取决于 GPU 验证核产出的标量。若从“每步 D2H 同步回 CPU 判停（单次往返气泡 45 μs）”改造为“单张含 WHILE 条件节点的静态图（主机仅敲 1 次门铃 15 μs，循环步间片上衔接 1 μs）”，在跑满 6 步的情况下，总耗时大致可从多少压缩至多少？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从约 420 μs 压缩至约 171 μs（提速近 2.5 倍）"
+          },
+          {
+            "v": "B",
+            "t": "B. 两者耗时完全一致，均为 150 μs"
+          },
+          {
+            "v": "C",
+            "t": "C. 开启条件节点后反而变慢至 600 μs，因为条件句柄每次都要拷回 CPU"
+          },
+          {
+            "v": "D",
+            "t": "D. 从约 150 μs 压缩至 15 μs，6 步计算耗时全部消失"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "精算漂亮！D2H 往返方案总计 6 × (25 + 45) = 420 μs；WHILE 条件节点片上闭环总计 15 + 6 × 25 + 6 × 1 = 171 μs（或按 5 次回跳 170 μs），彻底砸碎 270 μs 主机往返气泡，提速约 2.5 倍！",
+        "bad": "正确答案为 A。对比计算：旧方案 6×(25+45)=420 μs；条件节点方案单门铃 15 + 6×25 + 6×1 ≈ 171 μs。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于 CUDA 12.4+/12.8+ 条件节点三大家族（IF / WHILE / SWITCH）的执行语义与句柄机制，下列陈述正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 上游 GPU 核函数在设备端直接调用条件写接口修改条件句柄值，全程零主机介入与零 D2H 同步"
+          },
+          {
+            "v": "B",
+            "t": "B. WHILE 节点遵循“先判断句柄非零、再执行循环体”的入口控制语义，且通常需配置默认自动重置（AssignDefault=1）防止上轮退出残留 0 导致下轮跳过"
+          },
+          {
+            "v": "C",
+            "t": "C. CUDA 12.8 引入的 SWITCH 节点可根据无符号整数句柄值 v 直接路由至 N 个子图中的第 v 号分支；当 v ≥ N 时安全不执行任何分支（空操作）"
+          },
+          {
+            "v": "D",
+            "t": "D. 条件节点的内部子图与外层图之间禁止任何数据共享，必须通过主机中转拷贝交换张量"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三项全中！D 明显错误：条件子图与外层图共享同一张 GPU 的全局显存地址空间与静态私有图内存池，直接读写固定指针零拷贝衔接！",
+        "bad": "正确答案为 A、B、C。D 错在子图与外层图直接共享片上显存地址，绝不经过主机中转。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "【看图诊断】如图所示，在 PyTorch `CaptureTracker` 监控的一棵嵌套条件捕获树中（父捕获 Root=10，子 IF 分支 Child=11），依次发生了三笔显存释放行为：① 子捕获结束后父捕获释放子中存活下来的 Block_C；② 子捕获内分配并当场释放 Block_D；③ 子捕获内释放父捕获分配的 Block_A。请问这三笔行为的合法性审计结果是（ ）。",
+        "svg": "<svg viewBox=\"0 0 820 190\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"812\" height=\"182\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"410\" y=\"26\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">【看图诊断】PyTorch 嵌套条件图捕获树（CaptureTracker）中的三笔显存分配与释放行为</text>\n\n  <rect x=\"24\" y=\"46\" width=\"236\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"142\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">父捕获 Root (id = 10)</text>\n  <text x=\"38\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 分配缓冲 Block_A</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 分配缓冲 Block_B</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">• 行为①：子结束后释放 Block_C</text>\n\n  <line x1=\"260\" y1=\"107\" x2=\"296\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"302\" y=\"46\" width=\"258\" height=\"122\" rx=\"7\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"431\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">子 IF 分支捕获 (id = 11)</text>\n  <text x=\"316\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">• 分配缓冲 Block_C（未释放）</text>\n  <text x=\"316\" y=\"118\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">• 行为②：分配并当场释放 Block_D</text>\n  <text x=\"316\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 行为③：在分支内释放 Block_A！</text>\n\n  <rect x=\"578\" y=\"46\" width=\"218\" height=\"122\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"687\" y=\"68\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">审计核验准则</text>\n  <text x=\"592\" y=\"94\" font-size=\"12\" fill=\"var(--foreground)\">同一捕获树内，块仅可</text>\n  <text x=\"592\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">由“原分配捕获”或其</text>\n  <text x=\"592\" y=\"138\" font-size=\"12\" fill=\"var(--foreground)\">“祖先捕获”安全释放！</text>\n  <text x=\"592\" y=\"160\" font-size=\"12\" fill=\"var(--muted-foreground)\">请判定 ①②③ 合法性</text>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. ① 合法、② 合法、③ 非法（触发 invalid_capture_free_count 计数告警）"
+          },
+          {
+            "v": "B",
+            "t": "B. ① 非法、② 合法、③ 合法"
+          },
+          {
+            "v": "C",
+            "t": "C. ①②③ 全部非法，嵌套子捕获内严禁任何显存分配与释放"
+          },
+          {
+            "v": "D",
+            "t": "D. ①②③ 全部合法，只要在同一私有内存池中任意位置都可自由释放"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "源码铁律拿捏满分！① 合法：子捕获结束时存活块 Block_C 归属自动上移给父捕获 Root(10)，随后父捕获合法释放；② 合法：同捕获自配自释；③ 非法：子分支(11)既不是 Block_A 的原分配捕获(10)也不是其祖先，直接触发违例计数！",
+        "bad": "正确答案为 A。牢记：子分支内自配自释合法（②），子存活块结束归属上移给父后由父释放合法（①），但子分支绝不允许释放父捕获分配的块（③ 非法）！"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "某稀疏图遍历算子需要在 GPU 内部自主执行未知步数（可能高达 500 轮）的链式收敛迭代，要求每轮严格等待上一轮全部核函数彻底写完共享状态缓冲区后再启动下一轮，且绝不能因迭代轮数过多导致硬件调用栈溢出。以下最契合的设备侧图启动策略是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 使用 Fire-and-Forget 模式在核函数中递归并发启动自身"
+          },
+          {
+            "v": "B",
+            "t": "B. 使用 Tail Launch（尾部启动）模式在末尾收敛核中将自身可执行图句柄排入尾队列实现无栈尾自递归（Tail Self-Launch）"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 GPU 核函数内直接调用主机端 cudaStreamSynchronize 阻塞等待上一轮完成"
+          },
+          {
+            "v": "D",
+            "t": "D. 将 500 轮循环在主机端全部静态展开成 500 倍大小的超巨型静态图且无法早停"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "体系结构直觉极强！Tail Launch 兼具“严格等全父图清场零竞态”与“尾调用清栈 O(1) 空间支持无上限步数自接力”两大绝技，完美命中该场景！",
+        "bad": "正确答案为 B。A 用 Fire-and-Forget 会引发父子并发写竞态且易爆在途队列；C 核内无权调主机同步；D 静态展开浪费巨量显存且无法早停。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选题】关于设备侧图启动（Device-Side Graph Launch）与条件节点的驱动级硬性约束红线，下列必须严格遵守的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 实例化供设备侧启动的可执行图时，必须显式传入 cudaGraphInstantiateFlagDeviceLaunch 标志"
+          },
+          {
+            "v": "B",
+            "t": "B. 严禁在设备启动图或条件节点子图中包含 MEM_ALLOC 动态内存分配节点或 HostFunc 主机回调节点"
+          },
+          {
+            "v": "C",
+            "t": "C. 在任何 GPU 核函数首次从设备端触发启动该可执行图之前，必须先由主机完成显式预上传（cudaGraphUpload）或首跑装载"
+          },
+          {
+            "v": "D",
+            "t": "D. 可在单张设备启动图内直接跨 PCIe 调度 8 张不同 GPU 的核函数实现跨卡自主启动"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "红线排查满分！D 越界踩雷：设备侧自主启动图与条件节点严格限制在单张物理 GPU 内闭环编排，无法片上直驱其他 GPU 引擎！",
+        "bad": "正确答案为 A、B、C。D 违反单 GPU 闭环约束红线。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "对比 NVIDIA CUDA 12.4+ 条件节点/设备侧图启动与华为昇腾（Ascend）运行时的片上动态控制流卸载方案，下列跨平台架构判断最准确的是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 华为昇腾完全没有片上动态控制流能力，所有动态分支都必须回传主机 CPU 同步处理"
+          },
+          {
+            "v": "B",
+            "t": "B. 两者目标殊途同归——均致力于消除控制流决策往返宿主 CPU 的 PCIe 断流气泡；CUDA 将条件判断与图启动融入 GPU 前端调度器，而昇腾依托片上 AI CPU 调度子系统与 FFTS+ 硬件引擎协同卸载非规整控制流"
+          },
+          {
+            "v": "C",
+            "t": "C. 昇腾的 FFTS+ 与 CUDA 的 cudaGraphNodeSetEnabled 完全等价，都只能在主机端静态开关节点"
+          },
+          {
+            "v": "D",
+            "t": "D. 只要用上条件节点，CUDA 平台就可以全面废除静态缓冲槽与私有图内存池"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "全书双平台融会贯通！牢记异构架构的共同第一性原理（让控制流贴近算力、消灭 Host 往返）与各自的硬件实现分工（CUDA 前端条件/设备启动 vs 昇腾 AI CPU ＋ FFTS+）。",
+        "bad": "正确答案为 B。A 忽视了昇腾片上 AI CPU 与 FFTS+；C 混淆了主机开关与硬件子图调度；D 忘了条件节点恰恰更依赖预分配私有内存池（因禁 MEM_ALLOC）。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "传统静态图遭遇数据依赖早停或稀疏分支时，被迫通过【空1】方向同步拷贝将判定标量拉回 CPU 内存，导致 GPU 硬件队列彻底排空产生气泡；CUDA 12.4+ 则由上游 GPU 核函数在设备端直接写入【空2】，交由硬件前端零往返决策。",
+        "blanks": [
+          {
+            "ph": "空1：设备到主机传输缩写",
+            "std": "D2H（设备到主机）",
+            "accept": [
+              "D2H",
+              "d2h",
+              "Device-to-Host",
+              "设备到主机",
+              "设备至主机"
+            ]
+          },
+          {
+            "ph": "空2：连接决策核与条件节点的片上对象",
+            "std": "条件句柄（Conditional Handle）",
+            "accept": [
+              "条件句柄",
+              "Conditional Handle",
+              "cudaGraphConditionalHandle",
+              "条件值",
+              "句柄"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "CUDA 12.4 引入的【空1】条件节点采用先判非零再执行的入口控制循环语义，在可重复重放图中通常需开启默认自动重置标志防止上轮退出残留 0；CUDA 12.8 新增的【空2】条件节点则支持按无符号整数值一键路由至 N 个子图分支之一。",
+        "blanks": [
+          {
+            "ph": "空1：循环条件节点类型",
+            "std": "WHILE",
+            "accept": [
+              "WHILE",
+              "while",
+              "While",
+              "循环节点"
+            ]
+          },
+          {
+            "ph": "空2：多路分支条件节点类型",
+            "std": "SWITCH",
+            "accept": [
+              "SWITCH",
+              "switch",
+              "Switch",
+              "多路选择"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 PyTorch `CUDAGraphMemory.cpp` 的 `CaptureTracker` 中，同一捕获树内的显存块仅允许由原分配捕获或其【空1】捕获安全释放；当子条件捕获结束时，其内分配且依然存活的显存块归属会自动上移转移给【空2】捕获。",
+        "blanks": [
+          {
+            "ph": "空1：允许释放的树形关系",
+            "std": "祖先（Ancestor）",
+            "accept": [
+              "祖先",
+              "ancestor",
+              "Ancestor",
+              "父或祖先",
+              "直系祖先"
+            ]
+          },
+          {
+            "ph": "空2：接管存活块归属的对象",
+            "std": "父（Parent / 外层父）",
+            "accept": [
+              "父",
+              "parent",
+              "Parent",
+              "父捕获",
+              "外层父",
+              "parent_capture_id"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "设备侧核函数启动可执行图提供两类专用内置流常量：【空1】模式令子图立即与父图后续节点并发执行且互不等待；【空2】模式则把子图挂入父图尾队列，严格等当前父图全员完工清场后再接力启动并支持无栈自递归。",
+        "blanks": [
+          {
+            "ph": "空1：并发即发模式名",
+            "std": "Fire-and-Forget（即发即忘）",
+            "accept": [
+              "Fire-and-Forget",
+              "fire-and-forget",
+              "即发即忘",
+              "cudaStreamGraphFireAndForget",
+              "FireAndForget"
+            ]
+          },
+          {
+            "ph": "空2：全清场接力模式名",
+            "std": "Tail Launch（尾部启动）",
+            "accept": [
+              "Tail Launch",
+              "tail launch",
+              "Tail",
+              "尾部启动",
+              "cudaStreamGraphTailLaunch",
+              "TailLaunch"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "构建可供 GPU 核内发射的可执行图时，实例化必须显式传入【空1】标志，且 PyTorch 单元测试 `CUDATest.cpp` 验证驱动明确拒绝图内包含【空2】类型的动态内存分配节点。",
+        "blanks": [
+          {
+            "ph": "空1：设备启动实例化标志",
+            "std": "cudaGraphInstantiateFlagDeviceLaunch",
+            "accept": [
+              "cudaGraphInstantiateFlagDeviceLaunch",
+              "DeviceLaunch",
+              "设备启动标志"
+            ]
+          },
+          {
+            "ph": "空2：被驱动禁用的节点类型",
+            "std": "MEM_ALLOC（动态内存分配节点）",
+            "accept": [
+              "MEM_ALLOC",
+              "mem_alloc",
+              "MemAlloc",
+              "内存分配节点",
+              "动态内存分配",
+              "cudaGraphAddMemAllocNode"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "面对在主机发射前就已明确开关状态的可选尾段，SGLang 优先采用基于【空1】的极轻量节点跳过机制而无需动用条件图；在华为昇腾架构中，片上非规整动态控制流主要由【空2】调度子系统与 FFTS+ 硬件引擎协同卸载。",
+        "blanks": [
+          {
+            "ph": "空1：单节点动态启停 API",
+            "std": "cudaGraphNodeSetEnabled",
+            "accept": [
+              "cudaGraphNodeSetEnabled",
+              "NodeSetEnabled",
+              "SkippableGraphNodes"
+            ]
+          },
+          {
+            "ph": "空2：昇腾片上控制流处理单元",
+            "std": "AI CPU（aicpu_sched）",
+            "accept": [
+              "AI CPU",
+              "AICPU",
+              "aicpu",
+              "aicpu_sched",
+              "片上AI CPU"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "条件节点架构设计：用 WHILE ＋ IF/SWITCH 改造投机解码动态早停闭环",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某在线推理服务实现了一个支持动态早停（最多迭代 K=8 步）与 4 路专家路由的大模型解码子模块。当前实现每步都在 GPU 算完后把 4 字节退出标志和路由 ID 同步拷回 CPU（单步计算 20 μs，单次 D2H 同步＋重发气泡 40 μs）。（1）定量计算旧方案跑满 8 步时的单次请求耗时与设备有效利用率；（2）请使用 CUDA 12.4+/12.8+ 的条件节点家族（WHILE、SWITCH、条件句柄）重新设计一套“主机仅发 1 次门铃、全程零 D2H”的纯设备侧静态图架构，重点说明条件句柄的初始化/默认重置策略、循环体内的退出机制以及越界路由保护；（3）估算改造后（单门铃 12 μs、迭代片上衔接 1.5 μs/轮）跑满 8 步的耗时与加速比。",
+        "svg": null,
+        "demo": "（1）旧方案定量诊断：每步总耗时 = 20 + 40 = 60 μs，跑满 8 步总耗时 = 8 × 60 = 480 μs；其中纯有效 GPU 计算仅 8 × 20 = 160 μs，设备有效利用率跌至 160 / 480 = 33.3%（高达 66.7% 时间沦为等待 D2H 往返的空转气泡）。\n（2）CUDA 12.4+/12.8+ 纯设备侧条件图设计：① 在外层图创建两枚设备侧条件句柄：H_loop（绑定 WHILE 节点，强制启用 cudaGraphCondAssignDefault 标志并将默认启动值设为 1，确保每轮外层图重放自动重置为 1，绝不被上一轮停机残留的 0 堵死）与 H_route（绑定嵌套在 WHILE 循环体内的 SWITCH 节点，挂载 4 棵专家子图分支 0..3）；② 主机仅敲 1 次门铃启动外层图，硬件读取 H_loop=1 立即进入 WHILE 循环体；③ 循环体内先跑路由判定核，在设备端直接将选中的专家编号 0..3 写入 H_route（若无激活专家可写 4 ≥ N 触发 SWITCH 安全空操作，零越界崩溃风险）；④ 硬件前端一步跃迁至对应专家子图完成计算；⑤ 循环体尾部的收敛验证核检测若已达早停阈值或步数归零，直接在设备端将 H_loop 写为 0，否则保持 1；⑥ 硬件前端在下次循环入口检测 H_loop == 0 后平滑退出 WHILE 节点，整过程 0 次 D2H 拷贝、0 次主机同步。\n（3）改造后耗时与加速比：总耗时 ≈ 12 + 8 × 20 + 8 × 1.5 = 184 μs（按 7 次回跳加首进约 182.5~184 μs），相比旧方案 480 μs 实现约 2.6 倍端到端提速，设备有效利用率跃升至约 87%！",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "精准算出旧方案耗时 480 μs、利用率 33.3% 及气泡占比 66.7%（3分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "完整设计 WHILE(配 AssignDefault=1 防残留 0) ＋ 嵌套 SWITCH(0..3 路由与 v≥N 安全空操作) ＋ 尾核写 0 退出的零 D2H 闭环（4分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 3,
+            "label": "准确算出改造后耗时约 184 μs 及约 2.6× 提速比（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "深度源码剖析：PyTorch CaptureTracker 如何守护嵌套条件捕获的内存安全？",
+        "pts": 12,
+        "ks": [
+          "K3"
+        ],
+        "prompt": "结合 PyTorch `pytorch/c10/cuda/CUDAGraphMemory.cpp` 中的 `CaptureTracker` 源码机制，回答以下四个深度底层问题：（1）为什么从第一性原理出发，绝对禁止在 IF 或 WHILE 条件子图捕获期间释放由外层父图分配的显存块？（2）`CaptureTracker` 是如何通过 `capture_tree_` 与 `isFreeInAllocationCaptureOrAncestor` 在捕获阶段精准抓出这一违例的？（3）如果子条件分支内新分配了一块显存并且一直存活到子捕获结束，`captureEnd` 会对这块显存的归属做什么关键处理？为什么？（4）解释 `reuse_stream_aliases_` 将子条件主工作流别名映射到父依赖流的深层工程用意。",
+        "svg": null,
+        "demo": "（1）严禁子分支释放父内存的第一性原理：静态图缓存分配器必须在捕获期就确定每块虚拟地址在整个重放时间轴上绝不发生重叠踩踏。如果外层父图分配了 Block_P，而内层 IF 子分支在捕获期把它释放回空闲池，分配器就会以为后续父图算子可以安全把 Block_P 的地址复用给新张量 Block_Q。可是一旦真实运行时该 IF 条件为假（分支执行 0 次）或 WHILE 循环执行多轮，Block_P 的原始逻辑生命与 Block_Q 就会在同一固定虚拟地址上发生灾难性并发覆写或静默脏读！\n（2）CaptureTracker 审计机制：`captureBegin` 用 `capture_tree_` 为同一外层图下的所有嵌套捕获建立父子指针链（共享同一个 `root_capture_id`），同时 `recordAllocation` 把每个块的指针映射到其“出生捕获 ID”。每当释放发生，`recordFree` 校验分配与释放若同属一棵捕获树，就调用 `isFreeInAllocationCaptureOrAncestor` 从“出生捕获 ID”沿 `parent_capture_id` 向上回溯：只有释放方恰好等于出生捕获本身或位于其直系祖先链上才放行；凡父分、子释或跨兄弟分支释放均回溯失败，立即累加 `invalid_capture_free_count` 并在捕获结束时上报抛错。\n（3）子存活块归属上移机制：当子条件捕获调用 `captureEnd` 结束时，遍历 `block_allocation_captures_`，把所有“出生归属 == 当前已结束子捕获”的存活块统一改写为“出生归属 = 父捕获 ID”。原因在于这些块在子捕获结束时并未释放（逃逸到了外层作用域），改归父捕获所有后，外层父图或其祖先随后释放它们时即可顺利通过祖先链审计，避免误报且维持生命周期闭环。\n（4）子流复用别名用意：嵌套条件子图在底层的流捕获是在一条新建的 `primary_stream` 上录制的。若不做别名映射，缓存分配器看到子流读写父依赖流分配的块，会误判为跨异步流消费而试图插入 `recordStream` 跨流事件追踪（在捕获态下极易触发非法同步或冗余开销）。由于硬件严格保证条件节点镶嵌在父依赖流的先后顺序中，`reuse_stream_aliases_` 将子主流别名至 `reuseStream(parent_dependency_stream)`，使分配器把两者视为同一流复用域，安全零开销复用并在子捕获结束时精准撤除别名。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 3,
+            "label": "从 IF 执行 0 次 / WHILE 执行多次导致地址确定性崩塌的角度，讲透严禁子分支释放父内存的底层原因（3分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "准确描述 capture_tree_ 父子树、recordFree 与 isFreeInAllocationCaptureOrAncestor 沿祖先链审计违例计数的机制（3分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "讲清 captureEnd 将子内未释放的存活块归属上移给父捕获的原因与流程（3分）"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "准确解释 reuse_stream_aliases_ 将子主流别名到父依赖流、避免误触跨流 recordStream 事件追踪的用意（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "设备侧图启动故障排雷：Fire-and-Forget 竞态、Tail Launch 自递归与 MEM_ALLOC 崩溃",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "某团队首次尝试使用 CUDA 设备侧图启动（Device-Side Graph Launch）改造多阶段图搜索算法，接连遭遇三个棘手故障：\n- 故障 A：在调用 `cudaGraphInstantiateWithFlags`（传入 `cudaGraphInstantiateFlagDeviceLaunch`）时，驱动直接报错退出并打印 `MEM_ALLOC` 不支持日志；\n- 故障 B：去掉动态分配节点并通过实例化后，立刻在核函数中启动该可执行图却直接触发硬件非法错误（忘记了某个关键前置步骤）；\n- 故障 C：补齐前置步骤后程序能跑了，但他们用 `Fire-and-Forget` 模式让第 t 轮图启动第 t+1 轮图（两轮读写同一块状态缓冲），结果算出的数值完全随机错乱！\n请逐一诊断故障 A、B、C 的底层根因，给出精准根治代码级控制面方案，并解释为何把故障 C 改为 `Tail Launch` 既能彻底根治数值错乱又不会在迭代 1000 轮时引发调用栈溢出。",
+        "svg": null,
+        "demo": "（1）故障 A 根因与根治：GPU 硬件前端在片上自主发射子图时无法回调宿主操作系统与驱动内存分配器修改页表，因此 NVIDIA 驱动明文禁止设备启动图与条件节点包含 `MEM_ALLOC / MEM_FREE` 节点（见 PyTorch `CUDATest.cpp` 实测错误日志 `\"Device-launched graphs and conditional nodes do not support MEM_ALLOC nodes\"`）。根治：剔除图内动态分配节点，全部中间与状态缓冲改在建图前通过静态私有内存池固定预分配，把固定指针写入核参数。\n（2）故障 B 根因与根治：遗漏了强制的**显式预上传（`cudaGraphUpload`）**步骤！一张以 `DeviceLaunch` 标志刚在主机侧实例化好的可执行图，尚未完成设备侧内存映射与片上调度描述符装载。根治：在任何 GPU 核函数从设备端发射它之前，必须由主机显式调用一次 `cudaGraphUpload(exec, stream)` 并确保上传完成后，再允许核函数在设备端发起启动。\n（3）故障 C 根因与 Tail Launch 根治：故障 C 误用了 **Fire-and-Forget（即发即忘）**模式——该模式下触发核刚发射第 t+1 轮图，第 t+1 轮子图就立刻与第 t 轮父图的剩余节点**并发执行**，两代任务同时读写同一块状态缓冲，必然引发严重的数据竞争与数值错乱！根治：将设备侧启动流常量切换为 **Tail Launch（`cudaStreamGraphTailLaunch`）**。硬件会先把第 t+1 轮句柄排入父图尾队列，严格等待第 t 轮父图全部节点彻底完工清场后才无缝启动第 t+1 轮，彻底消除父子写冲突；更重要的是，由于前一代图彻底终结释放现场后才接力下一代（尾调用优化语义），硬件调度栈深度恒定为 O(1)，即便自递归迭代 1000 轮也绝不会发生嵌套栈溢出！",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "精准诊断故障 A 为设备启动图禁含 MEM_ALLOC 动态分配节点，并给出改用静态预分配私有池的根治方案（4分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "精准诊断故障 B 为遗漏主机显式 cudaGraphUpload 预装载至设备，导致设备侧无法合法启动（4分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "精准剖析故障 C 为 Fire-and-Forget 父子并发读写竞态，并讲清改用 Tail Launch 既全清场消竞态又 O(1) 无栈自递归防溢出（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "全章融会贯通压轴设计：大模型动态控制流五级选型与双平台落地蓝图",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K2",
+          "K4"
+        ],
+        "prompt": "某大型 AI 基础设施团队正在构建统一多模型推理引擎，面临以下四种风格迥异的动态控制流场景：\n- 场景 1：常规 LLM Decode，实时 Batch Size 在 1~64 之间波动，模型拓扑完全固定；\n- 场景 2：Decode 尾部包含一个“可选结构化 JSON 约束采样后处理”，是否开启在请求到达主机时即完全知晓；\n- 场景 3：Prefill 阶段含变长 FlashAttention（需主机按请求动态组装分页元信息）；\n- 场景 4：自回归投机解码草稿树验证，循环提前终止与分支选择完全取决于 GPU 核函数实时计算出的接受掩码，需消除每步 D2H 同步。\n请为四个场景分别匹配第 5 章动态图五级选型阶梯中的**最优方案**并阐明排除其他方案的理由；最后简述若将场景 4 迁移至华为昇腾（Ascend）平台，底层是如何通过异构片上控制面组件实现同等“零主机往返”目标的。",
+        "svg": null,
+        "demo": "（1）场景 1 → 第一级：静态分桶（Bucketing）＋ 固定缓冲槽尾部填充（可叠加强同构多桶 Exec Dedup）。理由：动态性仅限于规整 Batch Size 变化，分桶＋头部批量拷贝＋尾部 ZERO/哨兵开销最低、兼容性最稳，无需引入分段或条件节点复杂度。\n（2）场景 2 → 第二级：单节点启停开关（`cudaGraphNodeSetEnabled`，如 SGLang `SkippableGraphNodes`）。理由：是否跳过尾段在主机发起重放前已 100% 明确，无需为同一桶保存双份完整图，也完全没必要动用结构沉重的嵌套条件捕获（杀鸡不用牛刀），单图内亚微秒级开关节点即为最优解。\n（3）场景 3 → 第三级：免编译可中断分段捕获（`Breakable CUDA Graph`）＋ 共享全局 `PrivatePool` 与 `weak_ref_tensor`。理由：变长注意力本身包含主机动态元数据构造，既不能整图捕获也不能放进设备侧条件节点；Breakable 零编译冷启动、在注意力处设断点直跑，同时把 90% 以上的线性/规范化微核保留在高速静态段内。\n（4）场景 4 → 第四级（首选）：CUDA 12.4+/12.8+ 条件节点（`WHILE` ＋ `IF`/`SWITCH`，配合默认重置的条件句柄）；若分支图表过于庞大需动态跨图路由或无上限复杂接力，则升级至第五级设备侧图启动（`Tail Launch`）。理由：唯有决策权下放 GPU 片上，才能彻底消灭每步 30~80 μs 的 D2H 同步断流气泡，且条件节点比设备启动图更轻、无需手动管理多张外部预上传图表（同时严守禁 MEM_ALLOC 与 CaptureTracker 内存作用域铁律）。\n（5）华为昇腾平台跨平台迁移对照：昇腾并不依赖 AI Core 计算核内部发射图启动指令，而是依托芯片硅片上专职控制面的**片上 AI CPU 调度子系统（`aicpu_sched`）**接管复杂非规整动态分支与张量分片裁决，并与 **Stars / FFTS+ 硬件子图引擎**协同就近驱动 AIC（Cube）与 AIV（Vector）核间微秒级流水，同样将动态控制流闭环留在芯片内部，彻底避免往返宿主 CPU 的 PCIe 断流。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 4,
+            "label": "为场景 1（分桶＋缓冲槽）与场景 2（NodeSetEnabled 亚微秒节点开关）精准选型并解释为何不过度使用条件节点（4分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "为场景 3（Breakable 分段＋共享池）与场景 4（WHILE/IF/SWITCH 条件节点或 Tail Launch 消 D2H）精准选型并写清理由（4分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确阐明场景 4 中条件节点与 Tail Launch 的取舍边界，并清晰对照华为昇腾片上 AI CPU ＋ FFTS+ 异构零主机往返机理（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：数据依赖 D2H 断流定量精算与条件节点三大家族（覆盖 Q1~Q2, Q7~Q8, Q13~Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】CUDA Graph 三大条件节点家族（IF / WHILE / SWITCH）句柄重置与决策语义</text>\n\n  <rect x=\"24\" y=\"48\" width=\"268\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"158\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">IF / IF-ELSE 节点</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• CUDA 12.4 引入 IF，12.8 增 ELSE</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 句柄 ≠ 0 跑分支 0，== 0 跑 Else</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 上游核写句柄，0 次 D2H 同步</text>\n  <text x=\"38\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">典型用途：稀疏路由/按需执行</text>\n\n  <rect x=\"308\" y=\"48\" width=\"268\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"442\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">WHILE 循环节点</text>\n  <text x=\"322\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 先判句柄非零，再进循环体</text>\n  <text x=\"322\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 体内决策核写 0 终止迭代</text>\n  <text x=\"322\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 须配 AssignDefault 每次重放重置=1</text>\n  <text x=\"322\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">防上轮停机残留 0 导致下轮跳过！</text>\n\n  <rect x=\"592\" y=\"48\" width=\"264\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"724\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">SWITCH 多路节点 (12.8+)</text>\n  <text x=\"606\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 含 N 棵分支子图（下标 0..N-1）</text>\n  <text x=\"606\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 按无符号句柄值 v 精确路由</text>\n  <text x=\"606\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 若 v ≥ N 则不跑任何分支（空操作）</text>\n  <text x=\"606\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">替代多层嵌套 IF，降调度开销</text>\n</svg>",
+      "svg_caption": "图 5.4-解1：IF / WHILE / SWITCH 三大条件节点家族的硬件决策语义与默认重置防坑指南",
+      "body_html": "\n<p><strong>客观题逐题精解：</strong></p>\n<ul>\n  <li><strong>Q1 (T) &amp; Q7 (A) &amp; Q13 (D2H / 条件句柄)：</strong>牢记每步 D2H 同步的破坏力——Q7 中 6 步计算本身仅 150 μs，但 6 次 45 μs 往返气泡直接把总耗时拉爆至 420 μs；切入 WHILE 条件节点片上闭环后（15 + 150 + 6 = 171 μs），瞬间提速 2.5 倍！</li>\n  <li><strong>Q2 (F) &amp; Q8 (A,B,C) &amp; Q14 (WHILE / SWITCH)：</strong>必考细节两连击：① WHILE 节点在可重复重放图中务必开启默认自动重置（<code>AssignDefault=1</code>），否则上一轮停机写进来的 0 会彻底卡死下一轮重放；② CUDA 12.8 <code>SWITCH</code> 节点遇到越界值 <code>v ≥ N</code> 表现为安全空操作，不会触发非法跳转；③ 条件子图与外层图共享同一 GPU 私有内存池，绝不经过主机拷贝中转（故 Q8 排除 D）。</li>\n</ul>\n<p><strong>解答题 Q19 阅卷点拨：</strong>答满 10 分既要算清 480 μs（利用率 33.3%）→ 184 μs（提速 2.6×）两笔硬账，也要在架构设计中点明 <code>H_loop</code> 设默认自动重置 = 1、<code>H_route</code> 经 SWITCH 路由（含 v≥4 空操作兜底）及尾核写 0 退出的完整闭环。</p>\n"
+    },
+    {
+      "title": "专题二：PyTorch CaptureTracker 嵌套条件捕获内存作用域铁律（覆盖 Q3, Q9, Q15, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】PyTorch CaptureTracker 嵌套条件捕获内存作用域法则（CUDAGraphMemory.cpp）</text>\n\n  <rect x=\"24\" y=\"50\" width=\"256\" height=\"114\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"152\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">合法释放路径 ✓</text>\n  <text x=\"38\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">① 本捕获内分配 → 本捕获内释放</text>\n  <text x=\"38\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">② 子捕获分配存活 → 结束上移父</text>\n  <text x=\"38\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">   → 随后由父/祖先捕获释放</text>\n\n  <rect x=\"304\" y=\"50\" width=\"272\" height=\"114\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"440\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">严禁非法释放路径 ✗</text>\n  <text x=\"318\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">✗ 父捕获分配 Block_A → 子分支释放</text>\n  <text x=\"318\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">✗ 兄弟分支 A 分配 → 兄弟分支 B 释放</text>\n  <text x=\"318\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">→ invalid_capture_free_count += 1</text>\n\n  <rect x=\"600\" y=\"50\" width=\"256\" height=\"114\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"728\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">流复用别名机制</text>\n  <text x=\"614\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">• 子主流 alias 到父依赖流</text>\n  <text x=\"614\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• recordStream 识别同复用域</text>\n  <text x=\"614\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">• 避免误插跨流事件同步开销</text>\n\n  <rect x=\"24\" y=\"178\" width=\"832\" height=\"34\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"440\" y=\"200\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">记忆口诀：分配归属只能沿嵌套树“向上转移”，释放权只能落在“原分配节点或其祖先”，绝不向下跨入条件分支！</text>\n</svg>",
+      "svg_caption": "图 5.4-解2：CUDAGraphMemory.cpp 父子捕获树、合法/非法释放审计与流别名复用机理",
+      "body_html": "\n<p><strong>客观题逐题精解：</strong></p>\n<ul>\n  <li><strong>Q3 (F) &amp; Q9 (A) &amp; Q15 (祖先 / 父)：</strong>看图题 Q9 浓缩了 <code>CUDAGraphMemory.cpp</code> 全篇精髓——① 合法（子分支存活块 Block_C 在子结束时归属自动上移父捕获 Root=10，父捕获随后释放合规）；② 合法（同捕获自配自释）；③ 非法（子分支 11 试图释放父捕获 10 分配的 Block_A，因 11 既不是 10 也不是 10 的祖先，<code>isFreeInAllocationCaptureOrAncestor</code> 返回 false 并计入违例）。</li>\n</ul>\n<p><strong>解答题 Q20 阅卷点拨：</strong>高分答卷必须四维度全覆盖：第一性原理（条件 0 次/多次执行破坏静态地址确定性）、<code>capture_tree_</code> 向上追溯审计、<code>captureEnd</code> 存活块归属上移、以及 <code>reuse_stream_aliases_</code> 消除冗余跨流追踪。</p>\n"
+    },
+    {
+      "title": "专题三：设备侧双模式图启动、五大驱动红线与双平台五级选型阶梯（覆盖 Q4~Q6, Q10~Q12, Q16~Q18, Q21~Q22）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"227\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】Fire-and-Forget vs Tail Launch 语义辨析 ＋ 跨平台动态控制流架构对照</text>\n\n  <rect x=\"24\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Fire-and-Forget (即发即忘)</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 触发后子图立即独立并发执行</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 父图后续节点不等待该子图</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--warning)\">• 风险：读写共享缓冲易数据竞争</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 须防过多并发扇出撑爆设备队列</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">适用：旁路异步任务/无依赖分支</text>\n\n  <rect x=\"308\" y=\"48\" width=\"268\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"442\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Tail Launch (尾部启动)</text>\n  <text x=\"322\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 挂入父图尾队列，等全父图完工</text>\n  <text x=\"322\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 严格串行接力，零并发写冲突</text>\n  <text x=\"322\" y=\"142\" font-size=\"12\" fill=\"var(--success)\">• 支持尾自启动实现无上限迭代</text>\n  <text x=\"322\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 同受 MEM_ALLOC / Upload 约束</text>\n  <text x=\"322\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">适用：多轮收敛/投机接力/树搜索</text>\n\n  <rect x=\"592\" y=\"48\" width=\"264\" height=\"164\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"724\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">昇腾片上控制流对照</text>\n  <text x=\"606\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 不靠计算核直发图启动指令</text>\n  <text x=\"606\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 依托片上 AI CPU 卸载动态分支</text>\n  <text x=\"606\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 依托 FFTS+ 硬件编排核间子图</text>\n  <text x=\"606\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 共同目标：彻底消灭 Host 往返</text>\n  <text x=\"606\" y=\"190\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">下卷第 10 章深度展开硬件源码</text>\n</svg>",
+      "svg_caption": "图 5.4-解3：Fire-and-Forget vs Tail Launch 语义边界及与华为昇腾片上控制流卸载对照",
+      "body_html": "\n<p><strong>客观题与压轴题精解：</strong></p>\n<ul>\n  <li><strong>Q4 (F) &amp; Q10 (B) &amp; Q16 (Fire-and-Forget / Tail Launch)：</strong>彻底分清两种内置设备流常量——<code>Fire-and-Forget</code> 立即与父图后续并发（共享缓冲必生竞态）；<code>Tail Launch</code> 等全父图清场后串行接力，支持 O(1) 栈空间的无上限尾自递归（Tail Self-Launch）！</li>\n  <li><strong>Q5 (F) &amp; Q11 (A,B,C) &amp; Q17 (cudaGraphInstantiateFlagDeviceLaunch / MEM_ALLOC)：</strong>死磕五大实例化硬红线——带 <code>DeviceLaunch</code> 标志、禁 <code>MEM_ALLOC</code>（PyTorch <code>CUDATest.cpp</code> 实证）、禁 <code>HostFunc</code>、必先 <code>cudaGraphUpload</code>、限单卡闭环（故 Q11 排除 D）。</li>\n  <li><strong>Q6 (F) &amp; Q12 (B) &amp; Q18 (cudaGraphNodeSetEnabled / AI CPU)：</strong>建立由轻到重五级选型观（分桶填充 → <code>NodeSetEnabled</code>/<code>ExecUpdate</code> → Breakable 分段 → 条件节点 → 设备侧图启动），切忌主机已知分支硬上条件节点；并建立双平台映射——华为昇腾依托片上 <code>AI CPU (aicpu_sched)</code> ＋ <code>FFTS+</code> 异构协同实现同等零主机往返！</li>\n</ul>\n<p><strong>解答题 Q21 &amp; Q22 阅卷点拨：</strong>Q21 三联故障排雷（禁 MEM_ALLOC → 补显式 Upload → 换 Tail Launch 消竞态＋无栈自递归）是真实生产踩坑合集；Q22 四个场景一一对应五级选型阶梯，切忌张冠李戴，并写清昇腾片上 AI CPU ＋ FFTS+ 异构对照。</p>\n"
+    }
+  ]
+}

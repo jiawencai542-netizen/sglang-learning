@@ -1,0 +1,898 @@
+{
+  "id": "ch01_04",
+  "chapter": 1,
+  "section": "1.4",
+  "title": "CUDA 13.1+ 显式执行上下文革命：Green Contexts 与 SM/工作队列切分",
+  "subtitle": "直击大模型计算与通信重叠痛点，拆解绿色上下文（Green Contexts）保留主上下文零拷贝底座、按 SM 与硬件工作队列双维切分的显式执行上下文新范式及内核子上下文（VEID）底层实现。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.1 Driver API vs Runtime API 与隐式主上下文",
+    "0.3 异步提交与环形队列"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "单主上下文混合负载饥饿痛点",
+      "summary": "理解大波次计算核占满全卡 SM 导致通信/低延迟核饥饿，以及流优先级仅作软提示、无法物理预留 SM 的根本局限。"
+    },
+    {
+      "id": "K2",
+      "name": "绿色上下文与显式执行上下文革命",
+      "summary": "掌握绿色上下文保留主上下文共享虚存（VAS）、显存指针与已加载模块的轻量化定位，以及 CUDA 13.1+ 摆脱隐式 TLS 栈的显式执行上下文范式。"
+    },
+    {
+      "id": "K3",
+      "name": "SM 资源切分四步法与架构对齐",
+      "summary": "掌握“取设备资源 → 按数切分（含架构对齐步长与剩余部输出）→ 生成不可变资源描述符 → 创建绿色上下文与专属流”的完整流程。"
+    },
+    {
+      "id": "K4",
+      "name": "CUDA 13.1+ 硬件工作队列切分",
+      "summary": "深入理解为何仅切分 SM 仍可能因多流共享底层硬件工作队列槽位触发假依赖，以及 CUDA 13.1+ 引入工作队列资源切分消除跨区阻塞的机制。"
+    },
+    {
+      "id": "K5",
+      "name": "内核子上下文（KernelCtxShare）与 VEID",
+      "summary": "打通驱动内核中通道组（TSG）管理同步/异步子上下文 VEID（0 vs 1~63）、共享 vaSpaceMap 引用计数及 PyTorch 外部流位编码接入机制。"
+    },
+    {
+      "id": "K6",
+      "name": "工程落地场景与隔离边界（vs MPS/MIG）",
+      "summary": "掌握计算通信重叠、Prefill/Decode 同进程共址零拷贝落地方法，并严明绿色上下文不隔离 L2、HBM 带宽与硬件故障域的边界。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块一 · 单主上下文饥饿困局",
+      "title": "流优先级为何救不了大模型通信长尾？绿色上下文（Green Contexts）的诞生动因",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在大规模分布式大模型训练（如张量并行、专家并行 MoE）与在线混合推理（Prefill 重计算与 Decode 低延迟生成并发）中，工程师最渴望实现的画面是<strong>空间并行重叠（Spatial Overlapping）</strong>：让负责集合通信（AllReduce / All-to-All）或高优先级 Decode 的轻量算子，与正在满负荷奔跑的大矩阵乘（GEMM）算子在芯片上真正同时执行，把通信耗时彻底掩盖在计算背后。</p>\n<p>然而，在传统的<strong>单一隐式主上下文（Primary Context）</strong>模型下，哪怕你给通信算子开了独立的高优先级非阻塞流（High-Priority Stream），实测中却经常惨遭“<strong>算力饥饿与尾延迟暴涨</strong>”。背后潜伏着两道硬件级死结：</p>\n<ul>\n  <li><strong>死结一：全卡 SM 无边界争夺与“波次占满”效应。</strong>在一个主上下文里，硬件前端的线程块调度器默认把整张 GPU 的全部流式多处理器（例如 Hopper 的 132 个 SM）都视为同一个无边界公共池。当一个大型 GEMM 算子发射出数千个线程块时，瞬间就把 132 个 SM 的寄存器和共享内存槽位塞得严严实实。此时就算高优先级通信流突然到达，由于 CUDA 常规计算流不支持对运行中的线程块做零代价瞬间逐出，高优先级通信核也只能干等至少一批正在执行的 GEMM 线程块自然跑完腾出 SM 才能上车！一旦 GEMM 单个线程块耗时较长，集合通信就被活生生拖出数百微秒乃至毫秒级长尾毛刺。</li>\n  <li><strong>死结二：传统强隔离方案不是太重，就是断了指针共享。</strong>有人会问：那用多实例 GPU（MIG）或者多进程服务（MPS）切 SM 不行吗？痛点在于：MIG 需要停服静态划区，且分属两个独立设备节点、<strong>根本无法直接共享同一份显存指针和模型权重</strong>；MPS 则依赖常驻系统守护进程面向多个独立操作系统进程，跨进程传张量仍须复杂的跨进程内存句柄（IPC）与繁重序列化。单进程内的 AI 框架与推理引擎迫切需要一种<strong>在进程内部即可动态切分 SM、且完全保留显存零拷贝共享能力</strong>的新型上下文抽象！</li>\n</ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块二 · 显式执行上下文革命",
+      "title": "CUDA 13.1+ 显式执行上下文与绿色上下文：轻量化切分如何兼得“隔离”与“零拷贝”？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "\n<p>为终结上述两难，NVIDIA 自 CUDA 12.4 在 Driver API 率先推出<strong>绿色上下文（Green Context）</strong>，在 CUDA 12.8 拓展跨层绑定并被 PyTorch 收入驱动接口表，最终在 <strong>CUDA 13.1+ 演进为统一的显式执行上下文（Explicit Execution Context）革命</strong>——正式把“显式资源切分上下文”提升为 Runtime 与 Driver 双层的一等公民！</p>\n<p>绿色上下文的精妙哲学可以浓缩为一句话：<strong>“算力与队列硬切分，虚存与模块全共享”</strong>。</p>\n<ul>\n  <li><strong>保留主上下文共享底座（零拷贝、零重载）</strong>：绿色上下文并不是像古老的独立显式上下文那样另起炉灶重建整套 GPU 虚拟地址空间（VAS）页表。它直接<strong>寄生并复用当前设备唯一的主上下文（Primary Context）</strong>！这意味着在主上下文中分配的模型权重、KV-Cache 显存池以及已经延迟加载完毕的数千个核函数模块，在所有绿色上下文之间<strong>天然共用同一份虚拟地址指针</strong>。计算分区算完激活值，只需插一个微秒级硬件事件（Event），通信分区就能直接拿同一个裸指针发起 RDMA/NVLink 通信，零拷贝、零页表切换、零显存倍增。</li>\n  <li><strong>告别脆弱的线程局部（TLS）隐式栈，转向显式执行上下文绑定</strong>：传统编程极度依赖“先往当前线程 TLS 栈压入某上下文 → 再发射算子 → 再弹出”的隐式全局状态机，在多线程、协程和回调满天飞的现代推理引擎中极易串台出错。CUDA 13.1+ 显式执行上下文革命允许开发者直接把<strong>专属流（Stream）永久绑定到某个绿色上下文（显式执行上下文）上</strong>：从此，无论哪条 CPU 线程向这条流提交核函数，底层驱动都严格按照该流绑定的执行上下文资源视图把线程块精确投递到专属 SM 分区与专属工作队列，彻底摆脱脆弱的 TLS 压栈出栈心智负担！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"309\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA 13.1+ 显式执行上下文（Green Contexts）：单进程内“共享主上下文底座 + 切分 SM 与工作队列”</text>\n\n  <!-- Shared Primary Context Foundation -->\n  <rect x=\"30\" y=\"220\" width=\"820\" height=\"78\" rx=\"9\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"440\" y=\"244\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">共享主上下文底座（Primary Context · 单进程每卡唯一）</text>\n  <text x=\"440\" y=\"266\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">统一 GPU 虚拟地址空间（共享 VAS 页表）· 共享显存张量裸指针（零拷贝互通）· 共享已加载核函数模块与 KV-Cache 池</text>\n  <text x=\"440\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">隔离边界提醒：共享同一 L2 缓存、HBM 显存带宽与硬件故障域（任一分区非法访存仍波及整个主上下文）</text>\n\n  <!-- Green Context A: Communication / Decode Low-Latency -->\n  <rect x=\"30\" y=\"54\" width=\"388\" height=\"142\" rx=\"9\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"224\" y=\"77\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">绿色上下文 A（显式执行上下文 · 通信/低延迟专席）</text>\n  <rect x=\"48\" y=\"90\" width=\"166\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"131\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">专属 SM 分区</text>\n  <text x=\"131\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">预留 16 个 SM（防饥饿）</text>\n  <rect x=\"230\" y=\"90\" width=\"170\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"315\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">独立工作队列配置</text>\n  <text x=\"315\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专属并发槽（零假依赖）</text>\n  <text x=\"224\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专属绑定流：NCCL AllReduce / MoE Dispatch / Decode</text>\n  <text x=\"224\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">内核映射：TSG 内异步子上下文 VEID k（绑定专属 TPC 掩码）</text>\n\n  <!-- Green Context B: Remaining SMs for Heavy GEMM / Prefill -->\n  <rect x=\"462\" y=\"54\" width=\"388\" height=\"142\" rx=\"9\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"656\" y=\"77\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">绿色上下文 B（剩余分区 · 吞吐计算专席）</text>\n  <rect x=\"480\" y=\"90\" width=\"166\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"563\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">剩余 SM 分区</text>\n  <text x=\"563\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">116 个 SM（满载算力）</text>\n  <rect x=\"662\" y=\"90\" width=\"170\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"747\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">独立工作队列配置</text>\n  <text x=\"747\" y=\"129\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">大波次 GEMM 互不阻塞</text>\n  <text x=\"656\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专属绑定流：大矩阵 GEMM / Prefill Attention 重计算</text>\n  <text x=\"656\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">内核映射：TSG 内异步子上下文 VEID m（复用同一 VAS 引用计数）</text>\n\n  <!-- Vertical links down to Primary Context -->\n  <line x1=\"224\" y1=\"196\" x2=\"224\" y2=\"218\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"656\" y1=\"196\" x2=\"656\" y2=\"218\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n</svg>",
+      "svg_caption": "图 1.4-1 CUDA 13.1+ 显式执行上下文（Green Contexts）架构：共享主上下文虚存底座，双维隔离 SM 与工作队列"
+    },
+    {
+      "badge": "板块三 · SM 与工作队列双维切分机制",
+      "title": "从 SM 切分到 CUDA 13.1+ 工作队列切分：四步编程范式与消除跨区假依赖",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>把一张物理 GPU 的计算与调度资源在单进程内精准切给多个绿色上下文，遵循一套严谨的<strong>四步声明式资源切分控制流</strong>：</p>\n<ol>\n  <li><strong>提取设备原始资源池</strong>：向目标 GPU 查询当前可用的 SM 资源集合（以及工作队列资源配置）。</li>\n  <li><strong>按数量与硬件对齐粒度执行切分</strong>：指定想要切分出的分区个数及每个分区至少需要的 SM 数量。硬件底层按芯片微架构强制执行<strong>最小 SM 数量与整数倍步长对齐</strong>（因为物理硬件往往按纹理处理簇 TPC 或图形处理簇 GPC 的成对/成组拓扑来屏蔽开关，例如 Ampere 架构常按 2 SM 倍数对齐、Hopper 按 4 或 8 SM 粒度对齐、Blackwell 按集群簇拓扑对齐；驱动还会贴心地自动输出一个“<strong>剩余分区（Remaining Resource）</strong>”，把切完通信专席后剩下的全部 SM 一键归集给计算专席，避免手工算错余数浪费算力）。</li>\n  <li><strong>合成不可变资源描述符（Resource Descriptor）</strong>：将选定的 SM 资源子集——以及在 <strong>CUDA 13.1+ 中至关重要的工作队列配置资源</strong>——合并打包为一个不可变资源描述符。</li>\n  <li><strong>创建绿色上下文并派生绑定流</strong>：凭该描述符实例化绿色上下文（显式执行上下文），随后直接在其上创建专属流，并可将原生流指针零开销接入上层框架（如 PyTorch 的外部流包装器）。</li>\n</ol>\n<div class=\"tb-callout tint-primary\">\n  <strong>CUDA 13.1+ 的关键升华——为何光切分 SM 还不够，必须叠加“工作队列（Workqueue）切分”？</strong>\n  早期仅切分 SM 时，系统工程师在压测中意外发现：即便已经给通信绿色上下文物理保留了 16 个独占 SM、计算区拿了剩余 116 个 SM，当两边的流并发高速发射海量小算子时，偶尔还是会莫名互相卡死！根源在于底层硬件前端的<strong>并发工作队列（Hardware Workqueue / Hyper-Q 通道槽位）默认仍是全卡共享的有限池</strong>（受环境变量 <code>CUDA_DEVICE_MAX_CONNECTIONS</code> 制约，默认常仅 8 槽）。一旦通信流和计算流被哈希映射进了同一个底层硬件工作队列槽，硬件前端就会在它们之间强行制造出<strong>假依赖（False Dependency）</strong>——前面的 GEMM 没跑完，后面的通信指令根本不被允许派发到那 16 个明明完全空闲的 SM 上！<br/>\n  <strong>CUDA 13.1+ 引入工作队列资源切分（Workqueue Configuration / Scope）</strong>后，每个绿色上下文不仅划走了独占的 SM 子集，还通过资源描述符圈定了<strong>互不重叠的独立硬件工作队列作用域与并发槽配额</strong>，从硬件前端调度器入口到后端 SM 执行单元实现全链路无撞槽并行，彻底拔除了跨分区假依赖这颗毒瘤！\n</div>",
+      "svg": "<svg viewBox=\"0 0 880 265\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"249\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">SM 切分与工作队列切分四步控制流（叠加内核 TSG 子上下文 VEID 映射）</text>\n\n  <!-- Step 1 -->\n  <rect x=\"26\" y=\"56\" width=\"184\" height=\"106\" rx=\"8\" fill=\"var(--code-bg)\" stroke=\"var(--border)\"/>\n  <text x=\"118\" y=\"79\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 提取设备父资源</text>\n  <text x=\"118\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">从目标 GPU 读取</text>\n  <text x=\"118\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">全部 SM 资源池</text>\n  <text x=\"118\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">与工作队列配置池</text>\n\n  <!-- Step 2 -->\n  <rect x=\"238\" y=\"56\" width=\"194\" height=\"106\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"335\" y=\"79\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 按数切分 + 对齐</text>\n  <text x=\"335\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按硬件最小粒度与步长</text>\n  <text x=\"335\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">切出 N 份子分区 + 剩余部</text>\n  <text x=\"335\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">叠加独立工作队列并发上限</text>\n\n  <!-- Step 3 -->\n  <rect x=\"460\" y=\"56\" width=\"184\" height=\"106\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\"/>\n  <text x=\"552\" y=\"79\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">③ 合成资源描述符</text>\n  <text x=\"552\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">将 SM 子集与</text>\n  <text x=\"552\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">工作队列作用域打包为</text>\n  <text x=\"552\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">不可变资源描述符</text>\n\n  <!-- Step 4 -->\n  <rect x=\"672\" y=\"56\" width=\"182\" height=\"106\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"763\" y=\"79\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">④ 建绿色上下文与流</text>\n  <text x=\"763\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">生成显式执行上下文</text>\n  <text x=\"763\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">绑定专属流提交算子</text>\n  <text x=\"763\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">免 TLS 栈频繁压弹 ✓</text>\n\n  <line x1=\"210\" y1=\"109\" x2=\"236\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"432\" y1=\"109\" x2=\"458\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"644\" y1=\"109\" x2=\"670\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Bottom Hardware Mapping Bar -->\n  <rect x=\"26\" y=\"182\" width=\"828\" height=\"58\" rx=\"8\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">内核驱动底层实现（open-gpu-kernel-modules/fifo/kernel_ctxshare.c）：</text>\n  <text x=\"440\" y=\"227\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">在通道组（TSG）子上下文堆分配异步 VEID（1~63） · 查 vaSpaceMap 递增共享 VAS 引用计数 · 硬件前端按子上下文掩码定向派发线程块</text>\n</svg>",
+      "svg_caption": "图 1.4-2 SM 与工作队列双维切分四步控制流及底层内核 TSG 子上下文 VEID 映射"
+    },
+    {
+      "badge": "板块四 · 内核底层底座解剖",
+      "title": "穿透开源内核驱动：通道组（TSG）内的子上下文（KernelCtxShare）与 VEID 机制",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "\n<p>绿色上下文在用户态 API 层面看似轻盈，它在 GPU 硬件和 Linux 内核驱动里究竟靠什么数据结构撑起来的？翻开 NVIDIA 官方开源内核驱动（<code>open-gpu-kernel-modules</code> 的通道组与上下文共享核心文件），真相立刻水落石出：支撑同虚存轻量化子分区的硬件核心，正是自 Volta/Turing 沿用并不断强化的<strong>通道组内子上下文（Subcontext / KernelCtxShare）</strong>与 <strong>虚拟引擎编号（VEID）</strong>架构！</p>\n<p>具体运转机理包含三个严丝合缝的底层机制：</p>\n<ul>\n  <li><strong>通道组（TSG）统一托管 64 路子上下文槽位（VEID 0 ~ 63）</strong>：内核驱动在每个通道组（Time Slice Group）内部维护一张子上下文编号堆（<code>pSubctxIdHeap</code>）。其中 <code>veId = 0</code> 固定保留给传统的同步子上下文（SYNC），而 <code>veId = 1 ~ 63</code> 专门分配给支持并发异步调度的<strong>异步子上下文（ASYNC）</strong>（例如 <code>ASYNC_PREFER_LOWER</code> 标志会刻意避开 0 号槽，优先从低编号异步槽分配，只有异步槽全部耗尽才兜底回落至 0 号槽）。</li>\n  <li><strong>共享虚存地址空间的引用计数复用（vaSpaceMap）</strong>：每创建一个新的子上下文共享对象时，内核并不会盲目重新分配一份全新的 GPU 页表，而是先以虚拟地址空间指针为键查询通道组内的 <code>vaSpaceMap</code> 哈希表。若命中已有虚拟地址空间（正是共享同一主上下文 VAS 的情形！），则直接复用同一个虚存槽位编号并仅执行<strong>引用计数加一（<code>refCount += 1</code>）</strong>；相应地，销毁子上下文时也只有当最后一个引用归零（<code>refCount == 1</code>）才真正回收底层共享虚存资源。</li>\n  <li><strong>通道实例块绑定页目录 + 专属 TPC/SM 掩码</strong>：内核按分配到的 <code>subctxId</code>（VEID）将共享页目录根指针写入硬件通道实例块（Channel Instance Block）的对应槽位，同时由片上硬件/GSP 为不同子上下文配置独立的 TPC/SM 启用掩码与独立通道工作队列。于是硬件前端调度器可以在<strong>完全不刷新页表、不做重型上下文切换</strong>的前提下，把来自不同绿色上下文的线程块精准派发到互不重叠的物理 SM 子集上真正同时运行！</li>\n</ul>",
+      "svg": null
+    },
+    {
+      "badge": "板块五 · 生产落地边界与选型坐标",
+      "title": "绿色上下文能隔离什么、不能隔离什么？同进程切分与 MPS/MIG 的终极边界",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n<p>任何架构利器一旦超越了它的隔离边界就会反噬生产稳定性。作为系统架构师，在使用 CUDA 13.1+ 绿色上下文之前，必须把下面这张<strong>四维隔离边界表</strong>刻进脑海里：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr><th>隔离维度</th><th>Green Contexts（CUDA 13.1+）</th><th>MPS（多进程服务）</th><th>MIG（多实例 GPU）</th></tr>\n    </thead>\n    <tbody>\n      <tr><td><strong>适用拓扑</strong></td><td>单进程内部多角色并发</td><td>同机多可信独立进程共享</td><td>云多租户不可信硬隔离</td></tr>\n      <tr><td><strong>SM 算力隔离</strong></td><td>✓ 硬件级分区掩码硬隔离</td><td>✓ 静态活跃线程百分比上限</td><td>✓ 物理切分独立 GPC/SM</td></tr>\n      <tr><td><strong>工作队列隔离</strong></td><td>✓ CUDA 13.1+ 独立工作队列作用域</td><td>✓ 跨进程多通道映射</td><td>✓ 完全独立硬件前端引擎</td></tr>\n      <tr><td><strong>显存指针零拷贝</strong></td><td><strong>✓ 原生共享主上下文 VAS 指针</strong></td><td>✗ 跨进程需 IPC 句柄</td><td>✗ 物理隔离完全不通</td></tr>\n      <tr><td><strong>L2 缓存与 HBM 带宽</strong></td><td><strong>✗ 共享（存在带宽争抢）</strong></td><td><strong>✗ 共享</strong></td><td><strong>✓ 物理切分独立 L2 与显存控制器</strong></td></tr>\n      <tr><td><strong>硬件故障域隔离</strong></td><td><strong>✗ 共享（单区非法访存连坐整卡）</strong></td><td><strong>✗ 共享（易连坐）</strong></td><td><strong>✓ 硬件故障严格隔离在单实例内</strong></td></tr>\n    </tbody>\n  </table>\n</div>\n<p>由此得出极其清晰的生产选型法则：① 只要你的诉求是<strong>单进程内的大模型计算/通信重叠（如给 NCCL 或 DeepEP 预留 8~16 个 SM，其余 SM 全跑 GEMM）</strong>，或者<strong>单推理引擎内 Prefill 与 Decode 共享同一份 KV-Cache 显存池且互不饥饿</strong>，绿色上下文（显式执行上下文）是无可争议的最优解；② 但若面对多租户不可信代码、要求刚性 L2/显存带宽 SLA 互不抖动，或必须防止一个租户的越界访问把另一租户一起带崩（故障域隔离），则必须毫不犹豫地选用物理级硬切分方案 <strong>MIG</strong>（详见第 6 章）。</p>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "交互推演：从单上下文通信饥饿到 CUDA 13.1+ 绿色上下文 SM+工作队列双维硬隔离",
+    "subtitle": "5 步推演一台 132-SM Hopper/Blackwell 节点上如何把计算与集合通信彻底解耦，并穿透至内核子上下文 VEID 状态机。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 单主上下文饥饿",
+        "title": "反面基线：大波次 GEMM 占满 132 个 SM，高优先级通信核被迫干等",
+        "desc": "单主上下文下，重计算 GEMM 发射海量线程块瞬间填满全部 132 个 SM；随后到达的 NCCL AllReduce 通信核即便身处高优先级流，也因无空闲 SM 可调度且可能撞车共享工作队列槽，出现严重长尾毛刺。",
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段 1：痛点爆发——传统单主上下文下，重计算 GEMM 饿死通信核函数并引发队列假依赖</text>\n  <rect x=\"28\" y=\"54\" width=\"404\" height=\"146\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.08\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"230\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">GPU 全部 132 个 SM（无分区争夺）</text>\n  <rect x=\"48\" y=\"92\" width=\"364\" height=\"36\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.24\" stroke=\"var(--warning)\"/>\n  <text x=\"230\" y=\"115\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">超大波次 GEMM（瞬间占满 132 / 132 SM！）</text>\n  <rect x=\"48\" y=\"140\" width=\"364\" height=\"44\" rx=\"5\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"230\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">高优先级 NCCL AllReduce 通信核：抢不到空闲 SM！</text>\n  <text x=\"230\" y=\"177\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">被迫排队干等 GEMM 尾波退出 → 集群全局同步气泡暴涨</text>\n\n  <rect x=\"458\" y=\"54\" width=\"392\" height=\"146\" rx=\"8\" fill=\"var(--code-bg)\" stroke=\"var(--border)\"/>\n  <text x=\"654\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">共享硬件工作队列槽位（假依赖隐患）</text>\n  <text x=\"654\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多条软件流映射到同一主上下文有限硬件槽位</text>\n  <text x=\"654\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">计算流与通信流若哈希撞槽 → 前端严格串行化</text>\n  <text x=\"654\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">传统流优先级仅是软提示，无法从物理上保留空闲 SM</text>\n  <text x=\"654\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">痛点：急需单进程零拷贝的 SM + 工作队列硬隔离</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "通信可用空闲 SM",
+            "value": "0 / 132 SM",
+            "tone": "warning"
+          },
+          {
+            "label": "工作队列假依赖风险",
+            "value": "高（共享槽撞车）",
+            "tone": "warning"
+          },
+          {
+            "label": "通信首块等待尾延迟",
+            "value": "+420 us",
+            "tone": "warning"
+          },
+          {
+            "label": "计算/通信重叠率",
+            "value": "< 25%",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "痛点诊断：流优先级仅作软提示，无法从空间上提前为通信算子锁死空闲 SM 与独立队列槽。",
+        "points": [
+          "大波次高占用率 GEMM 一旦铺满全卡 SM，硬件不会轻易中途逐出已上车的计算线程块。",
+          "共享主上下文默认硬件工作队列槽有限，跨流撞槽还会让通信指令在前端就被阻塞。",
+          "单纯为了切 SM 而引入 MIG 会切断显存零拷贝共享，代价过高。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 双维资源切分",
+        "title": "按架构对齐切出 16 SM + 116 SM，并配发两套独立工作队列作用域",
+        "desc": "调用资源切分接口按最小硬件粒度切出 16 SM 给通信专席，自动归集剩余 116 SM 给计算专席；同时依据 CUDA 13.1+ 规范分别注入互不重叠的硬件工作队列并发配置，生成两份不可变资源描述符。",
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段 2：按架构对齐粒度切分 SM 资源池，同时配置独立硬件工作队列作用域</text>\n  <rect x=\"28\" y=\"54\" width=\"234\" height=\"146\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"145\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">设备原始 SM 资源池</text>\n  <text x=\"145\" y=\"110\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">总计 132 SM</text>\n  <text x=\"145\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Hopper 架构对齐约束：</text>\n  <text x=\"145\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">最小 8 SM · 步长 8 SM 倍数</text>\n  <text x=\"145\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（不同芯片按 TPC/GPC 拓扑对齐）</text>\n\n  <rect x=\"298\" y=\"54\" width=\"256\" height=\"146\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"426\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">资源切分引擎（SM + 工作队列）</text>\n  <text x=\"426\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">请求：切出 1 份 16 SM 给通信专席</text>\n  <text x=\"426\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">剩余部自动归集：116 SM 给计算专席</text>\n  <text x=\"426\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">CUDA 13.1+ 新增工作队列配置：</text>\n  <text x=\"426\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">两分区各配独立工作队列并发上限与域</text>\n\n  <rect x=\"590\" y=\"54\" width=\"260\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"720\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">生成两份不可变资源描述符</text>\n  <rect x=\"608\" y=\"94\" width=\"224\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"720\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Desc A：16 SM + 独立队列域 A</text>\n  <rect x=\"608\" y=\"146\" width=\"224\" height=\"40\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"720\" y=\"171\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Desc B：116 SM + 独立队列域 B</text>\n\n  <line x1=\"262\" y1=\"127\" x2=\"296\" y2=\"127\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"554\" y1=\"127\" x2=\"588\" y2=\"127\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+        "metrics": [
+          {
+            "label": "通信区描述符 A",
+            "value": "16 SM + 队列域 A",
+            "tone": "success"
+          },
+          {
+            "label": "计算区描述符 B",
+            "value": "116 SM + 队列域 B",
+            "tone": "primary"
+          },
+          {
+            "label": "硬件对齐步长",
+            "value": "8 SM（合规 ✓）",
+            "tone": "success"
+          },
+          {
+            "label": "跨区工作队列冲突",
+            "value": "0（物理域隔离）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：SM 空间算力与前端硬件工作队列双维资源配方已定型并封装为不可变描述符。",
+        "points": [
+          "切分必须遵守目标芯片架构的最小 SM 数量与对齐倍数约束，否则驱动将向上圆整或拒绝切分。",
+          "利用自动输出的剩余分区接收余下全部 116 个 SM，避免遗漏碎片算力。",
+          "独立工作队列配置确保后续两区流发射指令互不哈希撞槽，根治假依赖。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 内核 VEID 子上下文",
+        "title": "创建绿色上下文：内核在 TSG 分配异步 VEID 并共享主上下文 VAS",
+        "desc": "驱动基于描述符创建 GreenCtx A 与 B。内核驱动在通道组（TSG）中为它们分配独立异步子上下文编号（veId 1..63），但通过 vaSpaceMap 命中并递增同一个主上下文虚存页表引用计数（refCount=3）。",
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段 3：创建显式执行上下文 → 内核在 TSG 分配异步子上下文 VEID 并复用共享 VAS</text>\n  <rect x=\"28\" y=\"54\" width=\"260\" height=\"146\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"158\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">驱动创建两份绿色上下文</text>\n  <text x=\"158\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">GreenCtx A ← Desc A（16 SM）</text>\n  <text x=\"158\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">GreenCtx B ← Desc B（116 SM）</text>\n  <text x=\"158\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">依托默认主上下文，不重建页表</text>\n  <text x=\"158\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">轻量化创建：显存增量极低</text>\n\n  <rect x=\"322\" y=\"54\" width=\"260\" height=\"146\" rx=\"8\" fill=\"var(--secondary)\" stroke=\"var(--border)\"/>\n  <text x=\"452\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">内核驱动 KernelCtxShare</text>\n  <text x=\"452\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">在 TSG 子上下文堆分配 VEID：</text>\n  <text x=\"452\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">主上下文 SYNC：veId = 0</text>\n  <text x=\"452\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">GreenCtx A/B ASYNC：veId 1..63</text>\n  <text x=\"452\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">vaSpaceMap 引用计数：refCount = 3</text>\n\n  <rect x=\"614\" y=\"54\" width=\"238\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\"/>\n  <text x=\"733\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">通道实例块子上下文表</text>\n  <text x=\"733\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 VEID 索引填入同一页目录根</text>\n  <text x=\"733\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">同时绑定专属 TPC/SM 掩码</text>\n  <text x=\"733\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">所有张量指针跨区直接可读可写</text>\n  <text x=\"733\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零 IPC 句柄导出、零拷贝！</text>\n\n  <line x1=\"288\" y1=\"127\" x2=\"320\" y2=\"127\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"582\" y1=\"127\" x2=\"612\" y2=\"127\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+        "metrics": [
+          {
+            "label": "新增页表/显存冗余",
+            "value": "~0 MB（共享 VAS）",
+            "tone": "success"
+          },
+          {
+            "label": "内核子上下文 VEID",
+            "value": "ASYNC (1..63)",
+            "tone": "primary"
+          },
+          {
+            "label": "vaSpaceMap 引用计数",
+            "value": "refCount = 3",
+            "tone": "primary"
+          },
+          {
+            "label": "跨分区张量指针互通",
+            "value": "100% 零拷贝直访",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：轻量化子上下文就位，两份绿色上下文共享同一份权重与 KV-Cache 虚拟地址空间。",
+        "points": [
+          "内核复用同一个 OBJVASPACE 而非另建新页表，使得绿色上下文比传统独立上下文轻量几个数量级。",
+          "通道实例块按 VEID 登记相同页目录根，同时挂接互不重叠的 TPC/SM 启用掩码。",
+          "所有已延迟加载到主上下文的核函数模块自动对两份绿色上下文可见，无需重复加载。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 绑定流与外部接入",
+        "title": "派生显式上下文专属流，通过指针 LSB=0 位编码零开销接入 PyTorch",
+        "desc": "分别在 GreenCtx A 和 B 上直接创建专属流（Stream_Comm 与 Stream_Comp），并经由外部流接口零分配包装为 PyTorch CUDAStream 对象；流对象天然携带执行上下文归属，彻底免去手动维护 TLS 上下文栈。",
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段 4：在绿色上下文上直接创建绑定流，并无缝包装接入 PyTorch 外部流体系</text>\n  <rect x=\"28\" y=\"54\" width=\"268\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"162\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">显式上下文绑定流（告别 TLS 压栈）</text>\n  <text x=\"162\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Stream_Comm ← GreenCtx A</text>\n  <text x=\"162\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Stream_Comp ← GreenCtx B</text>\n  <text x=\"162\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">流对象自身携带目标执行上下文身份</text>\n  <text x=\"162\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">任意线程向流发射均自动锁死对应分区</text>\n\n  <rect x=\"330\" y=\"54\" width=\"250\" height=\"146\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"455\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">PyTorch 外部流位编码接入</text>\n  <text x=\"455\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">getStreamFromExternal(ext_stream)</text>\n  <text x=\"455\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">利用指针内存对齐：末位 LSB = 0</text>\n  <text x=\"455\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">零分配直接识别为外部原生流句柄</text>\n  <text x=\"455\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">兼容 CUDAStreamGuard 与 Event 同步</text>\n\n  <rect x=\"614\" y=\"54\" width=\"238\" height=\"146\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\"/>\n  <text x=\"733\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">零拷贝跨流协同</text>\n  <text x=\"733\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Stream_Comp 算完张量 T</text>\n  <text x=\"733\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">记录轻量化 Event 硬件信号量</text>\n  <text x=\"733\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Stream_Comm 等待后直读同一指针 T</text>\n  <text x=\"733\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同虚存接力，零数据搬移 ✓</text>\n\n  <line x1=\"296\" y1=\"127\" x2=\"328\" y2=\"127\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"580\" y1=\"127\" x2=\"612\" y2=\"127\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n</svg>",
+        "metrics": [
+          {
+            "label": "TLS 压栈出栈次数",
+            "value": "0 次（流自携带）",
+            "tone": "success"
+          },
+          {
+            "label": "PyTorch 外部流标志",
+            "value": "非零且末位 LSB=0",
+            "tone": "primary"
+          },
+          {
+            "label": "跨流同步手段",
+            "value": "硬件 Event 信号量",
+            "tone": "primary"
+          },
+          {
+            "label": "显存数据搬移量",
+            "value": "0 字节（零拷贝）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：上层框架算子与通信库只需往对应流发射，自动落入各自的 SM 与队列隔离区。",
+        "points": [
+          "CUDA 13.1+ 显式执行上下文让“流即资源域边界”，多线程并发调用不再因 TLS 栈串台而出事故。",
+          "PyTorch 利用 64 位原生流指针对齐后最低位恒为 0 的特征，无需查表即可零成本辨识外部绿色上下文流。",
+          "计算流与通信流通过轻量 Event 衔接，直接传递同一个 GPU 张量裸指针。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 真空间并发与边界",
+        "title": "并发稳态：116 SM 满载 GEMM 与 16 SM 实时通信零等待重叠，同时严守边界",
+        "desc": "硬件前端沿两套独立工作队列同时喂料：GEMM 满载 116 个 SM 绝不越界一步，NCCL 通信瞬间抢占预留的 16 个 SM 立即启动，通信尾延迟暴跌；同时架构师清醒认识二者仍共享 L2、HBM 带宽与硬件故障域。",
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">阶段 5：并发重叠稳态——GEMM 与通信空间硬件并行，同时认清 L2/HBM/故障共享边界</text>\n  <rect x=\"28\" y=\"54\" width=\"440\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"248\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">GPU 硬件空间真并发（132 SM 严密隔离）</text>\n  <rect x=\"46\" y=\"92\" width=\"110\" height=\"58\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\"/>\n  <text x=\"101\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">16 SM 专席</text>\n  <text x=\"101\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NCCL 实时跑</text>\n\n  <rect x=\"168\" y=\"92\" width=\"282\" height=\"58\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.22\" stroke=\"var(--warning)\"/>\n  <text x=\"309\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">116 SM 剩余专席</text>\n  <text x=\"309\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">大波次 GEMM 满载不越界！</text>\n  <text x=\"248\" y=\"178\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">独立工作队列槽 → 无假依赖 · 通信尾延迟暴降！</text>\n\n  <rect x=\"494\" y=\"54\" width=\"356\" height=\"146\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.08\" stroke=\"var(--warning)\"/>\n  <text x=\"672\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">架构师清醒边界（vs MIG 物理切分）</text>\n  <text x=\"672\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">✓ 隔离：SM 算力 + 硬件工作队列并发槽</text>\n  <text x=\"672\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">✗ 不隔离：L2 缓存容量与 HBM 显存带宽</text>\n  <text x=\"672\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">✗ 不隔离：硬件故障域（单区 Xid 连坐整卡）</text>\n  <text x=\"672\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">定位：同进程内极致轻量的算力/队列治理利器</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "通信可用预留 SM",
+            "value": "16 SM（确定独占）",
+            "tone": "success"
+          },
+          {
+            "label": "通信首块等待延迟",
+            "value": "< 8 us（降 98%）",
+            "tone": "success"
+          },
+          {
+            "label": "计算/通信重叠率",
+            "value": "> 88%",
+            "tone": "success"
+          },
+          {
+            "label": "L2 / 故障域隔离",
+            "value": "共享（非 MIG）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "稳态结论：单进程内完美实现计算通信硬件重叠；若需多租户 L2/带宽/故障硬隔离则转用 MIG。",
+        "points": [
+          "尽管 GEMM 少用了 16 个 SM（约 12% 峰值算力），但通信被彻底掩盖使端到端步时大幅缩短。",
+          "若通信区出现极高显存读写流量，仍会与计算区在共享 L2 Cache 与 HBM 显存控制器处产生轻微带宽竞争。",
+          "若任一绿色上下文内发生非法内存越界（Xid 故障），仍会连带影响整个主上下文，不可替代多租户 MIG。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将绿色上下文驱动 API 绑定表、NVIDIA 开源内核驱动中的子上下文（KernelCtxShare）VEID 堆与共享 VAS 引用计数、以及 PyTorch 外部流位编码接入机制逐行对照到真实源码。",
+    "dictionary": [
+      {
+        "concept": "绿色上下文与 SM 切分全套驱动 API 符号表",
+        "symbol": "C10_LIBCUDA_DRIVER_API_12_8",
+        "file": "pytorch/c10/cuda/driver_api.h",
+        "note": "声明并按版本绑定 cuDeviceGetDevResource、cuDevSmResourceSplitByCount、cuDevResourceGenerateDesc、cuGreenCtxCreate、cuGreenCtxStreamCreate 等全套接口。"
+      },
+      {
+        "concept": "TSG 通道组内子上下文共享构造器",
+        "symbol": "kctxshareapiConstruct_IMPL()",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_ctxshare.c",
+        "note": "校验父级通道组（TSG），解析并绑定虚拟地址空间（OBJVASPACE），构造底层 KernelCtxShare 共享对象。"
+      },
+      {
+        "concept": "子上下文 VEID（0/1..63）分配与共享 VAS 引用计数",
+        "symbol": "kctxshareInitCommon_IMPL() / kctxshareDestroyCommon_IMPL()",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_ctxshare.c",
+        "note": "SYNC 固定分 veId 0，ASYNC 分 veId 1..63；同 VAS 命中 vaSpaceMap 仅 refCount+=1，末位销毁时方释放。"
+      },
+      {
+        "concept": "通道实例块按 VEID 写入子上下文页目录项",
+        "symbol": "kchannelUpdateSubcontextTable_TU102()",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/turing/kernel_channel_tu102.c",
+        "note": "将共享 VAS 页目录及故障可重放状态按 subctxId(VEID) 索引写入通道硬件实例块的子上下文表。"
+      },
+      {
+        "concept": "将绿色上下文外部流零开销接入 PyTorch",
+        "symbol": "getStreamFromExternal() / streamIdType()",
+        "file": "pytorch/c10/cuda/CUDAStream.cpp",
+        "note": "巧用原生 cudaStream_t 指针最低位恒为 0 的对齐特性，将外部绿色上下文流编码进 64 位 StreamId 零分配直用。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · PyTorch 绿色上下文驱动 API 绑定表",
+        "title": "PyTorch c10/cuda 动态版本化绑定全套 Green Context 与 SM 切分驱动接口",
+        "file": "pytorch/c10/cuda/driver_api.h",
+        "lines": "L143-L158",
+        "explain_html": "<p><strong>解决的系统瓶颈：</strong>现代深度学习框架为了支持通信/计算 SM 隔离（如分布式重叠与自定义流分区），必须在运行时安全获取整套绿色上下文驱动接口，同时保持在旧驱动机器上的向后兼容（旧驱动缺失符号时解析为 <code>nullptr</code> 优雅降级）。</p><p><strong>核心控制流：</strong><code>driver_api.h</code> 定义了 <code>C10_LIBCUDA_DRIVER_API_12_8</code> 宏清单，按精确版本号 <code>12080</code> 一次性收编了绿色上下文全生命周期四步法所需的全部底层接口：提取设备资源 → 按 SM 数切分 → 生成资源描述符 → 创建绿色上下文与专属流 → 与常规上下文互转及销毁。</p>",
+        "code": "#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12080)\n// PyTorch 可选驱动 API 清单（锚定最低 ABI 版本 12080，旧驱动缺失时安全解析为空指针）\n#define C10_LIBCUDA_DRIVER_API_12_8(_)  \\\n  _(cuCtxFromGreenCtx, 12080)           /* 将绿色上下文视图转为兼容常规 Driver API 的 CUcontext 句柄 */ \\\n  _(cuCtxGetCurrent, 12080)             /* 查询当前线程 TLS 栈顶上下文 */ \\\n  _(cuCtxPopCurrent, 12080)             /* 弹出当前线程 TLS 上下文栈顶 */ \\\n  _(cuCtxPushCurrent, 12080)            /* 压入目标上下文至当前线程 TLS 栈顶 */ \\\n  _(cuCtxSetCurrent, 12080)             /* 直接替换当前线程绑定的上下文 */ \\\n  _(cuGreenCtxCreate, 12080)            /* 第四步：依据不可变资源描述符创建绿色上下文（共享主上下文 VAS） */ \\\n  _(cuGreenCtxDestroy, 12080)           /* 销毁绿色上下文并归还其占用的 SM/工作队列资源分区 */ \\\n  _(cuGreenCtxStreamCreate, 12080)      /* 第四步：直接在绿色上下文上派生专属绑定流（免 TLS 压栈切换） */ \\\n  _(cuDevSmResourceSplitByCount, 12080) /* 第二步：按最小 SM 粒度与对齐步长切出 N 份分区并输出剩余分区 */ \\\n  _(cuDeviceGetDevResource, 12080)      /* 第一步：从目标物理 GPU 提取原始设备级资源池（SM/工作队列） */ \\\n  _(cuDevResourceGenerateDesc, 12080)   /* 第三步：把切分出的 SM（及 CUDA 13.1+ 工作队列配置）合成为描述符 */\n#else\n#define C10_LIBCUDA_DRIVER_API_12_8(_)\n#endif"
+      },
+      {
+        "tab_label": "卡 2 · 内核子上下文 VEID 与共享 VAS",
+        "title": "NVIDIA 开源驱动 KernelCtxShare：TSG 内异步 VEID 分配与 vaSpaceMap 引用计数复用",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_ctxshare.c",
+        "lines": "L413-L545",
+        "explain_html": "<p><strong>解决的系统瓶颈：</strong>如何在同一个硬件通道组（TSG）内支撑多个轻量级并发执行子上下文（绿色上下文与 MPS 子上下文的硬件底座），让它们各自享有独立硬件调度标识与 SM 掩码，却又共享同一份 GPU 虚拟地址空间（页表）不浪费显存、不重做页表切换？</p><p><strong>核心控制流：</strong><code>kctxshareInitCommon_IMPL()</code> 根据标志位从通道组子上下文堆分配 VEID——<code>SYNC</code> 钉死 <code>veId 0</code>，<code>ASYNC</code> 分配 <code>veId 1..63</code>；随后以 <code>pVAS</code> 为键查 <code>vaSpaceMap</code>：若该虚拟地址空间已存在（同主上下文共享！），直接复用 <code>vaSpaceOffset</code> 并将 <code>pVaSpaceEntry->refCount += 1</code>，最后写入硬件子上下文描述符。</p>",
+        "code": "    // 1. 按同步/异步类型在通道组 TSG 的子上下文堆中分配虚拟引擎编号（VEID）\n    if (Flags == NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC) {\n        sbctxHeapFlag = NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE;\n        subctxOffset  = 0; // 同步子上下文固定占据 veId 0\n    } else if (Flags == NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC) {\n        // 异步并发子上下文逆序从 veId 63 向下分配（避开 veId 0，1..63 耗尽才回退 0）\n        sbctxHeapFlag = NVOS32_ALLOC_FLAGS_FORCE_MEM_GROWS_DOWN;\n    } else if (Flags == NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC_PREFER_LOWER) {\n        sbctxHeapFlag = NVOS32_ALLOC_FLAGS_FORCE_MEM_GROWS_UP;\n        // 临时将分配区间收窄到 [1, rangeHi]，优先分配低编号异步 VEID 且避开 veId 0\n        status = pKernelChannelGroup->pSubctxIdHeap->eheapSetAllocRange(\n            pKernelChannelGroup->pSubctxIdHeap, 1, origSbctxRangeHi);\n    }\n    status = pKernelChannelGroup->pSubctxIdHeap->eheapAlloc(\n        pKernelChannelGroup->pSubctxIdHeap, SUBCTXID_EHEAP_OWNER,\n        &sbctxHeapFlag, &subctxOffset, &size, 1, 1, &pSbctxBlock, NULL, NULL);\n\n    // 2. 共享虚存（VAS）核心机制：同一主上下文的多个子上下文直接命中 vaSpaceMap 递增引用计数！\n    pVaSpaceEntry = mapFind(&pKernelChannelGroup->vaSpaceMap, (NvU64)pVAS);\n    if (pVaSpaceEntry == NULL) {\n        // 该 VAS 首次挂入此通道组：新分配一个 vaSpaceId 槽位并置 refCount = 1\n        vaSpaceHeapFlag = NVOS32_ALLOC_FLAGS_FORCE_MEM_GROWS_UP;\n        status = pKernelChannelGroup->pVaSpaceIdHeap->eheapAlloc(\n            pKernelChannelGroup->pVaSpaceIdHeap, VASPACEID_EHEAP_OWNER,\n            &vaSpaceHeapFlag, &vaSpaceOffset, &size, 1, 1, &pVaSpaceBlock, NULL, NULL);\n        pVaSpaceEntry = mapInsertNew(&pKernelChannelGroup->vaSpaceMap, (NvU64)pVAS);\n        pVaSpaceEntry->heapOffset = vaSpaceOffset;\n        pVaSpaceEntry->refCount   = 1;\n    } else {\n        // 命中共享主上下文 VAS：零页表重建，直接复用既有 vaSpaceId 并递增引用计数！\n        vaSpaceOffset = pVaSpaceEntry->heapOffset;\n        pVaSpaceEntry->refCount += 1;\n    }\n    pKernelCtxShare->pVAS      = pVAS;\n    pKernelCtxShare->subctxId  = NvU64_LO32(subctxOffset);  // 保存分配到的 VEID\n    pKernelCtxShare->vaSpaceId = NvU64_LO32(vaSpaceOffset); // 保存共享虚存 ID"
+      },
+      {
+        "tab_label": "卡 3 · 外部绿色上下文流无缝接入 PyTorch",
+        "title": "PyTorch CUDAStream.cpp 如何用 64 位末位标志零开销区分外部流与原生流池",
+        "file": "pytorch/c10/cuda/CUDAStream.cpp",
+        "lines": "L136-L161 & L294-L315 & L367-L372",
+        "explain_html": "<p><strong>解决的系统瓶颈：</strong>当用户或通信库通过绿色上下文（<code>cuGreenCtxStreamCreate</code> 或 CUDA 13.1+ 显式执行上下文流接口）创建出专属流句柄后，如何把这条不受 PyTorch 内部流池管理的“外部原生流”无缝传给所有 PyTorch 算子、CachingAllocator 与 <code>CUDAStreamGuard</code>，且在每次取原生流句柄的热路径上不引入哈希表查找开销？</p><p><strong>核心控制流：</strong>由于合法的外部 <code>cudaStream_t</code> 指针天然按字对齐，其最低比特位（LSB）恒为 <code>0</code>；PyTorch 巧妙规定：所有内部流池编码出的 <code>StreamId</code> 最低位一律置 <code>1</code>，默认流为全 <code>0</code>，而任意“非零且末位为 <code>0</code>”的值就是外部流原生指针本身！由此 <code>getStreamFromExternal()</code> 与 <code>CUDAStream::stream()</code> 仅靠一次位与判断和指针强转即可完成零开销双向转换。</p>",
+        "code": "// 64 位 StreamId 布局：外部流直接存原生 cudaStream_t 指针（天然对齐，末位 LSB 恒为 0）；\n// 内部池化流则显式将末位 LSB 置 1（[54b zeros | 5b index | 4b priority | 1b=1]）；默认流全 0。\ninline StreamIdType streamIdType(StreamId s) {\n  // 非零且最低位为 0：一秒判定这是外部创建的流（例如 Green Context 专属绑定流）\n  if ((!(s & 1)) && s) {\n    return StreamIdType(StreamIdType::EXT);\n  }\n  int mask_for_type = (1 << kStreamTypeBits) - 1;\n  auto val = (s >> 1) & mask_for_type; // 提取 4 比特优先级/默认流类型字段\n  return StreamIdType(val);\n}\n\n// 包装外部流：把 cuGreenCtxStreamCreate 产出的原生 cudaStream_t 直接强转为 StreamId 存入\nCUDAStream getStreamFromExternal(cudaStream_t ext_stream, DeviceIndex device_index) {\n  return CUDAStreamForId(device_index, reinterpret_cast<int64_t>(ext_stream));\n}\n\n// 热路径解包回底层 cudaStream_t（位于 CUDAStream::stream()）\ncudaStream_t CUDAStream::stream() const {\n  StreamId stream_id = stream_.id();\n  StreamIdType st = streamIdType(stream_id);\n  if (st.isDefault()) {\n    return nullptr; // 默认流返回空句柄\n  } else if (st.isExt()) {\n    // 外部流（含绿色上下文绑定流）：零查表、零分支开销，直接还原出原生 cudaStream_t 指针！\n    return reinterpret_cast<cudaStream_t>(stream_id);\n  } else {\n    // 内部池化流：按优先级与槽位索引查静态三维数组\n    return streams[st.getStreamType() - 1][stream_.device_index()][streamIdIndex(stream_id)];\n  }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在单一主上下文中，只要将通信流设置为最高流优先级，即使大波次计算 GEMM 已经填满全部 SM，硬件调度器也总是会立刻无代价逐出正在运行的 GEMM 线程块让通信核立即上车。",
+        "ans": "F",
+        "ok": "精准排雷！流优先级只是排队时的软提示，当全卡 SM 已被大波次 GEMM 填满时，高优先级通信核仍须干等正在运行的线程块释放 SM，这正是需要绿色上下文硬切 SM 的根因。",
+        "bad": "错误！流优先级不会强行逐出正在运行的计算线程块；全卡 SM 被填满时，高优先级流仍会遭遇严重的排队饥饿延迟。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "绿色上下文（Green Context）在创建时会像传统显式上下文那样另建一套完全独立的 GPU 虚拟地址空间页表，因此两个绿色上下文之间不能直接互访同一显存裸指针。",
+        "ans": "F",
+        "ok": "判断准确！绿色上下文的最大优势就是寄生并共享主上下文的同一套虚存地址空间（VAS）与已加载模块，跨区张量指针天然零拷贝直访！",
+        "bad": "错误！绿色上下文共享所属设备主上下文的虚拟地址空间（VAS）、显存分配和已加载模块，跨绿色上下文可直接共享裸指针。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "使用资源切分接口按 SM 数量划分绿色上下文时，切分数量受限于具体芯片微架构的最小 SM 粒度与对齐步长（如按 TPC/GPC 拓扑对齐），不能在所有卡型上任意精确切出单个奇数（如 3 个）SM。",
+        "ans": "T",
+        "ok": "正确！硬件按 TPC/簇拓扑做物理屏蔽，因此不同代际架构对 SM 最小数量与对齐倍数有严格约束，并可自动输出剩余 SM 分区。",
+        "bad": "该说法是正确的！SM 切分必须遵守硬件架构最小数量与对齐步长约束（例如 2、4 或 8 SM 倍数）。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 CUDA 13.1+ 中引入工作队列（Workqueue）资源切分与显式执行上下文，是因为仅切分 SM 仍可能让不同绿色上下文的流在共享的底层硬件工作队列槽上哈希撞车，触发假依赖阻塞。",
+        "ans": "T",
+        "ok": "透彻掌握 13.1+ 核心升级！SM 切分管后端算力，工作队列切分管前端派发槽，二者合体才彻底根除跨分区假依赖。",
+        "bad": "该说法是正确的！如果不同分区仍共享有限的硬件工作队列槽位，跨区流一旦撞槽仍会被前端强行串行化，因此 13.1+ 引入工作队列资源切分。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 NVIDIA 开源内核驱动的通道组（TSG）子上下文实现中，若多个子上下文共享同一个虚拟地址空间对象（OBJVASPACE），内核只需在 vaSpaceMap 中递增引用计数，等到最后一个引用释放时才真正回收共享虚存资源。",
+        "ans": "T",
+        "ok": "内核源码细节满分！这正是 kernel_ctxshare.c 中 vaSpaceMap 与 refCount 支撑轻量化零拷贝子上下文的核心机制。",
+        "bad": "该说法是正确的！kernel_ctxshare.c 对共享同一 pVAS 的子上下文仅递增 vaSpaceMap 的引用计数，仅当最后一个引用销毁（refCount==1）才释放。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "绿色上下文（Green Context）与多实例 GPU（MIG）提供完全相同的硬件隔离级别，二者都能物理隔离 L2 缓存、HBM 显存带宽以及硬件错误故障域。",
+        "ans": "F",
+        "ok": "边界意识极强！绿色上下文仅切分 SM 与工作队列，L2 缓存、HBM 带宽和硬件故障域依然共享，不能替代面向多租户的 MIG。",
+        "bad": "错误！绿色上下文不隔离 L2 缓存容量、HBM 显存带宽和硬件故障域（任一分区越界访存仍波及整卡主上下文），这正是它与 MIG 的核心区别。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在大模型张量并行（TP）训练中，为什么仅依靠“两个非阻塞 CUDA Stream + 为通信流设置高优先级”往往仍无法稳定掩盖 AllReduce 通信延迟，而必须借助绿色上下文预留专属 SM？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为非阻塞流完全不支持并发执行两个核函数"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为高优先级流仅在有空闲 SM 时优先排队，当大波次 GEMM 已瞬间填满全卡 SM 时，通信核仍被迫干等计算尾波腾出 SM；绿色上下文则硬性限制 GEMM 仅使用剩余 SM，时刻为通信保留立即可用的专属 SM"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为高优先级流无法访问主上下文中的显存张量"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 NCCL 通信核只能在 CPU 上运行，不能在 SM 上执行"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击要害！硬性把 GEMM 限在剩余 SM 分区，才真正保证了通信核到达的瞬间永远有空闲 SM 立刻起跑。",
+        "bad": "正确答案是 B。流优先级只是软调度顺序提示，无法防止大波次计算瞬间吃光全卡 SM；绿色上下文通过硬件掩码把计算与通信的 SM 物理隔开。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】相较于传统基于线程局部（TLS）栈的隐式上下文编程，CUDA 13.1+ 推进的“显式执行上下文（绿色上下文）”范式具备哪些核心优势？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 直接在绿色上下文上创建专属绑定流，流对象自带执行上下文与资源分区归属，多线程无需频繁压栈/弹栈维护 TLS 状态"
+          },
+          {
+            "v": "B",
+            "t": "B. 复用主上下文的虚拟地址空间（VAS）、显存池与已加载模块，不同分区之间零拷贝直接传递张量指针"
+          },
+          {
+            "v": "C",
+            "t": "C. 无需提前停服静态划区，也无需启动外部系统级守护进程，应用进程内部即可按需编程切分"
+          },
+          {
+            "v": "D",
+            "t": "D. 可以突破物理显存物理上限，让两个绿色上下文合计使用超过单卡物理容量的 HBM"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选精准！A、B、C 完整概括了显式执行上下文革命的三大红利；D 违背物理守恒定律。",
+        "bad": "正确答案是 A、B、C。绿色上下文在进程内动态轻量化切分并共享主上下文显存与模块，且支持流级显式绑定，但不可能凭空变出额外物理显存。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "将一张 132 SM 的 GPU 按四步控制流切分为通信与计算两个绿色上下文，下列四个 API 操作的正确先后次序是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 创建绿色上下文 → 生成资源描述符 → 切分 SM 资源 → 提取设备原始资源"
+          },
+          {
+            "v": "B",
+            "t": "B. 提取设备原始资源 → 按数量切分 SM 并获取剩余部 → 生成不可变资源描述符 → 创建绿色上下文及专属绑定流"
+          },
+          {
+            "v": "C",
+            "t": "C. 先创建专属流 → 再修改主上下文页表 → 最后提取设备 SM 资源"
+          },
+          {
+            "v": "D",
+            "t": "D. 销毁主上下文 → 切分 SM 资源 → 新建两套独立页表 → 创建绿色上下文"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "顺序完全正确！对应 cuDeviceGetDevResource → cuDevSmResourceSplitByCount → cuDevResourceGenerateDesc → cuGreenCtxCreate / cuGreenCtxStreamCreate。",
+        "bad": "正确答案是 B。必须依次完成“取设备资源 → 切分分区与剩余部 → 合成不可变描述符 → 创建绿色上下文并派生绑定流”。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "观察下图两个绿色上下文的并发调度情形，为什么在 CUDA 13.1+ 中推荐把“工作队列（Workqueue）资源配置”与“SM 资源”一并打入绿色上下文的资源描述符？",
+        "svg": "<svg viewBox=\"0 0 760 116\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"748\" height=\"104\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <rect x=\"20\" y=\"28\" width=\"164\" height=\"60\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"102\" y=\"52\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">绿色上下文 A 流</text>\n  <text x=\"102\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专属 16 SM（空转！）</text>\n  <rect x=\"218\" y=\"28\" width=\"176\" height=\"60\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"306\" y=\"52\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">绿色上下文 B 流</text>\n  <text x=\"306\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">专属 116 SM（满载）</text>\n  <rect x=\"430\" y=\"28\" width=\"308\" height=\"60\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\"/>\n  <text x=\"584\" y=\"52\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">未切工作队列时：A/B 撞进同一硬件队列槽</text>\n  <text x=\"584\" y=\"72\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">引发前端假依赖 → A 被 B 堵死，16 SM 白空转！</text>\n  <line x1=\"184\" y1=\"58\" x2=\"216\" y2=\"58\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.4\"/>\n  <line x1=\"394\" y1=\"58\" x2=\"428\" y2=\"58\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n</svg>",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为不切分工作队列就无法创建超过 1 条 CUDA 流"
+          },
+          {
+            "v": "B",
+            "t": "B. 为不同绿色上下文划分互不重叠的硬件工作队列槽位与并发上限，彻底避免跨分区流在前端撞槽产生假依赖而让专属 SM 白白空转"
+          },
+          {
+            "v": "C",
+            "t": "C. 工作队列切分可以把物理 SM 数量翻倍"
+          },
+          {
+            "v": "D",
+            "t": "D. 工作队列切分用于把 L2 缓存按比例硬切给不同绿色上下文"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "看图秒解！SM 隔离保后端算力，工作队列隔离保前端无撞槽假依赖，二者缺一不可。",
+        "bad": "正确答案是 B。未切分工作队列时跨分区流仍可能映射进同一有限硬件工作队列槽产生前端假依赖；13.1+ 工作队列切分彻底解除这一阻塞。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 PyTorch `c10/cuda/CUDAStream.cpp` 中，将由绿色上下文创建的外部原生 `cudaStream_t` 包装为 `CUDAStream` 时，框架是如何零查表、零分配地区分“外部流指针”与“内部流池流”的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每次调用都陷入内核发一次 GSP RPC 询问该流是不是外部流"
+          },
+          {
+            "v": "B",
+            "t": "B. 利用原生指针字对齐后最低比特位（LSB）恒为 0 的特性：默认流编码全 0、内部池化流强置末位 LSB=1、而任意非零且末位 LSB=0 的 64 位值即代表外部原生流指针"
+          },
+          {
+            "v": "C",
+            "t": "C. 在主机内存维护一把全局大互斥锁加红黑树，每次发射前查锁转换"
+          },
+          {
+            "v": "D",
+            "t": "D. PyTorch 无法包装外部绿色上下文流，只能手工拷贝张量到池化流再计算"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精妙位编码技巧拿捏到位！非零且 `!(s & 1)` 直接还原 `reinterpret_cast<cudaStream_t>(stream_id)`，零分支锁、零查表开销！",
+        "bad": "正确答案是 B。PyTorch 巧用指针字对齐特性，让内部流末位为 1、外部原生流指针直接存为末位为 0 的非零 64 位 StreamId。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】以下哪些业务场景最适合优先选用 CUDA 13.1+ 绿色上下文（Green Contexts），而非物理级硬切分 MIG？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 单进程分布式训练内预留 8~16 个 SM 给 NCCL/MoE 集合通信，其余 SM 满载运行 GEMM，要求通信与计算直接零拷贝共享激活值张量"
+          },
+          {
+            "v": "B",
+            "t": "B. 同一个多路在线推理引擎进程内，Prefill 重计算与低延迟 Decode 算子必须共享同一份庞大的模型权重与 KV-Cache 显存池，但要防止 Prefill 饿死 Decode"
+          },
+          {
+            "v": "C",
+            "t": "C. 公有云上把一张卡卖给两个互不信任的外部客户容器，强制要求客户 A 发生硬件非法访存或显存带宽跑满时绝对不能影响客户 B 的 SLA"
+          },
+          {
+            "v": "D",
+            "t": "D. 单进程内高吞吐离线推理与实时小算子监控/采样并发执行，需要动态按需切分 SM 与独立工作队列且避免重启显卡"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "D"
+        ],
+        "ok": "场景选型满分！A、B、D 均属同进程共享显存的轻量算力/队列隔离需求；C 属于不可信多租户 L2/带宽/故障硬隔离，必须选 MIG。",
+        "bad": "正确答案是 A、B、D。C 场景要求故障域与显存带宽的物理强隔离，绿色上下文无法满足，必须采用 MIG。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在传统单一主上下文下，高占用率 GEMM 瞬间占满全卡 ______，导致即使挂在高优先级流上的集合通信算子也因无空闲算力单元而被迫排队，说明流优先级仅是一种 ______ 调度提示。",
+        "blanks": [
+          {
+            "ph": "空1：流式多处理器简称",
+            "std": "SM（流式多处理器）",
+            "accept": [
+              "SM",
+              "sm",
+              "流式多处理器",
+              "SMs"
+            ]
+          },
+          {
+            "ph": "空2：非硬性预留的提示性质",
+            "std": "软（非抢占式软提示）",
+            "accept": [
+              "软",
+              "软提示",
+              "非硬性",
+              "弱",
+              "启发式",
+              "尽力而为"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "绿色上下文（Green Context）在切分算力的同时，原生共享所属设备 ______ 的虚拟地址空间（VAS）与已加载核函数模块，实现跨分区张量指针 ______ 互通。",
+        "blanks": [
+          {
+            "ph": "空1：底层共享的唯一上下文",
+            "std": "主上下文（Primary Context）",
+            "accept": [
+              "主上下文",
+              "隐式主上下文",
+              "Primary Context",
+              "primarycontext"
+            ]
+          },
+          {
+            "ph": "空2：无需数据搬移的共享特性",
+            "std": "零拷贝（直接共享）",
+            "accept": [
+              "零拷贝",
+              "直接",
+              "无拷贝",
+              "zerocopy",
+              "zero-copy",
+              "直接共享"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "按数量切分 SM 资源时，驱动除了返回请求切出的子分区数组外，还会自动归集输出一个 ______ 分区避免浪费余量算力；随后必须将切分出的资源合成为不可变的 ______ 才能创建绿色上下文。",
+        "blanks": [
+          {
+            "ph": "空1：收纳余下 SM 的分区名",
+            "std": "剩余（Remaining）",
+            "accept": [
+              "剩余",
+              "剩余分区",
+              "Remaining",
+              "remaining",
+              "余量"
+            ]
+          },
+          {
+            "ph": "空2：传给建上下文接口的封装对象",
+            "std": "资源描述符（CUdevResourceDesc）",
+            "accept": [
+              "资源描述符",
+              "描述符",
+              "CUdevResourceDesc",
+              "ResourceDesc",
+              "不可变资源描述符"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "CUDA 13.1+ 将绿色上下文从单纯的 SM 切分拓展到硬件 ______ 切分，通过为不同分区划分互不重叠的并发队列作用域，彻底根除了跨区流撞槽引发的 ______ 串行阻塞。",
+        "blanks": [
+          {
+            "ph": "空1：13.1+ 新增的切分资源维度",
+            "std": "工作队列（Workqueue）",
+            "accept": [
+              "工作队列",
+              "Workqueue",
+              "workqueue",
+              "硬件工作队列"
+            ]
+          },
+          {
+            "ph": "空2：硬件队列撞槽导致的伪阻塞名称",
+            "std": "假依赖（False Dependency）",
+            "accept": [
+              "假依赖",
+              "伪依赖",
+              "False Dependency",
+              "falsedependency"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 NVIDIA 开源内核驱动中，通道组（TSG）将 ______ 编号固定留给同步子上下文（SYNC），而将 ______ 范围分配给支持并发异步执行的子上下文（ASYNC）。",
+        "blanks": [
+          {
+            "ph": "空1：同步子上下文固定的 VEID",
+            "std": "veId 0（0）",
+            "accept": [
+              "0",
+              "veId 0",
+              "veid0",
+              "VEID 0"
+            ]
+          },
+          {
+            "ph": "空2：异步子上下文的 VEID 范围",
+            "std": "veId 1~63（1..63）",
+            "accept": [
+              "1~63",
+              "1-63",
+              "1..63",
+              "veId 1~63",
+              "veId 1-63",
+              "1到63",
+              "1至63"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "与物理硬切分方案 MIG 不同，绿色上下文虽然实现了 SM 与工作队列隔离，但各分区依然共享片上 ______ 缓存、HBM 显存带宽以及硬件 ______ 域。",
+        "blanks": [
+          {
+            "ph": "空1：被共享的末级片上缓存",
+            "std": "L2",
+            "accept": [
+              "L2",
+              "l2",
+              "L2缓存",
+              "二级缓存",
+              "L2 Cache"
+            ]
+          },
+          {
+            "ph": "空2：单区崩坏会连坐整卡的隔离域",
+            "std": "故障（错误 / Fault）",
+            "accept": [
+              "故障",
+              "故障域",
+              "错误",
+              "错误域",
+              "Fault",
+              "容错"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "ks": [
+          "K1",
+          "K3",
+          "K4"
+        ],
+        "pts": 12,
+        "title": "大模型计算与通信重叠工程方案设计：SM + 工作队列双维绿色上下文切分",
+        "prompt": "某大模型 MoE 推理系统部署在一张拥有 132 个 SM（Hopper 对齐粒度为 8 SM 倍数）的 GPU 上。未切分前，单层 MoE 计算 GEMM 耗时 1.6 ms，并行执行的跨卡 All-to-All 通信核仅需 16 个 SM 即可打满 NVLink 带宽（理想耗时 0.7 ms），却因被满载 GEMM 饿死外加工作队列撞槽而拖长至 1.2 ms 且几乎无法重叠（原总步时 2.4 ms）。\n（1）请写出基于 CUDA 13.1+ 绿色上下文的 SM 切分数值方案（通信区与剩余计算区各分多少 SM？是否满足 8 SM 对齐？）以及工作队列切分配置理由。\n（2）按算力近似线性比例估算切分后计算 GEMM 耗时，并计算彻底实现空间重叠后的新单层步时及端到端加速比（保留两位小数）。",
+        "demo": "（1）SM + 工作队列双维切分方案：\n  - 通信绿色上下文 A：分配 16 个 SM（16 为 8 的整数倍，完全满足对齐约束，且足够打满 NVLink 通信带宽）；同时配置专属的硬件工作队列并发作用域 A。\n  - 计算绿色上下文 B（剩余分区）：自动接收 132 - 16 = 116 个 SM（注：若严格按 8 SM 倍数向下取整硬件对齐分配则视架构可用 112 SM，剩余 4 SM 或按剩余部归集 116 SM；这里按标准剩余部 116 SM 估算，答 112 SM 且过程合理同等满分），配置与区 A 互不重叠的独立硬件工作队列作用域 B。\n  - 必须叠加工作队列切分的理由：避免通信流与计算流在底层有限硬件工作队列槽上哈希撞车而引发前端假依赖，确保 16 个通信 SM 在 GEMM 满载发射时也能零等待被前端立即派发。\n（2）定量收益估算（按 116 SM 剩余分区核算）：\n  - 切分后计算区 SM 占比 = 116 / 132 ≈ 87.88%；\n  - 切分后 GEMM 近似执行耗时 = 1.6 × (132 / 116) ≈ 1.82 ms（若按 112 SM 算则约 1.89 ms）；\n  - 通信核独占 16 SM 零等待即时并发执行，耗时回归理想值 0.70 ms，被 1.82 ms 的计算窗口完全掩盖（0.70 ms < 1.82 ms）；\n  - 新单层总步时 = max(1.82, 0.70) = 1.82 ms（相比原 2.40 ms 节省 0.58 ms）；\n  - 端到端加速比 = 2.40 / 1.82 ≈ 1.32×（约提升 31.9% 吞吐！若按 112 SM 则 2.40 / 1.89 ≈ 1.27×）。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "合理给出 16 SM 通信专席 + 116 SM（或对齐后 112 SM）剩余计算区，并核验硬件对齐步长约束（4分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确阐明必须同时切分工作队列作用域以消除跨分区硬件队列撞槽引发的前端假依赖（4分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K1",
+            "pts": 4,
+            "label": "定量算出切分后 GEMM 耗时约 1.82 ms（或 1.89 ms）、通信 0.70 ms 被完全掩盖，总步时由 2.40 ms 降至 1.82 ms（加速约 1.32×）（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "ks": [
+          "K2",
+          "K5"
+        ],
+        "pts": 12,
+        "title": "穿透上下两层：绿色上下文零拷贝共享底座与内核子上下文 VEID 机理",
+        "prompt": "请从上层应用接口到底层开源内核驱动，连贯解释以下三个环环相扣的技术问题：\n（1）为何绿色上下文既能按 SM 隔离执行，又能让两个分区直接零拷贝共享主上下文的张量裸指针与已加载核函数模块？\n（2）在开源内核驱动 `kernel_ctxshare.c` 中，通道组（TSG）如何分配子上下文 VEID，又如何用 `vaSpaceMap` 安全管理多个子上下文共享同一个虚拟地址空间（OBJVASPACE）的生命周期？\n（3）在 PyTorch 框架侧，`getStreamFromExternal()` 如何以零查表、零内存分配的代价把绿色上下文创建的专属流无缝纳入框架调度？",
+        "demo": "（1）零拷贝共享原理：绿色上下文不是另建隔离页表的传统独立上下文，而是寄生并复用当前设备唯一的主上下文（Primary Context）底座。因此主上下文内建立的 GPU 虚拟地址空间（VAS）、显存池分配出的张量地址以及已装载的核函数模块句柄对所有派生出的绿色上下文天然透明一致，分区间仅需用轻量 Event 同步即可直接传递同一裸指针。\n（2）内核驱动 VEID 与共享 VAS 管理：在内核通道组（TSG）的 pSubctxIdHeap 中，veId 0 保留给同步子上下文（SYNC），veId 1~63 分配给并发异步子上下文（ASYNC，用于承载绿色上下文等异步执行域）并绑定各自专属 TPC/SM 掩码。在绑定虚存对象 pVAS 时，内核先查找 TSG 的 vaSpaceMap：命中已有主上下文 pVAS 时直接复用既有 vaSpaceId 并将引用计数 refCount 加 1；销毁子上下文时递减计数，严格等到最后一个引用（refCount == 1）退出时才真正释放底层共享虚存资源。\n（3）PyTorch 外部流位编码接入：PyTorch 巧妙利用原生 cudaStream_t 指针按字对齐后最低比特位（LSB）恒为 0 的性质，将默认流编码为 0、内部池化流最低位置 1，而外部流直接把原生指针值作为非零且末位为 0 的 64 位 StreamId 存入。热路径取流时仅做一次位与判断即可直接强转还原原生句柄，零互斥锁、零哈希查找开销。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K2",
+            "pts": 4,
+            "label": "说清绿色上下文复用主上下文唯一 VAS 页表与模块底座，实现零拷贝指针互通及显式绑定流免 TLS 切换（4分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确写出内核 TSG 分配 veId 0(SYNC) vs 1~63(ASYNC) 以及 vaSpaceMap 引用计数复用与末位释放机制（4分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "讲清 PyTorch StreamId 利用外部原生流指针末位 LSB=0 vs 内部流 LSB=1 实现零查表零分配接入（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "ks": [
+          "K2",
+          "K4"
+        ],
+        "pts": 10,
+        "title": "从隐式 TLS 上下文栈到显式执行上下文的演进价值剖析",
+        "prompt": "回顾 1.1 节学过的线程局部上下文栈（TLS）陷阱与 1.4 节介绍的 CUDA 13.1+ 显式执行上下文（Explicit Execution Context）模型，对比分析：为什么在多线程高并发 AI 推理引擎（如同时存在 Prefill 线程、Decode 线程、异步 KV-Cache 传输线程与通信线程）中，依赖“流直接绑定显式执行上下文”相比传统的“每个线程反复执行 Push/Pop 切换上下文栈”具有代际优势？",
+        "demo": "（1）传统 TLS 上下文栈在多线程并发引擎中的三大弊端：\n  - 极易跨线程串台与默认回落出错：新派生工作线程不继承父线程 TLS 状态，漏写一次切卡或压栈就默认跌回 0 号卡或错误上下文；\n  - 异常安全与重入维护成本高：若在复杂的异步回调、协程切换或 C++ 异常展开中成对维护 Push/Pop，一旦某条路径遗漏 Pop 就会永久污染当前工作线程后续全部任务；\n  - 无法在单条线程内同时优雅编排多个不同资源视图的异步流发射，每次交替发射两个分区的算子都要先切换一次 TLS 上下文。\n（2）CUDA 13.1+ 显式执行上下文（流直接绑定资源域）的代际优势：\n  - 资源域归属内聚于流对象本身：Stream_Prefill、Stream_Decode、Stream_Comm 在创建时即永久绑定至对应的绿色上下文（携带各自独占的 SM 子集与独立硬件工作队列作用域），彻底消除隐式全局/线程状态依赖；\n  - 任意工作线程、协程或回调只需拿到对应流句柄即可直接发射算子，无须来回压弹 TLS 栈，线程调度与算力分区彻底正交解耦；\n  - 天然适配单线程多流异步编排与 CUDA Graph 多分支录制，既降低工程出错率，又减少控制面切换开销。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K2",
+            "pts": 5,
+            "label": "准确剖析传统 TLS 上下文栈在多线程/协程/异常展开下易串台、漏弹栈及单线程交替发射繁琐的痛点（5分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "系统阐述 CUDA 13.1+ 显式执行上下文将 SM 与工作队列作用域直接内聚绑定至流句柄，实现线程与算力域解耦的工程优势（5分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "ks": [
+          "K6"
+        ],
+        "pts": 12,
+        "title": "隔离边界深度实战：同进程混合推理压测异常诊断与 MIG 选型决策",
+        "prompt": "某在线推理服务在一张 H100 上利用绿色上下文切出 32 SM 运行低延迟 Decode（区 A），剩余 SM 运行长上下文 Prefill（区 B），二者共享同一套模型权重与 KV-Cache 显存池。上线后观测到两个现象：① 虽然 Decode 的算力排队延迟大幅下降，但每当 Prefill 跑起极重访存的 Attention 阶段时，Decode 的单步耗时仍会轻微上升约 15%~20%；② 某次新上线的一个实验性 Prefill 自定义算子触发了非法显存越界（Illegal Memory Access），结果连带导致区 A 的在线 Decode 服务也全部崩溃报错。\n请精准诊断这两起现象的底层根因，并回答：如果公司现在需要把这张 H100 的一半算力安全出租给外部完全不可信的第三方模型推理容器，是否应继续使用绿色上下文？请给出架构选型依据。",
+        "demo": "（1）现象一诊断（共享 L2 Cache 与 HBM 显存带宽）：Decode 阶段属于典型的 Memory-Bound（显存带宽受限）负载。绿色上下文仅在 SM 算力单元和前端硬件工作队列层面做了隔离，但区 A 与区 B 依然共同竞争全卡统一的片上 L2 缓存容量以及 HBM 显存控制器带宽！当区 B 的重访存 Prefill 算子疯狂刷洗 L2 缓存并占满 HBM 带宽通道时，即便区 A 的 32 个 SM 完全独立运转，其每次读取模型权重与 KV-Cache 的显存有效带宽仍被挤占，导致 Decode 步时轻微波动 15%~20%。\n（2）现象二诊断（共享主上下文与硬件故障域）：绿色上下文底层寄生于同一个主上下文（共享同一个 GPU 虚拟地址空间和故障上下文域）。一旦区 B 的实验算子触发致命硬件页错误或非法显存越界（粘滞性 Xid 错误），硬件错误会污染并终止整个主上下文，连带摧毁区 A 的在线 Decode 业务。\n（3）外部不可信租户出租选型决策：绝对不能继续使用绿色上下文（也不能用 MPS），必须切换为物理级硬切分方案 **MIG（Multi-Instance GPU）**！理由如下：① 不可信租户代码随时可能触发非法访存或恶意占满带宽，必须依赖 MIG 提供的物理级独立 L2 缓存、独立 HBM 显存控制器/容量以及严格硬件故障域隔离，确保租户 A 崩溃或带宽打满对租户 B 零影响；② 外部租户之间本来就不存在共享权重裸指针的需求，MIG 的独立物理设备抽象恰恰是最匹配云多租户 SLA 契约的架构方案。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "指出 Decode 为访存受限负载，而绿色上下文不隔离 L2 缓存与 HBM 显存带宽，导致 Prefill 挤占带宽引起 15%~20% 抖动（4分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "指出绿色上下文共享同一主上下文与硬件故障域，区 B 越界访存产生的粘滞硬件错误必然连坐区 A（4分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "明确否决绿色上下文/MPS 对不可信多租户的适用性，论证选用 MIG 实现 SM+L2+HBM+故障域全物理强隔离（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一 · 单上下文饥饿、绿色上下文零拷贝与双维切分（精解 Q1~Q4、Q7~Q10、Q13~Q16、Q19、Q21）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：仅切 SM（早期）vs CUDA 13.1+ 同时切分 SM 与硬件工作队列（消除假依赖）</text>\n\n  <rect x=\"28\" y=\"54\" width=\"400\" height=\"156\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.08\" stroke=\"var(--warning)\"/>\n  <text x=\"228\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">早期仅切 SM：仍可能撞车共享工作队列槽</text>\n  <text x=\"228\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GreenCtx A（16 SM）与 B（116 SM）虽有独立 SM</text>\n  <text x=\"228\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">若底层共享默认有限的硬件工作队列槽（如 8 槽）</text>\n  <text x=\"228\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">跨分区流哈希撞槽 → 前端仍发生假依赖串行阻塞！</text>\n  <text x=\"228\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">结果：16 个通信 SM 空转等待，无法兑现空间并发</text>\n\n  <rect x=\"452\" y=\"54\" width=\"400\" height=\"156\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.08\" stroke=\"var(--success)\"/>\n  <text x=\"652\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CUDA 13.1+ 双维切分：SM + 独立工作队列作用域</text>\n  <text x=\"652\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">资源描述符同时包含 SM 资源 + 工作队列配置/作用域</text>\n  <text x=\"652\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">GreenCtx A 与 B 拥有互不重叠的硬件工作队列槽</text>\n  <text x=\"652\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">前端调度器并行喂料 → 彻底根除跨分区假依赖！</text>\n  <text x=\"652\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">显式执行上下文让流与资源隔离一步到位 ✓</text>\n</svg>",
+      "svg_caption": "图 1.4-解1 仅切 SM 残留前端假依赖 vs CUDA 13.1+ SM 与工作队列双维切分彻底并行",
+      "body_html": "\n<p><strong>【客观题速核】</strong>判断 Q1(✗)、Q2(✗)、Q3(✓)、Q4(✓)；选择 Q7(B)、Q8(ABC 多选)、Q9(B)、Q10(B)；填空 Q13(SM / 软)、Q14(主上下文 / 零拷贝)、Q15(剩余 / 资源描述符)、Q16(工作队列 / 假依赖)。</p>\n<p><strong>【解答题 Q19 定量核算与避坑指南（12分）】</strong></p>\n<ul>\n  <li>切分方案（4分）：16 SM 满足 8 SM 倍数对齐且够打满 NVLink；剩余计算区得 <code>132 - 16 = 116 SM</code>（若按严苛整倍数向下圆整写 112 SM 并说明理由同样给满分）。</li>\n  <li>工作队列切分理由（4分）：必须点破“仅切 SM 时跨区流若哈希撞进同一个底层硬件工作队列槽仍会触发前端假依赖”。</li>\n  <li>重叠加速核算（4分）：切分后 GEMM 略微拉长至 <code>1.6 × (132/116) ≈ 1.82 ms</code>，但 0.70 ms 的通信被完全藏进 1.82 ms 窗口内，步时从 2.40 ms 骤降至 1.82 ms，净获 <strong>1.32× 端到端加速</strong>！这正是“拿 12% 峰值算力换 32% 真实端到端吞吐”的系统级收益哲学。</li>\n</ul>"
+    },
+    {
+      "title": "专题二 · 内核子上下文 VEID、共享 VAS 引用计数与 PyTorch 外部流位编码（精解 Q5、Q11、Q17、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：内核驱动 KernelCtxShare 子上下文 VEID 堆与共享 VAS 引用计数生命周期</text>\n\n  <rect x=\"28\" y=\"56\" width=\"254\" height=\"144\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"155\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">通道组 TSG 子上下文堆</text>\n  <text x=\"155\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">veId = 0：固定保留给 SYNC</text>\n  <text x=\"155\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">veId = 1..63：分配给 ASYNC</text>\n  <text x=\"155\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">ASYNC_PREFER_LOWER 避开 0</text>\n  <text x=\"155\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">仅当 1..63 耗尽才回退 0</text>\n\n  <rect x=\"316\" y=\"56\" width=\"254\" height=\"144\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\"/>\n  <text x=\"443\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">vaSpaceMap 共享计数</text>\n  <text x=\"443\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多个子上下文挂载同一 pVAS</text>\n  <text x=\"443\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">首次挂载：分配 vaSpaceId，ref=1</text>\n  <text x=\"443\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">再次复用：直接 refCount += 1</text>\n  <text x=\"443\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">销毁时仅最后一位（ref==1）释放</text>\n\n  <rect x=\"604\" y=\"56\" width=\"248\" height=\"144\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\"/>\n  <text x=\"728\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">PyTorch 外部流位编码</text>\n  <text x=\"728\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">池内原生流：末位 LSB = 1</text>\n  <text x=\"728\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">默认流：全 0（StreamId = 0）</text>\n  <text x=\"728\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">绿色上下文外部流：非零且 LSB = 0</text>\n  <text x=\"728\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直接存原生指针，零查表开销！</text>\n\n  <line x1=\"282\" y1=\"128\" x2=\"314\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"570\" y1=\"128\" x2=\"602\" y2=\"128\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+      "svg_caption": "图 1.4-解2 内核 KernelCtxShare 子上下文 VEID 堆、vaSpaceMap 计数与 PyTorch LSB 位编码",
+      "body_html": "\n<p><strong>【客观题速核】</strong>判断 Q5(✓)；选择 Q11(B)；填空 Q17(veId 0 / veId 1~63)。</p>\n<p><strong>【源码深度拆解（Q20 阅卷讲评 · 12分）】</strong>这道题串联了三层真实源码：</p>\n<ul>\n  <li><strong>用户态零拷贝（4分）：</strong>绿色上下文寄生在唯一主上下文之上，天然共享同一份 GPU 虚存地址空间与模块句柄表。</li>\n  <li><strong>内核态 VEID 与 vaSpaceMap（4分）：</strong><code>kernel_ctxshare.c</code> 在通道组 TSG 堆内留 <code>veId 0</code> 给 SYNC、分 <code>veId 1..63</code> 给 ASYNC，并在查 <code>vaSpaceMap</code> 命中既有 <code>pVAS</code> 时直接 <code>refCount += 1</code>（避免重复建页表），销毁时仅当最后一位退出（<code>refCount == 1</code>）才真释资源。</li>\n  <li><strong>框架态零开销接入（4分）：</strong><code>CUDAStream.cpp</code> 利用原生指针天然对齐（最低位 <code>LSB = 0</code>），仅需一次 <code>!(s &amp; 1) &amp;&amp; s</code> 位运算就能把外部绿色上下文流还原回原生 <code>cudaStream_t</code>，免除查表与锁开销。</li>\n</ul>"
+    },
+    {
+      "title": "专题三 · 隔离边界清醒认知与三方案选型矩阵（精解 Q6、Q12、Q18、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"229\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：单卡算力切分三维选型决策图（Green Contexts vs MPS vs MIG）</text>\n\n  <rect x=\"28\" y=\"56\" width=\"254\" height=\"160\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.09\" stroke=\"var(--success)\"/>\n  <text x=\"155\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Green Contexts（同进程细切）</text>\n  <text x=\"155\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">作用域：单进程内同主上下文</text>\n  <text x=\"155\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">强项：切 SM + 工作队列 · 指针零拷贝</text>\n  <text x=\"155\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">短板：共享 L2 / 带宽 / 故障域</text>\n  <text x=\"155\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">首选：计算/通信重叠、同进程共址</text>\n  <text x=\"155\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需常驻守护进程，编程期动态切</text>\n\n  <rect x=\"313\" y=\"56\" width=\"254\" height=\"160\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.09\" stroke=\"var(--warning)\"/>\n  <text x=\"440\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">MPS（跨进程共享守护进程）</text>\n  <text x=\"440\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">作用域：多独立进程共享同卡</text>\n  <text x=\"440\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">强项：收敛上下文 + 静态 SM 占比上限</text>\n  <text x=\"440\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">短板：跨进程无直接裸指针 · 共享故障域</text>\n  <text x=\"440\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">首选：可信多服务进程并跑提利用率</text>\n  <text x=\"440\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">依赖常驻 MPS 控制守护进程</text>\n\n  <rect x=\"598\" y=\"56\" width=\"254\" height=\"160\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.09\" stroke=\"var(--primary)\"/>\n  <text x=\"725\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">MIG（物理级硬件强切分）</text>\n  <text x=\"725\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">作用域：云多租户不可信隔离</text>\n  <text x=\"725\" y=\"130\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">强项：SM + L2 + HBM + 故障全物理隔离</text>\n  <text x=\"725\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">短板：静态固定规格 · 无法共享显存指针</text>\n  <text x=\"725\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">首选：SLA 刚性保障 / 金融云多租户</text>\n  <text x=\"725\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">互不干扰，单实例崩溃绝不连坐他卡</text>\n</svg>",
+      "svg_caption": "图 1.4-解3 Green Contexts、MPS 与 MIG 三维隔离能力与业务场景决策图",
+      "body_html": "\n<p><strong>【客观题速核】</strong>判断 Q6(✗)；选择 Q12(ABD 多选)；填空 Q18(L2 / 故障)。</p>\n<p><strong>【解答题 Q22 满分采分点剖析（12分）】</strong>这道压轴题专治“把绿色上下文当万能银弹”的思维惯性：</p>\n<ul>\n  <li><strong>Decode 15%~20% 抖动根因（4分）：</strong>Decode 吃的是 HBM 显存带宽与 L2 命中率，绿色上下文只切了 SM 与工作队列，没切 L2 缓存和显存控制器，Prefill 猛刷 L2/带宽时必然挤占 Decode 访存吞吐。</li>\n  <li><strong>越界连坐崩溃根因（4分）：</strong>绿色上下文共享同一个主上下文与硬件故障域，区 B 触发非法访存粘滞错误直接摧毁整个主上下文，殃及区 A。</li>\n  <li><strong>不可信外部租户选型（4分）：</strong>一票否决绿色上下文和 MPS，必须上 <strong>MIG</strong> 获取物理级 SM + L2 + HBM + 硬件故障域全栈强隔离。</li>\n</ul>"
+    }
+  ]
+}

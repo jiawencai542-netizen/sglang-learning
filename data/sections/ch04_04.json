@@ -1,0 +1,901 @@
+{
+  "id": "ch04_04",
+  "chapter": 4,
+  "section": "4.4",
+  "title": "统一虚拟内存（UVM）按需缺页迁移（Page Fault）与 Grace-Hopper 硬件一致性（HMM）",
+  "subtitle": "穿透 GPU 可重放缺页中断批处理闭环、两遍异步预取、四阶段抖动防护状态机、Linux 软件 HMM 页表协同，直至 Grace-Hopper ATS 与 NVLink-C2C 硬件缓存一致性源码",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.1 进程、线程、虚拟地址空间与多级页表（异构内存底座）",
+    "4.1 锁页主机内存（Pinned）、写合并与异步拷贝引擎（CE）双工 DMA 传输",
+    "4.3 低层虚拟内存管理（VMM：cuMemCreate / cuMemMap）虚实解耦与无拷贝扩容"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "UVM 统一地址空间与 GPU 可重放缺页中断闭环",
+      "summary": "掌握自 Pascal 架构起引入的 GPU 硬件可重放缺页（Replayable Page Faults）五步闭环：写缺页缓冲、批处理去重排序、CE 按需迁页、刷页表/TLB 及硬件重放恢复，理解显存超配机理。"
+    },
+    {
+      "id": "K2",
+      "name": "缺页风暴代价、预取迁移与两遍迁移（Two-Pass）优化",
+      "summary": "量化随机缺页引发 CPU 中断底半部介入的高昂延迟，理解异步预取迁移消除缺页风暴的作用，并读懂驱动多 VA 块迁移先纯搬运、后建映射的两遍流水优化原理。"
+    },
+    {
+      "id": "K3",
+      "name": "缺页抖动（Thrashing）成因与四阶段防护状态机",
+      "summary": "剖析多处理器交替写同一页引发的乒乓迁页灾难，精通 NVIDIA 开源 UVM 驱动 Phase 0~3 四阶段演进：块级探测 → 时间窗节流 → 钉页远程直访 → 原子撤销节流。"
+    },
+    {
+      "id": "K4",
+      "name": "MemAdvise 三大提示原语与只读页复制（Read-Duplication）",
+      "summary": "精准辨析只读多端复制（SetReadMostly）、指定首选驻留地（SetPreferredLocation）与预设远程直访映射（SetAccessedBy）的触发条件与组合调优威力。"
+    },
+    {
+      "id": "K5",
+      "name": "Linux 软件 HMM 机制：MMU 通知回调与无锁序死锁协同",
+      "summary": "理解 Linux HMM 如何让原生 malloc/栈/mmap 内存无需专用 API 即可透明接入 GPU，掌握 mmu_interval_notifier 反向撤表与先解锁调 hmm_range_fault 再核对序号防死锁的内核核心。"
+    },
+    {
+      "id": "K6",
+      "name": "Grace-Hopper 硬件 ATS、NVLink-C2C 一致性与故障分流边界",
+      "summary": "透彻对比 PCIe 软件 HMM 整页页表镜像与 Grace-Hopper 硬件 ATS 单根页表 ＋ NVLink-C2C 900 GB/s 缓存行级一致性的代际飞跃，以及驱动 GMMU/HMM/ATS 三路分流与 NO_ATS 防死循环护栏。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 统一虚拟内存（UVM）与可重放缺页硬件革命",
+      "title": "打破主机/设备双指针割裂：GPU 可重放缺页中断（Replayable Page Faults）与两遍预取迁移",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "\n<p>在传统异构编程模型中，CPU 主存与 GPU 显存是两座彻底割裂的孤岛：哪怕只是传递一棵带着深层指针链表的树或图结构，程序员也必须痛苦地手写“主机深拷贝序列化 → 申请显存 → 显式 DMA 拷贝 → 指针重定位 → 拷回反序列化”的繁琐代码；更致命的是，只要工作集总量比显存大了哪怕 1 GB，显式分配就会立刻撞上显存溢出崩溃！</p>\n<p>为了赋予 GPU 像操作系统进程虚拟内存一样的<strong>统一编址视图与超显存运行能力（Oversubscription）</strong>，NVIDIA 推出了<strong>统一虚拟内存（Unified Virtual Memory，简称 UVM）</strong>，并在 <strong>Pascal（SM60）架构及以后</strong>引入了具有里程碑意义的硬件特性——<strong>GPU 可重放缺页中断（Replayable Page Faults）</strong>：</p>\n<ol>\n  <li><strong>五步硬件/驱动缺页迁移闭环：</strong>当 GPU SM 上的某个线程束执行访存指令访问一块尚驻留在主机内存（或另一张 GPU）里的统一虚拟地址时，GPU 内存管理单元（GMMU）查页表发现该页当前未映射在本卡显存中。此时硬件绝不让核函数崩溃退出，而是采取五步精密协作：① <strong>原地挂起访存事务</strong>（同 SM 上其他不缺页的线程束照常高速运转掩盖延迟）；② <strong>写入缺页环形缓冲（Fault Buffer）</strong>并触发 PCIe 中断通知宿主机 CPU 上的开源内核驱动 <code>nvidia-uvm</code> 底半部；③ <strong>批量拉取、去重与排序</strong>（同一 4 KB/64 KB 物理页上由几十个并发线程同时撞出的缺页条目会被驱动合并去重为 1 条，并按虚拟地址块排序，若检测到超过三分之二（66%）的缺页属于无效预取缺页还会自动临时关闭硬件预取缺页）；④ <strong>跨总线迁页与更新页表</strong>（驱动撤销源端 CPU 页表映射确保数据唯一性，调度 GPU 拷贝引擎 CE 经 DMA 将物理页搬入 HBM，写入 GPU 页表并冲刷 TLB；若 HBM 已满则按 LRU 等策略将冷页驱逐回主存，从而支持远超 HBM 容量的显存超配）；⑤ <strong>下发硬件重放命令（Replay）</strong>，通知 GPU 重新执行先前挂起的访存事务——此刻页表瞬间命中，线程束无缝继续执行！而如果经过排查确认该地址属于真正的空指针或越界非法访问，驱动则会执行精准的故障取消（Cancel）流程向应用上报非法访存异常。</li>\n  <li><strong>缺页中断风暴的残酷代价与两遍异步预取（Two-Pass Migration）破局：</strong>虽然按需缺页极为优雅，但绝不能指望它替代热路径上的显式批量数据搬运！单次 GPU 缺页中断必须往返 PCIe 唤醒宿主机操作系统内核线程、加锁查树、发 DMA、刷 TLB 再发重放，单次缺页端到端延迟高达<strong>数十微秒</strong>；若一个大张量按 4 KB/64 KB 零散撞出成千上万次缺页中断，就会爆发惨烈的<strong>缺页中断风暴（Page Fault Storm）</strong>，吞吐暴跌十倍以上！破局之法是在已知数据即将被某卡消费前，主动调用<strong>异步预取迁移接口（PrefetchAsync）</strong>，在核函数启动之前就把整片连续区域一次性批量迁入目标显存。尤为精妙的是，翻开开源驱动 <code>uvm_migrate.c</code> 可见：当预取迁移跨越多个虚拟地址块（VA Block，默认 2 MB）且需要建立页表映射时，驱动刻意采取<strong>两遍迁移（Two-Pass Migration）优化</strong>——<strong>第一遍</strong>对所有 VA 块只下发纯驻留数据 DMA 搬运而暂不建立同步 CPU 映射，让多块 DMA 在拷贝引擎里满速流水跑起来；<strong>第二遍</strong>再逐块补齐页表映射！之所以绕这么一圈，是因为建立 CPU 页表映射属于同步阻塞操作，若单遍边搬边建映射，第 1 块的同步建表就会死死挡住第 2~N 块的 DMA 发射，两遍拆分则完美保住了全链路 DMA 流水吞吐！</li>\n</ol>\n",
+      "svg": "<svg viewBox=\"0 0 880 330\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"322\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">UVM GPU 可重放缺页中断（Replayable Page Fault）端到端闭环与四阶段抖动防护状态机</text>\n\n  <!-- Top Row: 5-step replayable fault loop -->\n  <rect x=\"20\" y=\"46\" width=\"840\" height=\"136\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"36\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">GPU 硬件可重放缺页处理五步流水（uvm_gpu_replayable_faults.c）</text>\n\n  <rect x=\"34\" y=\"82\" width=\"142\" height=\"84\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"105\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">① SM 访存缺页</text>\n  <text x=\"105\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GMMU 页表无映射</text>\n  <text x=\"105\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">仅挂起该访存指令</text>\n\n  <line x1=\"176\" y1=\"124\" x2=\"198\" y2=\"124\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"204\" y=\"82\" width=\"144\" height=\"84\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"276\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 写缺页环形缓冲</text>\n  <text x=\"276\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Fault Buffer 入队</text>\n  <text x=\"276\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">上报 CPU 中断底半部</text>\n\n  <line x1=\"348\" y1=\"124\" x2=\"370\" y2=\"124\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"376\" y=\"82\" width=\"148\" height=\"84\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"450\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ 批量去重＋判抖</text>\n  <text x=\"450\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 VA 排序合并同页</text>\n  <text x=\"450\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">查抖动提示 / 选驻留地</text>\n\n  <line x1=\"524\" y1=\"124\" x2=\"546\" y2=\"124\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"552\" y=\"82\" width=\"142\" height=\"84\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"623\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">④ CE 迁页＋刷表</text>\n  <text x=\"623\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">DMA 迁移物理页帧</text>\n  <text x=\"623\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">改 GMMU 页表＋刷 TLB</text>\n\n  <line x1=\"694\" y1=\"124\" x2=\"716\" y2=\"124\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"722\" y=\"82\" width=\"124\" height=\"84\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"784\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">⑤ 下发 Replay</text>\n  <text x=\"784\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">重放挂起访存事务</text>\n  <text x=\"784\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">SM 无缝恢复执行!</text>\n\n  <!-- Bottom Row: 4-phase Thrashing Protection -->\n  <rect x=\"20\" y=\"196\" width=\"840\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"36\" y=\"218\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">缺页抖动（Page Thrashing）四阶段防护演进（uvm_perf_thrashing.c）——终结 CPU/GPU 乒乓抢页灾难！</text>\n\n  <rect x=\"34\" y=\"232\" width=\"184\" height=\"64\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"126\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Phase 0：块级探测</text>\n  <text x=\"126\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">VA 块频发抢页→启逐页追踪</text>\n\n  <line x1=\"218\" y1=\"264\" x2=\"240\" y2=\"264\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"246\" y=\"232\" width=\"184\" height=\"64\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"338\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Phase 1：时间窗节流</text>\n  <text x=\"338\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">单处理器独占，余者休眠让路</text>\n\n  <line x1=\"430\" y1=\"264\" x2=\"452\" y2=\"264\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"458\" y=\"232\" width=\"186\" height=\"64\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"551\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Phase 2：钉页远程映射</text>\n  <text x=\"551\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">停止迁移！钉死一端＋远程直访</text>\n\n  <line x1=\"644\" y1=\"264\" x2=\"666\" y2=\"264\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"672\" y=\"232\" width=\"174\" height=\"64\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"759\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">Phase 3：撤销节流</text>\n  <text x=\"759\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">系统原子撤销权限→保钉＋节流</text>\n</svg>",
+      "svg_caption": "图 4.4-1：UVM GPU 硬件可重放缺页中断五步批处理闭环（上）及驱动四阶段缺页抖动防护状态机（下）"
+    },
+    {
+      "badge": "模块二 · 缺页抖动（Thrashing）防护与 MemAdvise 提示",
+      "title": "终结 CPU/GPU“乒乓抢页”灾难：开源 UVM 四阶段抖动防护状态机与三大性能提示原语",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>在 UVM 按需迁移模式下，还有一种比单向缺页风暴更恐怖的极端退化场景——<strong>缺页抖动（Page Thrashing）</strong>：设想主机 CPU 线程与 GPU 核函数（或两张不同 GPU）同时高频交替读写同一个 4 KB 物理页（哪怕它们操作的是同一页内毫不相干的两个相邻变量，形成“伪共享”！）。第 1 微秒 GPU 缺页把页面经 PCIe 拉进 HBM；第 2 微秒 CPU 写入触发页错误又强行把页面抽回主存；第 3 微秒 GPU 再次缺页拉回……页面像一颗失控的乒乓球在总线两端疯狂来回搬运，PCIe 带宽与内核锁被彻底榨干，两端的有效算力双双趋近于零！</p>\n<p>为了自动识别并化解乒乓抢页，NVIDIA 开源内核驱动 <code>uvm_perf_thrashing.c</code> 构建了一套极其严密的<strong>四阶段自适应抖动防护状态机</strong>：</p>\n<ul>\n  <li><strong>Phase 0（VA 块级初筛探测）：</strong>为了不在平时为全卡数百万个物理页徒耗内存，驱动先在粗粒度的 VA 块（2 MB）层级监听连续的跨处理器抢页事件；只有当该块内的抖动频率突破阈值，才动态分配细粒度的逐页抖动跟踪结构体（所有 CPU 线程的缺页被合并视作同一个 CPU 处理器）。</li>\n  <li><strong>Phase 1（时间窗节流，Throttling）：</strong>当某一物理页确认爆发多端争抢时，驱动立刻开启一个“节流时间窗”——在这个窗口内，<strong>只允许某一个胜出处理器继续正常服务缺页并独享该页运行一段时间，其余所有抢页处理器全部被标记节流并休眠让路</strong>！等窗口结束再轮换给另一方，先强制把“微秒级频繁来回搬页”降速为“毫秒级轮流干活”，瞬间止血！</li>\n  <li><strong>Phase 2（钉页与远程零迁移映射，Pinning）：</strong>如果经过连续多轮节流时间窗后，多方依然死磕抢夺同一物理页，驱动判定“搬家永远没有赢家”，果断升级至终极手段——<strong>钉页（Pinning）</strong>！驱动选定一个所有争抢处理器都能直接跨总线访问的公共驻留地（例如对 CPU 与 GPU 争抢，通常钉在主机系统内存或支持直接互联的一端），把该物理页彻底钉死<strong>不再允许继续迁移</strong>，同时为其他争抢处理器建立<strong>跨总线远程直接页表映射（Remote Mapping）</strong>！从此双方直接跨总线细粒度读写同一个物理页，彻底消灭整页搬迁中断！（若钉页时遭遇目标端 OOM，则安全降级回 Phase 1 节流。）</li>\n  <li><strong>Phase 3（撤销节流，Revocation Throttling）：</strong>即使页面已经钉死不再迁移，在缺乏硬件一致性的旧总线上，如果双方频繁执行<strong>跨系统原子操作（System-Wide Atomics）</strong>，依然会被迫撤销对端页表权限引发反复缺页！此时驱动进入 Phase 3：保持页面继续钉在原处，同时重新叠加 Phase 1 的时间窗节流轮流放行原子操作。</li>\n</ul>\n<p><strong>主动防御——UVM 三大内存性能提示（MemAdvise）原语：</strong>与其坐等驱动靠启发式在事后补救抖动，高水平系统工程师更应主动向驱动亮明数据的访问规律，精准组合三大性能提示原语：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>MemAdvise 提示原语</th>\n        <th>底层页表与物理副本行为</th>\n        <th>典型高收益场景与注意事项</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>只读优先（SetReadMostly）</strong></td>\n        <td>开启<strong>多处理器只读页复制（Read-Duplication）</strong>：CPU 与多张 GPU 各自在本地显存/主存持有一份只读副本，本地全速读取零冲突！</td>\n        <td>只读大模型词表、只读查找表、多卡共享只读权重。<strong>注意：</strong>一旦任一端发起写入，驱动必须废除其他所有副本并退回单副本，故严禁用于高频写数据！</td>\n      </tr>\n      <tr>\n        <td><strong>首选驻留地（SetPreferredLocation）</strong></td>\n        <td>明确宣告该区域物理页的“大本营”（某 GPU 或 CPU），倾向于保留在该处而不随意迁走</td>\n        <td>明确知道大部分高频重计算发生在哪张卡上，避免偶发访问把整块热页抽离主战场</td>\n      </tr>\n      <tr>\n        <td><strong>预设访问者（SetAccessedBy）</strong></td>\n        <td>预先为指定处理器建立指向当前驻留地的跨总线直接映射，<strong>不强行迁移页面</strong>，首次访问即零缺页中断直通</td>\n        <td>常与首选驻留地组合使用：如将超大稀疏嵌入表设为“首选驻留 CPU ＋ GPU 预设访问者”，免去无意义的整页迁移与首访缺页开销</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块三 · Linux 软件 HMM 打破专属分配壁垒",
+      "title": "迈向全系统原生内存统一：Linux 异构内存管理（HMM）如何让普通 malloc/mmap 直连 GPU？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "\n<p>传统 UVM 虽好，却一直戴着一副沉重的枷锁：应用程序必须把所有需要 GPU 共享的数据，全部改用 CUDA 专属托管分配接口来申请！现实世界中海量的 C++ 标准库容器、Python NumPy 数组、主线程局部变量（栈内存）以及通过操作系统文件映射（mmap）打开的数百 GB 磁盘权重文件，通通来自操作系统原生分配器，传统 UVM 对它们束手无策。</p>\n<p>为了彻底砸碎这副接口枷锁，NVIDIA 开源内核驱动与 Linux 主线内核（5.x/6.x+）深度联手，在传统 PCIe 独立 GPU 上全面落地了<strong>Linux 异构内存管理（Heterogeneous Memory Management，简称 HMM）</strong>，让 GPU 能够像访问托管内存一样，<strong>直接、透明、按需缺页迁移访问进程地址空间内的任意原生系统内存（malloc、栈、全局静态变量与文件映射）</strong>！</p>\n<p>在缺乏特殊硬件一致性总线的传统 PCIe 服务器上，CPU 和 GPU 各自拥有一套完全独立的硬件页表（Linux 内核页表 vs GPU 内部 GMMU 页表）。Linux HMM 靠两大精妙的内核软件协同机制，硬生生把这两套异构页表死死保持在毫秒级甚至微秒级一致：</p>\n<ul>\n  <li><strong>防线一——反向页表失效同步（MMU Interval Notifier 回调）：</strong>Linux CPU 随时可能对进程原生内存执行 <code>munmap</code> 解除映射、写时复制（CoW）换页、NUMA 迁移或物理页换出到磁盘。如果不第一时间通知 GPU，GPU 的 GMMU 页表里就会残留指向“已易主旧物理页”的致命野指针！因此，<code>uvm_hmm.c</code> 为每个活跃的 HMM 虚拟地址块向 Linux 内核注册了<strong>区间内存管理通知器（<code>mmu_interval_notifier</code>）</strong>。每当 Linux 内核准备修改或撤除该区间的任何 CPU 页表项之前，内核强制同步触发驱动的 <code>hmm_invalidate</code> 回调函数：驱动递增块失效版本号 <code>changed</code>、遍历所有映射了该块的 GPU，立刻解除它们的 GMMU 页表映射并冲刷 TLB，最后等待在途操作全部完成才放行 Linux 内核继续变更物理页！</li>\n  <li><strong>防线二——正向取页、迁移与防死锁锁序协议（<code>hmm_range_fault</code> &amp; <code>migrate_vma</code>）：</strong>当 GPU 访问一块原生系统内存撞出可重放缺页时，驱动并不自己直接去翻 Linux 页表，而是调用 Linux 内核提供的 <code>hmm_range_fault</code>（用于获取/填充 CPU 驻留页帧号）或 <code>migrate_vma_setup</code>（用于锁定匿名页并插入迁移页表项，将数据经 CE DMA 迁入 GPU 设备私有页）。这里隐藏着一个教科书级别的内核并发防死锁陷阱：<code>mmu_interval_read_begin</code> 内部会等待任何正在并发执行的 <code>hmm_invalidate</code> 回调结束，而 <code>hmm_invalidate</code> 回调内部又必须去抢 <code>va_block->lock</code> 块互斥锁！如果正向缺页处理线程死死攥着 <code>va_block->lock</code> 去调 <code>hmm_range_fault</code>，立刻就会和并发到来的 CPU <code>munmap</code> 回调形成经典的 <strong>AB-BA 核级死锁</strong>！因此，开源源码 <code>hmm_range_fault_for_locked_block</code> 必须先记录当前失效序号并<strong>主动释放 <code>va_block->lock</code></strong>，执行完 <code>hmm_range_fault</code> 后重新加回块锁，再通过比对前后失效序号 <code>hmm_invalidate_seqnum != va_block->hmm.changed</code> 来判断是否在无锁空窗期内发生了并发失效——只要变过就自动干净重试！此外，由于 Linux 内核约束，HMM 仅支持普通匿名页与常规文件映射，无法对特殊设备映射（如 <code>VM_IO</code> / <code>VM_PFNMAP</code>）执行常规迁移。</li>\n</ul>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块四 · Grace-Hopper 硬件一致性终极革命",
+      "title": "终结软件页表镜像与整页抖动：Grace-Hopper 硬件 ATS、NVLink-C2C 900 GB/s 一致性与驱动三路分流",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "\n<p>尽管 Linux 软件 HMM 实现了“原生系统内存直连 GPU”的编程体验革命，但在物理本质上，基于 PCIe 的软件 HMM 依然受限于两大物理天花板：第一，CPU 与 GPU 仍维护两套分离页表，每次页表同步都要陷入 CPU 内核走软件回调与 TLB 跨总线冲刷；第二，PCIe 带宽有限且缺乏硬件缓存一致性协议，GPU 若要高效访问热点数据仍往往触发 4 KB/64 KB 粒度的整页迁移，细粒度跨端协作依然存在整页伪共享与迁移开销。</p>\n<p>NVIDIA 在 <strong>Grace-Hopper（GH200）</strong>及后续 <strong>Grace-Blackwell（GB200/GB300）</strong>超级芯片架构上，通过<strong>硬件地址转换服务（ATS / SVA）＋ NVLink-C2C 硬件缓存一致互连</strong>，彻底打通了异构计算内存统一架构的最后一公里：</p>\n<ul>\n  <li><strong>硬件单根页表共享（ATS + SVA）：</strong>依托 PCIe/NVLink 硬件 <strong>地址转换服务（Address Translation Services，ATS）</strong>与 Linux <strong>共享虚拟地址（Shared Virtual Addressing，SVA）</strong>，Grace CPU 与 Hopper GPU 不再需要软件辛苦维护两套镜像页表！当 GPU 访问任意原生系统内存（malloc、栈、mmap 甚至文件缓存）时，GPU MMU 可以直接通过硬件通道向 Grace CPU 的系统页表发起硬件级地址转换请求并缓存至本地地址转换缓存（ATC），彻底免除了软件 HMM 的页表镜像与大部分软件回调开销！</li>\n  <li><strong>NVLink-C2C 900 GB/s 硬件缓存行级（Cache-Line）双向一致：</strong>Grace CPU 的 480 GB LPDDR5X 主存与 Hopper GPU 的 96/144 GB HBM3/HBM3e 显存之间，通过双向总带宽高达 <strong>900 GB/s</strong>（约 PCIe Gen5 的 7 倍！）的 <strong>NVLink-C2C 硬件缓存一致互连</strong>直接焊在一起。这带来了三大划时代质变：① <strong>免整页迁移的缓存行级细粒度直访</strong>——GPU 可以直接以单个缓存行粒度硬件一致地读写 CPU 内存，偶发稀疏查表不再被迫搬走整个 64 KB 物理页，彻底根治细粒度伪共享抖动；② <strong>硬件访问计数器（Access Counters）驱动的按需热迁移</strong>——虽然 GPU 直访 CPU 内存已经飞快，但对频繁重用的稠密热点页，GPU 硬件访问计数器会自动监测远端访问频次，超过阈值时再异步将热页迁入更快的本地 HBM3（~4+ TB/s），实现“冷/稀疏直访、热/稠密本地化”的全自动分层存储；③ <strong>双向平等访问</strong>——不仅是 GPU 自由访问 CPU 庞大主存，Grace CPU 也能以硬件缓存一致性高速直访 GPU HBM3 显存，真正将整机近 600 GB 存储融为统一大池！</li>\n  <li><strong>开源驱动中的三路缺页分流与 NO_ATS 防死循环护栏：</strong>阅读 <code>uvm_gpu_replayable_faults.c</code> 的 <code>service_fault_batch_dispatch</code> 可以看到现代 UVM 内核对三大体系的统一调度全景：每当收到一个 GPU 缺页地址，驱动首先检索是否落入已登记的 GMMU 托管区间（走传统 UVM 块服务）；若否，在软件 HMM 路径尝试创建 HMM 虚拟地址块；若地址不属于常规托管区间且当前硬件平台启用了 <strong>ATS</strong>（<code>uvm_ats_can_service_faults</code>），则路由至 <code>service_fault_batch_ats</code> 协同内核 <code>uvm_migrate_pageable</code> 解决首次触达或权限升级（如写时复制 CoW、脏位更新）。特别值得注意的是源码中一条鲜为人知的硬件防线：在硬件规范中，凡与既有 GMMU 映射落在同一个大页对齐颗粒（<code>UVM_GMMU_ATS_GRANULARITY</code>）内的地址段，硬件会强制禁用 ATS 查询（NO_ATS 区间）——如果用户态误将普通系统内存落入该禁用区间，重复重放将导致 GPU 陷入<strong>永不终止的无限缺页死循环</strong>！因此驱动显式调用 <code>uvm_ats_check_in_gmmu_region</code> 拦截该冲突并立即取消故障，死守系统稳定性！</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 880 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"307\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">异构统一内存双代际架构对比：PCIe 软件 Linux HMM 页表镜像 vs Grace-Hopper 硬件 ATS 一致性</text>\n\n  <!-- Left: Linux HMM (PCIe discrete GPU) -->\n  <rect x=\"20\" y=\"46\" width=\"412\" height=\"248\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"226\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">架构 A：PCIe 独立卡 ＋ Linux 软件 HMM（uvm_hmm.c）</text>\n\n  <rect x=\"38\" y=\"84\" width=\"166\" height=\"66\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"121\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">Linux CPU 进程页表</text>\n  <text x=\"121\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">普通 malloc / 栈 / mmap</text>\n  <text x=\"121\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">mm_struct 主表</text>\n\n  <rect x=\"248\" y=\"84\" width=\"166\" height=\"66\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"331\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">GPU 独立 GMMU 页表</text>\n  <text x=\"331\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">驱动软件镜像同步</text>\n  <text x=\"331\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">须靠软件回调保持一致</text>\n\n  <line x1=\"204\" y1=\"104\" x2=\"242\" y2=\"104\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"248\" y1=\"132\" x2=\"210\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"38\" y=\"164\" width=\"376\" height=\"114\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.10\" stroke=\"var(--warning)\"/>\n  <text x=\"52\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">核心软件协同链路与代价边界：</text>\n  <text x=\"52\" y=\"208\" font-size=\"12\" fill=\"var(--foreground)\">• 反向失效：Linux 改页表 → mmu_interval_notifier 调</text>\n  <text x=\"64\" y=\"226\" font-size=\"12\" fill=\"var(--foreground)\">hmm_invalidate 立刻解除 GPU 映射防野指针</text>\n  <text x=\"52\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• 正向取页：GPU 缺页 → hmm_range_fault / migrate_vma</text>\n  <text x=\"52\" y=\"268\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 局限：整页（4K/64K）软件同步，无硬件缓存行级一致</text>\n\n  <!-- Right: Grace-Hopper HW ATS + NVLink-C2C -->\n  <rect x=\"448\" y=\"46\" width=\"412\" height=\"248\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"654\" y=\"68\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">架构 B：Grace-Hopper 硬件 ATS ＋ NVLink-C2C 一致性</text>\n\n  <rect x=\"466\" y=\"84\" width=\"376\" height=\"66\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"654\" y=\"106\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">CPU ＋ GPU 硬件共享同一套单根系统页表（SVA / ATS）</text>\n  <text x=\"654\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">GPU 经硬件地址转换服务（ATS）直接硬件漫游 CPU 页表！</text>\n  <text x=\"654\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">告别两套页表软件镜像（非 GMMU 独占区间直走 ATS）</text>\n\n  <rect x=\"466\" y=\"164\" width=\"376\" height=\"114\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.10\" stroke=\"var(--success)\"/>\n  <text x=\"480\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">NVLink-C2C 900 GB/s 硬件缓存一致性革命：</text>\n  <text x=\"480\" y=\"208\" font-size=\"12\" fill=\"var(--foreground)\">• 细粒度缓存行级（Cache-Line）双向硬件一致直接读写</text>\n  <text x=\"480\" y=\"228\" font-size=\"12\" fill=\"var(--foreground)\">• 偶发稀疏访存免整页迁移，热数据仍可经访问计数器迁入 HBM</text>\n  <text x=\"480\" y=\"248\" font-size=\"12\" fill=\"var(--foreground)\">• CPU 也可硬件一致高速直访 GPU HBM3 显存（统一内存池）</text>\n  <text x=\"480\" y=\"268\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 边界：NO_ATS GMMU 冲突区需由驱动取消故障防无限循环</text>\n</svg>",
+      "svg_caption": "图 4.4-2：PCIe 独立卡 Linux 软件 HMM 双页表镜像协同（左）vs Grace-Hopper 硬件 ATS 单根页表＋NVLink-C2C 缓存行级一致性（右）"
+    }
+  ],
+  "sandbox": {
+    "title": "UVM 按需缺页迁移、四阶段抖动防护与 Linux HMM / Grace-Hopper ATS 动态推演沙盘",
+    "subtitle": "5 步交互式推演：从 GPU SM 撞出可重放缺页出发，完整演进批处理重放、乒乓抖动自动止血、Linux HMM 回调防死锁，直至 Grace-Hopper 硬件一致性终局",
+    "steps": [
+      {
+        "badge": "步骤 1 · 可重放缺页触发",
+        "title": "SM 访存未命中 GPU 页表：挂起当前访存事务，写入缺页缓冲并唤醒 CPU 驱动",
+        "desc": "核函数访问尚在主机内存的统一地址 0x7f00_4000。GPU GMMU 查表未命中，但依托 Pascal+ 硬件可重放缺页能力，仅挂起该访存指令并向 Fault Buffer 写入缺页条目，同 SM 其他就绪线程束照常运行。",
+        "metrics": [
+          {
+            "label": "SM 核函数状态",
+            "value": "仅挂起缺页事务（不崩溃）",
+            "tone": "primary"
+          },
+          {
+            "label": "缺页环形缓冲",
+            "value": "新条目入队＋触发中断",
+            "tone": "warning"
+          },
+          {
+            "label": "单次缺页端到端延迟",
+            "value": "数十微秒（高昂！）",
+            "tone": "warning"
+          },
+          {
+            "label": "显存超配支持",
+            "value": "支持（可驱逐冷页换出）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "缺页捕捉：硬件捕获未命中地址、访存类型与 uTLB 编号，准备唤醒宿主机 UVM 驱动底半部接管迁页！",
+        "points": [
+          "Pascal 以前架构缺乏可重放缺页硬件，运行期访问未驻留页无法挂起恢复；可重放硬件是按需分页的物理前提。",
+          "同 SM 上大量其他不缺页的活跃线程束可继续调度执行，部分掩盖单次缺页服务延迟。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 1：GPU SM 访存触发可重放缺页（Replayable Page Fault）——数据尚驻留 CPU，硬件挂起并入队！</text>\n  <rect x=\"24\" y=\"54\" width=\"236\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"142\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">SM 线程束执行访存指令</text>\n  <text x=\"142\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">读取统一地址 0x7f00_4000</text>\n  <text x=\"142\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">GPU 页表项标记“未映射”!</text>\n  <line x1=\"260\" y1=\"109\" x2=\"310\" y2=\"109\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"316\" y=\"54\" width=\"256\" height=\"110\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"444\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">硬件缺页环形缓冲（Fault Buffer）</text>\n  <text x=\"444\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">记录缺页 VA、访存类型、uTLB 号</text>\n  <text x=\"444\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">触发 PCIe 中断唤醒 CPU UVM 驱动</text>\n  <line x1=\"572\" y1=\"109\" x2=\"622\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"628\" y=\"54\" width=\"228\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"742\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">其他就绪线程束照常运转</text>\n  <text x=\"742\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">仅挂起受影响访存事务</text>\n  <text x=\"742\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">不崩溃不退出，静候重放!</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">架构跨越：Pascal 前缺页即致命报错；自 Pascal 起引入可重放缺页硬件，GPU 终于拥有按需分页与超显存能力！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 批处理迁页与重放",
+        "title": "驱动底半部批量去重、CE 搬页、刷页表/TLB 并下发硬件 Replay 恢复执行",
+        "desc": "CPU UVM 内核线程批量拉取缺页缓冲条目，合并同一物理页上的重复缺页并按 VA 排序，撤销 CPU 映射后调度 CE DMA 迁页至 HBM，更新 GMMU 页表与 TLB，最后推送 REPLAY_START 令挂起线程束无缝续跑！",
+        "metrics": [
+          {
+            "label": "同页重复缺页合并",
+            "value": "数十条 → 合并为 1 次服务",
+            "tone": "success"
+          },
+          {
+            "label": "无效预取熔断阈值",
+            "value": "> 66% 临时关闭预取缺页",
+            "tone": "primary"
+          },
+          {
+            "label": "批量预取优化",
+            "value": "多 VA 块采用两遍迁移",
+            "tone": "success"
+          },
+          {
+            "label": "非法越界地址处理",
+            "value": "走精准 Cancel 上报异常",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "无缝恢复：物理页入驻 HBM 并刷新 TLB，硬件收到 Replay 后重查页表瞬间命中，对核函数代码 100% 透明！",
+        "points": [
+          "大块连续输入严禁全靠被动随机缺页触发风暴，应提前调用异步预取迁移（驱动自动用两遍逻辑避免同步建表拖慢 DMA）。",
+          "无效预取缺页占比超 2/3 时驱动自动暂关预取缺页上报，防止无效噪声拖垮缺页服务线程。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 2：UVM 内核驱动批处理服务——去重排序、CE DMA 迁移物理页、刷新 GMMU 页表并推送 Replay！</text>\n  <rect x=\"24\" y=\"54\" width=\"246\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"147\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 批量拉取＋去重排序</text>\n  <text x=\"147\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">把同页数十条重复缺页合并为 1 条</text>\n  <text x=\"147\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">按 VA 块排序减少加锁切换开销</text>\n  <text x=\"147\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无效预取 &gt;66% 则临时关闭预取缺页</text>\n  <line x1=\"270\" y1=\"109\" x2=\"310\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"316\" y=\"54\" width=\"246\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"439\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">② 撤 CPU 表 → CE 迁页 → 建 GPU 表</text>\n  <text x=\"439\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">撤除 CPU 页表映射确保唯一写权</text>\n  <text x=\"439\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">由 GPU CE DMA 搬入 HBM 物理页</text>\n  <text x=\"439\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">写入 GPU 页表并冲刷对应 TLB</text>\n  <line x1=\"562\" y1=\"109\" x2=\"602\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"608\" y=\"54\" width=\"248\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"732\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 推入硬件重放（Replay）</text>\n  <text x=\"732\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">整批服务完毕后发 REPLAY_START</text>\n  <text x=\"732\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">挂起线程束重查页表立刻命中!</text>\n  <text x=\"732\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">真正非法地址则走精准 Cancel 报错</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">性能忠告：单次缺页中断往返高达数十微秒；大块已知输入务必用 cudaMemPrefetchAsync 触发两遍批量预迁！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 四阶段抖动防护",
+        "title": "CPU 与 GPU 交替抢写同一页：驱动自动触发节流（Throttle）→ 钉页远程映射（Pin）！",
+        "desc": "两处理器反复抢写同一物理页引发惨烈乒乓迁页。驱动先在 Phase 1 启用时间窗节流轮流独占止血；若多轮后依然死磕，则在 Phase 2 把页面彻底钉死在一端并为对端建立零迁移远程映射，终结搬家！",
+        "metrics": [
+          {
+            "label": "Phase 1 止血手段",
+            "value": "时间窗节流（其余休眠）",
+            "tone": "warning"
+          },
+          {
+            "label": "Phase 2 治本手段",
+            "value": "钉页＋远程直访映射",
+            "tone": "success"
+          },
+          {
+            "label": "Phase 3 极端兜底",
+            "value": "系统原子撤销→保钉＋节流",
+            "tone": "primary"
+          },
+          {
+            "label": "只读共享零抖动提示",
+            "value": "SetReadMostly 多端副本",
+            "tone": "success"
+          }
+        ],
+        "status_line": "抖动止血：宁可走跨总线远程直访，也绝不再让 4KB/64KB 整页在总线两端白白充当乒乓球！",
+        "points": [
+          "所有 CPU 线程产生的缺页在抖动统计中归属同一个 CPU 处理器，防止多线程交替掩盖抖动真相。",
+          "只读共享数据应主动配置 SetReadMostly 启用 Read-Duplication，让各端本地全速读且零缺页冲突。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 3：爆发 CPU/GPU 乒乓缺页抖动（Thrashing）——驱动自动升档：节流让路 → 钉页远程直访！</text>\n  <rect x=\"24\" y=\"54\" width=\"236\" height=\"110\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\"/>\n  <text x=\"142\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">乒乓抢页灾难现场</text>\n  <text x=\"142\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">CPU 与 GPU 交替写同一 4KB 页</text>\n  <text x=\"142\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">物理页经 PCIe 疯狂来回搬运</text>\n  <text x=\"142\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">有效计算吞吐跌破 1%!</text>\n  <line x1=\"260\" y1=\"109\" x2=\"300\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"306\" y=\"54\" width=\"252\" height=\"110\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.15\" stroke=\"var(--warning)\"/>\n  <text x=\"432\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Phase 1：时间窗节流（Throttle）</text>\n  <text x=\"432\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">连续抢页达阈值 → 启节流期</text>\n  <text x=\"432\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只放 1 端跑满时段，他端挂起休眠</text>\n  <text x=\"432\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">先止血，避免每微秒都被抢走</text>\n  <line x1=\"558\" y1=\"109\" x2=\"598\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"604\" y=\"54\" width=\"252\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.15\" stroke=\"var(--success)\"/>\n  <text x=\"730\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Phase 2：钉页远程映射（Pin）</text>\n  <text x=\"730\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多轮节流仍抖动 → 彻底停止搬页!</text>\n  <text x=\"730\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">将页钉在公共可达端＋远程零缺页映射</text>\n  <text x=\"730\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若系统原子仍致权限撤销→Phase 3 节流</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">主动预防：只读共享数据设 ReadMostly（多端只读副本零冲突）；热归属明确数据设 PreferredLocation ＋ AccessedBy！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · Linux 软件 HMM 协同",
+        "title": "原生 malloc/栈/mmap 直连 GPU：MMU Notifier 反向撤表 ＋ 先解锁取页防核级死锁",
+        "desc": "在 PCIe 独立卡上启用 Linux HMM 后，GPU 可直接访问原生系统内存。Linux 变更页表时经 mmu_interval_notifier 回调 hmm_invalidate 立即撤除 GPU 映射；正向缺页前先解开块锁再调 hmm_range_fault，回锁校验序号变则重试！",
+        "metrics": [
+          {
+            "label": "支持内存类型",
+            "value": "原生 malloc / 栈 / mmap",
+            "tone": "success"
+          },
+          {
+            "label": "反向失效机制",
+            "value": "hmm_invalidate 撤 GPU 表",
+            "tone": "primary"
+          },
+          {
+            "label": "内核防死锁铁律",
+            "value": "调 hmm_range_fault 前解块锁",
+            "tone": "warning"
+          },
+          {
+            "label": "软件 HMM 局限",
+            "value": "仍需双页表同步＋整页迁移",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "生态破壁：老代码无需改成专用托管分配接口即可享受按需迁移，但受限于双页表软件回调同步成本。",
+        "points": [
+          "因为 mmu_interval_read_begin 会等待并发的 hmm_invalidate 回调结束，持 va_block->lock 调用必死锁！",
+          "注意：HMM 的常规迁移路径不支持 VM_IO / VM_PFNMAP 等特殊设备映射区间。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 4：Linux HMM 打破专属分配壁垒——原生 malloc / 栈 / 文件映射直连 GPU，靠 MMU Notifier 护航！</text>\n  <rect x=\"24\" y=\"54\" width=\"254\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"151\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">任意原生系统内存（免专用 API）</text>\n  <text x=\"151\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">malloc / new / 全局变量 / mmap</text>\n  <text x=\"151\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">GPU 核函数直接解引用访问!</text>\n  <text x=\"151\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">无需再改写全工程为 Managed 分配</text>\n  <line x1=\"278\" y1=\"109\" x2=\"314\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"320\" y=\"54\" width=\"252\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"446\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">正向建图：hmm_range_fault</text>\n  <text x=\"446\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先释放块锁再调内核取页防死锁!</text>\n  <text x=\"446\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">对比失效序号 seqnum 若变则重试</text>\n  <text x=\"446\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">协同 migrate_vma_setup 迁移匿名页</text>\n  <line x1=\"572\" y1=\"109\" x2=\"608\" y2=\"109\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"614\" y=\"54\" width=\"242\" height=\"110\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"735\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">反向同步：hmm_invalidate</text>\n  <text x=\"735\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">OS 执行 munmap / 换出 / 写时复制</text>\n  <text x=\"735\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">立即回调撤除全部 GPU 页表映射!</text>\n  <text x=\"735\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">杜绝 GPU 读到已释放旧物理页</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">内核防死锁精髓：调用 hmm_range_fault 前必须先解开 va_block 锁，否则与并发 hmm_invalidate 回调形成锁环死锁！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · Grace-Hopper 硬件一致性",
+        "title": "终极硬件大一统：ATS 单根共享页表 ＋ NVLink-C2C 900 GB/s 缓存行级一致！",
+        "desc": "跃迁至 Grace-Hopper 架构：硬件 ATS 使 GPU 直接硬件漫游 CPU 单根页表，NVLink-C2C 900 GB/s 互连提供细粒度缓存行级双向一致性——偶发访存免整页迁移，热点页由硬件访问计数器自动迁入 HBM3！",
+        "metrics": [
+          {
+            "label": "硬件页表架构",
+            "value": "ATS / SVA 共享单根页表",
+            "tone": "success"
+          },
+          {
+            "label": "一致性与互连带宽",
+            "value": "缓存行级 · 900 GB/s C2C",
+            "tone": "success"
+          },
+          {
+            "label": "冷热分层机制",
+            "value": "冷直访 ＋ 访问计数器迁热页",
+            "tone": "primary"
+          },
+          {
+            "label": "NO_ATS 冲突防线",
+            "value": "落入 GMMU 同粒度区即取消",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "终极演进：CPU 主存与 GPU HBM 融为一体，兼得单指针极简编程、细粒度零抖动直访与 HBM 局部性极致带宽！",
+        "points": [
+          "与软件 HMM 不同，Grace-Hopper 上 CPU 同样能以硬件缓存一致性高速直访 GPU HBM3 显存。",
+          "驱动在 service_fault_batch_dispatch 中严格拦截落入 GMMU NO_ATS 粒度区的地址，杜绝硬件无限缺页死循环。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 5：Grace-Hopper 终极形态——硬件 ATS 共享单根页表 ＋ NVLink-C2C 900 GB/s 缓存行级一致！</text>\n  <rect x=\"24\" y=\"52\" width=\"260\" height=\"118\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.15\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"154\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">① 硬件 ATS / SVA 共享页表</text>\n  <text x=\"38\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• GPU 直接硬件遍历 CPU 系统页表</text>\n  <text x=\"38\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 彻底省去软件两套页表镜像同步</text>\n  <text x=\"38\" y=\"150\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 原生支持所有 Linux 虚拟内存段</text>\n\n  <rect x=\"310\" y=\"52\" width=\"260\" height=\"118\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.15\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">② NVLink-C2C 缓存行级一致</text>\n  <text x=\"324\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 900 GB/s 双向硬件缓存一致互连</text>\n  <text x=\"324\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 细粒度缓存行直读，免整页迁移</text>\n  <text x=\"324\" y=\"150\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• CPU 也可硬件一致高速直读 HBM3!</text>\n\n  <rect x=\"596\" y=\"52\" width=\"260\" height=\"118\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.13\" stroke=\"var(--warning)\"/>\n  <text x=\"726\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">③ 访问计数器热迁移 ＋ 边界防线</text>\n  <text x=\"610\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 热页由硬件访问计数器自动迁 HBM</text>\n  <text x=\"610\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• GMMU 与 ATS 边界禁落入同粒度区</text>\n  <text x=\"610\" y=\"150\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 撞 NO_ATS 区取消故障防死循环</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">算力架构演进终点：从人工拷贝 → UVM 整页迁移 → Linux 软件 HMM → Grace-Hopper 硬件缓存行级统一大内存！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底掌握 UVM 可重放缺页、两遍预取、四阶段抖动防护、Linux HMM 与 Grace-Hopper ATS 原理后，我们逐行精读 NVIDIA 官方开源 GPU 内核驱动 `nvidia-uvm` 中三大核心源码文件：`uvm_gpu_replayable_faults.c`、`uvm_migrate.c`、`uvm_hmm.c` 及 `uvm_perf_thrashing.c`。",
+    "dictionary": [
+      {
+        "concept": "可重放缺页批处理主循环与重放派发",
+        "symbol": "uvm_parent_gpu_service_replayable_faults() / push_replay_on_parent_gpu()",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c",
+        "note": "循环拉取 Fault Buffer 缺页批次、预处理去重、服务迁页、熔断超 66% 无效预取，并在批次末推送 REPLAY_START 恢复 GPU。"
+      },
+      {
+        "concept": "GMMU / HMM / ATS 三路缺页分流与 NO_ATS 护栏",
+        "symbol": "service_fault_batch_dispatch() / uvm_ats_check_in_gmmu_region()",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c",
+        "note": "依次判定缺页落入托管 va_range、HMM 块还是硬件 ATS 路径，并取消落入 NO_ATS 冲突区的故障防止无限循环。"
+      },
+      {
+        "concept": "四阶段缺页抖动防护状态机决策",
+        "symbol": "uvm_perf_thrashing_get_hint() / UVM_PERF_THRASHING_HINT_TYPE_PIN",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_perf_thrashing.c",
+        "note": "根据抖动计数与时间戳在 NONE / THROTTLE（节流）/ PIN（钉页远程映射）/ 原子撤销节流四阶段间自适应切换。"
+      },
+      {
+        "concept": "异步预取多 VA 块两遍迁移（Two-Pass）引擎",
+        "symbol": "uvm_migrate() / UVM_MIGRATE_MODE_MAKE_RESIDENT",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_migrate.c",
+        "note": "多 VA 块且需建映射时分两遍执行：第一遍全量纯 DMA 驻留传输，第二遍再补建映射以防同步建 CPU 表拖慢 DMA 流水。"
+      },
+      {
+        "concept": "Linux HMM 反向失效回调与防死锁正向取页",
+        "symbol": "hmm_invalidate() / hmm_range_fault_for_locked_block()",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_hmm.c",
+        "note": "Linux 变更 CPU 页表时经 mmu_interval_notifier 回调立刻撤除 GPU 映射；正向取页先解块锁防与失效回调互锁，回锁比序号重试。"
+      },
+      {
+        "concept": "Grace-Hopper ATS 硬件初始化与可分页迁移桥接",
+        "symbol": "uvm_ats_init() / service_ats_requests()",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_ats_faults.c",
+        "note": "面向支持硬件 ATS/SVA 的平台，响应首次触达缺页或硬件访问计数器信号调用 uvm_migrate_pageable 执行热页迁移与权限升级。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 可重放缺页批处理与三路分流",
+        "title": "uvm_gpu_replayable_faults.c：GMMU/HMM/ATS 三路分流、抖动接入与批量重放主循环",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c",
+        "lines": "L1545-L1580, L2057-L2117, L3000-L3071",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>GPU 一条核函数可能瞬间撞出成百上千条缺页条目，且同一进程地址空间内可能同时混居“传统托管内存”、“Linux HMM 原生内存”以及“Grace-Hopper 硬件 ATS 内存”。内核驱动必须在一个高效无死循环的主循环里完成去重、三路分流、抖动抑制、迁页建表以及精准重放/取消！</p><p><strong>核心设计逻辑：</strong>（1）<code>service_fault_batch_dispatch</code> 呈现清晰的三级路由：先查是否落入托管 <code>va_range</code>，否则尝试创建 <code>HMM va_block</code>，若都不属于且平台启用 ATS 则走 <code>service_fault_batch_ats</code>，同时必须先调 <code>uvm_ats_check_in_gmmu_region</code> 拦截 NO_ATS 冲突区防无限缺页死循环；（2）<code>service_fault_batch_block_locked</code> 对每个缺页先向 <code>uvm_perf_thrashing_get_hint</code> 询问是否正处于抖动（THROTTLE 则标记节流跳过迁页，PIN 则记入钉页掩码），再由 <code>uvm_va_block_select_residency</code> 综合策略与只读复制决定新驻留地；（3）顶层循环拉取批次、服务完并检视无效预取熔断（&gt;66% 关预取）后，推送 <code>UVM_FAULT_REPLAY_TYPE_START</code> 恢复所有挂起线程束！</p>",
+        "code": "// 1. GMMU 托管 / Linux HMM / 硬件 ATS 三路故障分流与 NO_ATS 防死循环护栏\n    if (va_range)                                                  // 路径 A：落入传统托管内存 va_range\n        status = uvm_va_block_find_create_in_range(va_space, va_range, fault_address, &va_block);\n    else if (mm)                                                   // 路径 B：尝试走 Linux 软件 HMM 映射原生内存\n        status = uvm_hmm_va_block_find_create(va_space, fault_address, &va_block_context->hmm.vma, &va_block);\n    else\n        status = NV_ERR_INVALID_ADDRESS;\n\n    if (status == NV_OK) {\n        status = service_fault_batch_block(gpu_va_space, va_block, batch_context, fault_index, hmm_migratable, block_faults);\n    } else if ((status == NV_ERR_INVALID_ADDRESS) && uvm_ats_can_service_faults(gpu_va_space, mm)) {\n        // 路径 C：Grace-Hopper 硬件 ATS 路径！先防硬件 NO_ATS 冲突区引发无限缺页死循环\n        if (uvm_ats_check_in_gmmu_region(va_space, fault_address, va_range_next)) {\n            service_fault_batch_fatal_notify(gpu, batch_context, fault_index, NV_ERR_INVALID_ADDRESS, UVM_FAULT_CANCEL_VA_MODE_ALL, block_faults);\n            status = NV_OK;\n        } else {\n            status = service_fault_batch_ats(gpu_va_space, mm, batch_context, fault_index, outer, block_faults);\n        }\n    }\n\n// 2. 块内服务接入抖动防护状态机：THROTTLE 节流跳过迁页，PIN 钉页建立远程直访映射\n        thrashing_hint = uvm_perf_thrashing_get_hint(va_block, block_context->block_context, current_entry->fault_address, gpu->id);\n        if (thrashing_hint.type == UVM_PERF_THRASHING_HINT_TYPE_THROTTLE) {\n            if (block_context->num_retries == 0) mark_fault_throttled(batch_context, current_entry); // 节流休眠让路\n            continue;\n        } else if (thrashing_hint.type == UVM_PERF_THRASHING_HINT_TYPE_PIN) {\n            uvm_page_mask_set(&block_context->thrashing_pin_mask, page_index);                       // 钉页止搬家\n        }\n        // 结合 MemAdvise 策略、抖动提示与 ReadMostly 只读复制，选定本页最终物理驻留地\n        new_residency = uvm_va_block_select_residency(va_block, block_context->block_context, page_index, gpu->id,\n                                                      service_access_type_mask, policy, &thrashing_hint, ..., &read_duplicate);\n\n// 3. 顶层缺页批处理循环核心：拉取批次 → 预处理 → 批量服务 → 预取熔断 → 推送硬件 Replay\n    while (1) {\n        status = fetch_fault_buffer_entries(parent_gpu, batch_context, FAULT_FETCH_MODE_BATCH_READY);\n        if (status != NV_OK || batch_context->num_cached_faults == 0) break;\n        status = preprocess_fault_batch(parent_gpu, batch_context);          // 排序＋合并同页重复缺页\n        status = service_fault_batch(parent_gpu, FAULT_SERVICE_MODE_REGULAR, batch_context);\n        enable_disable_prefetch_faults(parent_gpu, batch_context);           // 若无效预取 >66% 则暂关预取缺页\n        if (replayable_faults->replay_policy == UVM_PERF_FAULT_REPLAY_POLICY_BATCH) {\n            push_replay_on_parent_gpu(parent_gpu, UVM_FAULT_REPLAY_TYPE_START, batch_context); // 恢复挂起 SM！\n        }\n    }"
+      },
+      {
+        "tab_label": "卡片 2 · 预取两遍迁移与抖动四阶段",
+        "title": "uvm_migrate.c 两遍预取流水（Two-Pass）＋ uvm_perf_thrashing.c 四阶段抖动演进",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_migrate.c",
+        "lines": "L650-L685",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>当应用调用 <code>cudaMemPrefetchAsync</code> 批量预迁几十兆甚至数吉字节横跨几十个 2 MB VA 块的托管内存时，如果按传统单遍顺序对每个块执行“搬数据 → 同步建立 CPU 页表映射 → 再搬下一块”，同步建映射操作会把后续块的 DMA 发射彻底卡断，并发传输流坍塌！</p><p><strong>核心设计逻辑：</strong><code>uvm_migrate</code> 源码 L630-L685 展现了极富启发性的<strong>两遍迁移（Two-Pass Migration）</strong>设计：（1）当且仅当迁往目标需要建立映射（<code>do_mappings</code>）且待迁区域横跨多个 VA 块（<code>!is_single_block</code>，注意 HMM 无 <code>first_managed_range</code> 始终走单遍）时，启用 <code>do_two_passes = true</code>；（2）<strong>Pass 1</strong> 以 <code>UVM_MIGRATE_MODE_MAKE_RESIDENT</code> 模式横扫全部 VA 块，一口气把所有块的异步 DMA 搬运全部推入 GPU 拷贝引擎满速流水执行，绝不被同步建表打断；（3）<strong>Pass 2</strong> 再以 <code>UVM_MIGRATE_MODE_MAKE_RESIDENT_AND_MAP</code> 逐块补齐页表映射（若期间偶有块被别处移走则顺手补迁），把大块预取带宽榨到极致！</p>",
+        "code": "// uvm_migrate.c：多 VA 块异步预取迁移的两遍流水优化（避免同步建 CPU 映射阻塞后续块 DMA！）\n    // 仅当是托管内存（存在 first_managed_range）且跨越多个 2MB VA 块时才拆两遍；HMM 路径始终单遍\n    is_single_block = !first_managed_range || is_migration_single_block(first_managed_range, base, length);\n    do_mappings     = UVM_ID_IS_GPU(dest_id) || !(migrate_flags & UVM_MIGRATE_FLAG_SKIP_CPU_MAP);\n    do_two_passes   = do_mappings && !is_single_block;\n\n    if (do_two_passes) {\n        // 第一遍（Pass 1）：纯 MAKE_RESIDENT 模式——只一口气批量发射所有 VA 块的 DMA 数据搬运，暂不建映射！\n        // 彻底避免第 k 块的同步 CPU 建映射操作阻断第 k+1 块的 DMA 流水推进！\n        should_do_cpu_preunmap = migration_should_do_cpu_preunmap(va_space, UVM_MIGRATE_PASS_FIRST, is_single_block);\n        status = uvm_migrate_ranges(va_space, service_context, first_managed_range,\n                                    base, length, dest_id,\n                                    UVM_MIGRATE_MODE_MAKE_RESIDENT,\n                                    should_do_cpu_preunmap, out_tracker);\n    }\n\n    if (status == NV_OK) {\n        // 第二遍（Pass 2）：MAKE_RESIDENT_AND_MAP 模式——数据已在途/落盘，此时再逐块建立目标端页表映射\n        uvm_migrate_mode_t mode = do_mappings ? UVM_MIGRATE_MODE_MAKE_RESIDENT_AND_MAP\n                                              : UVM_MIGRATE_MODE_MAKE_RESIDENT;\n        uvm_migrate_pass_t pass = do_two_passes ? UVM_MIGRATE_PASS_SECOND : UVM_MIGRATE_PASS_FIRST;\n        should_do_cpu_preunmap  = migration_should_do_cpu_preunmap(va_space, pass, is_single_block);\n\n        status = uvm_migrate_ranges(va_space, service_context, first_managed_range,\n                                    base, length, dest_id,\n                                    mode, should_do_cpu_preunmap, out_tracker);\n    }"
+      },
+      {
+        "tab_label": "卡片 3 · Linux HMM 反向撤表与防死锁取页",
+        "title": "uvm_hmm.c：mmu_interval_notifier 反向失效撤 GPU 表 ＋ 先解块锁调 hmm_range_fault 防核级死锁",
+        "file": "open-gpu-kernel-modules/kernel-open/nvidia-uvm/uvm_hmm.c",
+        "lines": "L468-L529, L2477-L2510",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>在 PCIe 独立 GPU 上运行 Linux 软件 HMM 时，CPU 随时可能释放（<code>munmap</code>）或换出普通 <code>malloc</code> 页，驱动必须第一时间同步拆掉 GPU 里的残留页表以防野指针；同时在 GPU 缺页调用 Linux 内核 <code>hmm_range_fault</code> 查询 CPU 页表时，又必须彻底避免与并发到来的 <code>hmm_invalidate</code> 回调撞成核级 AB-BA 死锁！</p><p><strong>核心设计逻辑：</strong>（1）反向失效路径 <code>hmm_invalidate</code> 拿到 <code>va_block-&gt;lock</code> 后，先递增失效版本号 <code>va_block-&gt;hmm.changed++</code> 并通知内核 <code>mmu_interval_set_seq</code>，再遍历 <code>va_block-&gt;mapped</code> 中每一张已映射 GPU 调 <code>uvm_va_block_unmap</code> 强拆 GPU 映射并等待 <code>uvm_tracker_wait</code> 落盘，最后清除陈旧 CPU 页指针；（2）正向取页路径 <code>hmm_range_fault_for_locked_block</code> 极其关键：在调 <code>mmu_interval_read_begin</code> 与 <code>hmm_range_fault</code> 之前<strong>必须先调用 <code>uvm_mutex_unlock(&amp;va_block-&gt;lock)</code> 释放块锁</strong>（因为 <code>mmu_interval_read_begin</code> 会阻塞等待并发 <code>hmm_invalidate</code> 完成，而后者又在等 <code>va_block-&gt;lock</code>！），返回后再重新加锁并靠 <code>hmm_range_fault_retry</code> 检查版本号是否变化，变过即干净重试！</p>",
+        "code": "// 1. Linux 内核 MMU 区间失效回调（CPU 释放/换出/CoW 页表前强制同步撤除所有 GPU 映射！）\nstatic bool hmm_invalidate(uvm_va_block_t *va_block, const struct mmu_notifier_range *range, unsigned long cur_seq) {\n    ...\n    uvm_mutex_lock(&va_block->lock);                               // 锁定该 HMM 虚拟地址块\n    uvm_context->hmm_invalidate_seqnum++;\n    va_block->hmm.changed++;                                       // 递增块级失效版本号，供并发取页路径感知重试！\n    mmu_interval_set_seq(mni, cur_seq);\n    region = uvm_va_block_region_from_start_end(va_block, start, end);\n\n    // Linux 自己管 CPU 页表；驱动负责遍历所有映射了该块的 GPU，强拆 GPU GMMU 映射防野指针！\n    for_each_gpu_id_in_mask(id, &va_block->mapped) {\n        status = uvm_va_block_unmap(va_block, va_block_context, id, region, uvm_va_block_map_mask_get(va_block, id), &va_block->tracker);\n        if (status != NV_OK) break;\n    }\n    if (status == NV_OK) status = uvm_tracker_wait(&va_block->tracker); // 等硬件撤表＋冲刷 TLB 彻底落盘\n    uvm_va_block_remove_cpu_chunks(va_block, region);              // 清理过时的 CPU struct page 指针\n    uvm_mutex_unlock(&va_block->lock);\n    return true;\n}\n\n// 2. 正向取页防死锁与乐观序号重试协议（先解锁调内核 → 重新加锁 → 查版本号变则重试！）\nstatic void hmm_range_fault_begin(uvm_va_block_t *va_block) {\n    uvm_thread_context()->hmm_invalidate_seqnum = va_block->hmm.changed; // 记下解锁前的快照序号\n}\nstatic bool hmm_range_fault_retry(uvm_va_block_t *va_block) {\n    return uvm_thread_context()->hmm_invalidate_seqnum != va_block->hmm.changed; // 期间有失效回调则重试\n}\nstatic int hmm_range_fault_for_locked_block(uvm_va_block_t *va_block, struct hmm_range *range) {\n    uvm_assert_mutex_locked(&va_block->lock);\n    uvm_mutex_unlock(&va_block->lock);                             // 关键！必须先解锁，防与并发 hmm_invalidate 死锁！\n    range->notifier_seq = mmu_interval_read_begin(range->notifier);// 若有并发 invalidate，此处会睡眠等其结束\n    int ret = hmm_range_fault(range);                              // 陷入 Linux 内核抓取/填充对应 CPU 页帧号\n    uvm_mutex_lock(&va_block->lock);                               // 重新加锁后由上层调 hmm_range_fault_retry 核验\n    return ret;\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "自 Pascal（SM60）架构引入硬件可重放缺页中断（Replayable Page Faults）以来，当 GPU SM 核函数访存未命中 GPU 页表时，整个核函数会被立刻强制终止退出，无法等待物理页迁入后原地恢复执行。",
+        "ans": "F",
+        "ok": "概念清晰！硬件可重放缺页的核心价值正是“挂起当前访存事务 → 写缺页缓冲 → 驱动迁页刷新页表 → 硬件下发 Replay 原地无缝恢复执行”，核函数绝不会崩溃退出，同时还解锁了显存超配能力！",
+        "bad": "恰好相反！可重放缺页硬件正是让 GPU 挂起缺页事务并在驱动迁移完物理页、更新页表后通过 Replay 指令原地恢复执行，对应用完全透明。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 NVIDIA 开源 UVM 驱动 `uvm_migrate.c` 中，当 `cudaMemPrefetchAsync` 迁移跨越多个 2 MB VA 块的托管内存且需要建立页表映射时，驱动默认执行两遍迁移（Pass 1 纯搬运、Pass 2 补映射），以避免同步建立 CPU 映射阻塞后续 VA 块的 DMA 发射流水。",
+        "ans": "T",
+        "ok": "源码细节极度扎实！两遍迁移（Two-Pass Migration）把异步 DMA 驻留传输与同步建映射彻底解耦，是压榨批量预取带宽的精巧工程优化。",
+        "bad": "正确！`uvm_migrate.c` 明确对多 VA 块且需建映射的托管内存执行两遍迁移（MAKE_RESIDENT → MAKE_RESIDENT_AND_MAP），防止同步建表拖慢 DMA 流水。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "当 CPU 与 GPU 反复交替写同一个 4 KB 物理页引发剧烈缺页抖动（Thrashing）时，UVM 驱动只会一直无止境地把页面在 PCIe 两端来回搬运，没有任何自动抑制或停止搬页的机制。",
+        "ans": "F",
+        "ok": "精准识破！`uvm_perf_thrashing.c` 内置了完整的四阶段防护状态机：Phase 1 时间窗节流（THROTTLE）先止血，连续多轮仍抖动则升级 Phase 2 钉页（PIN）彻底停止迁移并改建远程直访映射！",
+        "bad": "错！开源 UVM 驱动具备四阶段抖动防护状态机，会先采用时间窗节流（Throttling），持续抖动则将页面钉死（Pinning）并改用远程直接映射彻底停止乒乓搬页！"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "为一块由主机 CPU 与多张 GPU 高频并发读取、极少修改的只读词表设置 `cudaMemAdviseSetReadMostly` 提示后，UVM 驱动可触发只读页复制（Read-Duplication），让各端在本地各自持有一份副本高速零冲突读取；一旦任一端发起写入，驱动再自动废除其他副本。",
+        "ans": "T",
+        "ok": "MemAdvise 语义掌握得滴水不漏！Read-Duplication 是化解多卡多端只读共享冲突的神器，但切忌用于频繁写入的张量（否则反复废除再复制开销极大）。",
+        "bad": "正确！`SetReadMostly` 正是通过多处理器本地只读副本复制消除读取竞争，仅在出现写访问时废除冗余副本退回单副本。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 PCIe 独立 GPU 上启用 Linux 软件 HMM 后，GPU 核函数可以直接按需透明访问普通 `malloc` 分配的系统堆内存；但如果宿主机此时对该内存执行 `munmap` 或换出，GPU 页表不会收到任何通知而必然演变为野指针崩溃。",
+        "ans": "F",
+        "ok": "安全防线牢记于心！`uvm_hmm.c` 通过向 Linux 内核注册 `mmu_interval_notifier`（回调 `hmm_invalidate`），确保 CPU 变更或撤除页表前第一时间同步解除所有 GPU 映射并等待刷 TLB，彻底杜绝野指针！",
+        "bad": "错！Linux HMM 靠 `mmu_interval_notifier` 机制在 CPU 修改/释放页表前同步回调 `hmm_invalidate` 拆掉所有 GPU 映射，保证异构页表绝对一致安全。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 Grace-Hopper 超级芯片架构上，借助硬件地址转换服务（ATS）与 900 GB/s NVLink-C2C 缓存一致互连，GPU 既可以直接硬件遍历 CPU 单根系统页表，又能以缓存行（Cache-Line）细粒度硬件一致地读写主机内存，无需为偶发稀疏访问搬移整个 64 KB 物理页。",
+        "ans": "T",
+        "ok": "前沿体系结构直击本质！ATS 消灭了软件双页表镜像，NVLink-C2C 缓存行级一致性消灭了细粒度访存的整页伪共享迁移，热点页再交由硬件访问计数器按需迁入 HBM3！",
+        "bad": "正确！Grace-Hopper 通过硬件 ATS/SVA 共享单根页表 ＋ NVLink-C2C 缓存行级硬件一致性，实现了对软件 HMM 整页同步迁移的代际超越。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NVIDIA 开源驱动 `uvm_gpu_replayable_faults.c` 的可重放缺页批处理主循环中，以下哪一项措施专门用来防止大量无用的硬件预取缺页（Invalid Prefetch Faults）淹没并拖垮缺页服务线程？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 一旦出现 1 条无效预取缺页就永久禁用整张 GPU 的 UVM 功能"
+          },
+          {
+            "v": "B",
+            "t": "B. 当单批次中无效预取缺页占比超过 2/3（66%）时，驱动自动临时关闭硬件预取缺页上报，待经过冷却时间窗后再重新开启"
+          },
+          {
+            "v": "C",
+            "t": "C. 把所有无效预取缺页直接上报为致命非法内存访问异常杀死用户进程"
+          },
+          {
+            "v": "D",
+            "t": "D. 强制将所有物理显存降级为写合并（WC）属性"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "源码细节如炬！`enable_disable_prefetch_faults`（L2962-2986）明确判断 `num_invalid_prefetch_faults * 3 > max_batch_size * 2`（> 66%）即调 `uvm_parent_gpu_disable_prefetch_faults` 熔断冷却，过时后再自动恢复！",
+        "bad": "正确答案为 B。当无效预取缺页超过最大批次的 2/3（66%）时，驱动自动临时禁用预取缺页并在经过设定的毫秒冷却窗后重新启用。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "某程序使用 `cudaMallocManaged` 分配了一块 4 GB 的连续大张量并在主机 CPU 初始化完毕，随后直接启动 GPU 核函数逐元素读取它（未调用任何预取接口）。实测首轮核函数耗时高达 380 ms；而在核函数前仅加了一句 `cudaMemPrefetchAsync` 异步预取到该 GPU 后，总耗时（含预取）骤降至 95 ms。造成 4 倍悬殊差距最核心的原因是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 不预取时 GPU 核函数被迫退回单线程串行执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 不预取时 GPU 运行期按细碎页面撞出成千上万次可重放缺页中断，反复经历 PCIe 中断唤醒 CPU 内核底半部、加锁建表与串行 Replay 往返（缺页风暴）；预取则一次性批量满速 CE DMA 迁入并预先建好全部页表，核函数零缺页全速执行"
+          },
+          {
+            "v": "C",
+            "t": "C. `cudaMemPrefetchAsync` 自动把张量压缩了 4 倍再传输"
+          },
+          {
+            "v": "D",
+            "t": "D. 不预取时数据永远留在主存不会迁移到 HBM"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "定量系统直觉满分！按需缺页的“高延迟细碎中断往返（缺页风暴）” vs 批量预取的“单次大块满速 CE DMA ＋ 两遍零阻塞预建表”，正是生产使用 UVM 的第一性能铁律！",
+        "bad": "正确答案为 B。运行期被动撞出海量缺页中断会反复往返 CPU 内核导致严重缺页风暴；异步预取则提前用满速 DMA 整批迁移并预建页表。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】对照 `uvm_perf_thrashing.c` 中的真实四阶段缺页抖动防护状态机，下列关于各阶段演进与边界行为的描述正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Phase 0 在 VA 块（Block）粒度初筛连续抖动，达到条件后才创建细粒度逐页跟踪结构，避免常态下浪费内存"
+          },
+          {
+            "v": "B",
+            "t": "B. Phase 1（THROTTLE）在节流时间窗内仅放行单个处理器服务缺页，其余争抢处理器休眠等待，且所有 CPU 线程的缺页被合并视为同一 CPU 设备"
+          },
+          {
+            "v": "C",
+            "t": "C. Phase 2（PIN）在连续多轮节流仍抖动后将页面钉在各方均可访问的某处理器上并建立远程直访映射，若钉页时目标端 OOM 则安全降级回 Phase 1 节流"
+          },
+          {
+            "v": "D",
+            "t": "D. Phase 3 针对的是页面已钉死但仍因跨系统原子操作（System-Wide Atomics）触发权限撤销抖动的场景，保持钉页同时叠加节流"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四项全选满分！A、B、C、D 100% 精准复现 `uvm_perf_thrashing.c` L1676-L1845 的真实内核算法与 OOM 降级细节！",
+        "bad": "正确答案为 A、B、C、D 全选！完整掌握 Phase 0~3 四阶段演进与 OOM 降级逻辑是理解 UVM 性能韧性的核心。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "某推荐模型有一张高达 200 GB 的超大稀疏 Embedding 查找表（远超单张 80 GB GPU 的 HBM 容量），每次推理批次 GPU 核函数只会随机查询其中极稀疏的 0.05% 条目且绝不修改该表。为了让 GPU 免于把整张 200 GB 巨表来回驱逐迁移进 HBM、同时每次查表免撞初次缺页中断，最佳的 `cudaMemAdvise` 提示组合应为（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 仅设置 `SetPreferredLocation` 为 GPU 0，强迫所有 200 GB 都挤进 80 GB HBM"
+          },
+          {
+            "v": "B",
+            "t": "B. 设置 `SetPreferredLocation` 为 `cudaCpuDeviceId`（锚定驻留主机大内存），同时设置 `SetAccessedBy` 为 GPU 0（预先建立 GPU 直接跨总线页表映射，稀疏直访免缺页迁移！）"
+          },
+          {
+            "v": "C",
+            "t": "C. 每次查表前对全部 200 GB 调用一次 `cudaMemPrefetchAsync` 迁往 GPU 0"
+          },
+          {
+            "v": "D",
+            "t": "D. 对该表禁用所有页表映射并开启写合并（WC）"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "推荐系统工业界黄金组合！`SetPreferredLocation(CPU) + SetAccessedBy(GPU)` 告诉 UVM 驱动：200 GB 稀疏表老老实实留在主机内存别乱搬家，同时预先把 GPU GMMU 远程映射建好，GPU 核函数查表时直接跨总线精准拉取那 0.05% 条目，零缺页中断、零 HBM 挤占驱逐！",
+        "bad": "正确答案为 B。超大极稀疏只读表应当用 PreferredLocation=CPU 锚定主存，叠加 AccessedBy=GPU 预先建好跨总线直接映射，避免无谓整页迁移与缺页中断。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NVIDIA 开源驱动 `uvm_hmm.c` 的 `hmm_range_fault_for_locked_block` 函数中，驱动在调用 `mmu_interval_read_begin` 与 Linux 内核 `hmm_range_fault` 之前，为何必须刻意先执行 `uvm_mutex_unlock(&va_block->lock)` 释放块互斥锁，等返回后再重新加锁并调用 `hmm_range_fault_retry` 检查序号？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 Linux 内核语法禁止在持有任何互斥锁时调用 C 函数"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为 `mmu_interval_read_begin` 内部会睡眠等待并发执行中的 `hmm_invalidate` 失效回调完成，而 `hmm_invalidate` 内部又需要获取 `va_block->lock`；若持锁调用必酿 AB-BA 核级死锁！解锁后通过比对 `va_block->hmm.changed` 序号即可在并发失效时安全重试"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了故意放行多个 GPU 同时写入已释放的野指针以测试容错"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 `hmm_range_fault` 内部会自动销毁 `va_block` 互斥锁对象"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "操作系统内核级并发功力拉满！这正是 Linux HMM 文档与 `uvm_hmm.c` L2499-L2507 最核心的锁序防死锁铁律：先解锁再 `mmu_interval_read_begin` + `hmm_range_fault`，回锁后乐观校验失效版本号，变过则重试！",
+        "bad": "正确答案为 B。`mmu_interval_read_begin` 会等待并发 `hmm_invalidate` 回调结束，而后者要抢 `va_block->lock`，持锁调用必然引发核级死锁！"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】对比 PCIe 独立 GPU 上的 Linux 软件 HMM 与 Grace-Hopper 超级芯片上的硬件 ATS ＋ NVLink-C2C 一致性架构，下列叙述正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 软件 HMM 仍需在 CPU 页表之外独立维护 GPU GMMU 镜像页表，并依赖软件 `mmu_interval_notifier` 回调保持一致；而 Grace-Hopper 硬件 ATS 让 GPU 直接硬件漫游 CPU 进程同一套系统页表"
+          },
+          {
+            "v": "B",
+            "t": "B. Grace-Hopper 借助双向 900 GB/s NVLink-C2C 互连提供细粒度缓存行（Cache-Line）级双向硬件一致性，偶发稀疏读写免去整页迁移，且热点页可由硬件访问计数器按需迁入 HBM3"
+          },
+          {
+            "v": "C",
+            "t": "C. 在 `uvm_gpu_replayable_faults.c` 的三路分流中，如果普通系统内存意外落入了既有 GMMU 映射所在的 NO_ATS 对齐粒度区间，驱动必须显式识别并取消该故障，否则硬件禁用 ATS 查询会导致无限缺页死循环"
+          },
+          {
+            "v": "D",
+            "t": "D. Grace-Hopper 仅允许 GPU 访问 CPU 内存，硬件严格禁止 Grace CPU 直接访问 Hopper GPU 的 HBM3 显存"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选精准全中！D 错在颠倒了 Grace-Hopper 的对称双向一致性优势——NVLink-C2C 是双向硬件缓存一致互连，Grace CPU 同样可以高速硬件一致直访 Hopper HBM3 显存！",
+        "bad": "正确答案为 A、B、C。Grace-Hopper 的 NVLink-C2C 支持双向缓存一致性，Grace CPU 亦可直接以硬件一致性访问 GPU HBM3 显存。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "GPU SM 访存触发可重放缺页后，硬件将缺页条目写入【空1】并唤醒 CPU 驱动底半部；驱动完成物理页迁入与页表/TLB 刷新后，向硬件下发【空2】指令令挂起线程束原地恢复执行。",
+        "blanks": [
+          {
+            "ph": "空1：记录缺页条目的硬件环形缓冲",
+            "std": "缺页环形缓冲（Fault Buffer）",
+            "accept": [
+              "Fault Buffer",
+              "缺页缓冲",
+              "缺页环形缓冲",
+              "缺页缓冲区",
+              "FaultBuffer",
+              "缺页环形缓冲（Fault Buffer）"
+            ]
+          },
+          {
+            "ph": "空2：通知硬件恢复挂起访存的指令",
+            "std": "重放（Replay / REPLAY_START）",
+            "accept": [
+              "Replay",
+              "重放",
+              "REPLAY",
+              "UVM_FAULT_REPLAY_TYPE_START",
+              "REPLAY_START",
+              "重放（Replay / REPLAY_START）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "为了消灭按需缺页引发的缺页风暴，应用应在核函数运行前调用【空1】批量迁移数据；开源驱动 `uvm_migrate.c` 对跨多 VA 块迁移刻意执行【空2】优化，第一遍全量纯 DMA 传输、第二遍再补建映射以防流水断档。",
+        "blanks": [
+          {
+            "ph": "空1：UVM 异步预取迁移接口名",
+            "std": "cudaMemPrefetchAsync",
+            "accept": [
+              "cudaMemPrefetchAsync",
+              "MemPrefetchAsync",
+              "PrefetchAsync",
+              "异步预取迁移"
+            ]
+          },
+          {
+            "ph": "空2：拆分为先搬运后建表的策略名",
+            "std": "两遍迁移（Two-Pass Migration）",
+            "accept": [
+              "两遍迁移",
+              "Two-Pass",
+              "Two-Pass Migration",
+              "双遍迁移",
+              "两趟迁移",
+              "两遍迁移（Two-Pass Migration）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在 `uvm_perf_thrashing.c` 的四阶段抖动防护状态机中，Phase 1 通过时间窗让争抢方休眠让路的策略称为【空1】；连续多轮仍抖动则升档至 Phase 2【空2】，彻底停止搬页并改建远程直访映射。",
+        "blanks": [
+          {
+            "ph": "空1：Phase 1 休眠让路抑制策略",
+            "std": "节流（Throttling / THROTTLE）",
+            "accept": [
+              "节流",
+              "Throttling",
+              "THROTTLE",
+              "时间窗节流",
+              "节流（Throttling / THROTTLE）"
+            ]
+          },
+          {
+            "ph": "空2：Phase 2 停止迁页改远程映射策略",
+            "std": "钉页（Pinning / PIN）",
+            "accept": [
+              "钉页",
+              "Pinning",
+              "PIN",
+              "固定页面",
+              "钉住",
+              "钉页（Pinning / PIN）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "UVM 性能提示中，为多端共享只读张量开启各端本地只读页复制（Read-Duplication）的原语是【空1】；为避免偶发远端读取撞缺页且不触发迁页而预先建立跨总线映射的原语是【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：开启只读多副本提示原语",
+            "std": "cudaMemAdviseSetReadMostly",
+            "accept": [
+              "cudaMemAdviseSetReadMostly",
+              "SetReadMostly",
+              "ReadMostly"
+            ]
+          },
+          {
+            "ph": "空2：预设跨总线直访映射提示原语",
+            "std": "cudaMemAdviseSetAccessedBy",
+            "accept": [
+              "cudaMemAdviseSetAccessedBy",
+              "SetAccessedBy",
+              "AccessedBy"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "Linux 软件 HMM 中，驱动通过向内核注册【空1】在 CPU 解除/修改页表前触发 `hmm_invalidate` 同步撤除 GPU 映射；正向缺页时必须先释放块锁再调用内核【空2】函数，回锁后校验失效序号防并发脏映射。",
+        "blanks": [
+          {
+            "ph": "空1：Linux 内核区间页表失效通知器",
+            "std": "mmu_interval_notifier",
+            "accept": [
+              "mmu_interval_notifier",
+              "mmu_notifier",
+              "MMU通知器",
+              "MMU区间通知器"
+            ]
+          },
+          {
+            "ph": "空2：Linux 内核 HMM 正向抓取页帧接口",
+            "std": "hmm_range_fault",
+            "accept": [
+              "hmm_range_fault",
+              "hmm_range_fault()"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "Grace-Hopper 架构依托硬件【空1】使 GPU 直接硬件漫游 CPU 单根系统页表，并借由双向 900 GB/s 的【空2】互连实现缓存行（Cache-Line）级双向硬件缓存一致性，热页再经硬件访问计数器自动迁入 HBM3。",
+        "blanks": [
+          {
+            "ph": "空1：硬件地址转换服务缩写",
+            "std": "ATS（地址转换服务）",
+            "accept": [
+              "ATS",
+              "Address Translation Services",
+              "地址转换服务",
+              "SVA",
+              "ATS（地址转换服务）"
+            ]
+          },
+          {
+            "ph": "空2：Grace 与 Hopper 间芯片级一致互连总线",
+            "std": "NVLink-C2C",
+            "accept": [
+              "NVLink-C2C",
+              "NVLink C2C",
+              "C2C",
+              "NVLink"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "端到端链路剖析：GPU 可重放缺页闭环、缺页风暴根因与两遍异步预取精解",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某科学计算团队为了支持超出 80 GB 显存的 120 GB 网格仿真，将原本显式 `cudaMalloc + cudaMemcpy` 的代码全部改成 `cudaMallocManaged` 统一虚拟内存，结果程序虽然不再报 OOM 崩溃，但单步计算耗时却从原来的 40 ms 暴涨至 310 ms！（1）沿着 Pascal+ GPU 硬件与开源 `uvm_gpu_replayable_faults.c` 源码，完整写出一次 GPU 可重放缺页从 SM 触发到原地恢复的五步闭环，并解释为何此时爆发了严重的“缺页风暴”；（2）在保持 120 GB 超显存运行的前提下，提出“分片流式异步预取（PrefetchAsync）”优化方案，并结合 `uvm_migrate.c` 说明驱动内部为什么对多 VA 块预取采用两遍迁移（Two-Pass）来榨干 DMA 吞吐。",
+        "svg": null,
+        "demo": "（1）可重放缺页五步闭环与缺页风暴根因：\n- 五步闭环：① SM 线程束访存查 GMMU 页表未命中，硬件仅挂起该访存事务而不崩溃；② 缺页条目（VA、访问类型、uTLB 号）写入硬件 Fault Buffer 并经 PCIe 中断唤醒宿主机 CPU 上的 `nvidia-uvm` 驱动底半部；③ 驱动批量拉取缺页缓冲条目、合并去重同页缺页并按 VA 块排序（无效预取超 66% 则自动暂关预取缺页）；④ 驱动撤除 CPU 映射、调度 GPU 拷贝引擎 CE 将物理页迁入 HBM（若 80 GB HBM 已满则按驱逐策略把冷页换回 CPU 主存）、写入 GPU 页表并刷 TLB；⑤ 推送硬件 `REPLAY_START` 指令，挂起线程束重查页表命中并原地继续执行。\n- 耗时暴涨根因（缺页风暴）：120 GB 网格未做预取且每步顺序扫描远超 80 GB 显存，不仅导致大量 4KB/64KB 细碎缺页反复中断唤醒 CPU 内核线程（单次往返数十微秒），更导致每轮迭代尾部不断把刚用过的头部页驱逐出 HBM，下一轮迭代开头又立刻把头部页重新撞出缺页拉回来，陷入全容量循环驱逐＋缺页风暴！\n（2）分片异步预取方案与驱动两遍迁移（Two-Pass）机理：\n- 应用层优化：将 120 GB 网格按计算分块（例如每块 16 GB）切分，利用双流流水线在 GPU 计算第 k 块的同时，通过另一条流调用 `cudaMemPrefetchAsync` 提前将第 k+1 块批量异步迁入 HBM、并把已算完的第 k-1 块主动异步迁回 CPU 腾出 HBM 空间，彻底消除运行期随机缺页与被动驱逐抖动！\n- 驱动两遍迁移机理（`uvm_migrate.c`）：预取 16 GB 会横跨数千个 2 MB VA 块。如果单遍逐块既发 DMA 又同步建映射，CPU 建表同步操作会打断后续块的 DMA 发射流水；因此 `uvm_migrate` 第一遍以 `UVM_MIGRATE_MODE_MAKE_RESIDENT` 一口气将所有 VA 块的异步 DMA 推入 CE 满速并发，第二遍再以 `MAKE_RESIDENT_AND_MAP` 逐块补齐页表映射，完美打满总线带宽！",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "完整答全可重放缺页五步闭环（SM 挂起 → Fault Buffer 中断 → 批处理去重排序 → CE 迁页/驱逐冷页刷表 → Replay 恢复）（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "剖析 120G > 80G 引发细碎缺页中断风暴与循环驱逐，并给出分块双流 PrefetchAsync 提前迁入/主动迁出方案（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确阐明 uvm_migrate 两遍迁移（Pass 1 纯 DMA 驻留、Pass 2 补映射）消除同步建表阻塞后续 DMA 流水的原理（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "抖动攻防与提示精调：深度拆解乒乓抢页四阶段防护与 MemAdvise 组合拳",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "某异构图计算系统中存在两类共享数据结构：结构甲是一块 4 KB 的全局状态控制块，主机 CPU 线程与 GPU 核函数在运行期间几乎每 20 微秒就要交替更新里面的不同字段（同一物理页伪共享）；结构乙是一张 16 GB 的只读边邻接表，主机 CPU 预处理线程与 4 张 GPU 会同时高频并发读取它但全程绝不修改。（1）对照 NVIDIA 开源 `uvm_perf_thrashing.c`，详细推演结构甲在未做优化时如何触发四阶段缺页抖动防护状态机（Phase 0 → 1 → 2 → 3），并指出应用层从内存布局上如何彻底根治该伪共享？（2）针对结构乙，若不加任何 `cudaMemAdvise` 提示直接由 4 张 GPU 和 CPU 并发读会发生什么灾难？应设置哪条提示原语，其底层 Read-Duplication 机理及写操作副作用是什么？",
+        "svg": null,
+        "demo": "（1）结构甲触发四阶段抖动防护全推演与根治法：\n- Phase 0（块级探测）：CPU 与 GPU 每 20 微秒交替写同一 4 KB 页引发高频跨端缺页搬运，VA 块级监测到连续抢页后动态开启细粒度逐页跟踪。\n- Phase 1（时间窗节流，THROTTLE）：单页抖动计数达阈值后，驱动开启节流时间窗，仅允许一方（如 GPU）在窗口内保留该页推进计算，将另一方（CPU）的缺页处理挂起休眠让路，窗满再轮换，避免每 20 微秒搬一次页。\n- Phase 2（钉页远程直访，PIN）：多轮节流后双方仍持续争抢，驱动判定搬页无解，直接将该 4 KB 页**钉死（Pin）**在双方都能直接访问的驻留地（如主机系统内存），彻底停止迁移，同时为 GPU 建立**跨总线远程直接页表映射**（若钉页遭遇 OOM 则退回 Phase 1 节流）。\n- Phase 3（撤销节流）：若双方在已钉页上继续高频执行跨系统原子操作（System-Wide Atomics）导致硬件反复撤销对端权限，驱动保持钉页同时再次叠加时间窗节流。\n- 应用层根治法：消除伪共享！将 CPU 专写字段与 GPU 专写字段按操作系统页大小（4 KB / 64 KB）对齐拆分到两个不同物理页中，或者直接采用显式双缓冲锁页内存解耦读写。\n（2）结构乙并发读问题与 `SetReadMostly` 机理：\n- 不加提示的后果：默认单副本模式下，4 张 GPU 和 CPU 并发读取同一物理页时，会互相触发缺页争抢将物理页在 5 个处理器之间反复拉扯迁移，造成剧烈读取抖动甚至被迫降级为远程慢速直访！\n- 最佳提示：调用 `cudaMemAdvise(ptr, size, cudaMemAdviseSetReadMostly, ...)`！\n- 底层 Read-Duplication 机理：驱动为该只读区域开启**多处理器只读页复制**——CPU 内存和 4 张 GPU 各自的 HBM 中均可同时保留一份只读物理副本，5 端全部享受本地最高带宽读取、零缺页冲突！\n- 写操作副作用警示：一旦任一端对 `ReadMostly` 区域发起哪怕一次写入，驱动必须同步废除（Invalidate）其余 4 端的所有只读副本并重新迁出单副本，代价极其高昂，因此仅适用于严格只读或极少修改的数据。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 5,
+            "label": "准确推演结构甲经历 Phase 0 块级探测 → Phase 1 时间窗节流 → Phase 2 钉页＋远程直访映射 → Phase 3 系统原子撤销节流，并给出按页拆分消除伪共享的根治法（5分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "指出不加提示多卡并发读单副本引发迁移抖动，精准选用 SetReadMostly 激活 Read-Duplication 多端本地副本（4分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "清晰阐明 ReadMostly 遭遇写入时必须废除其他全部副本的高昂副作用及适用红线（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "内核并发深水区：剖析 Linux 软件 HMM 反向失效与正向无死锁取页协议",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "在传统 PCIe 独立 GPU 服务器上，Linux 异构内存管理（HMM）让 GPU 能够直接透明访问普通 C++ `malloc` 分配的堆内存与 `mmap` 文件映射，无需改写为 `cudaMallocManaged`。请结合 NVIDIA 开源驱动 `uvm_hmm.c` 真实源码，回答以下三个核心内核工程问题：（1）由于 PCIe 独立卡与 CPU 各自拥有独立硬件页表，当用户 CPU 线程突然调用 `free`/`munmap` 或操作系统换出某页时，驱动如何保证 GPU 绝对不会通过陈旧 GMMU 页表读到已被回收易主的物理页？（2）在 GPU 缺页服务调用 Linux 内核 `hmm_range_fault` 抓取 CPU 页帧号时，为何必须先主动释放 `va_block->lock` 互斥锁才能调用，若不释放会怎样构成死锁？解锁空窗期内万一发生了并发失效，驱动又是如何无损感知并保证一致性的？（3）简述 Linux 软件 HMM 相比传统托管内存的优势以及不支持的 VMA 边界。",
+        "svg": null,
+        "demo": "（1）反向页表失效保障机制（`hmm_invalidate`）：\n- 驱动为每个活跃的 HMM 虚拟地址块向 Linux 内存管理子系统注册 `mmu_interval_notifier`（回调绑定为 `uvm_hmm_invalidate_entry -> hmm_invalidate`）。\n- 当 CPU 即将执行 `munmap`、写时复制（CoW）、页迁移或交换换出等任意使 CPU PTE 失效的操作前，Linux 内核强制同步调用 `hmm_invalidate`。\n- 回调中获取 `va_block->lock`、递增块级失效版本号 `va_block->hmm.changed++` 并更新 `mmu_interval_set_seq`，随后遍历 `va_block->mapped` 中每一张已映射 GPU 调用 `uvm_va_block_unmap` 撤除 GPU GMMU 页表项，等待 `uvm_tracker_wait` 确保硬件冲刷完 TLB 且在途访存排空，再清理旧 CPU `struct page` 指针后才放行 Linux 内核回收物理页！彻底消除 GPU 野指针风险。\n（2）正向取页防死锁与乐观版本号重试协议（`hmm_range_fault_for_locked_block`）：\n- 死锁机理：正向 GPU 缺页线程调用 Linux 内核 `mmu_interval_read_begin` 时，该函数内部会在检测到并发失效正在进行时睡眠等待 `hmm_invalidate` 回调执行完毕；而另一边并发运行中的 `hmm_invalidate` 回调又正卡在门口等待获取 `va_block->lock`！如果正向线程死死攥着 `va_block->lock` 不放去调 `mmu_interval_read_begin` / `hmm_range_fault`，双方瞬间构成经典的核级 AB-BA 永久死锁！\n- 破解与一致性闭环：正向线程先在持锁状态下调用 `hmm_range_fault_begin` 拍下当前版本号快照 `hmm_invalidate_seqnum = va_block->hmm.changed`，然后**主动解锁 `uvm_mutex_unlock(&va_block->lock)`**，在无锁状态下安全执行 `mmu_interval_read_begin` 与 `hmm_range_fault`，返回后再重新加上 `va_block->lock`，最后调用 `hmm_range_fault_retry` 比对前后版本号——若期间发生过并发失效（`hmm_invalidate_seqnum != va_block->hmm.changed`），立刻丢弃过期快照并干净重试！\n（3）HMM 优势与不支持边界：\n- 优势：零代码改造让原生系统分配（`malloc`、栈、全局变量、常规文件 `mmap`）直接具备 GPU 按需透明访问与迁移能力，无缝融入既有 C++/Python 生态。\n- 不支持边界：受 Linux 内核 `hmm_range_fault` 与 `migrate_vma_setup` 约束，不支持设备特殊映射 VMA（如 `VM_IO`、`VM_PFNMAP`）以及 `userfaultfd`、不可合并/不可锁页特殊区间。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 4,
+            "label": "完整阐明 mmu_interval_notifier 触发 hmm_invalidate、遍历所有 GPU 撤除 GMMU 映射、等 tracker 落盘刷 TLB 防野指针的反向一致链路（4分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 5,
+            "label": "精准点出 mmu_interval_read_begin 等失效回调 vs 失效回调抢 va_block->lock 的 AB-BA 死锁链，及“拍序号快照 → 解锁取页 → 重锁比序号重试”闭环（5分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "概括 HMM 打破专用 API 枷锁接入 malloc/栈/mmap 的优势，并点出不支持 VM_IO/VM_PFNMAP 等特殊 VMA 边界（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "架构代际终极对决：PCIe 软件 HMM vs Grace-Hopper 硬件 ATS 与 NVLink-C2C 一致性",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "某 AI 基础设施架构团队正在为下一代“超长上下文大模型推理 ＋ 万亿特征稀疏检索”平台选型硬件与内存架构，需深度对比“方案甲：x86 + PCIe Gen5 独立 H100 + Linux 软件 HMM”与“方案乙：NVIDIA Grace-Hopper（GH200）超级芯片（硬件 ATS + NVLink-C2C）”。（1）从页表结构、一致性粒度、互连带宽、CPU 反向直访 HBM3 能力及稀疏/伪共享抗抖动能力五个维度，系统对比方案甲与方案乙的本质架构差异；（2）在 Grace-Hopper 平台上，既然 GPU 直接通过 NVLink-C2C 访问 Grace LPDDR5X 已经高达数百 GB/s，为什么依然需要硬件访问计数器（Access Counters）触发热页迁移至 HBM3？（3）结合 `uvm_gpu_replayable_faults.c` 源码，解释驱动如何对 GMMU、HMM 与 ATS 故障分流，以及为何必须显式取消落入 NO_ATS 冲突区的系统内存故障？",
+        "svg": null,
+        "demo": "（1）五维本质架构对比（PCIe 软件 HMM vs Grace-Hopper 硬件 ATS + C2C）：\n- ① 页表结构：方案甲 CPU 与 GPU 各自独立维护两套硬件页表，需靠软件 `mmu_interval_notifier` 回调与内核代码艰难镜像同步；方案乙凭借硬件 **ATS + SVA** 让 GPU 直接硬件漫游 CPU 进程同一套单根系统页表，彻底免去软件页表镜像同步。\n- ② 一致性粒度与抗抖动能力：方案甲以 **4 KB / 64 KB 整页**为迁移与失效单位，遇到细粒度交替写极易引发整页乒乓抖动并只能靠软件节流/钉页补救；方案乙在 NVLink-C2C 之上实现硬件级 **缓存行（Cache-Line）细粒度一致性**，偶发稀疏读写无需搬动整页，从物理根源大幅缓解细粒度伪共享抖动！\n- ③ 互连带宽：方案甲受限于 PCIe Gen5 x16（单向 ~64 GB/s，双向 ~128 GB/s）；方案乙 NVLink-C2C 双向聚合带宽高达 **900 GB/s**（提升约 7 倍！）。\n- ④ 双向平等访问：方案甲 CPU 无法高效硬件一致直访独立卡 HBM；方案乙支持**对称双向一致性**，Grace CPU 可直接高速硬件一致访问 Hopper HBM3，将 CPU LPDDR5X 与 GPU HBM3 融为近 600 GB 统一共享大池。\n（2）为何 Grace-Hopper 仍需硬件访问计数器迁移热页至 HBM3：\n- 尽管 NVLink-C2C 900 GB/s 远超 PCIe，但 Hopper 芯片本地 HBM3 显存带宽高达 **4,000+ GB/s（约 4~5 倍于 C2C）** 且访存延迟显著更低！\n- 因此最佳分层策略是“冷/稀疏直访、热/稠密本地化”：偶发稀疏访问（如 0.05% 特征查表）直接缓存行级跨 C2C 读，零整页搬迁浪费；而一旦硬件访问计数器（Access Counters）探测到某页正在被 GPU SM 高频稠密重用，驱动随即通过 `uvm_migrate_pageable` 将其异步迁入本地 HBM3，吃满 4+ TB/s 极致带宽！\n（3）驱动三路分流与 NO_ATS 防死循环护栏（`uvm_gpu_replayable_faults.c`）：\n- `service_fault_batch_dispatch` 按序分流：首先查找是否落入 GMMU 托管 `va_range`；否则在软件 HMM 下查找/创建 `va_block`；若既非托管又非软件 HMM 且平台开启 ATS（`uvm_ats_can_service_faults`），则转交 `service_fault_batch_ats` 处理首次触达映射或 CPU 页表权限升级（如 CoW / 脏位）。\n- NO_ATS 防死循环：硬件规范中，凡与既有 GMMU 映射同处一个 `UVM_GMMU_ATS_GRANULARITY` 对齐块内的区域会自动禁用硬件 ATS 查表。若普通系统内存意外落入该禁用块，简单重放只会让硬件反复查表失败陷入**永无止境的无限缺页死循环**；因此驱动先调 `uvm_ats_check_in_gmmu_region` 精准截获并调用 `service_fault_batch_fatal_notify` 取消该故障！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 5,
+            "label": "从单根硬件页表（ATS）vs 双页表镜像、缓存行级一致 vs 整页迁移、900 GB/s C2C vs PCIe 及 CPU 反向直访 HBM 五维系统对比（5分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "阐明缓存行级一致天然消除细粒度整页伪共享抖动，同时 HBM3 带宽仍远超 C2C 故需硬件访问计数器将稠密热页迁入本地 HBM3（3分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "结合源码说明 GMMU/HMM/ATS 三路分流，并精准点出 NO_ATS 冲突区若不取消故障会触发无限缺页死循环（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：可重放缺页批处理闭环、预取熔断与两遍迁移优化（覆盖 Q1~Q2, Q7~Q8, Q13~Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】可重放缺页批处理闭环与 UVM 两遍预取迁移（Two-Pass Migration）提速机理</text>\n  <rect x=\"24\" y=\"48\" width=\"408\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"228\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">可重放缺页中断批处理闭环（Q1, Q7, Q13, Q19）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. SM 访存未命中页表 → 写入 Fault Buffer 挂起该事务</text>\n  <text x=\"40\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">2. 驱动底半部拉取整批缺页 → 同页去重＋按 VA 排序</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3. 若无效预取占比 &gt; 2/3（66%），临时关闭预取缺页</text>\n  <text x=\"40\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">4. CE 迁页＋刷 GMMU 页表 → 推送 REPLAY_START 恢复</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">真正非法越界访存则走 cancel_faults_precise 精准报错</text>\n\n  <rect x=\"452\" y=\"48\" width=\"404\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"654\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">为何 uvm_migrate 对多 VA 块做两遍迁移？（Q2, Q8, Q14, Q19）</text>\n  <text x=\"468\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 痛点：建立 CPU 页表映射属于同步阻塞操作，若单遍</text>\n  <text x=\"480\" y=\"116\" font-size=\"12\" fill=\"var(--foreground)\">边搬块边建映射，会拖慢下一块 DMA 发射造成流水断档</text>\n  <text x=\"468\" y=\"142\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• Pass 1：MAKE_RESIDENT（只批量发起全部 VA 块 DMA）</text>\n  <text x=\"468\" y=\"166\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• Pass 2：MAKE_RESIDENT_AND_MAP（逐块补建映射）</text>\n  <text x=\"468\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">注：单 VA 块或 HMM 路径（!first_managed_range）仅走单遍</text>\n</svg>",
+      "svg_caption": "图 4.4-解1：UVM 可重放缺页五步硬件/驱动闭环与 uvm_migrate 两遍预取流水提速机制",
+      "body_html": "\n<p><strong>核心辨析与考场得分诀窍：</strong></p>\n<ul>\n  <li><strong>Q1 (F)、Q7 (B)、Q13 &amp; Q19：</strong>死记 Pascal+ <strong>可重放缺页（Replayable Page Faults）</strong>五步闭环：SM 挂起单条访存 → 写 <code>Fault Buffer</code> 中断 → CPU 驱动批处理去重排序（若无效预取占比 <strong>&gt; 66%（2/3）</strong>自动熔断暂关预取缺页）→ CE 迁页＋刷 GMMU 页表/TLB → 推送 <code>REPLAY_START</code> 恢复执行！</li>\n  <li><strong>Q2 (T)、Q8 (B)、Q14 &amp; Q19：</strong>切勿把 UVM 按需缺页当成免费午餐——大张量随机撞出成千上万次缺页会引发惨烈<strong>缺页风暴</strong>！务必提前用 <code>cudaMemPrefetchAsync</code> 异步预迁；且牢记开源 <code>uvm_migrate.c</code> 对跨多 VA 块迁移刻意做<strong>两遍迁移（Two-Pass）</strong>：第一遍纯 <code>MAKE_RESIDENT</code> 满速发射全部 DMA，第二遍再补映射防同步建表卡断流水！</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：四阶段抖动防护状态机与 MemAdvise 三大提示原语（覆盖 Q3~Q4, Q9~Q10, Q15~Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】缺页抖动四阶段防护演进与 MemAdvise 三大提示原语速查表</text>\n  <rect x=\"24\" y=\"50\" width=\"408\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"228\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">四阶段抖动防护（Q3, Q9, Q15, Q20）</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• Phase 0：VA 块级监测连续抢页 → 激活逐页跟踪</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• Phase 1 (THROTTLE)：节流期单端放行、他端休眠等待</text>\n  <text x=\"40\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• Phase 2 (PIN)：钉死在一端＋其他端建远程直访映射！</text>\n  <text x=\"40\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• Phase 3：钉页后若因系统原子仍触发权限撤销→加节流</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">注意：所有 CPU 线程的缺页在抖动统计中归为同一个 CPU 设备</text>\n\n  <rect x=\"452\" y=\"50\" width=\"404\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"654\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">三大 MemAdvise 提示语义辨析（Q4, Q10, Q16, Q20）</text>\n  <text x=\"468\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1. SetReadMostly：启用多端只读副本复制（Read-Dup）</text>\n  <text x=\"480\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">→ 各卡本地高速零冲突读；仅任一端写入时废除其余副本</text>\n  <text x=\"468\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2. SetPreferredLocation：指定物理页首选驻留地</text>\n  <text x=\"468\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">3. SetAccessedBy：提前建立跨总线直接映射免首访缺页</text>\n  <text x=\"468\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">三者可组合使用（如首选 CPU ＋ GPU AccessedBy 远程直访）</text>\n</svg>",
+      "svg_caption": "图 4.4-解2：Phase 0~3 抖动防护演进路径与 ReadMostly / PreferredLocation / AccessedBy 精准选型图",
+      "body_html": "\n<p><strong>高分冲刺记忆法：</strong></p>\n<ul>\n  <li><strong>Q3 (F)、Q9 (A,B,C,D)、Q15 &amp; Q20：</strong>四阶段抖动防护口诀——<strong>“0 块筛、1 节流、2 钉页、3 原子再节流”</strong>！一旦钉页遭遇 OOM 还能安全降级回 Phase 1 节流；且记住所有 CPU 线程的缺页被合并记在同一个 CPU 设备名下！</li>\n  <li><strong>Q4 (T)、Q10 (B)、Q16 &amp; Q20：</strong>两大经典生产黄金套路直接照搬拿满分：① <strong>多端共享只读表</strong> → <code>SetReadMostly</code> 激活本地只读副本复制（Read-Duplication），切忌用于高频写数据（一写就废全副本！）；② <strong>远超显存的极稀疏大表（如 200 GB Embedding）</strong> → <code>SetPreferredLocation(CPU) + SetAccessedBy(GPU)</code>，锚定主存绝不乱搬家＋预建远程直访映射免初次缺页！</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：Linux 软件 HMM 防死锁机制 vs Grace-Hopper 硬件 ATS 一致性（覆盖 Q5~Q6, Q11~Q12, Q17~Q18, Q21~Q22）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】Linux 软件 HMM 锁序防死锁机制 vs Grace-Hopper 硬件 ATS 一致性深度对比</text>\n  <rect x=\"24\" y=\"50\" width=\"408\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"228\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Linux HMM 两大防线（uvm_hmm.c · Q5, Q11, Q17, Q21）</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">1. 反向失效：OS 释放/换出页 → mmu_interval_notifier 调</text>\n  <text x=\"52\" y=\"118\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">hmm_invalidate 立刻 unmap 所有 GPU 映射防野指针！</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">2. 正向防死锁：调 hmm_range_fault 前必须先解开 va_block 锁</text>\n  <text x=\"52\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">（因 mmu_interval_read_begin 会等并发 invalidate 结束！）</text>\n  <text x=\"40\" y=\"188\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3. 拿回锁后比对 hmm.changed 序号，若变过则自动重试！</text>\n\n  <rect x=\"452\" y=\"50\" width=\"404\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"654\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Grace-Hopper ATS ＋ NVLink-C2C（Q6, Q12, Q18, Q22）</text>\n  <text x=\"468\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 硬件共享单根 CPU 页表（SVA/ATS），免软件两套页表镜像</text>\n  <text x=\"468\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">• NVLink-C2C 900 GB/s 硬件缓存行级一致，细粒度读写免整页迁</text>\n  <text x=\"468\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件访问计数器（Access Counters）识别热页自动迁入 HBM</text>\n  <text x=\"468\" y=\"170\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 故障路由：先查 GMMU va_range → HMM → ATS 分流；</text>\n  <text x=\"480\" y=\"190\" font-size=\"12\" fill=\"var(--foreground)\">若系统页落入 GMMU NO_ATS 粒度区则取消故障防无限循环！</text>\n</svg>",
+      "svg_caption": "图 4.4-解3：Linux HMM 反向撤表与先解锁取页防死锁机制 vs Grace-Hopper ATS ＋ NVLink-C2C 900 GB/s 一致性对照",
+      "body_html": "\n<p><strong>前沿架构压轴解析：</strong></p>\n<ul>\n  <li><strong>Q5 (F)、Q11 (B)、Q17 &amp; Q21：</strong>Linux 软件 HMM 两大内核生命线缺一不可：① 反向靠 <code>mmu_interval_notifier</code> 触发 <code>hmm_invalidate</code> 强拆所有 GPU 映射防野指针；② 正向调 <code>hmm_range_fault</code> 前<strong>必须先解锁 <code>va_block-&gt;lock</code></strong>（防与等待块锁的并发 <code>hmm_invalidate</code> 形成核级 AB-BA 死锁），回锁后再比对 <code>va_block-&gt;hmm.changed</code> 序号变则重试！</li>\n  <li><strong>Q6 (T)、Q12 (A,B,C)、Q18 &amp; Q22：</strong>牢记 Grace-Hopper 的五大代际飞跃：① <strong>硬件 ATS/SVA 共享 CPU 单根页表</strong>（免软件双页表镜像）；② <strong>NVLink-C2C 900 GB/s 双向硬件缓存行级一致</strong>（细粒度读写免整页抖动，且 Grace CPU 亦可反向高速直访 Hopper HBM3！）；③ <strong>硬件访问计数器</strong>自动识别稠密热页迁入 4+ TB/s HBM3；④ 源码 <code>service_fault_batch_dispatch</code> 严格拦截落入 GMMU <strong>NO_ATS 对齐粒度冲突区</strong>的地址并取消故障，根除硬件无限缺页死循环！</li>\n</ul>\n"
+    }
+  ]
+}

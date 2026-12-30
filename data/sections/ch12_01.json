@@ -1,0 +1,918 @@
+{
+  "id": "ch12_01",
+  "chapter": 12,
+  "section": "12.1",
+  "title": "图捕获与重放底层对照：CUDA Graph DAG vs 开源 ACLGraph（capture_model / model_ri）",
+  "subtitle": "穿透华为开源 CANN Runtime ACLGraph 核心控制面，深度对照 NVIDIA CUDA Graph 逻辑 DAG 实例化与昇腾下沉捕获模型（CaptureModel / ModelRI）的队列映射、满深级联扩展、内存事件虚拟化与软件 SQ 按需绑定机制",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "5.2 CUDA Graph 全生命周期：流捕获、跨流分叉汇聚 DAG、实例化与整图重放",
+    "8.2 昇腾逻辑流（Stream）与硬件 SQ 资源池、流复用与 EL0009 流资源耗尽根因",
+    "9.2 SQ/CQ（提交/完成队列）与 RTSQ 双环机制：Task→SQE 封装、门铃派发与中断回收",
+    "11.4 静态模型整体下沉（MODEL_MAINTANCE / MODEL_EXECUTE）与 RDMA/HIXL 跨机单边传输"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "双平台静态图范式分野：CUDA DAG 实例化 vs ACLGraph 下沉模型",
+      "summary": "理解 CUDA Graph“逻辑 DAG 模板 → 独立重开销实例化”与开源昇腾 ACLGraph 直接复用静态模型下沉体系生成可执行 ModelRI（CaptureModel）的本质架构差异。"
+    },
+    {
+      "id": "K2",
+      "name": "ACLGraph 流捕获状态机、三模式隔离与拓扑闭合校验",
+      "summary": "掌握流捕获三态转换、禁止默认流、Global/ThreadLocal/Relaxed 模式仲裁及封图时对悬空辅助流、未闭合任务组与线程一致性的严格审计。"
+    },
+    {
+      "id": "K3",
+      "name": "捕获流满深自动级联扩展（Cascade Capture Stream）机制",
+      "summary": "掌握单条昇腾捕获流任务数触及硬件队列深度阈值时，运行时自动创建级联扩展流并尾插硬件流激活任务的接力原理及其流配额代价。"
+    },
+    {
+      "id": "K4",
+      "name": "跨流事件虚拟化：可扩展内存事件池与自动清零复位",
+      "summary": "理解 ACLGraph 将捕获期事件 Record/Wait 转化为 8 位设备内存读写等待任务以规避硬件事件表枯竭，并在封图末尾自动追加复位清零的闭环设计。"
+    },
+    {
+      "id": "K5",
+      "name": "软件 SQ 动态绑定、空闲回收与单次 MODEL_EXECUTE 整图重放",
+      "summary": "掌握软件 SQ 延迟绑定机制（捕获期不锁死硬件 SQ，首次重放动态申领并支持回收空闲模型资源）及外围 Notify 衔接 + 单次模型执行指令驱动 Stars 全图自治的路径。"
+    },
+    {
+      "id": "K6",
+      "name": "跨平台控制面定量对比与工程迁移要点",
+      "summary": "对比双平台在预上传冷启动、流与 SQ 物理配额敏感度、条件图支持及模型可重放实例托管上的核心异同，建立跨平台推理系统设计直觉。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 顶层范式对决",
+      "title": "为何两条路线殊途同归又分道扬镳：CUDA Graph 逻辑 DAG 实例化 vs 昇腾下沉 ModelRI",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在大模型推理的解码（Decode）阶段，单步前向传播往往由数百个微小的算子内核拼接而成，单核在芯片上的计算耗时仅有数微秒，而宿主 CPU 逐核校验参数、序列化描述符并敲响门铃的发射开销却常常超过十微秒。无论是 NVIDIA GPU 还是华为昇腾 NPU，要彻底打破这堵“主机发射墙（Host Bound）”，核心思想都是相同的——在启动期将一整段算子序列拦截录制下来，在在线稳态期通过一次主机提交触发硬件自主连续执行整张计算图。</p>\n<p>然而，当我们将目光下沉到驱动与运行时（Runtime）源码层，就会发现两大巨头在实现这一目标时，基于各自芯片的硬件调度传统，走出了截然不同的工程路线：</p>\n<ul>\n  <li><strong>NVIDIA CUDA Graph（从零构建纯软件 DAG 蓝图 + 独立烘焙实例化）：</strong>GPU 传统执行通道是基于两级推流缓冲区与环形入口队列（GPFIFO）的指令流模型，原本并不存在“硬件模型对象”的概念。因此 CUDA Graph 采用严格的两段式解耦设计：流捕获阶段仅在主机内存构造一张只读的逻辑有向无环图模板（Graph Template），此时它完全无法运行；开发者必须随后显式调用重量级的<strong>图实例化（Instantiation）</strong>接口，耗费数十毫秒将 DAG 展开、预烘焙核函数参数包与跨流硬件信号量，编译为独立的可执行图映像（GraphExec），再通过显式预上传（Upload）送入显存，最终以单次门铃交由 GPU 前端拉起执行。</li>\n  <li><strong>华为开源昇腾 ACLGraph（原生复刻静态图下沉基因，产出可执行 ModelRI）：</strong>昇腾芯片从第一代达芬奇架构起，就内置了面向离线推理的<strong>静态模型整体下沉引擎（Model Execution）</strong>——芯片上的任务调度器（TS / Stars）天生支持将一组绑定在多条流上的持久化任务队列（SQE 序列）打包为一个带唯一编号的硬件模型，并在运行期仅凭主机下发的单条“模型执行（MODEL_EXECUTE）”指令就将整张图全速拉起。因此，华为开源 CANN 运行时在设计 ACLGraph 时没有另起炉灶去造纯主机 DAG 编译器，而是极其巧妙地让<strong>捕获模型（CaptureModel）直接继承自原生模型基类（Model）</strong>！在调用“结束捕获”的那一刻，运行时直接交付一个对外表现为<strong>模型运行实例（ModelRI，Model Running Instance）</strong>的可执行句柄，无需独立的显式实例化步骤，即可直接投入异步重放！</li>\n</ul>\n<p>这一顶层架构分野带来了极其深远的工程连锁反应：ACLGraph 在单次建图流程上更紧凑（省去独立的重烘焙阶段），能够无缝复用到芯片 Stars 调度器的原生硬件子图激活、内存事件等待与静态任务缓存能力；但与此同时，由于每个捕获模型内部挂载的每一条捕获流都直接对应昇腾硬件提交队列（SQ）调度实体，它天生对芯片有限的硬件 SQ/CQ 配额高度敏感，这也直接催生了后续的软件 SQ 虚拟化、级联流扩展以及动态刷新等极具昇腾特色的系统工程设计。</p>\n",
+      "svg": "<svg viewBox=\"0 0 880 350\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"342\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">双平台静态图捕获与重放底层架构全景对照：NVIDIA CUDA Graph vs 华为开源昇腾 ACLGraph</text>\n\n  <!-- Left Track: CUDA Graph -->\n  <rect x=\"20\" y=\"46\" width=\"408\" height=\"284\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"224\" y=\"70\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">NVIDIA CUDA Graph（DAG 模板 + 实例化映像）</text>\n\n  <rect x=\"38\" y=\"84\" width=\"372\" height=\"44\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"224\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 流捕获（Stream Capture）</text>\n  <text x=\"224\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">主机拦截发射请求，仅构建内存 DAG 蓝图（不执行 GPU）</text>\n\n  <line x1=\"224\" y1=\"128\" x2=\"224\" y2=\"146\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"38\" y=\"148\" width=\"372\" height=\"48\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"224\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 独立重开销实例化（Instantiate + Upload）</text>\n  <text x=\"224\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">拓扑展开、预烘焙指令包与硬件信号量，推送设备显存</text>\n\n  <line x1=\"224\" y1=\"196\" x2=\"224\" y2=\"214\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"38\" y=\"216\" width=\"372\" height=\"48\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"224\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 整图重放（单次 Doorbell 驱动前端）</text>\n  <text x=\"224\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">向目标流 GPFIFO 写入口指针，GPU 前端自主拉起多核</text>\n\n  <rect x=\"38\" y=\"276\" width=\"372\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"224\" y=\"294\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">队列特性：逻辑流轻量、拓扑与执行解耦</text>\n  <text x=\"224\" y=\"311\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">瓶颈主在主机实例化耗时与图元数据显存占用</text>\n\n  <!-- Center VS Badge -->\n  <rect x=\"431\" y=\"156\" width=\"18\" height=\"42\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"181\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">vs</text>\n\n  <!-- Right Track: Ascend ACLGraph -->\n  <rect x=\"452\" y=\"46\" width=\"408\" height=\"284\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"656\" y=\"70\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--success)\">华为开源昇腾 ACLGraph（下沉模型实例 ModelRI）</text>\n\n  <rect x=\"470\" y=\"84\" width=\"372\" height=\"44\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"656\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">① 创建捕获模型并重定向捕获流</text>\n  <text x=\"656\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">为原单算子流绑定内部捕获流，按需缓存持久化 SQE</text>\n\n  <line x1=\"656\" y1=\"128\" x2=\"656\" y2=\"146\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"470\" y=\"148\" width=\"372\" height=\"48\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"656\" y=\"167\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 结束捕获即封图（闭合校验 + 事件复位）</text>\n  <text x=\"656\" y=\"186\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">输出可执行模型实例句柄，无显式独立实例化阶段</text>\n\n  <line x1=\"656\" y1=\"196\" x2=\"656\" y2=\"214\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"470\" y=\"216\" width=\"372\" height=\"48\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"656\" y=\"235\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ 单次 MODEL_EXECUTE 整体派发 Stars</text>\n  <text x=\"656\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">软件 SQ 按需绑定物理 SQ 后，Stars 硬件自治推进全图</text>\n\n  <rect x=\"470\" y=\"276\" width=\"372\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"656\" y=\"294\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">队列特性：强绑定芯片稀缺硬件 SQ/CQ 配额</text>\n  <text x=\"656\" y=\"311\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">依赖级联扩展流、软件 SQ 池化与动态回收破局</text>\n</svg>",
+      "svg_caption": "图 12.1-1：NVIDIA CUDA Graph（DAG 蓝图与独立实例化）与华为开源昇腾 ACLGraph（下沉模型实例 ModelRI）底层控制面双轨对照"
+    },
+    {
+      "badge": "模块二 · 捕获状态机与合法性审计",
+      "title": "ACLGraph 流捕获端到端控制流：重定向拦截、三模式隔离与闭合校验铁律",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "\n<p>在应用层接口上，开源昇腾 ACLGraph 与 CUDA Graph 保持了高度对称的编程心智，以最大限度降低跨平台 AI 框架（如 PyTorch 与 SGLang）的迁移成本。一次完整的 ACLGraph 捕获严格遵守“开启捕获 → 任务重定向录制 → 合法性审计与封图”三步状态机：</p>\n<ol>\n  <li><strong>入口前置红线与捕获流重定向：</strong>发起捕获的目标流绝不能是上下文的默认流（Default Stream），也不能是已经静态绑定了传统离线模型的流，且必须具备支持图捕获的流属性标志（例如非特殊受限流）。当业务线程在一条合法的非阻塞单算子流上开启捕获时，运行时会立刻创建一个全新的内部捕获模型对象，并专门分配一条属于该模型的<strong>原点捕获流（Original Capture Stream）</strong>作为模型头流，随后将原业务单算子流标记为<strong>活跃捕获态（Active）</strong>，并将其内部捕获指针重定向指向这条新建的捕获流。此后，业务代码继续照常向原业务流提交各类核函数或异步拷贝，运行时任务分配器检测到该流处于捕获态后，便会自动拦截请求，转而在捕获流上分配持久化任务并顺序赋给递增的模型任务序号，而完全不向芯片敲门执行。</li>\n  <li><strong>三类捕获错误隔离模式与上下文仲裁：</strong>与 CUDA 完全对齐，ACLGraph 同样定义了<strong>全局模式（Global）</strong>、<strong>线程局部模式（ThreadLocal）</strong>与<strong>宽松模式（Relaxed）</strong>三大捕获安全等级，并通过上下文级模式引用计数表与线程局部模式变量协同仲裁。当多线程服务中某线程在全局模式下开启捕获时，上下文的最高严格度被拉升至全局级，其他线程的不安全同步操作会被立刻拦截报错；改用线程局部模式则仅约束本线程，彻底放行其他并发工作线程；此外还提供线程模式临时交换接口，供框架底层使用 RAII 守卫短时切换至宽松模式以完成局部无害探测。</li>\n  <li><strong>封图四重合法性铁律：</strong>在调用结束捕获时，运行时必须严格执行四项原子审计，只要任意一项失败便立即将捕获流置为<strong>已失效（Invalidated）</strong>并销毁整个捕获模型：① <strong>原点流匹配</strong>——必须在当初发起捕获的那条原点流上结束捕获，严禁在分叉出的辅助流上强行收口；② <strong>线程一致性</strong>——除宽松模式外，结束捕获的主机线程号必须与开启捕获时完全一致；③ <strong>任务组闭合</strong>——捕获期间开启的所有可更新任务组（将在 12.2 节详述）必须已全部正常关闭；④ <strong>多流拓扑闭合（Fork/Join）</strong>——检查捕获模型中除原点流和显式添加流外的所有派生辅助流，确认其末梢任务必须是一个已被下游流等待过的内部捕获事件（且不能是外部事件），同时至少存在一条回指原点捕获流的汇合路径，彻底杜绝任何悬空未收口的游离分支！</li>\n</ol>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块三 · 满深级联与事件虚拟化",
+      "title": "突破硬件边界的两大精巧设计：满深自动级联捕获流与可扩展内存事件池",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>如果把一张拥有上百层 Transformer、数千个算子微核的大模型完整录进一条昇腾捕获流，工程师马上会撞上两堵坚硬的物理硬件高墙：一是单条硬件提交队列（RTSQ）的槽位深度有限，二是芯片硬件事件表（Event ID）槽位有限。华为开源 CANN Runtime 在底层引入了两项极为精妙的透明虚拟化机制来化解这两大硬约束：</p>\n<p><strong>一、单流满深自动级联扩展（Cascade Capture Stream）：</strong>以昇腾 Ascend 910B/910C 芯片为例，单条物理提交队列的标准深度固定为 2048 个槽位（SQE），扣除系统保留的安全预留槽（如流尾管理与翻转预留）后，单条捕获流最多只能安全容纳约 2013 个标准任务条目。当捕获一张包含 4500 个算子任务的大图时，单条捕获流根本装不下！为此，运行时在每次为捕获流分配任务前，都会实时核验“当前已录 SQE 数 + 预留安全余量”是否已逼近队列深度上限。一旦触及阈值，运行时便在后台静默触发<strong>级联扩容流程</strong>：向当前上下文新申请一条内部级联捕获流并挂载入同一捕获模型，在即将填满的旧捕获流末尾插入一条硬件<strong>条件流激活（Stream Active）任务</strong>指向新流，再将原业务流的捕获重定向指针无缝切换至新流，同时把原点流标记与当前尚未闭合的任务组句柄整体移交给新流。如此一来，上层业务代码丝毫感知不到底层流深度溢出，一条逻辑业务流在物理上被透明编织成了一串由硬件接力激活的级联流链（例如 4500 个任务自动切分为 3 条级联捕获流首尾相接）。不过系统架构师必须牢记其隐性代价——每发生一次满深级联，该捕获模型在重放时就必须多消耗 1 条硬件 SQ 配额！</p>\n<p><strong>二、跨流事件虚拟化（可扩展内存事件池 + Stars 内存读写等待）：</strong>在大模型多流并行捕获中，辅助流通过等待原点流记录的事件实现分叉入图（Fork），最后再通过记录事件让原点流等待完成汇合（Join）。若捕获期间直接使用传统的硬件事件号，不仅多图长期驻留会迅速耗光有限的片上事件表，而且每次重放之间还要靠主机人工复位事件状态。为此，ACLGraph 在捕获期对事件进行了彻底的硬件指令级虚拟化：当检测到事件记录发生在捕获流上时，运行时不再消耗常规硬件事件槽，而是向设备侧的<strong>可扩展内存事件池（Expanding Pool Event）</strong>申请一个 8 位（1 字节）设备内存标志位地址，并将该事件记录封装为一条 Stars 硬件<strong>内存写值（MemWriteValue，写入 1）</strong>任务；相应地，辅助流等待该事件则被翻译为一条 Stars 硬件<strong>内存等值（MemWaitValue，等待值变为 1）</strong>任务！更绝妙的是，在封图收尾阶段，运行时会自动遍历本次捕获登记过的全部内部内存事件，在图末尾统一追加对应的<strong>事件复位任务（向同一 8 位地址写 0 清零）</strong>！这样，即便同一张捕获模型被高频连续重放一百万次，每一轮结束时芯片硬件都会自动将所有跨流同步标志位清零复原，彻底杜绝第二轮重放误读上一轮残留的“1”而导致提前越障的数据竞态灾难。</p>\n",
+      "svg": "<svg viewBox=\"0 0 880 315\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"307\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">开源 ACLGraph 内部控制面四重机制：重定向、满深级联扩展、内存事件池与按需 SQ 绑定</text>\n\n  <!-- Row 1: Redirect + Cascade Stream -->\n  <rect x=\"20\" y=\"46\" width=\"840\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">阶段 A（捕获录制期）：单算子流重定向至捕获流 + 满深自动级联扩展（Cascade Stream）</text>\n\n  <rect x=\"36\" y=\"84\" width=\"166\" height=\"60\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"119\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">原单算子流 S0</text>\n  <text x=\"119\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">状态切换为 Active</text>\n\n  <line x1=\"202\" y1=\"114\" x2=\"236\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"219\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">拦截</text>\n\n  <rect x=\"242\" y=\"84\" width=\"218\" height=\"60\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"351\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">捕获流 C1（首级 SQ 缓冲）</text>\n  <text x=\"351\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">顺序录制任务，满深触发扩容</text>\n\n  <line x1=\"460\" y1=\"114\" x2=\"532\" y2=\"114\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"496\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">流激活</text>\n  <text x=\"496\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">尾插激活</text>\n\n  <rect x=\"538\" y=\"84\" width=\"304\" height=\"60\" rx=\"6\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"690\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">级联捕获流 C2（自动接管后续任务）</text>\n  <text x=\"690\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">继承原流标识与任务组，形成硬件链式接力</text>\n\n  <!-- Row 2: Expanding Event Pool + Software SQ Dynamic Bind -->\n  <rect x=\"20\" y=\"176\" width=\"406\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"223\" y=\"198\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">阶段 B：跨流事件虚拟化（可扩展内存池）</text>\n  <text x=\"36\" y=\"224\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获期事件不再绑定稀缺硬件固定事件槽位</text>\n  <text x=\"36\" y=\"246\" font-size=\"12\" fill=\"var(--foreground)\">• 改分配 8 位设备内存位：Record 写 1，Wait 等 1</text>\n  <text x=\"36\" y=\"268\" font-size=\"12\" fill=\"var(--foreground)\">• 封图末尾自动追加 Reset（清零写 0）保重复重放</text>\n  <text x=\"36\" y=\"287\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">彻底消除多流多图下的事件号枯竭风险</text>\n\n  <rect x=\"444\" y=\"176\" width=\"416\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"652\" y=\"198\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">阶段 C（重放执行期）：软件 SQ 动态绑定与下沉</text>\n  <text x=\"460\" y=\"224\" font-size=\"12\" fill=\"var(--foreground)\">• 捕获期仅写内存软件 SQ，不永久锁死物理硬件 SQ</text>\n  <text x=\"460\" y=\"246\" font-size=\"12\" fill=\"var(--foreground)\">• 重放入口按需批量申请硬件 SQ，紧张时触发空闲回收</text>\n  <text x=\"460\" y=\"268\" font-size=\"12\" fill=\"var(--foreground)\">• 外围自动包夹 Notify 同步，单条 MODEL_EXECUTE 派发</text>\n  <text x=\"460\" y=\"287\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">Stars 硬件一次拉起整张捕获模型，压碎 CPU 发射墙</text>\n</svg>",
+      "svg_caption": "图 12.1-2：ACLGraph 四重底层核心机理——单算子流重定向、满深级联扩展流链、8 位内存事件虚拟化与软件 SQ 动态按需绑定"
+    },
+    {
+      "badge": "模块四 · 软件 SQ 池化与跨平台定量对比",
+      "title": "软件 SQ 按需绑定、单次 MODEL_EXECUTE 派发与双平台核心维度深度横评",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>早期的昇腾静态图方案在捕获阶段就直接为每一条捕获流永久绑定一条物理硬件 SQ，这意味着如果推理服务为了应对变长批次而缓存了 50 张不同形状的捕获图，哪怕同一时刻只有 1 张图真正在芯片上跑，其余 49 张闲置的图也会死死霸占着宝贵的物理 SQ 槽位，极易直接引爆流资源耗尽故障。为了破解“静态图驻留数量”与“物理 SQ 硬件数量”之间的尖锐矛盾，新一代开源 CANN Runtime 引入了<strong>软件 SQ 动态绑定与懒回收架构（Software SQ Enable）</strong>：</p>\n<ul>\n  <li><strong>捕获期纯内存录制，零物理 SQ 锁死：</strong>在芯片特性、TS 固件与底层驱动均支持动态绑定（且未处于特定直连受限场景）时，捕获模型自动开启软件 SQ 模式。此时所有捕获流仅在内存中暂存序列化好的 SQE 缓冲，并不占用硬件 SQ/CQ 通道，结束捕获时也不立即向调度器注册物理绑定。</li>\n  <li><strong>首次重放按需申领与空闲模型回收：</strong>当业务流第一次调用异步重放该 ModelRI 时，运行时在执行入口先检查是否已分配物理 SQ。若尚未分配，则根据本图包含的全部捕获流总数（含分叉辅助流与满深级联流），向设备级 SQ/CQ 资源池批量申请等量物理槽位。如果此时物理池恰好告急，运行时不会立刻报错放弃，而是会遍历当前上下文中的其他捕获模型，尝试对引用计数归零（即此刻未在芯片上运行）的空闲软件 SQ 模型执行<strong>解绑与懒归还回收</strong>，同时必要时也回收空闲的图尾 Notify 通知号，把抢出来的硬件 SQ 腾挪给当前即将执行的图使用！申领成功后，通过驱动批量切换接口将捕获流与物理 SQ 绑定，把内存缓冲中的持久化 SQE 整块推送至设备端，并刷新流激活任务里的目标物理 SQ 编号，最后递增引用计数保护本图不被其他并发图抢占。</li>\n  <li><strong>外围 Notify 同步与单次 MODEL_EXECUTE 自治执行：</strong>在完成物理 SQ 准备（稳态后续重放命中缓存直接递增引用计数跳过慢路径）后，如果该模型还包含经由显式接口添加进来的外部流，运行时会在执行前自动插入一组前置硬件通知（Notify Record/Wait）确保主执行流与这些流对齐起点，随后向业务执行流投递<strong>仅仅 1 条模型执行任务（MODEL_EXECUTE）</strong>，并在执行后补发后置通知保障出图一致性。当芯片 Stars 硬件调度器收到这条极短的指令后，立即在片上自主拉起该模型挂载的所有头流，通过级联激活与内存事件位完成整张并行图的零气泡计算，执行完毕递减引用计数。</li>\n</ul>\n<p>最后，我们将 NVIDIA CUDA Graph 与华为开源昇腾 ACLGraph 的底层控制面特性汇总于下表，作为全章跨平台调优的总纲参照：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>底层控制面维度</th>\n        <th>NVIDIA CUDA Graph</th>\n        <th>华为开源昇腾 CANN ACLGraph</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>核心底层对象模型</strong></td>\n        <td>主机侧只读 DAG 模板 → 显式实例化为可执行图映像</td>\n        <td>直接继承原生下沉模型体系，产出可重放模型实例（ModelRI）</td>\n      </tr>\n      <tr>\n        <td><strong>实例化与首帧冷启动</strong></td>\n        <td>实例化耗时重（数~数百毫秒）；省略显式预上传会引发首帧懒上传尖刺</td>\n        <td>无独立显式实例化步；开启软件 SQ 后首次重放（或回收后再用）需执行 SQ 绑定与 SQE 推送</td>\n      </tr>\n      <tr>\n        <td><strong>单流任务容量上限</strong></td>\n        <td>主机 DAG 节点数几乎不受硬件环形队列单段物理深度硬限制</td>\n        <td>受单流物理深度（如 910B/910C 约 2013 有效槽）制约，超限自动级联扩展新捕获流</td>\n      </tr>\n      <tr>\n        <td><strong>跨流同步底层实现</strong></td>\n        <td>实例化期静态编排硬件信号量节点嵌入 DAG 指令流</td>\n        <td>捕获期虚拟化为 8 位可扩展内存事件读写等待，封图自动尾插清零复位</td>\n      </tr>\n      <tr>\n        <td><strong>硬件队列资源敏感度</strong></td>\n        <td>极低（逻辑流与图对象高度轻量，可轻松缓存数百段图）</td>\n        <td>极高（强受芯片硬件 SQ 池上限约束，过度分段分桶极易触碰 EL0009 红线）</td>\n      </tr>\n      <tr>\n        <td><strong>整图重放发射机制</strong></td>\n        <td>向 GPFIFO 写入整图入口指针并敲响 1 次 Doorbell，交由 GPU 前端拉起</td>\n        <td>向执行流投递 1 条 MODEL_EXECUTE 任务，交由片上 Stars 调度器自治派发</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "开源昇腾 ACLGraph 捕获、满深级联扩展、内存事件与软件 SQ 动态重放推演沙盘",
+    "subtitle": "5 步沉浸式推演：追踪一条大模型推理前向流如何经过捕获拦截、满深级联、跨流分叉、封图审计到单次 MODEL_EXECUTE 重放的全链路状态演变",
+    "steps": [
+      {
+        "badge": "步骤 1 · 启动流捕获",
+        "title": "创建 CaptureModel 并建立单算子流到原点捕获流的重定向映射",
+        "desc": "业务线程在非阻塞流 S0 上以 ThreadLocal 模式启动 ACLGraph 捕获。运行时新建内部 CaptureModel，检测到芯片与驱动支持软件 SQ 动态绑定后开启软件 SQ 模式，并为 S0 分配原点捕获流 C1 挂载为模型头流。",
+        "metrics": [
+          {
+            "label": "原流 S0 捕获态",
+            "value": "ACTIVE",
+            "tone": "primary"
+          },
+          {
+            "label": "内部捕获流数量",
+            "value": "1 条 (C1)",
+            "tone": "primary"
+          },
+          {
+            "label": "占用物理硬件 SQ",
+            "value": "0 条 (软SQ态)",
+            "tone": "success"
+          },
+          {
+            "label": "主机敲门发射数",
+            "value": "0 次",
+            "tone": "success"
+          }
+        ],
+        "status_line": "捕获通道已就绪：向 S0 提交的一切任务将被透明拦截并重定向至 C1 的内存缓冲，硬件零执行。",
+        "points": [
+          "严禁在上下文默认流或已绑定传统静态模型的流上启动捕获，入口装饰器与核心实现会直接报错拦截。",
+          "软件 SQ 模式下，捕获期不锁死物理硬件 SQ 槽位，极大缓解多张静态图驻留内存时的硬件配额压力。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：启动流捕获 —— 创建内部捕获模型（CaptureModel）与虚拟软件 SQ</text>\n\n  <rect x=\"24\" y=\"54\" width=\"210\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"129\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">业务非阻塞流 S0</text>\n  <text x=\"129\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">禁止使用默认流</text>\n  <text x=\"129\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">状态: NONE → ACTIVE</text>\n  <text x=\"129\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">隔离模式: ThreadLocal</text>\n\n  <line x1=\"234\" y1=\"116\" x2=\"296\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"265\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">绑定</text>\n\n  <rect x=\"302\" y=\"54\" width=\"260\" height=\"124\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"432\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">捕获模型（ModelRI #101）</text>\n  <text x=\"432\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">模型状态: CAPTURE_ACTIVE</text>\n  <text x=\"432\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">软件 SQ 动态绑定: 已开启 ✓</text>\n  <text x=\"432\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">挂载原点捕获流 C1（头流）</text>\n\n  <line x1=\"562\" y1=\"116\" x2=\"624\" y2=\"116\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.8\" stroke-dasharray=\"5 3\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"593\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">暂不占</text>\n\n  <rect x=\"630\" y=\"54\" width=\"226\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"743\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">Stars 硬件 SQ/CQ 池</text>\n  <text x=\"743\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">当前已占用: 0 条硬件 SQ</text>\n  <text x=\"743\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">设备静默：无任务下发</text>\n  <text x=\"743\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">留待首次重放时按需绑定</text>\n\n  <text x=\"440\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">此时向 S0 投递的所有算子都会被透明拦截，重定向至捕获流 C1 的内存缓冲队列</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 满深级联扩展",
+        "title": "任务数触及单流队列深度红线，后台自动创建级联捕获流 C2 接力",
+        "desc": "大模型前向连续录制了超过 2013 个算子任务，首级捕获流 C1 的“已录 SQE 数 + 安全预留”触及单流深度上限。运行时自动向上下文新申请级联流 C2，在 C1 尾部写入条件流激活任务指向 C2，并将 S0 的重定向目标切换为 C2。",
+        "metrics": [
+          {
+            "label": "已捕获任务总数",
+            "value": "2,014 任务",
+            "tone": "warning"
+          },
+          {
+            "label": "内部捕获流数量",
+            "value": "2 条 (C1→C2)",
+            "tone": "warning"
+          },
+          {
+            "label": "级联衔接指令",
+            "value": "CondStreamActive",
+            "tone": "primary"
+          },
+          {
+            "label": "业务层代码改动",
+            "value": "0 行 (完全透明)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "满深级联完成：C1 失去末级标记，C2 继承原点流身份与未闭合任务组继续接收后续算子。",
+        "points": [
+          "单条物理队列深度受芯片硬件限制（如 910B/910C 深度 2048，扣除预留有效约 2013），单张超大捕获图必须靠级联流突破限制。",
+          "级联扩展虽然对上层业务透明，但每多扩展 1 条级联流，该模型重放时就必须多申领 1 条物理 SQ，设计大图时需计入流预算。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：算子拦截重定向与满深自动级联扩展（Cascade Capture Stream）</text>\n\n  <rect x=\"24\" y=\"52\" width=\"160\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"104\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">算子批量发射</text>\n  <text x=\"104\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">第 1 ~ 2013 核</text>\n  <text x=\"104\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">第 2014 核触顶!</text>\n  <text x=\"104\" y=\"150\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">全部导向捕获流</text>\n\n  <line x1=\"184\" y1=\"113\" x2=\"220\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"226\" y=\"52\" width=\"262\" height=\"122\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"357\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">首级捕获流 C1（深度已满）</text>\n  <text x=\"357\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">已录 SQE + 预留槽 &gt;= 单流深度</text>\n  <rect x=\"244\" y=\"114\" width=\"150\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\"/>\n  <text x=\"319\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">SQE 0 ... 2012</text>\n  <rect x=\"400\" y=\"114\" width=\"74\" height=\"26\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"437\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">激活 C2</text>\n  <text x=\"357\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">取消末级标记，尾插条件激活任务</text>\n\n  <line x1=\"488\" y1=\"127\" x2=\"544\" y2=\"127\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n  <text x=\"516\" y=\"115\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">级联</text>\n\n  <rect x=\"550\" y=\"52\" width=\"306\" height=\"122\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"703\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">新建级联捕获流 C2（新末级）</text>\n  <text x=\"703\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">继承原流标记与未闭合任务组</text>\n  <rect x=\"570\" y=\"114\" width=\"266\" height=\"26\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.20\" stroke=\"var(--success)\"/>\n  <text x=\"703\" y=\"131\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">继续接收第 2014+ 核与模型序号</text>\n  <text x=\"703\" y=\"162\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">S0 指针无缝切换指向 C2，业务无感知</text>\n\n  <text x=\"440\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">注意：一次满深级联会让同一张捕获模型多消耗 1 条内部捕获流（进而影响重放 SQ 配额）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 跨流分叉与内存事件",
+        "title": "辅助流经事件分叉入图，Stars 8 位内存读写指令替代传统硬件事件号",
+        "desc": "主干在 S0（已重定向至 C2）记录事件 E1，辅助流 S1 等待 E1 瞬间被自动拉入同一 CaptureModel 并分配辅助捕获流 C3。底层从可扩展内存池分配 8 位标志位，分别生成写 1 与等 1 任务；并发支算子完成后再经事件 E2 汇回原点流。",
+        "metrics": [
+          {
+            "label": "内部捕获流总数",
+            "value": "3 条 (C1/C2/C3)",
+            "tone": "warning"
+          },
+          {
+            "label": "事件同步底层机制",
+            "value": "8-bit 内存写/等",
+            "tone": "primary"
+          },
+          {
+            "label": "消耗硬件事件槽",
+            "value": "0 个 (池虚拟化)",
+            "tone": "success"
+          },
+          {
+            "label": "并行 DAG 拓扑状态",
+            "value": "已闭合 (待收口)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "跨流并发分支录制完毕：所有衍生流均已通过内部事件汇回原点流，严禁跨不同 CaptureModel 混用事件。",
+        "points": [
+          "使用 8 位内存标志位取代传统硬件事件号，既避免了芯片硬件事件池被多图耗尽，又能让硬件 Stars 直接原地自旋/唤醒等待。",
+          "如果一个事件在两个不同的捕获模型之间跨图等待，运行时会立即判定捕获冲突并终止失效。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：多流分叉汇聚与事件虚拟化（8 位可扩展内存池读写同步）</text>\n\n  <!-- Main Stream -->\n  <text x=\"32\" y=\"84\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">原点流 C2</text>\n  <rect x=\"112\" y=\"64\" width=\"144\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"184\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">EventRecord → 写1</text>\n\n  <line x1=\"256\" y1=\"80\" x2=\"346\" y2=\"80\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"352\" y=\"64\" width=\"150\" height=\"32\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"427\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">主干矩阵乘核函数</text>\n\n  <line x1=\"502\" y1=\"80\" x2=\"574\" y2=\"80\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"580\" y=\"64\" width=\"144\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\"/>\n  <text x=\"652\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">WaitEvent → 等1</text>\n\n  <rect x=\"742\" y=\"64\" width=\"114\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"799\" y=\"84\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">封图 Reset 写0</text>\n  <line x1=\"724\" y1=\"80\" x2=\"738\" y2=\"80\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- Fork arrow -->\n  <line x1=\"184\" y1=\"96\" x2=\"220\" y2=\"144\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"150\" y=\"130\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Fork 写 addr1=1</text>\n\n  <!-- Aux Stream -->\n  <text x=\"32\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">辅助流 C3</text>\n  <rect x=\"200\" y=\"148\" width=\"144\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"272\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">自动拉入 + 等 addr1</text>\n\n  <line x1=\"344\" y1=\"164\" x2=\"378\" y2=\"164\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"384\" y=\"148\" width=\"136\" height=\"32\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"452\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">并发辅助支算子</text>\n\n  <line x1=\"520\" y1=\"164\" x2=\"554\" y2=\"164\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"560\" y=\"148\" width=\"132\" height=\"32\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.16\" stroke=\"var(--warning)\"/>\n  <text x=\"626\" y=\"168\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">Record 写 addr2=1</text>\n\n  <!-- Join arrow -->\n  <line x1=\"626\" y1=\"148\" x2=\"652\" y2=\"98\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"688\" y=\"132\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Join 汇回原点</text>\n\n  <text x=\"440\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">所有捕获期事件均映射为 Stars 8 位内存写/等指令，不耗尽硬件事件表，且重放尾部自动清零复位</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 封图审计与事件复位",
+        "title": "结束捕获校验拓扑合法性、自动尾插事件清零任务并输出 ModelRI",
+        "desc": "在原点流 S0 上调用结束捕获。运行时依次校验同线程归属、全部任务组关闭、所有辅助流末梢均已汇合，然后遍历本次捕获用过的所有内存事件并在图尾自动追加写 0 复位任务，随后将模型置为 READY 态，S0 恢复常态。",
+        "metrics": [
+          {
+            "label": "捕获模型状态",
+            "value": "READY (可重放)",
+            "tone": "success"
+          },
+          {
+            "label": "独立实例化耗时",
+            "value": "0 ms (已融合)",
+            "tone": "success"
+          },
+          {
+            "label": "自动补插复位任务",
+            "value": "2 个 (E1/E2清零)",
+            "tone": "primary"
+          },
+          {
+            "label": "原流 S0 当前态",
+            "value": "NONE (恢复常态)",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "ModelRI 句柄交付成功：图尾已内置全部同步标志清零指令，确保后续百万次循环重放零竞态。",
+        "points": [
+          "若捕获期任意分支漏掉了汇合（悬空未 Join），或任务组忘记关闭，封图校验会立刻报错并销毁整个模型，防止残图跑飞。",
+          "相比 CUDA Graph 结束后还需单独调实例化与显式预上传，ACLGraph 的封图结果本身就是可执行 ModelRI 句柄。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：结束捕获封图 —— 合法性审计、事件清零复位与交付可执行 ModelRI 句柄</text>\n\n  <rect x=\"22\" y=\"54\" width=\"194\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"119\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 合法性与闭合审计</text>\n  <text x=\"34\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 核验同线程与原点流</text>\n  <text x=\"34\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 检查任务组全已关闭</text>\n  <text x=\"34\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 核查无悬空未汇辅流</text>\n\n  <line x1=\"216\" y1=\"113\" x2=\"244\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"250\" y=\"54\" width=\"204\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"352\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② 预置 Notify 与复位</text>\n  <text x=\"262\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 为显式添加流配 Notify</text>\n  <text x=\"262\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 尾插全部捕获事件复位</text>\n  <text x=\"262\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 非软 SQ 则此刻完载</text>\n\n  <line x1=\"454\" y1=\"113\" x2=\"482\" y2=\"113\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"488\" y=\"54\" width=\"176\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"576\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ 退出捕获与清场</text>\n  <text x=\"500\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 原流恢复 NONE 态</text>\n  <text x=\"500\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 模型转入 READY 态</text>\n  <text x=\"500\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 解绑捕获事件映射</text>\n\n  <line x1=\"664\" y1=\"113\" x2=\"692\" y2=\"113\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"698\" y=\"54\" width=\"160\" height=\"118\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"778\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">④ 输出 ModelRI</text>\n  <text x=\"778\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">无需独立实例化!</text>\n  <text x=\"778\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">含 3 条逻辑捕获流</text>\n  <text x=\"778\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">随时可异步重放</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">区别于 CUDA Graph 的独立实例化阶段：ACLGraph 结束捕获即可交付可执行模型句柄</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 按需绑定与单次重放",
+        "title": "首次重放按需向设备池申领 3 条物理 SQ，单次 MODEL_EXECUTE 驱动 Stars",
+        "desc": "在任意合法业务流上发起 ModelRI 异步重放。首次执行进入 BuildSqCq 慢路径：向设备池批量申请 3 条物理 SQ（若紧张则先回收空闲图资源），将 C1/C2/C3 绑定并下发 SQE 与完载通知；随后仅发射 1 条 MODEL_EXECUTE 任务，Stars 硬件自主跑完全图！",
+        "metrics": [
+          {
+            "label": "本次绑定物理 SQ",
+            "value": "3 条 (C1/C2/C3)",
+            "tone": "primary"
+          },
+          {
+            "label": "重放主控门铃数",
+            "value": "1 次 (全图下发)",
+            "tone": "success"
+          },
+          {
+            "label": "模型在途引用计数",
+            "value": "refCount = 1 → 0",
+            "tone": "primary"
+          },
+          {
+            "label": "稳态主机发射耗时",
+            "value": "~15 μs (极速)",
+            "tone": "success"
+          }
+        ],
+        "status_line": "第 2 次及以后稳态重放直接命中已绑定 SQ 缓存，跳过分配与 SQE 拷贝，实现极致低抖动推理！",
+        "points": [
+          "在途执行的模型通过递增引用计数锁住其物理 SQ，保证绝不会被其他急需 SQ 的模型误回收。",
+          "执行结束后引用计数归零，此时若物理池紧张，该模型允许被后台安全回收物理 SQ；下次被唤醒时再自动重新绑定即可。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：整图重放 —— 软件 SQ 动态绑定物理 SQ、推送 SQE 与单次 MODEL_EXECUTE 派发</text>\n\n  <rect x=\"22\" y=\"54\" width=\"218\" height=\"120\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"131\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① BuildSqCq 按需申领</text>\n  <text x=\"34\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 向设备池申请 3 条物理 SQ</text>\n  <text x=\"34\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 紧张时自动回收空闲图 SQ</text>\n  <text x=\"34\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 批量下发流与 SQ 映射表</text>\n  <text x=\"34\" y=\"164\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 首次推送全部缓存 SQE</text>\n\n  <line x1=\"240\" y1=\"114\" x2=\"274\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"280\" y=\"54\" width=\"234\" height=\"120\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"397\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">② 单次 MODEL_EXECUTE 派发</text>\n  <text x=\"292\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 外围 Notify 衔接额外添加流</text>\n  <text x=\"292\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 向业务执行流投 1 条执行任务</text>\n  <text x=\"292\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 主机仅敲 1 次门铃即刻返回</text>\n  <text x=\"292\" y=\"164\" font-size=\"12\" font-weight=\"600\" fill=\"var(--warning)\">后续重放复用 SQ，跳过步骤①</text>\n\n  <line x1=\"514\" y1=\"114\" x2=\"548\" y2=\"114\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"554\" y=\"54\" width=\"304\" height=\"120\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"706\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">③ Stars 硬件自治调度全图</text>\n  <text x=\"568\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• Stars 并发激活 C1/C3 硬件 SQ</text>\n  <text x=\"568\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• C1 尾触活 C2，内存位完成汇合</text>\n  <text x=\"568\" y=\"146\" font-size=\"12\" fill=\"var(--foreground)\">• 尾插 EndGraph Notify 宣告完成</text>\n  <text x=\"568\" y=\"164\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">释放引用计数，支持百万次低抖动重放</text>\n\n  <text x=\"440\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">整图 Host 发射耗时由数毫秒骤降至约 10~20 μs，彻底击碎大模型 Decode 发射墙！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "dictionary": [
+      {
+        "concept": "ACLGraph 流捕获入口与异步重放接口",
+        "symbol": "aclmdlRICaptureBeginImpl / EndImpl / ExecuteAsyncImpl",
+        "file": "cann-runtime/src/acl/aclrt_impl/model_ri.cpp",
+        "note": "AscendCL 层面向用户的薄封装，直接将 aclmdlRI 句柄强转为底层 rtModel_t 并桥接至 Runtime 捕获与模型执行接口。"
+      },
+      {
+        "concept": "捕获流任务拦截与满深自动级联扩展",
+        "symbol": "Stream::AllocCaptureTaskWithoutLock / AllocCascadeCaptureStream",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/stream_capture.cc",
+        "note": "在单算子流处于捕获态时拦截任务分配；当 SQE 计数逼近单流深度上限时，自动创建级联捕获流并插入 CondStreamActive 串联。"
+      },
+      {
+        "concept": "捕获模型软件 SQ 按需绑定、空闲回收与执行",
+        "symbol": "CaptureModel::ExecuteCommon / BuildSqCq / AllocSqCqProc",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/capture_model.cc",
+        "note": "控制软件 SQ 模式下重放时的按需物理 SQ 申领、空闲图资源回收、外围 Notify 同步及下沉 Model::ExecuteAsync 单次派发。"
+      },
+      {
+        "concept": "捕获开启/闭合审计与事件清零编排",
+        "symbol": "Context::StreamBeginCapture / StreamEndCapture / CheckCaptureModelValidity",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/context_aclgraph.cc",
+        "note": "负责创建 CaptureModel、判定软件 SQ 使能、验证跨流拓扑闭合与任务组关闭，并在封图尾部调用 ResetCaptureEvents。"
+      },
+      {
+        "concept": "捕获期 8 位内存事件虚拟化",
+        "symbol": "Event::CaptureEventProcess / CaptureWaitProcess / CaptureResetProcess",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/event_capture.cc",
+        "note": "从可扩展内存池分配 8 位事件标志地址，分别生成 Stars 写 1、等 1 与清零写 0 任务，突破硬件事件号上限。"
+      },
+      {
+        "concept": "单条 MODEL_EXECUTE 硬件下沉派发",
+        "symbol": "Model::ExecuteStream (TS_TASK_TYPE_MODEL_EXECUTE)",
+        "file": "cann-runtime/src/runtime/feature/model/model.cc",
+        "note": "将整个捕获模型封装为单条 TS_TASK_TYPE_MODEL_EXECUTE 任务投递到执行流，由芯片 Stars 调度器片上全速拉起。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · ModelRI 接口桥接",
+        "title": "AscendCL 层 ACLGraph 捕获与异步重放直通原生 rtModel 体系",
+        "file": "cann-runtime/src/acl/aclrt_impl/model_ri.cpp",
+        "lines": "L21-L121",
+        "explain_html": "<p><strong>设计意图与系统位置：</strong>该文件位于 CANN 软件栈最上层的 AscendCL 实现目录，清晰揭示了华为昇腾 ACLGraph 与 NVIDIA CUDA Graph 在底层抽象上的根本差异：对外暴露的图句柄类型 <code>aclmdlRI</code>（Model Running Instance）在强转后本质上就是 Runtime 层的 <code>rtModel_t</code> 模型指针！</p><p><strong>核心控制流：</strong>① <code>aclmdlRICaptureBeginImpl</code> 校验非空流后直接转调 <code>rtStreamBeginCapture</code> 开启流捕获；② <code>aclmdlRICaptureEndImpl</code> 结束捕获并把底层生成的 <code>CaptureModel</code> 句柄作为 <code>aclmdlRI</code> 输出，全过程<strong>没有任何独立的显式实例化接口</strong>；③ <code>aclmdlRIExecuteAsyncImpl</code> 重放时直接调用传统离线模型复用已久的 <code>rtModelExecute</code> 接口，将整张捕获图以单次模型执行指令下沉至芯片硬件调度器。</p>",
+        "code": "// 异步重放已捕获的 ACLGraph 模型实例（单次调用驱动整图下沉执行）\naclError aclmdlRIExecuteAsyncImpl(aclmdlRI modelRI, aclrtStream stream)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclmdlRIExecuteAsync); // 注册 msprof 性能打点\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(modelRI);          // 校验 ModelRI 句柄非空\n    // 核心桥接：aclmdlRI 底层直接就是 rtModel_t，调用原生 rtModelExecute 下发单条 MODEL_EXECUTE 任务\n    const rtError_t rtErr = rtModelExecute(static_cast<rtModel_t>(modelRI), static_cast<rtStream_t>(stream), 0U);\n    if (rtErr != RT_ERROR_NONE) {\n        ACL_LOG_CALL_ERROR(\"execute rtModel failed, runtime result = %d\", static_cast<int32_t>(rtErr));\n        return ACL_GET_ERRCODE_RTS(rtErr);                     // 转换 Runtime 内部错误码为 ACL 错误码\n    }\n    return ACL_SUCCESS;\n}\n\n// 在指定非阻塞流上启动 ACLGraph 流捕获（支持 Global / ThreadLocal / Relaxed 三模式）\naclError aclmdlRICaptureBeginImpl(aclrtStream stream, aclmdlRICaptureMode mode)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclmdlRICaptureBegin);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(stream);\n    // 转入 Runtime 核心层，创建 CaptureModel 并把 stream 重定向至内部原点捕获流\n    const rtError_t rtErr = rtStreamBeginCapture(static_cast<rtStream_t>(stream),\n                                                 static_cast<rtStreamCaptureMode>(mode));\n    if (rtErr != RT_ERROR_NONE) {\n        return ACL_GET_ERRCODE_RTS(rtErr);\n    }\n    return ACL_SUCCESS;\n}\n\n// 结束流捕获，直接交付可执行的 ModelRI 句柄（无须类似 cudaGraphInstantiate 的独立显式步骤）\naclError aclmdlRICaptureEndImpl(aclrtStream stream, aclmdlRI *modelRI)\n{\n    ACL_PROFILING_REG(acl::AclProfType::AclmdlRICaptureEnd);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(stream);\n    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(modelRI);\n\n    rtModel_t rtModel = nullptr;\n    // 内部完成拓扑闭合校验、事件复位尾插与状态清场，输出可执行 CaptureModel\n    const rtError_t rtErr = rtStreamEndCapture(static_cast<rtStream_t>(stream), &rtModel);\n    if (rtErr != RT_ERROR_NONE) {\n        return ACL_GET_ERRCODE_RTS(rtErr);\n    }\n    *modelRI = static_cast<aclmdlRI>(rtModel);                 // 封装为 aclmdlRI 返回给上层框架\n    return ACL_SUCCESS;\n}"
+      },
+      {
+        "tab_label": "卡 2 · 满深级联扩展",
+        "title": "单流任务触顶时的满深自动级联扩展流（AllocCascadeCaptureStream）",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/stream_capture.cc",
+        "lines": "L76-L131",
+        "explain_html": "<p><strong>解决的核心硬件瓶颈：</strong>昇腾芯片单条提交队列（SQ）物理深度有限（如 Ascend 910B/910C 深度 2048，扣除保留槽后有效容量约 2013）。当业务单流在捕获大模型时发射的任务数量超过单条队列深度时，若不自动扩展就会立刻报队列满溢出崩溃。</p><p><strong>精妙控制流：</strong>在 <code>AllocCaptureTaskWithoutLock</code> 分配每个捕获任务前，先检验任务组是否异常中断，再判断当前捕获流的“已录 SQE 数 + 预留余量”是否已达到队列深度上限。一旦触顶，立刻通过 <code>AllocCascadeCaptureStream</code> 申请一条新捕获流，调用 <code>CondStreamActive</code> 在旧流尾部插入硬件流激活指令将其串联，并调用 <code>UpdateCascadeCaptureStreamInfo</code> 把原点流标记和未闭合任务组平稳移交给新流，最后在目标捕获流上分配任务并生成全局单调递增的 <code>modelSeqId</code>。</p>",
+        "code": "// 捕获态任务拦截与满深自动级联扩容核心逻辑（无锁内联版，由外层 captureLock_ 保护）\nrtError_t Stream::AllocCaptureTaskWithoutLock(tsTaskType_t taskType, uint32_t sqeNum, TaskInfo **task)\n{\n    Stream *curCaptureStream = GetCaptureStream();             // 取出原单算子流当前绑定的内部捕获流\n    if (curCaptureStream == nullptr) {\n        return RT_ERROR_STREAM_CAPTURE_EXIT;                   // 已退出捕获态，回落常规单算子发射路径\n    }\n\n    // 校验当前捕获流上的可更新任务组是否曾被非法打断\n    COND_PROC_RETURN_ERROR(IsTaskGroupBreak(), RT_ERROR_STREAM_TASKGRP_INTR,\n        SetTaskGroupErrCode(RT_ERROR_STREAM_TASKGRP_INTR), \"the task group interrupted.\");\n\n    // 关键水位判定：已录 SQE 数 + 预留槽 + 芯片扩展预留 >= 当前流 SQ 物理深度时触发自动级联扩容\n    if ((curCaptureStream->GetCaptureSqeNum() + CAPTURE_TASK_RESERVED_NUM +\n         device_->GetDevProperties().expandStreamRsvTaskNum) >=\n         curCaptureStream->GetSqDepth()) {\n        Stream *newCaptureStream = nullptr;\n        Context * const ctx = Context_();\n        if (ctx == nullptr) {\n            SingleStreamTerminateCapture();                    // 上下文异常则立刻作废整次捕获\n            return RT_ERROR_CONTEXT_NULL;\n        }\n        // ① 向当前上下文与 CaptureModel 申请一条全新的级联捕获流\n        rtError_t error = AllocCascadeCaptureStream(newCaptureStream, curCaptureStream);\n        COND_RETURN_WITH_NOLOG((error != RT_ERROR_NONE), error);\n        // ② 在即将满溢的旧流末尾插入硬件 CondStreamActive 任务，重放时由芯片自动唤醒新流接力\n        error = CondStreamActive(newCaptureStream, curCaptureStream);\n        if (error != RT_ERROR_NONE) {\n            ctx->FreeCascadeCaptureStream(newCaptureStream);   // 失败回滚释放新流并终止捕获\n            SingleStreamTerminateCapture();\n            return error;\n        }\n        // ③ 移交原点流标记、当前任务组与映射关系，将本流重定向指针切换至新级联流\n        UpdateCascadeCaptureStreamInfo(newCaptureStream, curCaptureStream);\n        curCaptureStream = newCaptureStream;\n    }\n\n    // 在当前活跃（或刚级联出的）捕获流上分配持久化任务并累加 SQE 计数\n    rtError_t errCode = RT_ERROR_TASK_NEW;\n    if (curCaptureStream->taskResMang_ == nullptr) {\n        *task = device_->GetTaskFactory()->Alloc(curCaptureStream, taskType, errCode);\n    }\n    if (*task != nullptr) {\n        curCaptureStream->AddCaptureSqeNum(sqeNum);            // 累计已占用 SQE 槽位\n        (*task)->stream = curCaptureStream;                    // 任务归属定向至内部捕获流\n        Model *m = curCaptureStream->Model_();\n        if ((m != nullptr) && (m->GetModelType() == RT_MODEL_CAPTURE_MODEL)) {\n            (*task)->modelSeqId = dynamic_cast<CaptureModel *>(m)->GenerateSeqId(); // 赋予模型顺序号\n        }\n    } else {\n        SingleStreamTerminateCapture();                        // 任务分配失败即作废本次捕获\n        return errCode;\n    }\n    return RT_ERROR_NONE;\n}"
+      },
+      {
+        "tab_label": "卡 3 · 软件 SQ 绑定与重放",
+        "title": "CaptureModel 重放主控：按需绑定物理 SQ、回收空闲模型与单次下发",
+        "file": "cann-runtime/src/runtime/feature/aclgraph/capture_model.cc",
+        "lines": "L178-L217, L431-L567",
+        "explain_html": "<p><strong>解决的核心系统矛盾：</strong>静态图服务需要常驻数十个分桶捕获模型，但芯片物理硬件 SQ 池名额极其有限。若每张图从捕获起就永久霸占物理 SQ，系统极易触发流耗尽报错。<code>CaptureModel</code> 通过软件 SQ 延迟按需绑定完美解耦了“逻辑图驻留数”与“并发物理 SQ 占用数”。</p><p><strong>端到端重放流水线：</strong>① <code>ExecuteCommon</code> 首先拦阻仍在捕获中或非 READY 态的非法重放；② 调用 <code>SetNotifyBeforeExecute</code> 为外部添加流植入前置硬件通知同步；③ 进入 <code>BuildSqCq</code>——若已绑定物理 SQ 则直接递增 <code>refCount_</code> 命中快路径秒返，否则走慢路径调用 <code>AllocSqCqProc</code> 向设备池批量申领 <code>streamNum</code> 条物理 SQ（池满时自动调用 <code>TryRecycleCaptureModelResource</code> 回收 <code>refCount_ == 0</code> 的空闲模型 SQ/Notify），随后完成 SQ 切换绑定、推送 SQE、完载与刷新流激活目标 SQ 号；④ 调用基类 <code>Model::ExecuteAsync</code> 发射单条 <code>MODEL_EXECUTE</code> 指令驱动 Stars 硬件；⑤ 执行后插 <code>SetNotifyAfterExecute</code> 对齐收尾。</p>",
+        "code": "// ACLGraph 捕获模型统一执行入口（支持同步超时与异步重放两种模式）\nrtError_t CaptureModel::ExecuteCommon(Stream * const stm, int32_t timeout, const uint8_t executeMode)\n{\n    if (IsCapturing()) {\n        return RT_ERROR_MODEL_CAPTURED;                        // 捕获未结束严禁重放\n    }\n    if (captureModelStatus_ != RtCaptureModelStatus::READY) {\n        return RT_ERROR_MODEL_EXE_FAILED;                      // 非 READY 态拒绝执行\n    }\n    // ① 若包含显式添加流，执行前植入前置 NotifyRecord/NotifyWait 同步起点\n    rtError_t error = SetNotifyBeforeExecute(stm, this);\n    COND_RETURN_ERROR_MSG_INNER(error != RT_ERROR_NONE, error, \"before execute set notify failed\");\n\n    // ② 软件 SQ 核心：首次重放（或回收后再用）按需申领物理 SQ；稳态命中缓存秒返\n    error = BuildSqCq(stm);\n    COND_RETURN_ERROR_MSG_INNER(error != RT_ERROR_NONE, error, \"build sq cq failed\");\n\n    ReportCacheTrackData();                                    // 首次重放时延迟补报 msprof 捕获信息\n    // ③ 下沉派发核心：向执行流投递单条 MODEL_EXECUTE 任务交由 Stars 硬件自治执行\n    error = (executeMode == RT_MODEL_CAPTURE_EXECUTE_DEFAULT) ? Model::Execute(stm, timeout)\n                                                              : Model::ExecuteAsync(stm);\n    COND_RETURN_ERROR_MSG_INNER(error != RT_ERROR_NONE, error, \"model execute failed\");\n\n    // ④ 执行后植入后置 Notify 通知，确保额外添加流与主执行流对齐出口\n    error = SetNotifyAfterExecute(stm, this);\n    return error;\n}\n\n// 按需申领物理 SQ/CQ，若硬件池紧张则触发空闲捕获模型资源动态回收\nrtError_t CaptureModel::AllocSqCqProc(const uint32_t streamNum) const\n{\n    rtError_t error = RT_ERROR_NONE;\n    uint32_t totalResNum = 0U;\n    rtError_t errorTmp = RT_ERROR_NONE;\n    do {\n        error = Context_()->CheckStatus();                     // 检查上下文是否异常中止\n        ERROR_RETURN(error, \"context is abort\");\n        // 向设备级 SQ/CQ 池批量申请与本图总捕获流数相等的物理 SQ\n        error = Context_()->Device_()->GetDeviceSqCqManage()->AllocSqCq(streamNum, sqCqArray_);\n        totalResNum = Context_()->Device_()->GetDeviceSqCqManage()->GetSqCqPoolTotalResNum();\n        // 申请失败时，立即遍历上下文尝试回收 refCount_ == 0 的空闲软件 SQ 模型所占物理队列\n        COND_PROC(error != RT_ERROR_NONE, errorTmp = Context_()->TryRecycleCaptureModelResource(streamNum, 0U, this));\n        COND_RETURN_ERROR((errorTmp != RT_ERROR_NONE), errorTmp, \"release resource failed\");\n        COND_PROC(error != RT_ERROR_NONE, (void)mmSleep(1U));  // 短暂退避 1ms 等待在途图归还\n    } while (((error != RT_ERROR_NONE) && (streamNum <= totalResNum))); // 若单图需求超硬件池上限则直接退出报错\n    return error;\n}\n\n// 构建并绑定捕获模型的物理 SQ/CQ（含稳态快路径缓存命中与 refCount_ 并发保护）\nrtError_t CaptureModel::BuildSqCq(Stream * const exeStream)\n{\n    COND_PROC(!IsSoftwareSqEnable(), return RT_ERROR_NONE);    // 非软件 SQ 模式已在捕获期绑定，直接返回\n    const std::unique_lock<std::mutex> lk(sqBindMutex_);\n    // 稳态重放快路径：已持有物理 SQ 数组时仅递增在途引用计数 refCount_ 防误回收并立刻返回\n    COND_PROC_RETURN_WARN((sqCqArray_ != nullptr) && (sqCqNum_ != 0U), RT_ERROR_NONE, refCount_++, \"sqCqNum_=%u\", sqCqNum_);\n\n    const uint32_t streamNum = static_cast<uint32_t>(StreamList_().size()); // 统计全图所有捕获流（含级联流与辅流）\n    sqCqArray_ = new (std::nothrow) rtDeviceSqCqInfo_t[streamNum];\n    rtError_t error = AllocSqCqProc(streamNum);                // 申请物理 SQ（必要时动态回收空闲模型）\n    if (error != RT_ERROR_NONE) { DELETE_A(sqCqArray_); return error; }\n    sqCqNum_ = streamNum;\n    error = AllocSqAddr();                                     // 为每条捕获流分配设备端软件 SQ 存放地址\n    error = BindSqCqAndSendSqe();                              // 批量下发流与物理 SQ 映射关系并推送 SQE\n    SetFirstExecute(true);                                     // 标记需重构首次模型执行指令\n    if (!IsModelLoadComplete() || isNeedUpdateEndGraph_) {\n        error = LoadComplete();                                // 下发模型完载通知至调度固件\n    }\n    error = UpdateStreamActiveTaskFuncCallMem();               // 刷新级联流激活任务中记录的目标物理 SQ ID\n    refCount_++;                                               // 加引用计数锁定物理 SQ 直至本次硬件执行完毕\n    return error;\n}"
+      }
+    ],
+    "intro": "本节源码对照直接深入华为开源 cann-runtime 的 ACLGraph 模块（model_ri.cpp、capture_model.cc 与 stream_capture.cc），演示流捕获如何将常规下发拦截为 ModelRI 运行时图模型、满深自动级联扩展流以及动态绑定与回收硬件 SQ 资源，并与第 5 章 CUDA Graph DAG 实例化形成逐行对照。"
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "与 NVIDIA CUDA Graph 必须经过“结束流捕获 → 显式调用独立实例化接口烘焙可执行图”两步才能重放一样，华为开源昇腾 ACLGraph 在结束流捕获之后也必须先显式调用一个独立的图实例化接口，否则返回的 ModelRI 句柄无法异步执行。",
+        "ans": "F",
+        "ok": "精准区分双平台本质差异！ACLGraph 的 CaptureModel 直接继承自原生下沉 Model 体系，结束流捕获即可直接交付可执行 ModelRI 句柄投入异步重放，没有类似 cudaGraphInstantiate 的独立显式步骤。",
+        "bad": "概念混淆！CUDA Graph 结束捕获产出只读 DAG 模板，必须独立实例化才能执行；而昇腾 ACLGraph 结束捕获直接交付下沉模型实例 ModelRI，无需独立显式实例化步。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在华为开源昇腾 ACLGraph 中，与 CUDA Graph 相同，严禁在上下文的默认流（Default Stream）上开启流捕获，也严禁在分叉出的非原点辅助流上调用结束捕获接口。",
+        "ans": "T",
+        "ok": "状态机红线牢记于心！源码 ApiImpl::StreamBeginCapture 明确拦截默认流（报 EE1017），StreamEndCapture 明确校验 IsOrigCaptureStream() 拦截在辅助流上收口。",
+        "bad": "正确！ACLGraph 同样强制要求在显式非阻塞单算子流上发起捕获，且必须在同一条原点流上结束捕获。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "当单条昇腾捕获流在录制大模型前向时，如果发射的算子任务数量超过了单条硬件提交队列（SQ）的最大有效深度，ACLGraph 捕获会直接报错中断，开发者必须手动在业务代码中拆分多条流。",
+        "ans": "F",
+        "ok": "源码细节掌控满分！stream_capture.cc 中的 AllocCaptureTaskWithoutLock 检测到 SQE 计数触顶时，会自动调用 AllocCascadeCaptureStream 创建级联捕获流并用 CondStreamActive 透明串联，绝不会直接中断业务。",
+        "bad": "错误！ACLGraph 内置了满深自动级联扩展机制（Cascade Capture Stream），超出单流深度会自动分配新捕获流并通过硬件条件激活无缝接力。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "为了防止多张静态图反复重放时出现跨流同步竞态，ACLGraph 在捕获期将事件虚拟化为 8 位设备内存读写等待任务，并在结束捕获封图阶段由运行时自动在图末尾追加事件清零复位（写 0）任务。",
+        "ans": "T",
+        "ok": "闭环机理无比清晰！Record 写 1、Wait 等 1、封图末尾由 ResetCaptureEvents 自动追加写 0 复位，保证百万次循环重放每一轮都在干净的 0 初态上同步。",
+        "bad": "正确！如果不自动清零复位，第二轮重放时内存位仍残留上一轮写入的 1，下游流会直接越过 Wait 引发严重数据竞态。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在开启软件 SQ 动态绑定模式的 ACLGraph 中，每当一张捕获模型正在芯片上执行时（refCount_ > 0），如果此时另一张高优先级模型急需硬件 SQ，运行时可以强行抢占回收正在执行中模型的物理 SQ。",
+        "ans": "F",
+        "ok": "并发安全红线稳如泰山！CaptureModel::ReleaseSqCq 严格检查 refCount_ != 0U 即直接跳过拒绝释放，只有空闲无在途执行（refCount_ == 0）的模型才允许被动态回收物理 SQ。",
+        "bad": "极其危险的误判！强行剥夺在途执行模型的物理 SQ 会直接导致芯片硬件执行崩溃；只有 refCount_ 归零的空闲模型才允许被 TryRecycleCaptureModelResource 回收。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "无论在 NVIDIA CUDA Graph 还是华为开源昇腾 ACLGraph 中，稳态高频重放整张包含数百个算子的大图时，宿主 CPU 都不再逐个核函数敲响门铃，而是仅通过单次控制面派发（单次 GPFIFO 入口门铃或单条 MODEL_EXECUTE 任务）即可由硬件自治执行全图。",
+        "ans": "T",
+        "ok": "第一性原理贯通双平台！消灭逐核 CPU 发射墙是 CUDA Graph 与 ACLGraph 共同的根本设计目标。",
+        "bad": "正确！二者底层架构虽各有特色，但在稳态重放时都将数百次主机发射收敛为 1 次硬件级整图触发。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在开源 `cann-runtime` 的 `model_ri.cpp` 与 `capture_model.cc` 实现中，ACLGraph 捕获生成的 `aclmdlRI` 句柄在底层对应哪种核心运行时对象，并在重放时通过哪类任务驱动 Stars 调度器？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 对应独立的主机侧纯逻辑 DAG 模板对象，重放时逐个拆解为单算子任务重新发送"
+          },
+          {
+            "v": "B",
+            "t": "B. 对应继承自原生 Model 基类的 CaptureModel 对象，重放时仅向执行流投递单条 MODEL_EXECUTE 任务"
+          },
+          {
+            "v": "C",
+            "t": "C. 对应一块位于 CPU 内存的静态张量缓冲区，重放时由 AI CPU 逐条解释 Python 字节码执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 对应硬件虚拟化容器 vNPU 实例，每次重放都需要重新创建和销毁一个上下文 Context"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击源码精髓！aclmdlRI 强转后即 rtModel_t（底层多态子类 CaptureModel），复用了昇腾原生静态模型下沉管道，靠单条 TS_TASK_TYPE_MODEL_EXECUTE 触发 Stars 自治执行。",
+        "bad": "正确答案为 B。ACLGraph 没有走主机逐核重发，而是复用昇腾原生 Model 体系，靠单条 MODEL_EXECUTE 任务下沉执行。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在调用 `StreamEndCapture` 封图阶段，开源 `cann-runtime`（`context_aclgraph.cc`）会执行哪些强制性合法性审计，一旦违规即报错并作废整个捕获模型？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 校验结束捕获的目标流必须是当初发起捕获的原点捕获流（IsOrigCaptureStream）"
+          },
+          {
+            "v": "B",
+            "t": "B. 在非 Relaxed 模式下，校验结束捕获的主机线程 ID 与开启捕获的线程 ID 一致"
+          },
+          {
+            "v": "C",
+            "t": "C. 校验捕获期间开启的所有可更新任务组（TaskGroup）均已正常关闭（无残余未闭合组）"
+          },
+          {
+            "v": "D",
+            "t": "D. 校验除原点流与显式添加流外的所有派生辅助流均已通过内部事件汇回，不存在悬空未 Join 分支"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四重封图审计全中！这四条校验精确对应 context_aclgraph.cc 中 StreamEndCapture 与 CheckCaptureModelValidity 的每一道防线，缺一不可。",
+        "bad": "正确答案为 A、B、C、D。四项均为 ACLGraph 结束捕获时严格执行的底层红线审计。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "已知某昇腾芯片单条捕获流有效可容纳的常规单 SQE 任务上限为 2013 个（总物理深度 2048 扣除预留）。若某大模型推理前向仅在单条业务流上顺序捕获了 5000 个单 SQE 任务，请问底层 `CaptureModel` 最终会自动形成多少条捕获流，且前后相邻两条捕获流之间依靠什么任务衔接？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 1 条捕获流；依靠环形覆盖自动回绕复用槽位"
+          },
+          {
+            "v": "B",
+            "t": "B. 2 条捕获流；依靠主机回调 Callback 暂停后继续"
+          },
+          {
+            "v": "C",
+            "t": "C. 3 条捕获流（首级 + 2 条级联扩展流）；依靠尾插硬件流激活任务（CondStreamActive）链式接力"
+          },
+          {
+            "v": "D",
+            "t": "D. 5 条捕获流；依靠每次满 1000 任务强制执行一次设备全局同步"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "定量计算与机制双绝！ceil(5000 / 2013) = 3 条流（前两条各录满约 2013 个任务并在尾部插入 CondStreamActive 激活下一条级联流，第 3 条容纳剩余任务）。",
+        "bad": "正确答案为 C。5000 / 2013 向上取整为 3 条捕获流，相邻捕获流间通过硬件条件流激活任务（CondStreamActive）实现零 Host 干预链式接力。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在 `cann-runtime/src/runtime/feature/aclgraph/event_capture.cc` 中，ACLGraph 捕获跨流事件记录与等待时，为何不直接占用传统的芯片硬件事件号（Event ID），而是改用可扩展内存池配合 `MemWriteValue` / `MemWaitValue` 任务？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为传统硬件事件完全不支持在同一颗芯片的流之间同步"
+          },
+          {
+            "v": "B",
+            "t": "B. 为突破芯片固定硬件事件号资源池上限，避免多张图长期驻留导致事件枯竭，同时方便 Stars 硬件原位自动读写等待与图尾清零复位"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 MemWriteValue 可以直接绕过设备显存，将数据直接写回 CPU 磁盘持久化"
+          },
+          {
+            "v": "D",
+            "t": "D. 仅为了兼容不支持事件的旧版单核模型，在 910B/910C 上不会生效"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击设计本源！硬件固定事件槽极其稀缺，若每张常驻静态图独占几十个硬事件槽会瞬间枯竭；改用 8 位内存池虚拟化后空间近乎无限，且 Stars 原生支持写 1 / 等 1 / 写 0 复位闭环。",
+        "bad": "正确答案为 B。使用可扩展内存事件池的核心价值是破除硬事件号上限瓶颈，并支持芯片 Stars 自治等待与自动复位。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "启用软件 SQ 动态绑定模式的 ACLGraph 捕获模型，在重放过程中何时真正向设备 SQ/CQ 池申领物理硬件 SQ？当同一模型连续重放第 2 次、第 100 次（期间未被回收）时，运行时会如何处理？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 捕获开始即永久绑定；后续每次重放都必须重新销毁并重申请物理 SQ"
+          },
+          {
+            "v": "B",
+            "t": "B. 首次重放进入 BuildSqCq 时按需申领并推送 SQE；后续未回收的稳态重放直接命中缓存快路径，仅递增引用计数 refCount_ 即刻下发"
+          },
+          {
+            "v": "C",
+            "t": "C. 全程完全不需要任何物理 SQ，芯片直接从 CPU 虚拟内存流式读取算子执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 只有在调用模型销毁函数的前一微秒才申请物理 SQ"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准拿捏快慢路径分离！BuildSqCq 在 sqCqArray_ 非空时仅做 refCount_++ 立刻返回，彻底消除稳态重放的 SQ 切换与 SQE 拷贝开销。",
+        "bad": "正确答案为 B。软件 SQ 采用“首次重放按需懒绑定 + 稳态命中缓存快路径 + 压力下回收空闲模型”的三段式弹性策略。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在将一套原本运行在 NVIDIA CUDA Graph 上的多桶大模型推理服务迁移至华为开源昇腾 ACLGraph 时，下列哪些系统级差异是架构师必须重点评估和适配的？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 昇腾捕获模型中的每条内部捕获流（含辅助分叉流与满深级联流）在执行期均对应稀缺物理 SQ，需要严格核算并发/驻留流配额上限"
+          },
+          {
+            "v": "B",
+            "t": "B. 软件 SQ 模式下首次重放（或被动态回收后再次激活）需要执行 BuildSqCq 绑定与 SQE 推送，需在服务预热阶段留意冷启动首帧耗时"
+          },
+          {
+            "v": "C",
+            "t": "C. 若需在捕获期对单条流执行满深以上超长算子链，需注意自动级联扩展流会隐性放大单图所需 SQ 数量"
+          },
+          {
+            "v": "D",
+            "t": "D. ACLGraph 完全不支持 ThreadLocal 线程局部捕获模式，多线程推理服务必须改为单进程单线程"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "资深双平台架构师水准！A、B、C 句句切中昇腾 ACLGraph 生产迁移的要害；D 错在 ACLGraph 完整支持 Global、ThreadLocal 与 Relaxed 三种隔离模式。",
+        "bad": "正确答案为 A、B、C。ACLGraph 同样完整支持 Global/ThreadLocal/Relaxed 三种捕获模式，多线程服务可直接使用 ThreadLocal。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "开源昇腾 ACLGraph 结束流捕获后向应用层交付的可执行模型运行实例句柄类型称为【空1】（英文缩写），在底层运行时多态对应继承自原生模型基类的【空2】对象。",
+        "blanks": [
+          {
+            "ph": "空1：AscendCL 句柄名",
+            "std": "ModelRI（aclmdlRI）",
+            "accept": [
+              "ModelRI",
+              "modelri",
+              "model_ri",
+              "aclmdlRI",
+              "aclmdlri",
+              "模型运行实例"
+            ]
+          },
+          {
+            "ph": "空2：Runtime 内部类名",
+            "std": "CaptureModel",
+            "accept": [
+              "CaptureModel",
+              "capturemodel",
+              "capture_model",
+              "捕获模型"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "ACLGraph 捕获流拥有未捕获（None）、活跃捕获中（Active）与违规作废的【空1】三种状态；为避免多线程在线服务中误杀其他并发工作线程，应优先选用【空2】捕获错误隔离模式。",
+        "blanks": [
+          {
+            "ph": "空1：违规作废态中/英文",
+            "std": "Invalidated（已失效）",
+            "accept": [
+              "Invalidated",
+              "invalidated",
+              "RT_STREAM_CAPTURE_STATUS_INVALIDATED",
+              "已失效",
+              "失效",
+              "失效态"
+            ]
+          },
+          {
+            "ph": "空2：线程局部模式中/英文",
+            "std": "ThreadLocal（线程局部）",
+            "accept": [
+              "ThreadLocal",
+              "threadlocal",
+              "thread_local",
+              "线程局部",
+              "线程局部模式",
+              "RT_STREAM_CAPTURE_MODE_THREAD_LOCAL"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "当捕获流中已录制的 SQE 数量加上预留槽逼近单流物理深度上限时，ACLGraph 会自动申请一条新的【空1】捕获流，并在旧捕获流末尾插入一条【空2】硬件激活任务实现零主机干预的链式接力。",
+        "blanks": [
+          {
+            "ph": "空1：扩展流中/英文名",
+            "std": "级联（Cascade）",
+            "accept": [
+              "级联",
+              "级联扩展",
+              "Cascade",
+              "cascade",
+              "CascadeCaptureStream"
+            ]
+          },
+          {
+            "ph": "空2：流激活任务名",
+            "std": "CondStreamActive（条件流激活 / StreamActive）",
+            "accept": [
+              "CondStreamActive",
+              "condstreamactive",
+              "StreamActive",
+              "streamactive",
+              "流激活",
+              "条件流激活",
+              "TS_TASK_TYPE_STREAM_ACTIVE"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "ACLGraph 捕获期从可扩展内存池分配 8 位标志位虚拟化跨流事件：事件记录生成向该地址写 1 的【空1】任务，事件等待生成等待该地址为 1 的【空2】任务，并在封图末尾自动补发写 0 复位任务。",
+        "blanks": [
+          {
+            "ph": "空1：写内存任务名",
+            "std": "MemWriteValue（内存写值）",
+            "accept": [
+              "MemWriteValue",
+              "memwritevalue",
+              "内存写值",
+              "写值",
+              "写1",
+              "MemWriteValueTask"
+            ]
+          },
+          {
+            "ph": "空2：等内存任务名",
+            "std": "MemWaitValue（内存等值）",
+            "accept": [
+              "MemWaitValue",
+              "memwaitvalue",
+              "内存等值",
+              "内存等待",
+              "等值",
+              "等1",
+              "MemWaitValueTask"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在软件 SQ 动态绑定模式下，捕获模型仅在首次重放时才向设备池申请物理 SQ；若硬件池资源不足，运行时会自动尝试回收在途引用计数为【空1】的空闲捕获模型资源；准备就绪后仅需向执行流发射 1 条【空2】任务即可驱动 Stars 执行全图。",
+        "blanks": [
+          {
+            "ph": "空1：空闲引用计数值",
+            "std": "0",
+            "accept": [
+              "0",
+              "零",
+              "0U",
+              "归零"
+            ]
+          },
+          {
+            "ph": "空2：模型执行任务类型",
+            "std": "MODEL_EXECUTE（模型执行）",
+            "accept": [
+              "MODEL_EXECUTE",
+              "model_execute",
+              "TS_TASK_TYPE_MODEL_EXECUTE",
+              "模型执行",
+              "rtModelExecute"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "CUDA Graph 的执行架构强调“逻辑蓝图与硬件编译分离”，因此必须在结束捕获后执行独立的【空1】阶段（且需显式预上传消除首帧卡顿）；而昇腾 ACLGraph 底层复用下沉模型机制，其核心硬件瓶颈在于芯片有限的【空2】物理提交队列配额。",
+        "blanks": [
+          {
+            "ph": "空1：CUDA 编译烘焙阶段",
+            "std": "实例化（Instantiation）",
+            "accept": [
+              "实例化",
+              "图实例化",
+              "Instantiation",
+              "instantiation",
+              "cudaGraphInstantiate"
+            ]
+          },
+          {
+            "ph": "空2：硬件提交队列缩写",
+            "std": "SQ（SQ/CQ / RTSQ）",
+            "accept": [
+              "SQ",
+              "sq",
+              "SQ/CQ",
+              "sq/cq",
+              "RTSQ",
+              "rtsq",
+              "提交队列",
+              "硬件SQ"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "双平台架构深度剖析：CUDA Graph DAG 实例化与开源 ACLGraph ModelRI 的异同与取舍",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K6"
+        ],
+        "prompt": "请从以下三个维度系统对比 NVIDIA CUDA Graph 与华为开源昇腾 CANN ACLGraph 的底层实现哲学与工程取舍：（1）流捕获结束后产出的核心对象与“实例化”阶段的存在与否；（2）稳态高频重放时，主机控制面到芯片硬件调度器的触发链路对比；（3）为何一套在 CUDA 上畅通无阻的“百段细碎分图”设计直接照搬到昇腾上会暴露严重的硬件资源短板？",
+        "svg": null,
+        "demo": "（1）产出对象与实例化差异：CUDA Graph 流捕获仅在主机侧录制一份只读逻辑 DAG 模板（cudaGraph_t），无法直接执行，必须经过独立且耗时数十毫秒的显式实例化阶段（cudaGraphInstantiate）烘焙参数包与硬件信号量产出可执行图映像（cudaGraphExec_t），并最好显式预上传（cudaGraphUpload）防首帧懒上传卡顿。相反，华为开源昇腾 ACLGraph 复用芯片原生静态模型整体下沉体系，其 CaptureModel 直接继承自 Model 基类，捕获期间把任务直接重定向录进内部捕获流缓冲，调用结束捕获（aclmdlRICaptureEnd）完成校验与事件复位后即可直接交付可重放的模型运行实例（ModelRI），省去了独立的显式实例化阶段。\n（2）稳态重放控制面链路：二者都将数百次 CPU 逐核发射压碎为 1 次主机派发。CUDA Graph 重放时向目标流的 GPFIFO 写入整图入口指针并敲响 1 次 Doorbell，由 GPU 硬件前端按预烘焙 DAG 自主展开执行；ACLGraph 重放时在软件 SQ 命中缓存后仅递增引用计数，随后向执行流投递 1 条 TS_TASK_TYPE_MODEL_EXECUTE 任务，由片上 Stars 硬件调度器一次性激活所有头流并按依赖自治推进全图。\n（3）“百段细碎分图”迁移短板：CUDA 的逻辑流与图对象极为轻量，拆分上百段图主要只增加主机内存和显存元数据开销；而昇腾 ACLGraph 的每一条捕获流（包括多流分叉与满深级联扩展出的流）在重放执行期都必须绑定芯片极其稀缺的物理硬件 SQ/CQ 队列（如 910B/910C 硬件池上限仅千级）。细碎分段乘以多批大小分桶会使内部捕获流总数呈乘数级膨胀，极易击穿物理 SQ 配额触发流耗尽错误（EL0009）。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确对比 CUDA Graph（只读 DAG + 独立显式实例化/预上传）与 ACLGraph（直接继承 Model 交付可执行 ModelRI）的架构分野（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "清晰还原双平台单次重放链路：GPFIFO 入口单门铃驱动 GPU 前端 vs 单条 MODEL_EXECUTE 任务驱动芯片 Stars 调度器（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "点出 CUDA 逻辑流轻量 vs 昇腾捕获流强绑定稀缺物理 SQ 配额的差异，解释百段分图迁移触顶风险（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "满深级联扩展流定量核算与控制流推演（Cascade Capture Stream）",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K2"
+        ],
+        "prompt": "某大模型全图捕获任务在 Ascend 910B 上运行：已知单条捕获流物理深度为 2048，扣除安全预留后单条流最多承载 2013 个单 SQE 任务。该模型前向包含主干流 S0（需录制 4600 个单 SQE 算子）以及通过事件分叉出的辅助通信/路由流 S1（需录制 1200 个单 SQE 算子，最终经事件汇回 S0）。（1）请定量计算本次捕获生成的 CaptureModel 内部一共包含多少条逻辑捕获流？写出主干流的级联衔接方式；（2）请描述当 S0 录制到第 2014 个算子时，`Stream::AllocCaptureTaskWithoutLock` 内部执行了哪三个关键动作以保证业务无感知与后续任务组/封图审计不出错？",
+        "svg": null,
+        "demo": "（1）捕获流总数精算：\n- 主干流 S0 需录制 4600 个单 SQE 任务，单条捕获流上限 2013：ceil(4600 / 2013) = 3 条流（C1 容纳 2013 个，触发第 1 次级联生成 C2 容纳 2013 个，触发第 2 次级联生成 C3 容纳剩余 574 个）。\n- 辅助流 S1 需录制 1200 个任务：ceil(1200 / 2013) = 1 条流（C4），未触顶无需级联。\n- 合计该 CaptureModel 内部共包含 3 + 1 = 4 条内部捕获流。主干流上 C1 末尾插入 CondStreamActive 激活 C2，C2 末尾插入 CondStreamActive 激活 C3，形成片上硬件链式接力。\n（2）触顶瞬间的三大关键动作（`stream_capture.cc`）：\n① **申请并挂接级联流**：调用 `AllocCascadeCaptureStream` 向当前 Context 新建一条捕获流 C2 并加入当前 CaptureModel（软 SQ 走 ModelAddStream，硬 SQ 走 ModelBindStream）；\n② **尾插硬件流激活任务**：调用 `CondStreamActive(C2, C1)` 在旧流 C1 末尾写入条件流激活任务（若失败则释放 C2 并立即终止作废整次捕获）；\n③ **状态与元数据无缝移交**：调用 `UpdateCascadeCaptureStreamInfo` 取消 C1 的末级捕获流标记，把原点流标记（`IsOrigCaptureStream`）与当前尚未关闭的可更新任务组句柄整体移交给 C2，记录父级捕获流指针，并将原业务流 S0 的捕获重定向指针更新为指向 C2，确保后续封图审计能正确识别 C3（最终末级）为原点捕获流且任务组不断裂。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确算出主干 3 条级联流 + 辅助 1 条流 = 共 4 条捕获流，并说明 CondStreamActive 串联方式（4分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K3",
+            "pts": 3,
+            "label": "完整写出 AllocCascadeCaptureStream 申请新流与 CondStreamActive 插入硬件激活及失败回滚逻辑（3分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确答出 UpdateCascadeCaptureStreamInfo 移交原点流标记、取消旧末级标记及承接当前任务组，保障封图闭合校验通过（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "跨流事件虚拟化与防二次重放竞态深度分析",
+        "pts": 14,
+        "ks": [
+          "K4",
+          "K2"
+        ],
+        "prompt": "在大模型推理多流并行捕获中，主干流 S0 经事件 E1 分叉出辅助流 S1，最后 S1 经事件 E2 汇回 S0。（1）结合开源 `event_capture.cc` 源码，详细说明 ACLGraph 如何利用可扩展内存事件池将 E1/E2 的 Record 与 Wait 翻译为芯片 Stars 硬件指令，以及相比直接占用传统硬件 Event ID 的两大优势；（2）假设某个工程原型在 `StreamEndCapture` 时不小心漏掉了调用 `ResetCaptureEvents`（事件复位），请逐拍推演第 1 次重放与第 2 次重放分别会发生什么现象，为何会导致难以复现的静默精度错误？（3）若开发者在封图前忘记让 S0 等待 E2（S1 悬空），封图时会触发什么结果？",
+        "svg": null,
+        "demo": "（1）捕获期内存事件虚拟化原理与优势：\n- 翻译机制：当 S0 在捕获态调用事件记录时，`Event::CaptureEventProcess` 不占传统硬事件表，而是调用 `AllocExpandingPoolEvent` 分配一个 8 位（1 字节）设备内存标志位地址 `eventAddr`，生成一条 Stars `MemWriteValue`（8-bit 写 1）任务录进捕获流；当 S1 调用事件等待时，`Event::CaptureWaitProcess` 获取同一 `eventAddr`，生成一条 Stars `MemWaitValue`（8-bit 等 1）任务录进 S1 对应的辅助捕获流。\n- 两大优势：① 彻底绕过芯片有限的硬件事件号上限，支持数十张复杂多流捕获模型同时常驻而不报事件资源不足（207007）；② 无需宿主 CPU 参与事件状态轮询或重置，完全由片上 Stars 硬件基于内存值高速自治同步。\n（2）漏掉 `ResetCaptureEvents` 的灾难推演：\n- 第 1 次重放：初始内存地址 `addr(E1) = 0, addr(E2) = 0`。S1 在 `MemWaitValue(addr(E1) == 1)` 处老实等待，直到 S0 执行完前序核函数并 `MemWriteValue(addr(E1), 1)` 后才唤醒计算，第 1 轮输出完全正确；但本轮结束时，两个内存地址的值依然残留为 1！\n- 第 2 次重放：图一启动，S1 立刻读到 `addr(E1)` 已经是 1（上一轮残留值），直接秒过等待屏障抢跑计算，此时 S0 还没来得及把第 2 轮的新数据写入共享输入缓冲区！S1 读到了旧数据或半写入的脏数据，S0 随后也直接越过 `addr(E2)==1` 读取未算完的结果，导致极其隐蔽的静默精度错乱与非确定性输出。\n- 根治：封图阶段 `ResetCaptureEvents` 自动在所有依赖汇聚后的图尾追加 `CaptureResetProcess`（向全部事件地址写 0），保证每轮重放收尾自动清零归位。\n（3）S1 悬空漏 Join 的结果：调用 `StreamEndCapture(S0)` 时，`CheckCaptureModelValidity` 会遍历模型内非原点末级流，发现 S1 末梢任务不是一个已被下游捕获流等待过的内部事件（或没有指向原点流的汇合边），立即返回 `RT_ERROR_STREAM_UNJOINED` 错误并销毁作废整个捕获模型。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K4",
+            "pts": 5,
+            "label": "准确阐明 8 位可扩展内存池分配及 MemWriteValue(写1) / MemWaitValue(等1) 翻译流程与突破硬事件池上限、片上自治两大优势（5分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K4",
+            "pts": 5,
+            "label": "严谨推演漏掉 ResetCaptureEvents 导致首轮正常、次轮读取残留 1 提前越障踩脏数据的竞态根因（5分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K2",
+            "pts": 4,
+            "label": "说明 CheckCaptureModelValidity 检测到悬空未汇回辅助流即报 RT_ERROR_STREAM_UNJOINED 并作废整张捕获模型（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "软件 SQ 弹性调度与高并发压测故障推演",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "某昇腾集群部署了启用软件 SQ 动态绑定模式的 ACLGraph 推理服务，设备级动态 SQ/CQ 池上限为 1024 条。服务启动时按不同批大小预捕获了 16 个分桶模型（M1~M16），每个模型因超长算子链与多流分叉共包含 80 条内部捕获流。（1）所有 16 个模型全捕获完毕但尚未执行任何重放前，共占用了多少条物理硬件 SQ？为何没有立刻触发资源不足？（2）当线上流量交替随机命中这 16 个桶（串行逐拍重放，每次仅 1 个桶在芯片上执行），总共需要 16 × 80 = 1280 > 1024 条流，为何系统依然能平稳运行不崩溃？请结合 `CaptureModel::BuildSqCq`、`refCount_` 与 `TryRecycleCaptureModelResource` 说明底层运作过程，并指出此时可能引发的隐性性能抖动现象及规避思路。",
+        "svg": null,
+        "demo": "（1）捕获完毕未重放时的物理 SQ 占用：占用 **0 条**物理硬件 SQ！因为在软件 SQ 动态绑定模式下，捕获期间每个模型仅把 SQE 保存在主机/内存软件队列缓冲中，不会从设备物理 SQ/CQ 池申领槽位，因此即使 16 × 80 = 1280 超过了 1024，捕获期也完全不会触发流耗尽。\n（2）串行交替重放平稳运行机理：\n- 前 12 个不同桶陆续首次重放时，各调用 `BuildSqCq` 申领 80 条物理 SQ，累计占用 12 × 80 = 960 <= 1024 条，均直接分配成功。\n- 当第 13 个桶首次重放时，池中仅剩 1024 - 960 = 64 < 80 条，直接 `AllocSqCq` 失败；此时 `AllocSqCqProc` 立刻触发 `Context::TryRecycleCaptureModelResource(80, 0, this)`，遍历上下文中其他处于空闲态（`refCount_ == 0`，即前序重放已结束）的软件 SQ 捕获模型，调用其 `ReleaseSqCq` 解绑并将 80 条物理 SQ 懒归还回 `freeList`，随即当前第 13 个桶顺利拿到 80 条物理 SQ 并完成绑定、SQE 推送与 `MODEL_EXECUTE` 执行（同时将自身 `refCount_++` 锁定防抢占）。\n- 隐性性能抖动（“SQ 抖动 / Thrashing”）：如果线上流量频繁在超过 12 个桶之间来回切换，每次命中被回收的冷桶都要重新经历 `BuildSqCq` 慢路径（解绑旧桶、绑定新桶、驱动 `SqSwitchStreamBatch`、重新推送 SQE 与更新流激活 SQ 号），引发明显的毫秒级 P99 尾延迟毛刺！\n- 规避思路：控制活跃工作集总流数满足“热桶数 × 单桶流数 <= 1024”安全水位（如精简分桶数、减少非必要分叉或利用下一节的 UpdatableGraph 合并相似图），让高频热桶长期命中 `BuildSqCq` 快路径，彻底杜绝周期性回收重绑抖动。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确答出捕获完毕未重放时占 0 条物理 SQ，源于软件 SQ 延迟按需绑定特性（3分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K5",
+            "pts": 5,
+            "label": "清晰推演前 12 桶占 960 条、第 13 桶触发 TryRecycleCaptureModelResource 回收 refCount_==0 空闲模型的 80 条 SQ 进而平稳运行的全链路（5分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 4,
+            "label": "准确识别出频繁回收再重绑导致的 SQ 抖动（Thrashing）尾延迟尖刺，并给出控制热工作集流数 <= 池上限等有效工程优化对策（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：双平台静态图底层模型与捕封闭环审计（覆盖 Q1, Q2, Q6, Q7, Q8, Q12, Q13, Q14, Q18, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】CUDA Graph 与开源 ACLGraph 四维核心差异速查对照</text>\n\n  <rect x=\"24\" y=\"48\" width=\"406\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"227\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">NVIDIA CUDA Graph</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 中间产物：主机侧逻辑 DAG 模板（不可直接执行）</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 实例化：独立显式阶段，耗时重（数~百 ms）</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 预上传：需显式 Upload 消除首帧懒上传尖刺</text>\n  <text x=\"38\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• 队列瓶颈：逻辑流轻量化，几乎无硬性流数顶限</text>\n  <text x=\"38\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 重放驱动：单次 Doorbell 交由 GPU 前端按 DAG 拉起</text>\n\n  <rect x=\"450\" y=\"48\" width=\"406\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"653\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">华为开源昇腾 ACLGraph</text>\n  <text x=\"464\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• 中间产物：直接生成下沉模型实例（CaptureModel）</text>\n  <text x=\"464\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 实例化：融于封图与首次重放，无独立显式实例化步</text>\n  <text x=\"464\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 软件 SQ：捕获期写内存 SQ，首次重放按需绑定硬件 SQ</text>\n  <text x=\"464\" y=\"162\" font-size=\"12\" fill=\"var(--error)\">• 队列瓶颈：强依赖有限物理 SQ（满深会级联扩流）</text>\n  <text x=\"464\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 重放驱动：单条 MODEL_EXECUTE 交由 Stars 自治推进</text>\n</svg>",
+      "svg_caption": "图 12.1-解1：NVIDIA CUDA Graph 与华为开源昇腾 ACLGraph 四维核心控制面速查对照",
+      "body_html": "\n<p><strong>客观题逐题精解：</strong></p>\n<ul>\n  <li><strong>Q1 (F)、Q7 (B)、Q13 (ModelRI / CaptureModel)：</strong>死记硬背不如抓架构源头——CUDA 没有原生“硬件模型下沉”实体，所以走“逻辑 DAG → 独立显式实例化 → 预上传”；昇腾芯片 Stars 天然内置静态模型下沉管道，所以 ACLGraph 让 <code>CaptureModel</code> 直接继承 <code>Model</code>，结束捕获即得可执行 <code>aclmdlRI</code>，重放直接投递单条 <code>MODEL_EXECUTE</code>。</li>\n  <li><strong>Q2 (T)、Q8 (A,B,C,D)、Q14 (Invalidated / ThreadLocal)：</strong>ACLGraph 对标 CUDA 支持三类隔离模式与三态机，封图时通过 <code>StreamEndCapture</code> 和 <code>CheckCaptureModelValidity</code> 严格把关四条红线：必须原点流收口、非 Relaxed 必须同线程、任务组必须全关闭、派生辅助流必须全部汇合无悬空。</li>\n  <li><strong>Q6 (T)、Q12 (A,B,C)、Q18 (实例化 / SQ)：</strong>跨平台迁移最容易踩的坑就是把 CUDA 轻量级逻辑流习惯照搬到昇腾；昇腾捕获流对应稀缺硬件 SQ，且软件 SQ 首次激活/被回收后有绑定慢路径代价。</li>\n</ul>\n<p><strong>解答题 Q19 阅卷点拨：</strong>跨平台论述题拿满分的秘诀是“结构对称、机制落底”——同时点清产出对象、重放指令（GPFIFO 单门铃 vs 单条 <code>MODEL_EXECUTE</code>）以及物理队列配额敏感度差异。</p>\n"
+    },
+    {
+      "title": "专题二：单流满深级联扩展流与 8 位内存事件虚拟化（覆盖 Q3, Q4, Q9, Q10, Q15, Q16, Q20, Q21）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】ACLGraph 满深级联扩展流计算模型与内存事件闭环复位逻辑</text>\n\n  <rect x=\"24\" y=\"48\" width=\"412\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"230\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">单流满深级联扩展（Cascade）精算公式</text>\n  <text x=\"38\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">• Ascend 910B/910C 单流物理深度 rtsqDepth = 2048</text>\n  <text x=\"38\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 扣除预留槽后单流最大有效任务数约 2013（留安全边际）</text>\n  <text x=\"38\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">• 例：4500 个单 SQE 任务 → ceil(4500 / 2013) = 3 条流</text>\n  <text x=\"38\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">• 链接方式：C1 尾插 CondStreamActive → C2 → C3</text>\n  <text x=\"38\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 后果：级联流同样消耗模型重放所需的硬件 SQ 配额</text>\n\n  <rect x=\"454\" y=\"48\" width=\"402\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"655\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">捕获期事件虚拟化三步闭环</text>\n  <text x=\"468\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">① Record：申请 8-bit 内存地址，提交写 1 任务</text>\n  <text x=\"468\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">② Wait：同地址提交 Stars 内存等待 1 任务（拉入辅流）</text>\n  <text x=\"468\" y=\"140\" font-size=\"12\" fill=\"var(--foreground)\">③ Reset：封图末尾由系统自动补插写 0 清零任务</text>\n  <text x=\"468\" y=\"162\" font-size=\"12\" fill=\"var(--error)\">若无步骤③：二次重放读取残留 1 会直接跳过等待导致竞态</text>\n  <text x=\"468\" y=\"186\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">核心价值：绕过硬件事件号上限且保无限次重放一致</text>\n</svg>",
+      "svg_caption": "图 12.1-解2：单流满深级联流向上取整计算公式与 8 位内存事件三步闭环防竞态机制",
+      "body_html": "\n<p><strong>核心定量与竞态考点拆解：</strong></p>\n<ul>\n  <li><strong>Q3 (F)、Q9 (C)、Q15 (级联 / CondStreamActive)：</strong>单条捕获流装不下超长算子链时，<code>stream_capture.cc</code> 自动触发满深级联扩容，流数按 <code>ceil(单流任务数 / 单流有效深度)</code> 核算，前后流靠尾插 <code>CondStreamActive</code> 硬件条件激活任务接力，同时移交原点流标记和任务组。</li>\n  <li><strong>Q4 (T)、Q10 (B)、Q16 (MemWriteValue / MemWaitValue)：</strong>捕获期事件全部走可扩展内存池分配 8 位地址，Record 写 1、Wait 等 1，封图末尾由 <code>ResetCaptureEvents</code> 统一追加写 0 复位任务。</li>\n  <li><strong>Q20 &amp; Q21 阅卷高分要点：</strong>Q20 务必算出主干 3 条 + 辅助 1 条 = 4 条，且写出状态移交细节（否则封图审计会认错原点流）；Q21 推演漏 Reset 时必须对比“第 1 轮初态全 0 正常”与“第 2 轮残留 1 导致下游提前越障踩脏数据”的鲜明反差。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：软件 SQ 动态按需绑定、空闲回收与防抖动治理（覆盖 Q5, Q11, Q17, Q22）",
+      "svg": "<svg viewBox=\"0 0 880 220\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"212\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】软件 SQ 动态绑定（BuildSqCq）首次重放 vs 稳态重放与空闲回收路径</text>\n\n  <rect x=\"24\" y=\"50\" width=\"258\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"153\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">首次重放（或被回收后）</text>\n  <text x=\"38\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• sqCqArray 为空，进入慢路径</text>\n  <text x=\"38\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 批量向 DeviceSqCqPool 申领</text>\n  <text x=\"38\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 若不足 → 触发空闲模型回收</text>\n  <text x=\"38\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 绑定流与 SQ + 推送 SQE + 完载</text>\n  <text x=\"38\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 引用计数 refCount 递增防抢占</text>\n\n  <line x1=\"282\" y1=\"123\" x2=\"318\" y2=\"123\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"324\" y=\"50\" width=\"254\" height=\"146\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"451\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">稳态高频重放（命中快路径）</text>\n  <text x=\"338\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• sqCqArray 非空直接命中缓存</text>\n  <text x=\"338\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 仅 refCount++ 立刻返回成功</text>\n  <text x=\"338\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">• 投递 1 条 MODEL_EXECUTE</text>\n  <text x=\"338\" y=\"164\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件执行完毕 refCount--</text>\n  <text x=\"338\" y=\"184\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 零 SQ 切换与零拷贝开销</text>\n\n  <line x1=\"578\" y1=\"123\" x2=\"614\" y2=\"123\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"620\" y=\"50\" width=\"236\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"738\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">物理配额硬顶边界</text>\n  <text x=\"634\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 仅 refCount == 0 模型可被回收</text>\n  <text x=\"634\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 若单图流数 &gt; 池上限 1024</text>\n  <text x=\"634\" y=\"142\" font-size=\"12\" fill=\"var(--foreground)\">  或所有在途模型均未执行完毕</text>\n  <text x=\"634\" y=\"164\" font-size=\"12\" fill=\"var(--error)\">• 回收失败 → 抛出流耗尽错误</text>\n  <text x=\"634\" y=\"184\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 详见 12.4 节 EL0009 核算</text>\n</svg>",
+      "svg_caption": "图 12.1-解3：软件 SQ 慢路径申领回收 vs 稳态缓存快路径与 refCount 并发保护状态机",
+      "body_html": "\n<p><strong>软件 SQ 弹性池化机制全景复盘：</strong></p>\n<ul>\n  <li><strong>Q5 (F)、Q11 (B)、Q17 (0 / MODEL_EXECUTE)：</strong>软件 SQ 把硬件物理 SQ 分配从捕获期推迟到首次重放（<code>BuildSqCq</code>）。在途执行期间 <code>refCount_ &gt; 0</code> 锁死物理队列绝不可被抢占；仅空闲（<code>refCount_ == 0</code>）模型才允许被 <code>TryRecycleCaptureModelResource</code> 安全回收。稳态重放命中非空 <code>sqCqArray_</code> 直接 <code>refCount_++</code> 跳过一切重开销！</li>\n  <li><strong>Q22 工程压测破案精髓：</strong>16 桶 × 80 流 = 1280 虽超出 1024 池上限，但在串行逐拍重放下靠动态回收机制“能跑不崩”；但一旦活跃热工作集大于 1024 池容量，就会陷入反复解绑/重绑/重推 SQE 的 <strong>SQ 抖动（Thrashing）</strong>，引爆线上 P99 尾延迟毛刺！真正的高手不仅要懂“为何没崩”，更要能算清热工作集水位并根治隐性抖动。</li>\n</ul>\n"
+    }
+  ]
+}

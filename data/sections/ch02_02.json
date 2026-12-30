@@ -1,0 +1,877 @@
+{
+  "id": "ch02_02",
+  "chapter": 2,
+  "section": "2.2",
+  "title": "两级命令提交微架构：Pushbuffer、GPFIFO 与用户态直写 Doorbell",
+  "subtitle": "揭秘 NVIDIA GPU 如何在零内核态系统调用的前提下，通过 Pushbuffer + GPFIFO 两级无锁环与 BAR 门铃敲门实现亚微秒级核函数发射。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.2 外设控制面基石：PCIe BAR、MMIO 门铃与 DMA",
+    "0.3 异步提交通用范式：无锁环形队列与提交/完成双环",
+    "2.1 GPU 硬件引擎全景（GR/CE）与 Channel 通道隔离抽象"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "两级提交动机：零 ioctl 与 Scatter-Gather",
+      "summary": "理解为何不能每次发射核函数都陷入操作系统内核，以及为何单级环形命令区难以胜任变长编码与静态图零拷贝重放。"
+    },
+    {
+      "id": "K2",
+      "name": "第一级：Pushbuffer 变长命令流编码",
+      "summary": "掌握 Pushbuffer 由方法头（子通道、方法号、递增/非递增模式）与变长负载组成的编码规则及其驻留系统内存/显存的策略。"
+    },
+    {
+      "id": "K3",
+      "name": "第二级：GPFIFO 定长指针环与 USERD 双指针",
+      "summary": "理解 8 字节定长 GPFIFO 表项结构、2 的幂次环形容量，以及 USERD 控制页内 GP_PUT/GP_GET 无锁生产消费与硬件回写机制。"
+    },
+    {
+      "id": "K4",
+      "name": "用户态直写 Doorbell 与内存序保序铁律",
+      "summary": "吃透“写 Pushbuffer → 写 GPFIFO → 写合并屏障冲刷 → 更新 GP_PUT → 写含 RunlistID/ChID 的 Token 敲门”完整热路径与乱序隐患。"
+    },
+    {
+      "id": "K5",
+      "name": "PBDMA 消费流水线与 Hopper+ BAR1 门铃演进",
+      "summary": "掌握 RAMFC 初始化、PBDMA 二次拉取流水、USERD 地址空间约束，以及 Hopper+ 将门铃页迁入 BAR1（SYSCOH）消除跨 BAR 保序停顿的优化。"
+    },
+    {
+      "id": "K6",
+      "name": "双平台提交队列对决（GPFIFO vs 昇腾 SQ/CQ）",
+      "summary": "对比 NVIDIA 两级变长指针环与华为昇腾 Stars 单级定长 64 字节 SQE/CQ 双环在预取次数、静态图重放与完成回收机制上的工程取舍。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "原理 1 · 性能瓶颈与两级架构由来",
+      "title": "为何每次发核绝不走 ioctl？从单级队列困境到两级提交的必然演进",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>在大语言模型推理的 Decode 阶段，CPU 每毫秒可能需要向 GPU 连续提交数百个执行时间仅 5~15 微秒的小型算子核函数。如果每一次核函数发射都要调用操作系统的 <code>ioctl</code> 系统调用陷入内核态，单单是特权级切换、用户态缓冲区拷贝校验、全局驱动锁争抢以及返回用户态就会白白吞噬 3~10 微秒，直接把昂贵的 GPU 算力卡死在“主机发射墙”之下。</p>\n<p>因此，现代 GPU 运行时确立了一条铁打的控制面分界线：<strong>慢路径走内核态，热路径全用户态</strong>。通道创建、页表建立、显存物理分配与 Doorbell 内存映射等低频管控操作交由内核驱动（及 GSP 固件）在初始化阶段一次性完成；而高频的核函数发射、流事件记录与异步拷贝提交则完全绕过操作系统内核，在用户态通过<strong>内存共享队列 + MMIO 门铃直写</strong>完成，将单次发射的 CPU 控制面开销压榨到亚微秒级。</p>\n<p>然而，仅把命令放进一张普通的单级环形缓冲区（Single-level Ring Buffer）还远远不够。GPU 的硬件命令流天生具备<strong>高度变长性</strong>与<strong>强复用性</strong>：一条简单信号量释放指令只需十余字节，而一次携带上百字节参数的算子发射或一整张包含数千节点的静态计算图（CUDA Graph）则长达数十千字节。如果全部挤进单级环形缓冲区，不仅在队列尾部回绕（Wrap-around）时极易发生命令截断被迫填充大量空洞，更致命的是——<strong>每当重放一次静态图，CPU 都不得不把数十千字节的指令流重新逐字节拷贝进环形区！</strong></p>\n<p>为了彻底化解“变长指令、分散存储、高频复用”与“硬件前端定长高速拉取”之间的矛盾，NVIDIA 采用了经典的<strong>两级命令提交微架构（Two-Level Command Submission）</strong>：</p>\n<ul>\n  <li><strong>第一级：推送缓冲区（Pushbuffer，简称 PB）—— 变长命令流容器。</strong>它由一组逻辑连续但物理上可分散在多块系统内存（Sysmem）或显存（Vidmem）中的命令段组成。每个命令段由若干 32 位机器字构成，按“<strong>方法头（PB Header）+ 负载数据（Payload）</strong>”格式编码：方法头中精确指明目标子通道编号（Subchannel 0~7）、起始硬件方法偏移地址、负载字数以及寻址模式（连续递增方法地址 <code>INC</code> 或重复写同一端口 <code>NON_INC</code>）。</li>\n  <li><strong>第二级：通用推送队列（GPFIFO, General Purpose FIFO）—— 定长 8 字节指针环。</strong>GPFIFO 本身不存放任何具体算子参数，它是一张容量严格为 2 的整数次幂（如 512、1024、4096 槽位）的定长环形数组，每个 8 字节表项仅记录两件事：<strong>一段 Pushbuffer 的 64 位 GPU 虚拟起始地址，以及该命令段的长度（字节/字数）</strong>。</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 880 340\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"324\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">NVIDIA GPU 两级命令提交微架构：Pushbuffer + GPFIFO + USERD + Doorbell</text>\n\n  <!-- CPU User Space -->\n  <rect x=\"24\" y=\"52\" width=\"186\" height=\"260\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"117\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">CPU 用户态驱动（零 ioctl）</text>\n  <rect x=\"38\" y=\"92\" width=\"158\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"117\" y=\"112\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">① 装配命令段</text>\n  <text x=\"117\" y=\"129\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">写变长 Pushbuffer</text>\n\n  <rect x=\"38\" y=\"148\" width=\"158\" height=\"46\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"117\" y=\"168\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">② 填定长指针项</text>\n  <text x=\"117\" y=\"185\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">写 GPFIFO + WC 冲刷</text>\n\n  <rect x=\"38\" y=\"204\" width=\"158\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"117\" y=\"224\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">③ 推进 GP_PUT</text>\n  <text x=\"117\" y=\"241\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">更新 USERD 指针</text>\n\n  <rect x=\"38\" y=\"258\" width=\"158\" height=\"42\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"117\" y=\"278\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">④ 直写 Doorbell</text>\n  <text x=\"117\" y=\"294\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">写入 Token 唤醒硬件</text>\n\n  <!-- Memory Space: Pushbuffer + GPFIFO + USERD -->\n  <rect x=\"242\" y=\"52\" width=\"356\" height=\"260\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"420\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">主机锁页内存 / 显存共享队列区</text>\n\n  <!-- Level 1: Pushbuffer -->\n  <rect x=\"258\" y=\"90\" width=\"324\" height=\"66\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"420\" y=\"110\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">第一级：Pushbuffer（变长命令流 · 可散落多段/静态复用）</text>\n  <rect x=\"270\" y=\"120\" width=\"96\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"318\" y=\"137\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">段 A (128 B)</text>\n  <rect x=\"374\" y=\"120\" width=\"96\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"422\" y=\"137\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">图段 G (4 KB)</text>\n  <rect x=\"478\" y=\"120\" width=\"92\" height=\"26\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.1\"/>\n  <text x=\"524\" y=\"137\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">段 B (64 B)</text>\n\n  <!-- Level 2: GPFIFO -->\n  <rect x=\"258\" y=\"168\" width=\"324\" height=\"72\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"420\" y=\"188\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">第二级：GPFIFO（定长 8B 指针环 · 2^N 槽位）</text>\n  <rect x=\"270\" y=\"198\" width=\"94\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.1\"/>\n  <text x=\"317\" y=\"218\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">[0] → 段 A</text>\n  <rect x=\"372\" y=\"198\" width=\"96\" height=\"32\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.1\"/>\n  <text x=\"420\" y=\"218\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">[1] → 图段 G</text>\n  <rect x=\"476\" y=\"198\" width=\"94\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\" stroke-width=\"1.1\"/>\n  <text x=\"523\" y=\"218\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">[2] 空闲槽</text>\n\n  <!-- USERD -->\n  <rect x=\"258\" y=\"252\" width=\"324\" height=\"48\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"420\" y=\"272\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">USERD 控制页（CPU/GPU 无锁双指针）</text>\n  <text x=\"420\" y=\"291\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">GP_PUT = 2（CPU 推进）  ｜  GP_GET = 0（GPU 回写）</text>\n\n  <!-- Arrows CPU -> Memory -->\n  <line x1=\"196\" y1=\"116\" x2=\"254\" y2=\"116\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"196\" y1=\"172\" x2=\"254\" y2=\"196\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"196\" y1=\"228\" x2=\"254\" y2=\"270\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- GPU Frontend -->\n  <rect x=\"630\" y=\"52\" width=\"226\" height=\"260\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"743\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">GPU Host 前端硬件</text>\n\n  <rect x=\"646\" y=\"92\" width=\"194\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"743\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">BAR1 / BAR0 Doorbell 页</text>\n  <text x=\"743\" y=\"135\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Token = (RunlistID | ChID)</text>\n\n  <rect x=\"646\" y=\"164\" width=\"194\" height=\"68\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"743\" y=\"185\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">ESCHED + PBDMA 拉取器</text>\n  <text x=\"743\" y=\"204\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">读 GP_PUT → 抓 GPFIFO</text>\n  <text x=\"743\" y=\"222\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">→ 二次 DMA 拉取命令段</text>\n\n  <rect x=\"646\" y=\"246\" width=\"194\" height=\"52\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"743\" y=\"267\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">GR / Async CE 执行引擎</text>\n  <text x=\"743\" y=\"286\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">执行方法并回写 GP_GET</text>\n\n  <!-- Doorbell bypass arrow -->\n  <path d=\"M 196 286 L 222 286 L 222 322 L 614 322 L 614 122 L 642 122\" fill=\"none\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"743\" y1=\"150\" x2=\"743\" y2=\"160\" stroke=\"var(--error)\" stroke-width=\"1.6\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"743\" y1=\"232\" x2=\"743\" y2=\"242\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n  <!-- DMA pull arrows -->\n  <line x1=\"646\" y1=\"196\" x2=\"586\" y2=\"196\" stroke=\"var(--primary)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"646\" y1=\"184\" x2=\"586\" y2=\"132\" stroke=\"var(--primary)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#arr-p)\"/>\n</svg>",
+      "svg_caption": "图 2.2-1：NVIDIA GPU 两级命令提交微架构全景——Pushbuffer（变长段）+ GPFIFO（定长指针环）+ USERD + Doorbell"
+    },
+    {
+      "badge": "原理 2 · GPFIFO 指针环与 USERD 无锁协议",
+      "title": "GPFIFO 的零拷贝魔力：8 字节指针拼接与 USERD 双指针闭环",
+      "k_ids": [
+        "K1",
+        "K3"
+      ],
+      "body_html": "<p>引入第二级 GPFIFO 指针环后，整个 GPU 命令发射瞬间获得了操作系统网络子系统中“分散-聚集（Scatter-Gather DMA）”般的优雅威力：</p>\n<ul>\n  <li><strong>化变长为定长，回绕零空洞</strong>：无论 Pushbuffer 中的命令段是 32 字节还是 64 千字节，投入 GPFIFO 的永远是一个固定 8 字节指针项。因为 GPFIFO 容量必须是 2 的幂次（内核在初始化通道前端上下文 RAMFC 时，直接把 <code>log2(条目数)</code> 写入硬件寄存器字段），硬件和用户态驱动只需用一次极速按位与运算即可完成环形下标回绕。</li>\n  <li><strong>静态图（CUDA Graph）亚微秒零拷贝重放</strong>：当程序捕获一张包含上千个算子的静态计算图时，驱动提前将整张图的所有硬件方法一次性编码并常驻保存在显存/系统内存的专属 Pushbuffer 段中。后续成千上万次推理重放时，CPU 根本无需重新生成或拷贝那几万字节指令，只需向 GPFIFO 环形队列尾端追加寥寥数条 8 字节指针项指向那段常驻 Pushbuffer，即可让硬件自主连续吞吐整张计算图！</li>\n</ul>\n<p>那么，CPU（生产者）和 GPU 前端读取器 PBDMA（消费者）如何实现<strong>完全无锁（Lock-Free）</strong>的环形队列协同？答案是内核为每条硬件通道单独分配并映射给用户态的一小块控制区域——<strong>用户态描述符页（USERD, User Descriptor）</strong>。USERD 中保存着最核心的一对 32 位单调递增模环指针：</p>\n<ul>\n  <li><strong><code>GP_PUT</code>（写指针，CPU 独占写 / GPU 只读）</strong>：指向 GPFIFO 环中下一个待写入的空闲槽位索引。每当用户态驱动填好 1 条或多条 GPFIFO 指针项，就更新 <code>GP_PUT</code> 宣告新命令已就绪。</li>\n  <li><strong><code>GP_GET</code>（读指针，GPU 独占写回 / CPU 只读）</strong>：记录 GPU 前端 PBDMA 已经拉取消费完毕的 GPFIFO 槽位进度。内核在初始化 RAMFC 时显式开启 <code>USERD_WRITEBACK</code> 功能，每当 PBDMA 消费推进，硬件会自动通过 DMA 将最新的 <code>GP_GET</code> 数值静默写回 USERD 内存页。用户态驱动只需在本地直接读取 <code>GP_GET</code>，就能立刻算出剩余空闲槽位数（当 <code>(GP_PUT + 1) mod N == GP_GET</code> 时代表环满，需要短暂等待回收），全程无需一次内核查询或互斥锁！</li>\n</ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "原理 3 · 用户态敲门热路径与内存序铁律",
+      "title": "五步零 ioctl 敲门全链路：Work Submit Token 与写合并屏障的生死保序",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>单靠更新内存里的 <code>GP_PUT</code> 还不足以立刻唤醒休眠或轮转中的 GPU 前端——GPU 不可能时刻用 PCIe 读事务去盲目轮询全卡数千条通道的 USERD 内存页，那将彻底淹没 PCIe 带宽。因此，系统引入了第 0 章学过的“<strong>MMIO 门铃（Doorbell）</strong>”机制：驱动通过 <code>UserModeApi</code> 将 GPU 硬件的虚拟功能门铃寄存器页映射到用户态进程虚拟地址空间，用户态只需向该页的特定偏移（<code>NOTIFY_CHANNEL_PENDING</code>）执行一次 32 位普通内存写指令，PCIe 总线便会发出一笔单向不等待应答的 Posted Write 事务直达 GPU Host 前端！</p>\n<p>写入门铃寄存器的这 32 位数值并非随意数字，而是内核在通道初始化完毕后颁发给该通道的专属<strong>工作提交令牌（Work Submit Token）</strong>。在 Turing、Ampere 与 Hopper 架构上，硬件将这个 32 位令牌精确拼接为两个核心位域：<strong>目标引擎的 <code>RUNLIST_ID</code>（运行列表号）与该通道的 <code>ChID</code>（通道号向量）</strong>。GPU 前端一接到这笔 MMIO 写事务，无需查表就能在单时钟周期内直接拆解出“哪条 Runlist 上的哪条通道有新活来了”，立刻将其调度唤醒。</p>\n<p>这条极致精简的<strong>用户态五步敲门热路径</strong>看似只有寥寥几条指令，却暗藏着多核体系结构下最致命的内存序陷阱——<strong>写合并缓冲区（WC, Write-Combining Buffer）乱序</strong>。为了提升向非缓存队列页写入指令的吞吐，Pushbuffer 与 GPFIFO 通常映射为写合并（Write-Combined）内存属性，CPU 会把连续字节写攒在片上 WC 缓冲中延迟突发刷出；而 Doorbell 寄存器是强序非缓存（Uncached MMIO）写。如果 CPU 在写出 Pushbuffer 和 GPFIFO 后不加屏障就直接写 Doorbell，MMIO 敲门事务极可能“弯道超车”先到达 GPU！GPU 兴奋地跑去 DMA 拉取 GPFIFO，结果读到的却是尚未落盘的陈旧垃圾数据，瞬间触发非法方法异常导致通道崩溃。因此，热路径必须严格死守以下五步保序铁律：</p>\n<ol>\n  <li><strong>写入 Pushbuffer 命令段</strong>：向空闲命令段填充核函数参数与方法头；</li>\n  <li><strong>写入 GPFIFO 8 字节指针项</strong>：将上述段基址与长度填入 <code>GPFIFO[GP_PUT]</code>；</li>\n  <li><strong>强制写合并冲刷屏障（WC Flush / SFENCE）</strong>：彻底排空 CPU 写合并缓冲区，确保 Pushbuffer 与 GPFIFO 数据对 PCIe 一致性域全局可见；</li>\n  <li><strong>原子更新 USERD 中的 <code>GP_PUT</code></strong>：将写指针前推，正式发布新表项；</li>\n  <li><strong>直写 Doorbell 寄存器</strong>：向映射门铃偏移写入 32 位 <code>workSubmitToken</code>，触发 GPU 前端即刻消费。</li>\n</ol>",
+      "svg": "<svg viewBox=\"0 0 880 280\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"264\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">用户态零 ioctl 敲门热路径：严格内存序（Memory Ordering）与 WC 屏障保序时序</text>\n\n  <!-- Timeline horizontal spine -->\n  <line x1=\"48\" y1=\"138\" x2=\"836\" y2=\"138\" stroke=\"var(--border)\" stroke-width=\"2.5\"/>\n\n  <!-- Step 1 -->\n  <rect x=\"28\" y=\"54\" width=\"144\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"100\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">① 写 Pushbuffer</text>\n  <text x=\"100\" y=\"96\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">填充核函数参数与</text>\n  <text x=\"100\" y=\"113\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">方法头（WC 缓冲）</text>\n  <circle cx=\"100\" cy=\"138\" r=\"6\" fill=\"var(--primary)\"/>\n\n  <!-- Step 2 -->\n  <rect x=\"192\" y=\"156\" width=\"150\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"267\" y=\"179\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">② 写 GPFIFO 表项</text>\n  <text x=\"267\" y=\"198\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">填入 64 位基址与</text>\n  <text x=\"267\" y=\"215\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">段长（8 字节定长）</text>\n  <circle cx=\"267\" cy=\"138\" r=\"6\" fill=\"var(--success)\"/>\n\n  <!-- Step 3: Barrier -->\n  <rect x=\"360\" y=\"54\" width=\"166\" height=\"68\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.8\"/>\n  <text x=\"443\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">③ 写合并冲刷屏障</text>\n  <text x=\"443\" y=\"96\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">SFENCE / WC Flush</text>\n  <text x=\"443\" y=\"113\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">确保数据全局可见！</text>\n  <circle cx=\"443\" cy=\"138\" r=\"7\" fill=\"var(--warning)\"/>\n\n  <!-- Step 4 -->\n  <rect x=\"544\" y=\"156\" width=\"144\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"616\" y=\"179\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">④ 写 USERD GP_PUT</text>\n  <text x=\"616\" y=\"198\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单原子 32 位写操作</text>\n  <text x=\"616\" y=\"215\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">发布新尾指针</text>\n  <circle cx=\"616\" cy=\"138\" r=\"6\" fill=\"var(--primary)\"/>\n\n  <!-- Step 5 -->\n  <rect x=\"706\" y=\"54\" width=\"148\" height=\"68\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"780\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">⑤ MMIO 敲 Doorbell</text>\n  <text x=\"780\" y=\"96\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">写 WorkSubmitToken</text>\n  <text x=\"780\" y=\"113\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">触发 GPU 立即拉取</text>\n  <circle cx=\"780\" cy=\"138\" r=\"7\" fill=\"var(--error)\"/>\n\n  <!-- Danger Callout -->\n  <rect x=\"28\" y=\"236\" width=\"826\" height=\"26\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.10\" stroke=\"var(--error)\" stroke-width=\"1\"/>\n  <text x=\"441\" y=\"253\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">致命禁忌：若省略步骤 ③ 冲刷屏障，MMIO 门铃可能先于 WC 缓存到达 GPU，导致 PBDMA 读到陈旧或全零指令触发硬件异常！</text>\n</svg>",
+      "svg_caption": "图 2.2-2：用户态零 ioctl 敲门热路径五步保序时序与写合并缓冲区冲刷屏障防乱序机理"
+    },
+    {
+      "badge": "原理 4 · PBDMA 消费闭环与 BAR1 门铃演进",
+      "title": "GPU 侧 PBDMA 两级拉取、地址空间铁律与 Hopper+ BAR1 门铃跃迁",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>当 Doorbell 敲门信号抵达 GPU Host 前端后，硬件引擎调度器（ESCHED）将目标通道从空闲态切换为就绪态并交给对应的<strong>推送缓冲 DMA 单元（PBDMA）</strong>。PBDMA 首先从通道的 RAMFC（通道前端上下文）载入 GPFIFO 基址、容量与上一次停驻位置，随后自动进入全硬件驱动的<strong>两级预取流水线</strong>：对比本地缓存的 <code>GP_GET</code> 与 USERD 中最新的 <code>GP_PUT</code>，先通过一次 DMA 批量拉取若干条 8 字节 GPFIFO 表项存入片上小缓存；再依据每个表项的 64 位虚拟基址与长度，通过 GPU MMU 翻译地址后发起第二次 DMA，将变长 Pushbuffer 命令流连续灌入片上方法解析管线，解包后按子通道路由派发给 GR 或 Async CE 引擎，并异步回写最新的 <code>GP_GET</code> 到 USERD。</p>\n<p>在开源驱动真实代码中，有两项与硬件微架构紧密咬合的高级工程机制极易在深度面试和生产排障中被问及：</p>\n<ul>\n  <li><strong>USERD 与队列驻留空间铁律（Hopper+ 校验）</strong>：Pushbuffer 和 GPFIFO 既可以分配在主机锁页系统内存（Sysmem，经 PCIe 拉取，适合高频 CPU 写入）也可以分配在显存（Vidmem，如常驻 CUDA Graph 命令段以节省 PCIe 流量）。但硬件严禁出现“<strong>USERD 放在主机 Sysmem，而 GPFIFO 或 Pushbuffer 却放在 GPU 显存 Vidmem</strong>”的倒挂组合！因为当 CPU 先通过 BAR1 写显存中的 GPFIFO 再写主机内存的 USERD 时，PCIe 通路与主机内存通路之间缺乏天然硬件保序关系，极易引发同步竞争。内核 HAL（如 Hopper 的地址空间检查函数）会在通道分配阶段直接拒绝此类非法配置。</li>\n  <li><strong>从 BAR0 门铃到 Hopper+ BAR1 门铃（<code>SYSCOH_OVER_BAR1</code>）的架构跃迁</strong>：在早期的 Volta/Turing/Ampere 架构中，用户态门铃页映射自 BAR0 寄存器空间（<code>pRegVF</code>）。由于显存写入走 BAR1 通路、敲门走 BAR0 通路，跨 BAR 的 PCIe 写事务在硬件交换网络中不保证先后次序，内核在关键路径不得不插入昂贵的 BAR1 读回或全局系统内存屏障（<code>sysmembar</code>）来强行对齐。从 Hopper 架构开始，NVIDIA 在 BAR1 地址空间中专门开辟了具备系统一致性嗅探属性的虚拟功能门铃页（<code>pBar1VF</code>），让显存数据写与 Doorbell 敲门走在完全同一条 BAR1 通路上，天然借由 PCIe 同通道强写序消除额外停顿；同时在机密计算（TDISP）禁用 BAR1 或无 BAR1 的一致性互联平台（如 Grace-Hopper）上，驱动又能在构造 <code>UserModeApi</code> 时无缝自动回退到 BAR0 门铃，兼顾极致性能与全平台兼容。</li>\n</ul>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n  <thead><tr><th>门铃实现路径</th><th>底层内存描述符</th><th>与显存/USERD 保序机制</th><th>适用平台与回退策略</th></tr></thead>\n  <tbody>\n    <tr><td><strong>BAR0 寄存器门铃</strong></td><td><code>pRegVF</code>（寄存器地址空间）</td><td>跨 BAR 写需依赖显式 <code>sysmembar</code> 或读冲刷</td><td>Volta/Turing/Ampere 默认；Hopper+ 在 BAR1 禁用或 TDISP 场景自动回退</td></tr>\n    <tr><td><strong>Hopper+ BAR1 门铃</strong></td><td><code>pBar1VF</code> / <code>pBar1PrivVF</code>（<code>SYSCOH_OVER_BAR1</code>）</td><td>与 BAR1 显存写入同通道天然强保序，消除跨 BAR 停顿</td><td>Hopper / Blackwell 独立 PCIe 卡首选用户态与内核敲门路径</td></tr>\n    <tr><td><strong>GSP 内部门铃</strong></td><td>内部通道门铃寄存器</td><td>GSP 固件片上本地直写，无须绕道 PCIe</td><td>GSP 固件自身管理维护通道提交工作时启用</td></tr>\n  </tbody>\n</table></div>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "原理 5 · 跨平台提交架构对决",
+      "title": "横向对决：NVIDIA 两级 GPFIFO + Pushbuffer vs 华为昇腾单级定长 SQE + CQ 双环",
+      "k_ids": [
+        "K6"
+      ],
+      "body_html": "<p>对比 NVIDIA GPU 与华为昇腾（Ascend）Stars 架构在底层命令提交环上的设计抉择，能够让我们真正吃透异构芯片前端设计的本质权衡：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n  <thead><tr><th>架构维度</th><th>NVIDIA 两级提交（GPFIFO + Pushbuffer）</th><th>华为昇腾单级提交（Stars SQ + CQ 双环）</th></tr></thead>\n  <tbody>\n    <tr><td><strong>环形队列结构</strong></td><td>两级解耦：GPFIFO（定长 8B 指针环）→ Pushbuffer（任意变长命令流段）</td><td>单级定长：硬件 SQ 环内直接存放固定 <strong>64 字节</strong>任务描述符（SQE），核函数超长参数区通过地址指针外置 HBM</td></tr>\n    <tr><td><strong>硬件拉取次数</strong></td><td>2 次解引用（PBDMA 先抓 GPFIFO，再按指针二次 DMA 拉取 Pushbuffer）</td><td>1 次顺序预取（Stars 硬件按 SQ Head 顺序突发拉取 64B 缓存行对齐的 SQE，控制面译码流水线极短）</td></tr>\n    <tr><td><strong>静态图重放方式</strong></td><td>极简零拷贝：只需向 GPFIFO 写少数 8B 指针即可重放常驻 Pushbuffer 整图</td><td>借助 <strong>ACLGraph / 静态模型下沉（MODEL_EXECUTE）</strong> 与设备侧维护任务序列，避免 Host 逐条重填 SQE</td></tr>\n    <tr><td><strong>进度回收机制</strong></td><td>PBDMA 将消费指针 <code>GP_GET</code> 静默写回 USERD 控制页（无独立完成环，精细同步靠内存信号量）</td><td>独立的硬件<strong>完成队列（CQ）</strong>：Stars 每执行完任务向 CQ 写入完成项 CQE，支持中断或主机轮询精确回溯异常 TaskID</td></tr>\n    <tr><td><strong>零陷入敲门共性</strong></td><td colspan=\"2\">二者均恪守“共享无锁环形队列 + 写屏障刷出缓存 + 写硬件 Doorbell 推进尾指针”的异构控制面第一性原理</td></tr>\n  </tbody>\n</table></div>\n<div class=\"tb-callout tint-primary\"><strong>架构师总结：</strong>NVIDIA 用“多一次 GPFIFO 指针解引用”的微小前端代价，换来了对超长图形/计算方法流与分散内存段零拷贝拼接（特别是 CUDA Graph 整图重放）的极致灵活性；华为昇腾则选择“64 字节定长 SQE + 独立 CQ 完成环”，换来了硬件 Stars 调度器极简高效的一级预取译码与精细到单 Task 的硬件异常回溯能力。</div>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "用户态零 ioctl 核函数发射：两级提交与 Doorbell 敲门 5 步动态推演",
+    "subtitle": "追踪一次核函数发射在 Pushbuffer、GPFIFO、USERD、WC 写合并缓存与 GPU PBDMA 之间的完整状态迁移。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 队列初始化态",
+        "title": "RAMFC 绑定 GPFIFO 基址与对数容量，USERD 双指针归零",
+        "desc": "通道创建时，内核将 GPFIFO 虚拟基址（0x7F00_0000）与槽位对数（log2(4)=2）写入 RAMFC，开启 USERD 自动回写，并把 BAR1 门铃页映射进用户态地址空间。此时队列为空（GP_PUT = GP_GET = 0）。",
+        "status_line": "队列状态：空态（GP_PUT = 0, GP_GET = 0）｜ 已挂起待执行条目 = 0",
+        "metrics": [
+          {
+            "label": "GP_PUT / GP_GET",
+            "value": "0 / 0",
+            "tone": "primary"
+          },
+          {
+            "label": "系统调用（ioctl）",
+            "value": "0 次 (初始化已完成)",
+            "tone": "success"
+          },
+          {
+            "label": "PBDMA 状态",
+            "value": "休眠空闲",
+            "tone": "warning"
+          }
+        ],
+        "points": [
+          "GPFIFO 槽位数必须为 2 的幂次，RAMFC 中仅需存其对数值（LIMIT2 = log2(N)）。",
+          "初始化完毕后，内核向用户态返回专属的 32 位 workSubmitToken 与映射好的 USERD/Doorbell 地址。",
+          "后续数百万次核函数发射全在用户态完成，彻底告别内核陷入。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：初始化 RAMFC、GPFIFO 环与用户态 Doorbell 映射</text>\n\n  <rect x=\"22\" y=\"48\" width=\"236\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"140\" y=\"70\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">RAMFC 通道前端控制块</text>\n  <text x=\"140\" y=\"90\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">GP_BASE = 0x7F00_0000（4 槽位）</text>\n  <text x=\"140\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">USERD_WRITEBACK = ENABLE</text>\n\n  <rect x=\"278\" y=\"48\" width=\"240\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"398\" y=\"70\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">用户态映射控制面</text>\n  <text x=\"398\" y=\"90\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">USERD: GP_PUT=0, GP_GET=0</text>\n  <text x=\"398\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">BAR1 Doorbell 页已 mmap 就绪</text>\n\n  <rect x=\"22\" y=\"140\" width=\"496\" height=\"76\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"270\" y=\"162\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">GPFIFO 环形队列（容量 4 槽位 · 空态 GP_PUT == GP_GET == 0）</text>\n  <rect x=\"44\" y=\"174\" width=\"102\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"95\" y=\"193\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">槽 0（空）</text>\n  <rect x=\"160\" y=\"174\" width=\"102\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"211\" y=\"193\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">槽 1（空）</text>\n  <rect x=\"276\" y=\"174\" width=\"102\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"327\" y=\"193\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">槽 2（空）</text>\n  <rect x=\"392\" y=\"174\" width=\"102\" height=\"30\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"443\" y=\"193\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">槽 3（空）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 装配 Pushbuffer",
+        "title": "CPU 在用户态写入变长 Pushbuffer 命令段（128 字节）",
+        "desc": "应用程序调用核函数发射。CUDA 用户态驱动从空闲命令段池划出 0x7F10_2000 起的 128 字节，依次写入 PB Header（Subch=0, INC 模式）、网格/块尺寸、参数指针以及 LAUNCH_DMA 启动方法。",
+        "status_line": "队列状态：Pushbuffer 已组装（128B 仍在 CPU WC 缓冲内），GPU 尚无任何感知",
+        "metrics": [
+          {
+            "label": "Pushbuffer 段长",
+            "value": "128 Bytes",
+            "tone": "primary"
+          },
+          {
+            "label": "GP_PUT / GP_GET",
+            "value": "0 / 0（未发布）",
+            "tone": "warning"
+          },
+          {
+            "label": "系统调用（ioctl）",
+            "value": "0 次 ✓",
+            "tone": "success"
+          }
+        ],
+        "points": [
+          "Pushbuffer 承载全部变长参数，避免挤占定长环形队列空间。",
+          "此时写入停留在 CPU 写合并（WC）缓冲区中以便合并突发写，尚未刷向主存。",
+          "因为 GP_PUT 尚未前进且未敲门铃，GPU 绝不会提前读取半成品指令。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：CPU 用户态装配变长 Pushbuffer 命令段（零陷入内核）</text>\n\n  <rect x=\"22\" y=\"50\" width=\"496\" height=\"96\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"270\" y=\"72\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Pushbuffer 内存段（基址 0x7F10_2000 · 总长 128 字节）</text>\n  <rect x=\"36\" y=\"84\" width=\"144\" height=\"48\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"108\" y=\"104\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">PB Header (4B)</text>\n  <text x=\"108\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Subch=0 · INC · 31词</text>\n\n  <rect x=\"192\" y=\"84\" width=\"152\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"268\" y=\"104\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">网格与核参数区</text>\n  <text x=\"268\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Grid/Block/ArgPtr</text>\n\n  <rect x=\"356\" y=\"84\" width=\"148\" height=\"48\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"430\" y=\"104\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">LAUNCH_DMA 方法</text>\n  <text x=\"430\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">触发 QMD 网格发射</text>\n\n  <rect x=\"22\" y=\"160\" width=\"496\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"183\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">当前状态：数据尚位于 CPU 写合并（WC）缓冲区，GPFIFO 与 GP_PUT 均未变动</text>\n  <text x=\"270\" y=\"203\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">GPU 侧此时完全无感知（零 PCIe 事务触发）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 填 GPFIFO 与冲刷屏障",
+        "title": "写入 GPFIFO[0] 8 字节指针并执行 WC 冲刷屏障（SFENCE）",
+        "desc": "用户态驱动向 GPFIFO 槽位 0 写入一条 8 字节定长指针项（段基址 0x7F10_2000 + 长度 128B），随即立刻执行 CPU 写合并缓冲区冲刷屏障，确保全部命令段与 GPFIFO 描述符都已全局落盘可见。",
+        "status_line": "保序关键点：WC 缓冲区已彻底排空，Pushbuffer 与 GPFIFO[0] 对 GPU PCIe 读取完全可见",
+        "metrics": [
+          {
+            "label": "GPFIFO 已填槽位",
+            "value": "槽 0（8 Bytes）",
+            "tone": "primary"
+          },
+          {
+            "label": "WC 写合并屏障",
+            "value": "已冲刷 ✓",
+            "tone": "success"
+          },
+          {
+            "label": "乱序读取风险",
+            "value": "已消除 ✓",
+            "tone": "success"
+          }
+        ],
+        "points": [
+          "无论本段 Pushbuffer 是 128B 还是 64KB 整张静态图，在 GPFIFO 中均仅占 8 字节。",
+          "写合并屏障是防止 MMIO 敲门“弯道超车”的绝对生命线，缺失会导致硬件读到陈旧数据。",
+          "此时 GPFIFO[0] 数据已就绪，只差一步更新指针与敲门即可发布。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：写入 GPFIFO 槽 0 指针项 + 执行 WC 写合并冲刷屏障</text>\n\n  <rect x=\"22\" y=\"48\" width=\"496\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"270\" y=\"70\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">GPFIFO 环形队列（槽 0 已写入 8 字节描述符）</text>\n  <rect x=\"38\" y=\"82\" width=\"174\" height=\"38\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.18\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"125\" y=\"106\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">[0] 0x7F10_2000 | 128B</text>\n  <rect x=\"224\" y=\"82\" width=\"84\" height=\"38\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"266\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">[1] 空</text>\n  <rect x=\"320\" y=\"82\" width=\"84\" height=\"38\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"362\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">[2] 空</text>\n  <rect x=\"416\" y=\"82\" width=\"84\" height=\"38\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"458\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">[3] 空</text>\n\n  <rect x=\"22\" y=\"148\" width=\"496\" height=\"70\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"270\" y=\"173\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">关键保序动作：osFlushCpuWriteCombineBuffer（SFENCE）</text>\n  <text x=\"270\" y=\"196\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">强制将 Pushbuffer 与 GPFIFO[0] 全部刷出至主机内存 / 一致性域</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 推 GP_PUT 并敲门铃",
+        "title": "推进 USERD GP_PUT=1，用户态直写 BAR1 Doorbell 令牌",
+        "desc": "CPU 先以原子 32 位写操作将 USERD 中的 GP_PUT 从 0 更新为 1，随后直接向映射在用户态的 BAR1 VF Doorbell 偏移写入 32 位 workSubmitToken（高位为 RunlistID=0，低位为 ChID=4），硬件前端在百纳秒内即被唤醒。",
+        "status_line": "提交完成：CPU 发射函数已立即返回！GPU Host 正在解码 Token 唤醒 ChID=4",
+        "metrics": [
+          {
+            "label": "GP_PUT / GP_GET",
+            "value": "1 / 0 (待拉取=1)",
+            "tone": "warning"
+          },
+          {
+            "label": "Doorbell 令牌",
+            "value": "(RL=0 | ChID=4)",
+            "tone": "primary"
+          },
+          {
+            "label": "发射 CPU 耗时",
+            "value": "~0.3 μs（零 ioctl）",
+            "tone": "success"
+          }
+        ],
+        "points": [
+          "在 Hopper+ 架构上，BAR1 门铃与显存写同走一条 PCIe 通路，免去了跨 BAR 停顿开销。",
+          "Doorbell 写是一笔 Posted Write，CPU 发出后无需等待 GPU 执行完即可立刻返回执行下一条语句。",
+          "Token 显式携带 RunlistID 和 ChID，使 GPU 调度器无需查表就能直接激活目标通道。"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：推进 USERD GP_PUT=1 并用户态直写 BAR1 Doorbell</text>\n\n  <rect x=\"22\" y=\"54\" width=\"218\" height=\"82\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"131\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">USERD 控制页更新</text>\n  <text x=\"131\" y=\"102\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">GP_PUT: 0 → 1</text>\n  <text x=\"131\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">GP_GET 仍为 0（1 项待消费）</text>\n\n  <line x1=\"242\" y1=\"95\" x2=\"292\" y2=\"95\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"298\" y=\"54\" width=\"220\" height=\"82\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"408\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">BAR1 VF Doorbell MMIO 写</text>\n  <text x=\"408\" y=\"101\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Token = (Runlist=0 | ChID=4)</text>\n  <text x=\"408\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单条 32 位 Posted Write（~0.2 μs）</text>\n\n  <rect x=\"22\" y=\"152\" width=\"496\" height=\"66\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"270\" y=\"177\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">全程零系统调用（0 次 ioctl / 0 次上下文切换）！</text>\n  <text x=\"270\" y=\"199\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">GPU Host 前端解码 Token 立即定位 Runlist 0 中的 ChID=4 为待运行态</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · PBDMA 拉取与回写闭环",
+        "title": "PBDMA 两级 DMA 拉取并派发 GR，自动回写 GP_GET=1 释放槽位",
+        "desc": "PBDMA 对比发现 GP_GET(0) != GP_PUT(1)，自动发起第一次 DMA 抓取 GPFIFO[0]，解析出 0x7F10_2000 后发起第二次 DMA 拉取 128B Pushbuffer，解码后将网格派发给 SM 阵列，并将最新进度 GP_GET=1 写回 USERD。",
+        "status_line": "闭环完成：GP_PUT == GP_GET == 1，GPFIFO 槽位 0 安全回收，核函数已在 SM 上全速运行",
+        "metrics": [
+          {
+            "label": "GP_PUT / GP_GET",
+            "value": "1 / 1（已追平）",
+            "tone": "success"
+          },
+          {
+            "label": "DMA 拉取层级",
+            "value": "2 级（GPFIFO→PB）",
+            "tone": "primary"
+          },
+          {
+            "label": "槽位回收方式",
+            "value": "硬件自动回写 ✓",
+            "tone": "success"
+          }
+        ],
+        "points": [
+          "硬件开启 USERD_WRITEBACK 后静默写回 GP_GET，用户态无锁即可感知槽位释放。",
+          "当队列满（(GP_PUT + 1) & 3 == GP_GET）时，用户态自旋等待 GP_GET 推进，避免覆盖未消费槽位。",
+          "多条通道并发敲门后如何共享同一物理引擎？下一节我们将揭开 Runlist 与 TSG 时间片轮转的奥秘！"
+        ],
+        "svg": "<svg viewBox=\"0 0 540 240\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"528\" height=\"228\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"270\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：PBDMA 异步两级拉取、派发 GR 引擎并回写 GP_GET=1</text>\n\n  <rect x=\"20\" y=\"54\" width=\"146\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"93\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">① DMA 抓 GPFIFO[0]</text>\n  <text x=\"93\" y=\"99\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">发现 GP_GET(0) !=</text>\n  <text x=\"93\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">GP_PUT(1)</text>\n  <text x=\"93\" y=\"135\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">取得段基址与 128B</text>\n\n  <line x1=\"168\" y1=\"99\" x2=\"194\" y2=\"99\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"198\" y=\"54\" width=\"148\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"272\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">② 拉取 Pushbuffer</text>\n  <text x=\"272\" y=\"99\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">PBDMA 经 PCIe 拉取</text>\n  <text x=\"272\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析 Header 与方法</text>\n  <text x=\"272\" y=\"135\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">派发给 GR SM 阵列</text>\n\n  <line x1=\"348\" y1=\"99\" x2=\"374\" y2=\"99\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"378\" y=\"54\" width=\"142\" height=\"90\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"449\" y=\"77\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">③ 回写 USERD</text>\n  <text x=\"449\" y=\"101\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">GP_GET: 0 → 1</text>\n  <text x=\"449\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">槽位 0 正式释放</text>\n  <text x=\"449\" y=\"137\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">可供 CPU 复用</text>\n\n  <rect x=\"20\" y=\"160\" width=\"500\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"270\" y=\"183\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">闭环完成：CPU 读 USERD GP_GET 即可感知槽位回收，无需加锁或查内核</text>\n  <text x=\"270\" y=\"203\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">总发射延迟由内核 ioctl 的数微秒压缩至亚微秒级 ✓</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面我们直接精读 NVIDIA 官方开源驱动（open-gpu-kernel-modules）的真实代码，逐行核对用户态门铃页（UserModeApi）的 BAR1/BAR0 自动切换逻辑、Work Submit Token 位域编码与写合并冲刷敲门流程，以及 Hopper RAMFC 对 GPFIFO 和地址空间的严格编程。",
+    "dictionary": [
+      {
+        "concept": "用户态门铃页映射对象",
+        "symbol": "UserModeApi / usrmodeConstruct_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/usermode_api.c",
+        "note": "为客户端构造可 mmap 至用户态的门铃内存描述符，支持 Hopper+ BAR1 VF 门铃与 BAR0 自动回退。"
+      },
+      {
+        "concept": "工作提交令牌位域编码",
+        "symbol": "kfifoGenerateWorkSubmitTokenHal_GA100",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/ampere/kernel_fifo_ga100.c",
+        "note": "将通道所属的 runlistId 与 chId 按硬件位域拼接为 32 位 workSubmitToken。"
+      },
+      {
+        "concept": "门铃敲门与写合并冲刷",
+        "symbol": "kfifoUpdateUsermodeDoorbell_IMPL / kfifoRingChannelDoorbell_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo.c",
+        "note": "先冲刷 CPU 写合并缓存，必要时发 sysmembar，再向 NVC361_NOTIFY_CHANNEL_PENDING 写令牌。"
+      },
+      {
+        "concept": "通道前端上下文初始化",
+        "symbol": "kfifoSetupRamfc_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo.c",
+        "note": "清零 RAMFC 并配置 GPFIFO、PB Header、USERD 回写、ChID、VEID 及总线刷写。"
+      },
+      {
+        "concept": "RAMFC GPFIFO 编程与空间校验",
+        "symbol": "kfifoWriteRamfcGpfifo_GH100 / kfifoCheckChannelAllocAddrSpaces_GH100",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/hopper/kernel_fifo_gh100.c",
+        "note": "将 GPFIFO 64 位基址与 log2(条目数) 写入 RAMFC，并拦截 USERD(Sysmem) + GPFIFO/PB(Vidmem) 倒挂组合。"
+      },
+      {
+        "concept": "USERD 读写指针诊断转储",
+        "symbol": "kfifoDumpUserd_TU102",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/turing/kernel_fifo_tu102.c",
+        "note": "在故障诊断时直接读取 USERD 页中的 GP_PUT / GP_GET 与 PUT / GET 快照。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "源码 1：用户态门铃页 BAR1/BAR0 映射",
+        "title": "usrmodeConstruct_IMPL —— 把 GPU Doorbell 页安全映射进用户态地址空间",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/usermode_api.c",
+        "lines": "L34-L117",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>为了让 CUDA 用户态驱动在发射核函数时彻底绕过内核 <code>ioctl</code>，内核必须在初始化阶段将一块仅暴露门铃与时间戳等安全寄存器的硬件页（<code>UserModeApi</code>）映射给用户进程，既保证亚微秒敲门，又严防用户态篡改芯片其他特权寄存器。</p><p><strong>输入前提与核心控制流：</strong>构造器首先默认指向 BAR0 寄存器虚拟功能页 <code>pKernelFifo-&gt;pRegVF</code>。如果客户端申请的是 <code>HOPPER_USERMODE_A</code> 及以上类别并请求启用 BAR1 门铃映射（<code>bBar1Mapping</code>），驱动会依次执行三层安全与硬件能力检查：① 若机密计算 TDISP 禁用了 IDE 流量或剥离了 BAR1，强制退回 BAR0 门铃；② 若请求了特权映射（<code>bPrivMapping</code>），必须具备内核特权级，否则返回 <code>NV_ERR_INSUFFICIENT_PERMISSIONS</code>；③ 若平台禁用 BAR1（如 Grace-Hopper 一致性平台），同样透明回退至 BAR0 CPU 映射。最终根据结果选用 <code>pBar1VF</code> 或 <code>pRegVF</code> 完成通用内存对象构造。</p>",
+        "code": "// 片段节选自 open-gpu-kernel-modules/.../fifo/usermode_api.c (L42-L117)\nMemory                      *pMemory      = staticCast(pUserModeApi, Memory);\nOBJGPU                      *pGpu         = pMemory->pGpu;\nKernelFifo                  *pKernelFifo  = GPU_GET_KERNEL_FIFO(pGpu);\nNV_HOPPER_USERMODE_A_PARAMS *pAllocParams = (NV_HOPPER_USERMODE_A_PARAMS*) pParams->pAllocParams;\nNvU32                        hClass       = pCallContext->pResourceRef->externalClassId;\nNvBool                       bBar1Mapping = NV_FALSE;\nNvBool                       bPrivMapping = NV_FALSE;\n// 默认选用传统 BAR0 寄存器虚拟功能页（pRegVF）作为门铃映射目标\nMEMORY_DESCRIPTOR           *pMemDesc     = pKernelFifo->pRegVF;\nNvU32                        memClassId   = NV01_MEMORY_LOCAL_PRIVILEGED;\n\n// 1. Hopper 及以上架构允许客户端申请性能更高的 BAR1 门铃页映射\nif (hClass >= HOPPER_USERMODE_A && pAllocParams != NULL)\n{\n    bBar1Mapping = pAllocParams->bBar1Mapping;\n    bPrivMapping = pAllocParams->bPriv;\n}\n\n// 2. 机密计算安全守卫：若 TDISP 禁用了 BAR1 流量，强制安全回退至 BAR0 门铃\nif (tdispmgrIsTdispIdeTrafficDisabled(pGpu, pTdispMgr) ||\n    tdispmgrIsBar1Disabled(pGpu, pTdispMgr))\n{\n    bBar1Mapping = NV_FALSE;\n    bPrivMapping = NV_FALSE;\n}\n\n// 3. 权限校验：特权门铃页（bPrivMapping）严禁普通用户态进程申请\nNV_CHECK_OR_RETURN(LEVEL_ERROR,\n    !bPrivMapping || pCallContext->secInfo.privLevel >= RS_PRIV_LEVEL_KERNEL,\n    NV_ERR_INSUFFICIENT_PERMISSIONS);\n\n// 4. 在无 BAR1 的一致性互联平台（如 Grace-Hopper），CPU 映射透明回退到 BAR0\nif (kbusIsBar1Disabled(GPU_GET_KERNEL_BUS(pGpu)) ||\n    pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM))\n{\n    bBar1Mapping = NV_FALSE;\n}\n\n// 5. 若允许 BAR1 门铃，切换至具备系统一致性属性的 BAR1 VF 页（pBar1VF）\nif (bBar1Mapping)\n{\n    pMemDesc   = bPrivMapping ? pKernelFifo->pBar1PrivVF : pKernelFifo->pBar1VF;\n    memClassId = NV01_MEMORY_SYSTEM;\n}\n\n// 6. 构造可被用户态 mmap 映射的内存资源对象并增加引用计数\nNV_CHECK_OK_OR_RETURN(LEVEL_ERROR,\n    memConstructCommon(pMemory, memClassId, 0, pMemDesc, 0, NULL,\n                       0, 0, 0, 0, NVOS32_MEM_TAG_NONE, NULL));\nmemdescAddRef(pMemDesc);"
+      },
+      {
+        "tab_label": "源码 2：WorkSubmitToken 编码与 WC 冲刷敲门",
+        "title": "kfifoGenerateWorkSubmitTokenHal_GA100 & kfifoUpdateUsermodeDoorbell_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo.c",
+        "lines": "L4180-L4211 (及 arch/ampere/kernel_fifo_ga100.c L178-L215)",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>全卡拥有多条引擎 Runlist 和数千条物理通道，如何在单次 32 位 MMIO 写操作中就把“目标引擎环 + 目标通道号”一次性精准送达 GPU 前端，同时杜绝 CPU 写合并缓存与跨 BAR 写事务引发的乱序灾难？</p><p><strong>核心控制流：</strong>首先在 <code>kfifoGenerateWorkSubmitTokenHal_GA100</code> 中，驱动确认通道已锁定 Runlist 后，利用位域宏将 <code>runlistId</code> 与 <code>chId</code> 拼接成一个 32 位无符号整数 <code>workSubmitToken</code>。到了真正敲门的 <code>kfifoUpdateUsermodeDoorbell_IMPL</code> 中，第一条可执行语句就是 <code>osFlushCpuWriteCombineBuffer()</code> 强制排空写合并缓冲；紧接着判断是否已映射 BAR1 门铃页 <code>pMmioVfMap</code>——若已映射则直接用 <code>MEM_WR32</code> 向 <code>NVC361_NOTIFY_CHANNEL_PENDING</code> 偏移写入令牌；若尚在初始化期被迫走 BAR0 门铃而硬件启用了 BAR1 门铃能力，则先发送 <code>kbusSendSysmembarSingle</code> 屏障再写 BAR0 寄存器，滴水不漏地守住内存序。</p>",
+        "code": "// 片段 A：Token 位域拼接 (open-gpu-kernel-modules/.../fifo/arch/ampere/kernel_fifo_ga100.c L202-L212)\nrunlistId = kchannelGetRunlistId(pKernelChannel);\n// 将运行列表号（RUNLIST_ID）与通道号（VECTOR = chId）拼装进同一个 32 位门铃令牌\nval = FLD_SET_DRF_NUM(_CTRL, _VF_DOORBELL, _RUNLIST_ID, runlistId, val);\nval = FLD_SET_DRF_NUM(_CTRL, _VF_DOORBELL, _VECTOR,     chId,      val);\n*pGeneratedToken = val;\n\n// 片段 B：冲刷写合并缓存并敲响 Doorbell (open-gpu-kernel-modules/.../fifo/kernel_fifo.c L4180-L4211)\nNV_STATUS\nkfifoUpdateUsermodeDoorbell_IMPL\n(\n    OBJGPU     *pGpu,\n    KernelFifo *pKernelFifo,\n    NvU32       workSubmitToken\n)\n{\n    // 门铃寄存器在 VF 页内的固定偏移量\n    const NvU32 workSubmitOffset = NVC361_NOTIFY_CHANNEL_PENDING;\n\n    // 关键保序铁律：敲门前必须冲刷 CPU 写合并（WC）缓冲区，确保 PB 与 GPFIFO 已全局落盘！\n    osFlushCpuWriteCombineBuffer();\n\n    // 若 BAR1 VF 门铃尚未映射（如休眠恢复早期），回退使用 BAR0 写寄存器\n    if (pKernelFifo->pMmioVfMap == NULL)\n    {\n        if (pKernelFifo->bUseBar1Doorbell)\n        {\n            // 跨 BAR 通路可能乱序：显式下发 sysmembar 系统内存屏障强行对齐写序\n            NV_ASSERT_OK_OR_RETURN(kbusSendSysmembarSingle(pGpu, GPU_GET_KERNEL_BUS(pGpu)));\n        }\n        // 通过 BAR0 写 32 位令牌唤醒 GPU 前端\n        GPU_REG_WR32(pGpu, workSubmitOffset + pKernelFifo->vfPageOffset, workSubmitToken);\n    }\n    else\n    {\n        // 热路径首选：直接向 BAR1 映射的 Doorbell 偏移写入 32 位令牌，与显存写天然同通道保序\n        MEM_WR32(&pKernelFifo->pMmioVfMap[workSubmitOffset], workSubmitToken);\n    }\n    return NV_OK;\n}"
+      },
+      {
+        "tab_label": "源码 3：RAMFC GPFIFO 编程与地址空间校验",
+        "title": "kfifoWriteRamfcGpfifo_GH100 & kfifoCheckChannelAllocAddrSpaces_GH100",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/hopper/kernel_fifo_gh100.c",
+        "lines": "L51-L66 & L599-L621",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>GPU 前端 PBDMA 在收到 Doorbell 令牌后，如何知道目标通道的 GPFIFO 环位于显存/内存的哪个地址、一共有多少个槽位、以及初始读写指针从何处起步？同时驱动如何在创建期就拦截可能引发 PCIe 与主存乱序竞争的危险驻留组合？</p><p><strong>核心控制流：</strong>在通道分配阶段，<code>kfifoCheckChannelAllocAddrSpaces_GH100</code> 率先把关：一旦检测到 <code>USERD</code> 位于系统内存（<code>ADDR_SYSMEM</code>）而 <code>PushBuffer</code> 或 <code>GPFIFO</code> 却放在显存（<code>ADDR_FBMEM</code>），立即返回 <code>NV_ERR_NOT_SUPPORTED</code> 拒绝构造，从根源杜绝跨通路保序漏洞。随后 <code>kfifoSetupRamfc_IMPL</code> 调用 <code>kfifoWriteRamfcGpfifo_GH100</code>，将 64 位 GPFIFO 虚拟基址拆成低/高 32 位写入 <code>NV_RAMFC_GP_BASE</code> 与 <code>GP_BASE_HI</code>，把条目数的以 2 为底对数 <code>nvLogBase2(gpFifoEntries)</code> 写入 <code>NV_RAMFC_GP_INFO</code>，并将 <code>GP_PUT</code> 与 <code>GP_GET</code> 初始化清零，最后在 <code>kfifoSetupRamfc_IMPL</code> 末尾开启 <code>USERD_WRITEBACK</code> 并刷出显存写入缓冲。</p>",
+        "code": "// 片段节选自 open-gpu-kernel-modules/.../fifo/arch/hopper/kernel_fifo_gh100.c (L51-L66, L599-L621)\n// 1. 地址空间驻留保序校验：严禁 USERD 在 Sysmem 而 GPFIFO/Pushbuffer 在 Vidmem\nNV_STATUS\nkfifoCheckChannelAllocAddrSpaces_GH100\n(\n    KernelFifo       *pKernelFifo,\n    NV_ADDRESS_SPACE  userdAddrSpace,\n    NV_ADDRESS_SPACE  pushBuffAddrSpace,\n    NV_ADDRESS_SPACE  gpFifoAddrSpace\n)\n{\n    if ((userdAddrSpace == ADDR_SYSMEM) &&\n        ((pushBuffAddrSpace == ADDR_FBMEM || gpFifoAddrSpace == ADDR_FBMEM)))\n    {\n        // 避免写显存队列与写主存 GP_PUT 走不同物理通路产生硬件保序竞态\n        return NV_ERR_NOT_SUPPORTED;\n    }\n    return NV_OK;\n}\n\n// 2. 向通道实例块的 RAMFC 区写入 GPFIFO 基址、2 的幂次容量对数及初始零指针\nvoid\nkfifoWriteRamfcGpfifo_GH100\n(\n    OBJGPU        *pGpu,\n    KernelFifo    *pKernelFifo,\n    NvU8          *pInstMem,\n    NvU64         gpFifoOffset,\n    NvU32         gpFifoEntries\n)\n{\n    // 校验基址对齐后，分别写入 64 位 GPFIFO 虚拟基址的低 32 位与高 32 位\n    NV_ASSERT(FLD_TEST_DRF(_PBDMA, _GP_BASE, _RSVD, _ZERO, NvU64_LO32(gpFifoOffset)));\n    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_BASE), NvU64_LO32(gpFifoOffset));\n    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_BASE_HI),\n             DRF_NUM(_PBDMA, _GP_BASE_HI, _OFFSET, NvU64_HI32(gpFifoOffset)));\n\n    // 写入 log2(gpFifoEntries)，硬件据此用极简位掩码实现定长环形回绕\n    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_INFO),\n             DRF_NUM(_PBDMA, _GP_INFO, _LIMIT2, nvLogBase2(gpFifoEntries) |\n             DRF_NUM(_PBDMA, _GP_INFO, _PB_SEGMENT_EXTENDED_BASE, 0)));\n\n    // 初始化硬件视角的 GPFIFO 生产指针与消费指针均为 0（空环状态）\n    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_PUT), 0);\n    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_GET), 0);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "c22_tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在大模型推理热路径中，CUDA 运行时每发射一个核函数都必须发起一次 Linux ioctl 系统调用，请求内核驱动把指令写入 GPU。",
+        "ans": "F",
+        "ok": "判断正确！热路径完全在用户态写 Pushbuffer/GPFIFO 并直写映射好的 Doorbell 门铃页，零 ioctl 陷入。",
+        "bad": "概念错误：每次核函数发射若都走 ioctl 会引入数微秒内核切换开销；NVIDIA 通过用户态共享队列 + Doorbell 实现了热路径零 ioctl 发射。"
+      },
+      {
+        "id": "c22_tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "Pushbuffer 中存放的是变长硬件方法流，每个命令包由方法头（指明子通道、方法偏移、递增/非递增模式与负载字数）和紧随其后的参数负载构成。",
+        "ans": "T",
+        "ok": "判断正确！Pushbuffer 专门承载高度变长的硬件方法与核函数参数，与定长 GPFIFO 职责解耦。",
+        "bad": "判断错误：Pushbuffer 正是由 PB Header（含子通道、方法地址、INC/NON_INC 类型等）与变长负载字组成的命令流容器。"
+      },
+      {
+        "id": "c22_tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "GPFIFO 环形队列中的每个 8 字节表项不存具体核函数参数，而是存放一段 Pushbuffer 的 64 位虚拟基址与长度；且队列总槽位数必须为 2 的整数次幂。",
+        "ans": "T",
+        "ok": "判断正确！定长 8 字节指针项加 2 的幂次槽位使硬件可用位掩码高速回绕并支持分散命令段拼接。",
+        "bad": "判断错误：GPFIFO 是 8 字节定长指针环，存放 Pushbuffer 段基址和长度，RAMFC 寄存器记录 log2(条目数)，容量严格要求为 2 的幂次。"
+      },
+      {
+        "id": "c22_tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "为了极限降低 CPU 发射延迟，用户态驱动可以在写入 Pushbuffer 后省略写合并缓冲区冲刷屏障（WC Flush），先写 Doorbell 再异步把数据刷入主存。",
+        "ans": "F",
+        "ok": "判断正确！省略 WC 冲刷会导致 MMIO 门铃超车，GPU 读取到陈旧或全零垃圾数据引发通道异常崩溃。",
+        "bad": "严重错误！MMIO Doorbell 写可能绕过 CPU 写合并（WC）缓存先行抵达 GPU，因此在推进 GP_PUT 和敲 Doorbell 之前必须执行 WC 冲刷屏障。"
+      },
+      {
+        "id": "c22_tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "Hopper 及更新架构支持将用户态门铃页映射至具备系统一致性属性的 BAR1 空间（pBar1VF），其核心目的是让显存队列写入与门铃敲门走同一条物理通路从而避免跨 BAR 保序停顿。",
+        "ans": "T",
+        "ok": "判断正确！BAR1 门铃（SYSCOH_OVER_BAR1）让显存数据写与敲门同通道保序，而在 TDISP 禁用 BAR1 时驱动可安全回退到 BAR0。",
+        "bad": "判断错误：这正是 Hopper 引入 BAR1 Doorbell（pBar1VF）的核心架构动机，可在源码 usermode_api.c 与 kernel_fifo_gh100.c 中直接印证。"
+      },
+      {
+        "id": "c22_tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "与 NVIDIA 两级变长 GPFIFO+Pushbuffer 不同，华为昇腾 Stars 架构采用单级定长 64 字节 SQE 提交环配合独立硬件完成队列（CQ）的模式。",
+        "ans": "T",
+        "ok": "判断正确！昇腾单级 64B 定长 SQE 换来了硬件一级顺序预取与极简译码，并通过独立 CQ 环回溯精确完成与异常。",
+        "bad": "判断错误：华为昇腾 Stars 确实采用 64 字节定长 SQE 单级提交环 + 独立 CQ 完成环架构。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "c22_mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在重放一张包含 500 个算子、总编码长度达 40 KB 的 CUDA Graph 时，两级命令提交微架构（GPFIFO + Pushbuffer）相比传统单级环形缓冲区最核心的优势是什么？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 硬件会自动把 40 KB 指令压缩成 4 字节后再执行"
+          },
+          {
+            "v": "B",
+            "t": "B. 40 KB 的 Pushbuffer 命令段可常驻复用，每次重放时 CPU 只需向 GPFIFO 追加少量 8 字节指针项即可实现零拷贝拼接重放"
+          },
+          {
+            "v": "C",
+            "t": "C. GPFIFO 允许跳过 GPU MMU 直接访问物理地址，从而省去页表翻译"
+          },
+          {
+            "v": "D",
+            "t": "D. 两级架构可以把所有 500 个算子合并成单条 CPU 指令在宿主机执行"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！GPFIFO 的“分散-聚集（Scatter-Gather）”指针环机制使常驻 Pushbuffer 整图得以在亚微秒内零拷贝重放。",
+        "bad": "解析错误：核心优势在于常驻 Pushbuffer 命令段无需重新拷贝，每次重放仅需在 GPFIFO 中追加少量 8 字节指针项（选项 B）。"
+      },
+      {
+        "id": "c22_mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "Pushbuffer 中的一段命令流包含方法头（PB Header）与紧随其后的负载字。当方法头指定为递增模式（INC）且负载字数为 4 时，GPU 前端 PBDMA 会如何解析这 4 个负载字？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将 4 个负载字全部写入同一个固定方法寄存器地址"
+          },
+          {
+            "v": "B",
+            "t": "B. 将 4 个负载字依次写入从起始方法偏移开始连续递增的 4 个方法寄存器地址"
+          },
+          {
+            "v": "C",
+            "t": "C. 仅执行第 1 个负载字，其余 3 个作为 CRC 校验码丢弃"
+          },
+          {
+            "v": "D",
+            "t": "D. 自动把 4 个负载字分别广播给 4 条不同的硬件 Runlist"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！INC（递增模式）会随每个负载字自动递增目标方法地址，适合紧凑配置连续参数块；NON_INC 则反复写入同一端口。",
+        "bad": "解析错误：INC 模式下每消耗一个负载字，目标方法地址自动递增 1 槽位，从而用单个方法头高效写入连续寄存器组（选项 B）。"
+      },
+      {
+        "id": "c22_mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 USERD 控制页中的 GP_PUT 与 GP_GET 双指针无锁协同机制，下列哪些描述符合 GPU 真实硬件行为？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GP_PUT 由 CPU 用户态驱动单向推进写入，GPU 前端 PBDMA 只读取它来判断新到达的 GPFIFO 表项"
+          },
+          {
+            "v": "B",
+            "t": "B. 开启 RAMFC 中的 USERD_WRITEBACK 后，GPU PBDMA 在消费完表项后自动将最新 GP_GET 写回 USERD 内存页"
+          },
+          {
+            "v": "C",
+            "t": "C. CPU 用户态驱动直接读取 USERD 中的 GP_GET 即可判定哪些 GPFIFO 槽位已被安全释放，无需加内核锁"
+          },
+          {
+            "v": "D",
+            "t": "D. CPU 每次写完 GP_PUT 后，必须立刻把 GP_GET 也手动修改为与 GP_PUT 相等，否则 GPU 会死锁"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！GP_PUT（CPU 写/GPU 读）与 GP_GET（GPU 自动写回/CPU 读）构成经典的单生产者-单消费者无锁双指针环；CPU 绝不可篡改 GP_GET（若改相等 GPU 反而认为环空不干活！），故 D 错误。",
+        "bad": "漏选或错选！正确答案为 A、B、C。D 错在 GP_GET 只能由 GPU 硬件消费后写回，若 CPU 把 GP_GET 改为等于 GP_PUT，硬件会误判队列为空而忽略提交！"
+      },
+      {
+        "id": "c22_mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "用户态驱动向映射好的 GPU Doorbell 寄存器（NVC361_NOTIFY_CHANNEL_PENDING）写入的 32 位 workSubmitToken 中，编码了哪两个核心硬件路由字段？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 进程 PID 与线程 TID"
+          },
+          {
+            "v": "B",
+            "t": "B. 通道所属的 Runlist ID（运行列表号）与 ChID（通道号向量）"
+          },
+          {
+            "v": "C",
+            "t": "C. 核函数虚拟入口地址与 Grid 维度大小"
+          },
+          {
+            "v": "D",
+            "t": "D. 当前 GP_PUT 数值与 Pushbuffer 总字节数"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！源码 kfifoGenerateWorkSubmitTokenHal_GA100 明确把 runlistId 和 chId 拼接进 32 位 Token，使 GPU 前端单周期精准定位待唤醒通道。",
+        "bad": "解析错误：32 位 workSubmitToken 由 RUNLIST_ID 和 VECTOR（即 ChID）拼接构成（选项 B），而非 GP_PUT 或 PID。"
+      },
+      {
+        "id": "c22_mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】结合开源驱动 Hopper 架构源码（usermode_api.c 与 kernel_fifo_gh100.c），以下关于门铃映射与内存驻留规则的论断哪些是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 允许将 USERD 放在主机 Sysmem，同时把 GPFIFO 和 Pushbuffer 放在 GPU 显存 Vidmem 以提升速度"
+          },
+          {
+            "v": "B",
+            "t": "B. 若系统启用机密计算 TDISP 且禁用了 BAR1 流量，UserModeApi 构造器会自动将门铃回退至 BAR0（pRegVF）"
+          },
+          {
+            "v": "C",
+            "t": "C. 普通用户态进程无权申请特权门铃映射（bPrivMapping），内核会通过权限级别校验直接拒绝"
+          },
+          {
+            "v": "D",
+            "t": "D. 在无 BAR1 的一致性互联平台（如 Grace-Hopper），CPU 门铃映射会透明回退至 BAR0"
+          }
+        ],
+        "ans": [
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "全选正确！B、C、D 全部直接对应 usermode_api.c 源码逻辑；A 违反了 kfifoCheckChannelAllocAddrSpaces_GH100 的明确禁令（USERD 在 Sysmem 时严禁 GPFIFO/PB 在 Vidmem），会被内核直接返回 NV_ERR_NOT_SUPPORTED！",
+        "bad": "漏选或错选！正确答案是 B、C、D。A 是明确被 Hopper 驱动拦截的非法组合，因跨主存与显存通路存在硬件保序风险。"
+      },
+      {
+        "id": "c22_mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "对比 NVIDIA 两级命令提交与华为昇腾 Stars 提交队列，以下哪项准确概括了两者的核心微架构权衡？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 昇腾 Stars SQ 只需一次顺序预取 64B 定长 SQE 译码开销更低，并配备独立 CQ 完成环；NVIDIA 两级 GPFIFO+Pushbuffer 虽多一次指针解引用，但天生具备分散变长段零拷贝拼接与重放优势"
+          },
+          {
+            "v": "B",
+            "t": "B. 昇腾 Stars SQ 每次提交任务都必须走 Linux 内核 ioctl，完全没有 Doorbell 机制"
+          },
+          {
+            "v": "C",
+            "t": "C. NVIDIA GPFIFO 每条表项固定为 64 字节且直接内嵌全部算子权重数据"
+          },
+          {
+            "v": "D",
+            "t": "D. 两者均不支持用户态异步发射，必须等前一个算子执行完才能写下一个槽位"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！精准切中了两级变长指针环与单级定长 SQE/CQ 双环的本质权衡。",
+        "bad": "解析错误：昇腾 Stars 同样采用无锁环形队列与门铃通知，其核心特色是 64B 定长 SQE + 独立 CQ 完成环，与 NVIDIA 8B 指针环 GPFIFO + 变长 Pushbuffer 形成鲜明对照（选项 A）。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "c22_f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "NVIDIA GPU 两级命令提交体系由存放变长硬件方法流的第一级 ______ 和存放定长 8 字节段指针的第二级 ______ 共同构成。",
+        "blanks": [
+          {
+            "ph": "空1（第一级名称）",
+            "accept": [
+              "Pushbuffer",
+              "PB",
+              "推送缓冲区",
+              "推送缓冲"
+            ],
+            "std": "Pushbuffer"
+          },
+          {
+            "ph": "空2（第二级名称）",
+            "accept": [
+              "GPFIFO",
+              "GP_FIFO",
+              "通用推送队列"
+            ],
+            "std": "GPFIFO"
+          }
+        ]
+      },
+      {
+        "id": "c22_f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "Pushbuffer 可驻留于主机系统内存（内核标志 PCI_PB_ALLOWED，地址空间简称 ______）或 GPU 本地显存（标志 VID_PB_ALLOWED，地址空间简称 ______）。",
+        "blanks": [
+          {
+            "ph": "空1（主机内存简称）",
+            "accept": [
+              "Sysmem",
+              "SYSMEM",
+              "ADDR_SYSMEM",
+              "系统内存"
+            ],
+            "std": "Sysmem"
+          },
+          {
+            "ph": "空2（显存简称）",
+            "accept": [
+              "Vidmem",
+              "VIDMEM",
+              "FBMEM",
+              "ADDR_FBMEM",
+              "FB",
+              "显存"
+            ],
+            "std": "Vidmem / FBMEM"
+          }
+        ]
+      },
+      {
+        "id": "c22_f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "USERD 控制页内，由 CPU 推进发布的写指针称为 ______；由 GPU 硬件消费后自动写回的读指针称为 ______。",
+        "blanks": [
+          {
+            "ph": "空1（写指针名）",
+            "accept": [
+              "GP_PUT",
+              "GPPUT"
+            ],
+            "std": "GP_PUT"
+          },
+          {
+            "ph": "空2（读指针名）",
+            "accept": [
+              "GP_GET",
+              "GPGET"
+            ],
+            "std": "GP_GET"
+          }
+        ]
+      },
+      {
+        "id": "c22_f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在用户态热路径中，向 Doorbell 敲门前必须先冲刷 CPU 的 ______ 缓冲区以防乱序；敲门时写入的 32 位令牌称为 ______（英文术语）。",
+        "blanks": [
+          {
+            "ph": "空1（缓冲区类型）",
+            "accept": [
+              "写合并",
+              "WC",
+              "WriteCombine",
+              "WriteCombining",
+              "Write-Combining"
+            ],
+            "std": "写合并（WC）"
+          },
+          {
+            "ph": "空2（令牌英文名）",
+            "accept": [
+              "WorkSubmitToken",
+              "workSubmitToken",
+              "Work Submit Token",
+              "工作提交令牌"
+            ],
+            "std": "WorkSubmitToken"
+          }
+        ]
+      },
+      {
+        "id": "c22_f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "GPU Host 前端负责读取 GPFIFO 并拉取 Pushbuffer 的硬件 DMA 单元简称 ______；Hopper 架构为消除跨 BAR 保序停顿，将门铃页从 BAR0 演进到了 ______ 空间。",
+        "blanks": [
+          {
+            "ph": "空1（拉取单元简称）",
+            "accept": [
+              "PBDMA",
+              "PushbufferDMA"
+            ],
+            "std": "PBDMA"
+          },
+          {
+            "ph": "空2（新门铃空间）",
+            "accept": [
+              "BAR1",
+              "BAR1VF",
+              "pBar1VF"
+            ],
+            "std": "BAR1"
+          }
+        ]
+      },
+      {
+        "id": "c22_f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "华为昇腾 Stars 提交队列中每条定长任务描述符简称 ______（固定 64 字节）；执行完毕后硬件将完成回执写入独立的 ______ 环形队列供主机回收与排障。",
+        "blanks": [
+          {
+            "ph": "空1（提交描述符简称）",
+            "accept": [
+              "SQE",
+              "SubmissionQueueEntry"
+            ],
+            "std": "SQE"
+          },
+          {
+            "ph": "空2（完成队列简称）",
+            "accept": [
+              "CQ",
+              "CompletionQueue",
+              "完成队列"
+            ],
+            "std": "CQ"
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "c22_e1",
+        "title": "端到端热路径保序排错：省略 WC 屏障引发的“幽灵非法方法”故障剖析",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "某自研用户态 GPU 驱动在高频发射小核函数时偶发“PBDMA 非法方法（Illegal Method）”导致通道被重置，但在每次敲门前插入 1 微秒空循环后故障神奇消失。请结合 CPU 写合并（WC）缓冲、PCIe Posted Write 以及五步敲门热路径，还原该并发乱序故障的完整微架构成因，并给出正确的零延迟修复代码级逻辑（用纯中文描述步骤顺序）。",
+        "demo": "（1）故障微架构根因：Pushbuffer 与 GPFIFO 内存页通常映射为写合并（Write-Combining, WC）属性，CPU 对其连续写入会暂存在核心内部的 WC 缓冲行中等待凑齐突发写再刷向主存；而 USERD 与 Doorbell 寄存器属于强序非缓存（UC MMIO）写。由于驱动在步骤②写完 GPFIFO 指针项后遗漏了写合并冲刷屏障（SFENCE / osFlushCpuWriteCombineBuffer），CPU 直接发出了步骤④更新 GP_PUT 和步骤⑤写 BAR Doorbell 的 MMIO 事务，导致敲门信号“弯道超车”先于 WC 缓冲里的命令段到达 GPU！GPU PBDMA 立刻通过 PCIe DMA 读取该 GPFIFO 槽位或 Pushbuffer 内存，抓回的却是上次残留的旧数据或未写完的全零/半截垃圾字节，解码后立即触发硬件 Illegal Method 异常。插入 1 微秒空循环只是偶然给了硬件冲刷 WC 缓冲的窗口，治标不治本。\n（2）正确修复的五步严格保序流程：\n  ① 向 Pushbuffer 空闲段写入完整的核函数方法头与参数负载；\n  ② 向 GPFIFO[GP_PUT] 写入对应的 8 字节（64 位段基址 + 长度）指针项；\n  ③ 立即插入写合并冲刷内存屏障（SFENCE），强制把所有未落盘的 WC 缓冲数据推送到全局一致性可见域；\n  ④ 原子写更新 USERD 控制页中的 GP_PUT 指针；\n  ⑤ 向映射的 Doorbell 偏移写入 32 位 workSubmitToken（RunlistID | ChID）唤醒 GPU（若在 BAR0 路径且涉及显存队列，还需遵循跨 BAR 屏障协议）。",
+        "rubric": [
+          {
+            "id": "r_c22_e1_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确指出 WC 写合并缓存延迟落盘与 UC MMIO 门铃写乱序“超车”，导致 PBDMA 读到陈旧/残缺指令（4分）"
+          },
+          {
+            "id": "r_c22_e1_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "严格按序给出五步热路径，明确将 WC 冲刷屏障置于写 GPFIFO 之后、更新 GP_PUT 与敲门之前（4分）"
+          },
+          {
+            "id": "r_c22_e1_3",
+            "k": "K3",
+            "pts": 2,
+            "label": "说明 GP_PUT 单向发布与硬件 GP_GET 回写构成无锁同步契约，且 1 微秒空循环仅是掩盖竞态而非修复（2分）"
+          }
+        ]
+      },
+      {
+        "id": "c22_e2",
+        "title": "定量核算：GPFIFO 环形容量、CUDA Graph 零拷贝重放与 PCIe 发射带宽节约",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3"
+        ],
+        "prompt": "某大模型单步 Decode 包含 320 个核函数，平均每个核函数的 Pushbuffer 方法编码长度为 192 字节，单次 Decode 完整指令流共计 61,440 字节（60 KB）。假设通道 GPFIFO 配置为 1024 个槽位（每项 8 字节），模型推理速率为 200 tokens/s（即每秒重放 200 次 Decode）。请计算：\n（1）GPFIFO 环形队列本身占用多少字节内存？RAMFC 中的容量对数寄存器（LIMIT2）应写入什么整数？当 GP_PUT=1023、GP_GET=0 时，还能否继续写入新项？\n（2）对比“无 GPFIFO（逐次单级拷贝 60 KB）”与“两级提交 + 静态图常驻 Pushbuffer（假设整图分 4 个连续 Pushbuffer 段常驻显存）”，计算每秒 CPU 需写入命令队列的字节数对比及带宽缩减倍数。",
+        "demo": "（1）GPFIFO 参数与满环边界计算：\n  · GPFIFO 总内存占用 = 1024 × 8 字节 = 8,192 字节（8 KB）。\n  · RAMFC 容量对数 LIMIT2 = log2(1024) = 10。\n  · 当 GP_PUT = 1023、GP_GET = 0 时，下一个写入位置 (1023 + 1) mod 1024 = 0 == GP_GET！在无锁环形队列中必须空留 1 个哨兵槽位以区分“环空（GP_PUT == GP_GET）”与“环满（(GP_PUT + 1) mod N == GP_GET）”，因此此时队列已满（有效最大并发槽位数为 1023），不可继续写入，必须等待 GPU 回写推进 GP_GET。\n（2）CPU 写入流量定量对比：\n  · 传统单级无 GPFIFO 方案：每次 Decode 必须重新写入全部 61,440 字节，每秒 CPU 写入量 = 61,440 × 200 = 12,288,000 字节/秒 ≈ 11.72 MB/s，且伴随 320×200 = 64,000 次参数组装与方法编码 CPU 开销。\n  · 两级 GPFIFO + 静态图常驻 Pushbuffer 方案：4 个常驻 Pushbuffer 段在图实例化时一次性写入显存；每次重放时 CPU 只需向 GPFIFO 追加 4 条 8 字节指针项（共 32 字节），每秒 CPU 写入量 = 32 × 200 = 6,400 字节/秒 ≈ 6.25 KB/s！\n  · 流量缩减倍数 = 61,440 / 32 = 1,920 倍！同时只需 1 次 Doorbell 敲门即可触发全部 320 个算子在 GPU 端连续执行。",
+        "rubric": [
+          {
+            "id": "r_c22_e2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确算出 GPFIFO 占用 8 KB、LIMIT2=10，并正确判定 GP_PUT=1023/GP_GET=0 为满环哨兵态不可再写（4分）"
+          },
+          {
+            "id": "r_c22_e2_2",
+            "k": "K2",
+            "pts": 4,
+            "label": "正确算出单级方案每秒写入约 11.72 MB/s，两级指针重放方案仅 6.4 KB/s（4分）"
+          },
+          {
+            "id": "r_c22_e2_3",
+            "k": "K1",
+            "pts": 4,
+            "label": "得出 1,920 倍写入流量压缩比，并阐明单次敲门触发整图常驻显存段连续拉取的零拷贝价值（4分）"
+          }
+        ]
+      },
+      {
+        "id": "c22_e3",
+        "title": "架构演进深剖：Hopper+ BAR1 门铃（SYSCOH）与内存驻留约束的设计哲学",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K5"
+        ],
+        "prompt": "阅读 Hopper 驱动源码可见两个耐人寻味的硬件约束与演进：（1）kfifoCheckChannelAllocAddrSpaces_GH100 严禁“USERD 位于 Sysmem，同时 GPFIFO 或 Pushbuffer 位于 Vidmem”；（2）Hopper+ 在常规 PCIe 平台上把门铃从 BAR0 迁入 BAR1（pBar1VF），却在机密计算 TDISP 禁用 BAR1 或 Grace-Hopper 一致性平台上又回退到 BAR0。请从 PCIe 写序规则、跨 BAR 屏障开销与系统安全兼容三个视角逐一给出严谨的硬件级解释。",
+        "demo": "（1）为何禁止 USERD(Sysmem) + GPFIFO/PB(Vidmem) 倒挂组合：当 Pushbuffer 或 GPFIFO 放在显存（Vidmem）时，CPU 必须经由 PCIe BAR1 写事务将数据发往 GPU 显存；而若 USERD 位于主机系统内存（Sysmem），CPU 更新 GP_PUT 走的是本地主机内存控制器通路。这两条完全不同的物理总线通路之间缺乏硬件强保序关系——GPU 前端读取本地 Sysmem 中的新 GP_PUT 后去访问显存 GPFIFO，极有可能读到尚未抵达显存的在途 PCIe 写包！相反，若三者同在 Sysmem 或同在 Vidmem，则天然走同一内存一致性域，因此 Hopper 驱动直接从分配期拦截这种危险倒挂。\n（2）为何 Hopper+ 常规 PCIe 卡把门铃从 BAR0 升级为 BAR1（SYSCOH_OVER_BAR1）：旧架构中显存队列/USERD 写入走 BAR1，敲门走 BAR0，属于跨 PCIe BAR 写操作，规范不保证 BAR1 写先于 BAR0 写到达目标，迫使驱动/硬件在敲门前插入高延迟的 BAR1 读回或全局 sysmembar 冲刷。将门铃页映射进 BAR1 后，显存队列写、USERD 更新与门铃敲门全部合流到同一条 BAR1 通道上，直接享受 PCIe 同通道 Posted Write 严格先进先出（FIFO）保序，大幅压缩发射抖动。\n（3）为何在 TDISP 或 Grace-Hopper 上回退至 BAR0：在机密计算（TDISP）未开启 IDE 加密流量或裁剪了 BAR1 的安全域中，BAR1 通路受限不可用；而在 Grace-Hopper 等 NVLink-C2C 一致性互联平台上，CPU 通过硬件缓存一致性直访显存，传统 PCIe BAR1 窗口已被禁用（kbusIsBar1Disabled），因此 UserModeApi 构造器必须透明回退至 BAR0 寄存器映射（pRegVF），保障全平台架构统一与机密安全合规。",
+        "rubric": [
+          {
+            "id": "r_c22_e3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "清晰阐明 Sysmem 与 Vidmem 双物理通路缺乏天然硬件保序导致倒挂配置会产生在途写竞态（4分）"
+          },
+          {
+            "id": "r_c22_e3_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确剖析 BAR1 门铃利用 PCIe 同通道 Posted Write FIFO 强保序，消除跨 BAR0 的读回/sysmembar 停顿（4分）"
+          },
+          {
+            "id": "r_c22_e3_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "完整给出 TDISP 机密计算裁剪 BAR1 与 Grace-Hopper 无 BAR1 一致性平台透明回退 BAR0 的工程依据（4分）"
+          }
+        ]
+      },
+      {
+        "id": "c22_e4",
+        "title": "双平台微架构对决：两级 GPFIFO+Pushbuffer vs 昇腾单级定长 SQE+CQ 双环",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K6"
+        ],
+        "prompt": "假如你正在主导一款新一代 AI 加速芯片的前端提交硬件设计，团队在两种架构之间争执不下：方案甲效仿 NVIDIA 的“8 字节 GPFIFO 指针环 + 变长 Pushbuffer + USERD 回写”，方案乙效仿华为昇腾 Stars 的“64 字节定长 SQE 提交环 + 独立 CQ 完成环”。请从（1）硬件前端预取与译码复杂度、（2）超长算子参数与静态图重放支持、（3）任务完成通知与异常精确定位三个维度系统对比两种方案的优劣，并说明面向纯 AI 大模型推理芯片该如何取舍。",
+        "demo": "（1）硬件前端预取与译码复杂度对比：方案甲（两级提交）需要 PBDMA 维护两套指针与两级 DMA 引擎——先抓 8B GPFIFO，再解引用拉取变长 Pushbuffer 并动态解析 INC/NON_INC 方法头，硬件面积和预取延迟均偏高；方案乙（64B 定长 SQE）每条任务描述符严格对齐 CPU/总线缓存行，Stars 硬件只需单级顺序突发预取并按固定偏移译码，前端微架构极简、芯片面积省且首次取指延迟极低。\n（2）超长参数与静态图重放支持：方案甲凭借变长 Pushbuffer 与 GPFIFO 指针环，天生支持任意长度算子参数内联及常驻整图 8 字节零拷贝重放（Scatter-Gather 优势无与伦比）；方案乙若遇到超长参数无法塞入 64B，必须将参数指针外置到 HBM 参数区（同样产生一次间接访存），且静态整图重放需额外设计片上模型下沉引擎（如 MODEL_EXECUTE）或设备侧任务链表予以补强。\n（3）完成回收与异常精确定位：方案甲的 USERD 只回写单调递增的 GP_GET，仅表示前端 PBDMA 已取走命令，不代表后端 SM 已算完，精细同步需额外插入内存信号量（Semaphore）指令；方案乙配备独立的硬件 CQ 完成环，每个任务执行终结或硬件报错时由 Stars 精确压入含 TaskID 与错误码的 CQE，使驱动异常排障（如精准定位哪一个算子触发 AI Core Error）与 Host 回调回收极其清晰。\n（4）面向纯 AI 推理芯片的选型建议：纯 AI 芯片无需兼容历史包袱沉重的 3D 图形变长渲染指令流，优先推荐采用方案乙（64B 定长 SQE + 独立 CQ 双环）作为核心底座以追求极致硬件译码效率与精确排障，同时吸收方案甲精髓——在 SQE 中增加“子图/链表跳转描述符”或片上静态模型下沉指令，兼得静态图零拷贝重放红利。",
+        "rubric": [
+          {
+            "id": "r_c22_e4_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "准确对比两级解引用译码复杂度 vs 单级 64B 缓存行对齐顺序预取的硬件差异（4分）"
+          },
+          {
+            "id": "r_c22_e4_2",
+            "k": "K1",
+            "pts": 4,
+            "label": "剖析变长内联与 8B 零拷贝重放优势 vs 外置参数区与片上模型下沉补强方案（4分）"
+          },
+          {
+            "id": "r_c22_e4_3",
+            "k": "K2",
+            "pts": 4,
+            "label": "辨析 GP_GET 仅反映前端消费回写与独立 CQ 完成环精确回溯 TaskID 的差异，并给出合理融合设计建议（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：为何采用两级提交与 Pushbuffer 编码规则（对应判断 1~2、选择 1~2、填空 1~2）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"234\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：为什么需要“两级提交”？GPFIFO 实现变长拼接与静态图零拷贝重放</text>\n\n  <!-- Single-level drawback -->\n  <rect x=\"26\" y=\"54\" width=\"398\" height=\"168\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"225\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">反例：若仅用单级环形缓冲区（无 GPFIFO）</text>\n  <rect x=\"44\" y=\"92\" width=\"362\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"225\" y=\"115\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">[核1:128B] [核2:64B] [需重复拷贝4KB静态图!] [核3]</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">· 变长命令跨环尾回绕时必须切包或空洞填充</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">· 每次重放 CUDA Graph 都必须 CPU 重新拷贝全部字节</text>\n  <text x=\"44\" y=\"200\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">结论：无法实现分散-聚集（Scatter-Gather）零拷贝拼接</text>\n\n  <!-- Two-level advantage -->\n  <rect x=\"454\" y=\"54\" width=\"400\" height=\"168\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"654\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">正解：两级提交（GPFIFO 指针环 + Pushbuffer 段）</text>\n  <rect x=\"472\" y=\"92\" width=\"174\" height=\"36\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"559\" y=\"115\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">GPFIFO[k]: 仅写 8B 指针</text>\n  <line x1=\"648\" y1=\"110\" x2=\"682\" y2=\"110\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <rect x=\"686\" y=\"92\" width=\"152\" height=\"36\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"762\" y=\"115\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">常驻图段 PB (4KB)</text>\n  <text x=\"472\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">· 固定 8 字节槽位，环尾回绕仅需按位与 (idx &amp; (2^N-1))</text>\n  <text x=\"472\" y=\"176\" font-size=\"12\" fill=\"var(--foreground)\">· 重放数千算子整图只需追加 1~几条 8B GPFIFO 指针！</text>\n  <text x=\"472\" y=\"200\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">结论：零拷贝拼接 + 定长高速硬件预取 + 亚微秒重放 ✓</text>\n</svg>",
+      "svg_caption": "图解：两级提交（GPFIFO 定长指针环 + Pushbuffer 变长段）如何通过分散-聚集实现静态图零拷贝重放",
+      "body_html": "<ul>\n  <li><strong>判断 1（✗）与选择 1（B）：</strong>GPU 发射热路径完全在用户态绕过内核 <code>ioctl</code>。把变长命令流（Pushbuffer）与定长 8 字节指针环（GPFIFO）解耦后，既避免了变长指令跨环尾回绕时的填充空洞，又让数万字节的 CUDA Graph 命令段常驻复用，每次重放只需追加少量 8 字节指针项。</li>\n  <li><strong>判断 2（✓）、选择 2（B）与填空 1~2：</strong>Pushbuffer 采用“PB Header + 负载字”格式；在 <code>INC</code> 递增模式下，每个负载字依次写入连续递增的方法寄存器偏移，极大压缩指令体积。Pushbuffer 既可放主机系统内存（<code>Sysmem</code>）也可放显存（<code>Vidmem / FBMEM</code>）。</li>\n</ul>"
+    },
+    {
+      "title": "专题二：USERD 双指针、Token 位域编码与 BAR1 门铃演进（对应判断 3~5、选择 3~5、填空 3~5）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"229\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：32 位 Work Submit Token 位域编码与 BAR0 vs Hopper+ BAR1 门铃演进</text>\n\n  <!-- Token Bitfield -->\n  <rect x=\"30\" y=\"54\" width=\"820\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">32-bit Work Submit Token（写入 Doorbell 寄存器 NVC361_NOTIFY_CHANNEL_PENDING）</text>\n  <rect x=\"52\" y=\"84\" width=\"236\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"170\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">高位保留 / 扩展位域</text>\n  <rect x=\"296\" y=\"84\" width=\"256\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\"/>\n  <text x=\"424\" y=\"103\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">RUNLIST_ID（定位目标引擎环）</text>\n  <rect x=\"560\" y=\"84\" width=\"268\" height=\"28\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.16\" stroke=\"var(--success)\"/>\n  <text x=\"694\" y=\"103\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">VECTOR = ChID（定位通道槽位）</text>\n\n  <!-- BAR0 vs BAR1 -->\n  <rect x=\"30\" y=\"136\" width=\"398\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"229\" y=\"159\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">传统 BAR0 门铃（Turing / Ampere 默认）</text>\n  <text x=\"46\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">· 映射自寄存器空间 pRegVF，走 BAR0 MMIO 路径</text>\n  <text x=\"46\" y=\"204\" font-size=\"12\" fill=\"var(--muted-foreground)\">· 需额外 BAR1 读回或 sysmembar 防止与显存写乱序</text>\n\n  <rect x=\"452\" y=\"136\" width=\"398\" height=\"84\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"651\" y=\"159\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Hopper+ BAR1 门铃（pBar1VF · SYSCOH_OVER_BAR1）</text>\n  <text x=\"468\" y=\"182\" font-size=\"12\" fill=\"var(--foreground)\">· 门铃页归并至 BAR1 通道，与显存/USERD 同通路天然保序</text>\n  <text x=\"468\" y=\"204\" font-size=\"12\" fill=\"var(--muted-foreground)\">· 若机密计算 TDISP 禁用 BAR1，驱动自动安全回退至 BAR0</text>\n</svg>",
+      "svg_caption": "图解：32 位 WorkSubmitToken 位域拆分及 BAR0 到 Hopper+ BAR1（SYSCOH）门铃的保序演进",
+      "body_html": "<ol>\n  <li><strong>USERD 无锁双指针铁律（判断 3 ✓、选择 3 ABC、填空 3）：</strong><code>GP_PUT</code> 由 CPU 单向推进，<code>GP_GET</code> 由 GPU PBDMA 消费后自动写回（<code>USERD_WRITEBACK</code>）。注意选择 3 的 D 项是典型陷阱——CPU 绝不可修改 <code>GP_GET</code>！环满判定需保留 1 个哨兵槽位：<code>(GP_PUT + 1) mod N == GP_GET</code>。</li>\n  <li><strong>WC 写合并屏障与 Token 编码（判断 4 ✗、选择 4 B、填空 4）：</strong>敲门前必须执行 <code>osFlushCpuWriteCombineBuffer</code> 冲刷 WC 缓存，否则强序 MMIO 门铃会抢跑引发非法方法崩溃。写入门铃的 32 位 <code>workSubmitToken</code> 由 <code>RUNLIST_ID</code> 与 <code>ChID</code> 拼接而成。</li>\n  <li><strong>Hopper+ BAR1 门铃与驻留禁令（判断 5 ✓、选择 5 BCD、填空 5）：</strong>Hopper 将门铃迁入 BAR1（<code>pBar1VF</code>）与显存写同通道保序；在 TDISP 禁用 BAR1 或无 BAR1 平台上透明回退 BAR0。切记 <code>kfifoCheckChannelAllocAddrSpaces_GH100</code> 明确禁止“USERD 在 Sysmem 而 GPFIFO/PB 在 Vidmem”的倒挂配置（故选择 5 的 A 项错）。</li>\n</ol>"
+    },
+    {
+      "title": "专题三：双平台提交队列微架构对决（对应判断 6、选择 6、填空 6）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：双平台底层队列微架构对决（NVIDIA 两级 GPFIFO vs 昇腾单级定长 SQE）</text>\n\n  <rect x=\"28\" y=\"52\" width=\"394\" height=\"158\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"225\" y=\"75\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA 两级提交（GPFIFO + Pushbuffer）</text>\n  <text x=\"44\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">· 结构：8B 定长指针环 → 指向任意长 Pushbuffer 命令段</text>\n  <text x=\"44\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">· 敲门：写 USERD GP_PUT + 写 BAR Doorbell Token</text>\n  <text x=\"44\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">· 优势：支持大参数核函数与静态图 8B 指针零拷贝回放</text>\n  <text x=\"44\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">· 代价：PBDMA 需 2 次指针解引用（读 GPFIFO 再拉 PB）</text>\n  <text x=\"44\" y=\"196\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">同步闭环：硬件写回 USERD GP_GET 实现无锁槽位回收</text>\n\n  <rect x=\"458\" y=\"52\" width=\"394\" height=\"158\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"655\" y=\"75\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">华为昇腾单级提交（Stars SQ / CQ 双环）</text>\n  <text x=\"474\" y=\"100\" font-size=\"12\" fill=\"var(--foreground)\">· 结构：单级定长 64B SQE 环形队列（超长参数外置内存）</text>\n  <text x=\"474\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">· 敲门：更新 SQ Tail 写指针触发 Stars 硬件门铃/寄存器</text>\n  <text x=\"474\" y=\"148\" font-size=\"12\" fill=\"var(--foreground)\">· 优势：单次顺序预取 64B 缓存行对齐，硬件译码极简</text>\n  <text x=\"474\" y=\"172\" font-size=\"12\" fill=\"var(--foreground)\">· 代价：静态图/FFTS+ 需借模型下沉或上下文缓冲表拓展</text>\n  <text x=\"474\" y=\"196\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">同步闭环：硬件推送完成项至独立 CQ 环并触发中断/轮询</text>\n</svg>",
+      "svg_caption": "图解：NVIDIA 两级指针环（GPFIFO + Pushbuffer）与华为昇腾单级 64B 定长 SQE + 独立 CQ 完成环对照",
+      "body_html": "<p><strong>核心对照速记：</strong>NVIDIA = “8B 指针环 GPFIFO + 变长 Pushbuffer + USERD GP_GET 回写”（灵活拼接、零拷贝重放、两级 DMA 拉取）；华为昇腾 Stars = “64B 定长 SQE 提交环 + 独立 CQ 完成环”（一级顺序预取极简译码、独立 CQ 精确回溯异常与完成回执）。二者在用户态无锁环 + 屏障 + 门铃这一底层范式上高度同源。</p>"
+    },
+    {
+      "title": "专题四：综合解答题满分拆解与阅卷采分点指引（对应解答题 19~22）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "<ul>\n  <li><strong>解答题 19（省略 WC 屏障排错）：</strong>高分要点在于点透“WC 写合并延迟落盘 vs UC MMIO 门铃写超车”的物理机理，并严格按序默写出五步热路径（写 PB → 写 GPFIFO → WC 冲刷屏障 → 更新 GP_PUT → 写 Token 敲门）。</li>\n  <li><strong>解答题 20（定量核算）：</strong>核对四个精确数字：① GPFIFO 内存 <code>1024×8=8 KB</code>；② <code>LIMIT2=log2(1024)=10</code>；③ <code>GP_PUT=1023, GP_GET=0</code> 为哨兵满环不可再写；④ 流量压缩比 <code>61440 / (4×8) = 1,920 倍</code>！</li>\n  <li><strong>解答题 21（BAR1 门铃与驻留禁令）：</strong>把“主存/显存双通路乱序”、“PCIe 同通道 Posted Write 强保序消除跨 BAR <code>sysmembar</code>”与“TDISP/一致性平台透明回退 BAR0”三环扣紧即可拿满 12 分。</li>\n  <li><strong>解答题 22（跨平台芯片设计对比）：</strong>从硬件译码、静态图/长参数支持、完成回收排障三维度展开，并提出“64B 定长 SQE/CQ + 静态子图跳转/模型下沉”的融合架构见解。</li>\n</ul>"
+    }
+  ]
+}

@@ -1,0 +1,885 @@
+{
+  "id": "ch06_01",
+  "chapter": 6,
+  "section": "6.1",
+  "title": "多进程共享 GPU 困境：上下文切换开销与时间片切分（Time-Slicing）隔离缺陷",
+  "subtitle": "从进程虚拟地址空间与通道组（TSG）隔离出发，定量拆解 Runlist 时间片轮转、数十 MB 硬件上下文切换税、尾延迟放大与云原生 GPU 超卖三大安全黑洞。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.1 进程与虚拟地址空间",
+    "2.3 Runlist 与 TSG 通道组调度",
+    "2.4 GPU 硬件抢占演进"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "独立进程 VAS 与 TSG 互斥本源",
+      "summary": "理解不同操作系统进程各自持有独立 GPU 虚拟地址空间（VAS）与通道组（TSG），导致传统图形/计算引擎单时刻只能加载一套页表与硬件上下文，天然无法实现跨进程空间并行。"
+    },
+    {
+      "id": "K2",
+      "name": "Runlist 时间片轮转与 1024 μs 默认编码",
+      "summary": "掌握硬件前端调度器通过运行列表（Runlist）对多进程 TSG 执行时分复用轮转的机制，以及 Volta 及后续架构默认 1024 微秒（128 左移 3 位）时间片的硬件编码规律。"
+    },
+    {
+      "id": "K3",
+      "name": "GPU 重型上下文切换代价拆解",
+      "summary": "定量区分 CPU 轻量级上下文切换与 GPU 重型上下文切换的本质差距，拆解数十 MB 寄存器/共享内存保存恢复、流水线排空、TLB 刷新与 L2 缓存冷启动惩罚。"
+    },
+    {
+      "id": "K4",
+      "name": "空间算力浪费与 P99 尾延迟放大模型",
+      "summary": "建立多进程共享下的有效利用率公式与最坏排队延迟模型，透彻理解“每个进程只占少量 SM、整卡 80% 算力空转、延迟却按进程数线性恶化”的悖论。"
+    },
+    {
+      "id": "K5",
+      "name": "Time-Slicing 三大隔离缺陷",
+      "summary": "彻底掌握 Kubernetes GPU Time-Slicing 等纯时间片超卖方案在显存容量（无硬限额导致 OOM）、带宽与算力 QoS（恶邻抖动）及硬件故障域（Xid 级联波及）上的根本缺陷。"
+    },
+    {
+      "id": "K6",
+      "name": "时间片与交错权重调优边界",
+      "summary": "理解调整 TSG 时间片长度或运行列表交错级别（LOW/MEDIUM/HIGH）所面临的“吞吐—延迟颠簸”权衡，明确引入 MPS 空间共享与 MIG 物理切分的工程必然性。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "第一性原理 · 为什么多进程不能同时用一张卡？",
+      "title": "1. 痛点本源：独立虚拟地址空间（VAS）与通道组（TSG）的硬件互斥",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在现代数据中心里，一张旗舰级 GPU（如拥有 108 组流式多处理器 SM 与 80 GB 高带宽显存的 A100，或 132 组 SM 的 H100）价格高昂、算力极其庞大。然而在推理服务、交互式开发（Jupyter Notebook）或轻量级微调等场景中，单个进程往往只能消耗整卡 10%~25% 的算力与显存。最直观的想法是：像在多核 CPU 上同时运行多个程序一样，直接在同一张物理 GPU 上启动 4 个甚至 8 个独立的 CUDA 进程，让它们一起把剩余的 SM 填满。</p>\n<p>但只要在真实机器上做过基准测试就会发现一个反直觉的现象：<strong>原生模式下，多个独立进程根本无法同时在 GPU 的计算阵列（GR 引擎）上空间并行执行，它们只能排成一队轮流独占整张卡！</strong>这背后的第一性原理并不在软件层，而在操作系统隔离模型与 GPU 硬件上下文架构的深层约束：</p>\n<ul>\n  <li><strong>进程隔离要求独立的虚拟地址空间（VAS）</strong>：在 Linux 系统中，每个 CUDA 进程初始化主上下文时，内核驱动都会为其分配一套完全独立的 GPU 虚拟地址空间和专属多级页表（Page Directory Base，PDB），以确保进程 A 绝对无法通过虚拟指针读写进程 B 的模型权重或用户隐私数据。</li>\n  <li><strong>独立进程对应独立的通道组（TSG）</strong>：在第 2.3 节我们学过，GPU 前端调度器（Host / Runlist Scheduler）以通道组（Time-Slice Group，TSG）作为计算引擎上下文调度的基本容器。原生模式下，进程 A 和进程 B 的主上下文分别隶属于不同的 TSG（例如 TSG #1 与 TSG #2），各自绑定了独立的图形/计算引擎硬件上下文（GR Context）和各自独立的页表基址。</li>\n  <li><strong>计算引擎前端的“单 TSG 驻留”约束</strong>：在未启用多实例 GPU（MIG）硬件硬切分、也未通过多进程服务（MPS）把多进程收敛进同一个 TSG 之前，物理 GPU 的全局计算引擎在任意一个微观时刻，只能装载并激活<strong>一个 TSG 的全局计算上下文</strong>。即便进程 A 发射的解码小核函数仅仅占用了全卡 108 个 SM 中的 18 个，其余 90 个 SM 全部空转，硬件调度器也绝不可能把属于另一套页表、另一个 TSG 的进程 B 的线程块直接塞进那 90 个空闲 SM 里并发运行。</li>\n</ul>\n<p>因此，原生多进程共享 GPU 的唯一底层机制，就是硬件前端的<strong>时间片轮转（Time-Slicing，亦称时分复用）</strong>：大家轮流上台独霸整张卡，时间一到强制换人。这种机制天生决定了它只能“分时”，不能“分空间”。</p>",
+      "svg": "<svg viewBox=\"0 0 880 300\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"284\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">多进程原生共享 GPU：独立虚存页表（VAS）迫使硬件通过 Runlist 串行时分切换</text>\n\n  <!-- Left: 3 Independent OS Processes -->\n  <rect x=\"26\" y=\"54\" width=\"210\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"131\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">进程 A（在线推理服务）</text>\n  <text x=\"131\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">VAS A · TSG #1 · 需 18 SM</text>\n\n  <rect x=\"26\" y=\"130\" width=\"210\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"131\" y=\"154\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">进程 B（离线特征提取）</text>\n  <text x=\"131\" y=\"176\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">VAS B · TSG #2 · 需 24 SM</text>\n\n  <rect x=\"26\" y=\"206\" width=\"210\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"131\" y=\"230\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">进程 C（异常重计算任务）</text>\n  <text x=\"131\" y=\"252\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">VAS C · TSG #3 · 占大显存</text>\n\n  <!-- Arrows to Runlist -->\n  <line x1=\"236\" y1=\"85\" x2=\"294\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"236\" y1=\"161\" x2=\"294\" y2=\"161\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"236\" y1=\"237\" x2=\"294\" y2=\"194\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <!-- Middle: Hardware Runlist Arbitrator -->\n  <rect x=\"300\" y=\"64\" width=\"224\" height=\"196\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"412\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">引擎前端 Runlist 轮转调度</text>\n  <text x=\"412\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单时刻仅允许 1 个 TSG 驻留 GR</text>\n\n  <rect x=\"320\" y=\"122\" width=\"184\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"412\" y=\"144\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">槽位 1：TSG #1（1024 μs）</text>\n\n  <rect x=\"320\" y=\"164\" width=\"184\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"412\" y=\"186\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">槽位 2：TSG #2（1024 μs）</text>\n\n  <rect x=\"320\" y=\"206\" width=\"184\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"412\" y=\"228\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--error)\">槽位 3：TSG #3（1024 μs）</text>\n\n  <!-- Arrow to Physical GPU -->\n  <line x1=\"524\" y1=\"162\" x2=\"578\" y2=\"162\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"551\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">串行</text>\n  <text x=\"551\" y=\"180\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">切换</text>\n\n  <!-- Right: Physical GPU SM Array -->\n  <rect x=\"586\" y=\"54\" width=\"268\" height=\"214\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"720\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">物理计算阵列（以 108 SM 为例）</text>\n  <text x=\"720\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">当前时刻：仅进程 A 绑定页表在跑</text>\n\n  <!-- Active SMs -->\n  <rect x=\"604\" y=\"112\" width=\"232\" height=\"38\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"720\" y=\"136\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">已用：18 SM（进程 A 小批量核）</text>\n\n  <!-- Idle Wasted SMs -->\n  <rect x=\"604\" y=\"158\" width=\"232\" height=\"58\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\" stroke-dasharray=\"5,4\"/>\n  <text x=\"720\" y=\"182\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">空转浪费：90 SM（83.3% 闲置）</text>\n  <text x=\"720\" y=\"202\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">进程 B/C 页表不同，无法填补空位</text>\n\n  <!-- Shared Unisolated HBM/L2 -->\n  <rect x=\"604\" y=\"224\" width=\"232\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"720\" y=\"245\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">L2/HBM 全局共享 · 无显存故障隔离</text>\n</svg>",
+      "svg_caption": "图 6.1-1：多进程原生共享 GPU 时，独立 VAS 与 TSG 迫使硬件经由 Runlist 串行轮转，导致单时刻大量空闲 SM 无法被其他进程利用"
+    },
+    {
+      "badge": "硬件调度核心 · Runlist 轮转与 1024 μs 机制",
+      "title": "2. Runlist 时间片轮转机理：硬件如何排程多进程通道组",
+      "k_ids": [
+        "K2",
+        "K6"
+      ],
+      "body_html": "<p>当多个独立 CUDA 进程同时向同一张 GPU 提交命令时，每个进程各自的命令通道（Channel）归属到各自的通道组（TSG），而这些活跃的 TSG 全部被内核驱动写入同一个计算引擎运行列表（Runlist）的环形条目数组中。硬件调度器（在现代 GSP 卸载架构中由固件与硬件前端协同维护）按如下闭环循环推进：</p>\n<ol>\n  <li><strong>装载当前 TSG 与开启时间片倒计时</strong>：前端调度器选中队列头部的 TSG #1，通知图形/计算引擎加载其上下文状态与页表基址，随即启动硬件时间片计时器。根据 NVIDIA 开源驱动中 Volta 及后续架构的硬件编码定义，TSG 的默认时间片由基础超时值 <code>128</code> 与缩放位移 <code>3</code> 组合编码而成，即 <code>128 × 2³ = 1024 微秒</code>（约 1 毫秒）。</li>\n  <li><strong>同进程内自由并发，跨进程严格等待</strong>：在这 1024 微秒的时间窗口内，进程 A 内部的不同 CUDA Stream 可以在该 TSG 的各个通道间自由交错发射，享受全卡 Hyper-Q 并发；但运行列表里排在后面的进程 B（TSG #2）、进程 C（TSG #3）则完全处于挂起等待状态，即使它们的命令早已通过门铃寄存器敲入 GPFIFO，也一个线程块都无法派发到 SM 上。</li>\n  <li><strong>到期触发硬件抢占或主动让出</strong>：当进程 A 的全部工作提前清空（通道空闲），或者 1024 微秒倒计时耗尽且运行列表中有其他就绪 TSG 时，调度器便向计算引擎发出抢占（Preempt）信号，将 TSG #1 换出，切入下一个 TSG #2。</li>\n  <li><strong>交错级别（Interleave Level）的有限权重调节</strong>：驱动允许管理态为不同 TSG 设置低（LOW）、中（MEDIUM）、高（HIGH）三档运行列表交错级别。高交错级别的 TSG 在同一轮 Runlist 构建中会被重复排入更多次槽位，从而获得更高的时间片占有比例。但必须清醒认识：<strong>交错级别只改变了“轮到谁上台的频次”，丝毫没有打破“同一时刻只能有一个 TSG 上台”的串行本质。</strong></li>\n</ol>",
+      "svg": null
+    },
+    {
+      "badge": "定量解剖 · 为什么 GPU 切换比 CPU 贵两个数量级？",
+      "title": "3. 上下文切换的重型代价账本与 L2 缓存雪崩",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>很多初学异构计算的工程师会用操作系统的 CPU 时间片轮转经验去类比 GPU Time-Slicing，认为“反正 1 毫秒切一次，现代处理器切一次上下文才几微秒，损耗微不足道”。这种经验移植在 GPU 上是极其危险的认知误区。把 CPU 和 GPU 的架构状态体积放在一起对比，差距立刻显现：</p>\n<table class=\"tb-table\">\n  <thead>\n    <tr><th>对比维度</th><th>典型通用 CPU 单核</th><th>典型数据中心 GPU（如 A100 / H100 全卡）</th><th>对时间片切换的直接影响</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>架构寄存器规模</strong></td><td>数 KB（通用/向量寄存器与控制状态）</td><td><strong>27 MB ~ 33 MB+</strong>（每 SM 含 256 KB 寄存器文件 × 108~132 SM）</td><td>保存与恢复需跨越显存总线搬运巨量状态</td></tr>\n    <tr><td><strong>片上暂存器与共享内存</strong></td><td>无显式程序管理共享内存</td><td><strong>16 MB ~ 30 MB+</strong>（每 SM 高达 164~228 KB 共享内存）</td><td>指令级抢占（CILP）下必须完整落盘保存再回填</td></tr>\n    <tr><td><strong>抢占等待延迟</strong></td><td>单条指令边界即时响应（纳秒级）</td><td>默认偏向 <strong>CTA 块边界抢占</strong>，长核函数会拖延换出时刻</td><td>实际切换点常晚于 1024 μs 边界，加剧尾延迟抖动</td></tr>\n    <tr><td><strong>末级缓存（L2）与 TLB</strong></td><td>进程切换引起局部 L1/L2 冷失配</td><td><strong>40~50 MB 全局 L2 Cache</strong> 与全卡 TLB 被新进程完全冲刷</td><td>进程切回后首波算子访存命中率暴跌，陷入显存墙</td></tr>\n    <tr><td><strong>综合切换耗时量级</strong></td><td>约 2 ~ 5 微秒（μs）</td><td><strong>约 50 ~ 150+ 微秒</strong>（含排空、状态保存恢复与冷启动）</td><td>占默认 1024 μs 时间片的 <strong>5% ~ 15%</strong> 以上纯气泡</td></tr>\n  </tbody>\n</table>\n<p>除了直接的切换气泡（有效算力归零的时间窗），更致命的是<strong>尾延迟（P99 Latency）的倍增放大效应</strong>。设共有 <strong>N</strong> 个活跃进程轮流共享一张 GPU，单个进程的时间片为 <strong>T</strong>（默认约 1.024 ms），每次切换综合开销为 <strong>C</strong>（约 0.1 ms）。如果进程 A 的一个低延迟推理请求（本身计算仅需 0.3 ms）恰好在刚被切出时抵达，它必须苦苦等待其余 <strong>N - 1</strong> 个进程依次跑完各自的时间片，其最坏排队等待时间高达：</p>\n<p style=\"text-align:center;font-weight:700;\">最坏排队等待延迟 W_max ≈ (N - 1) × (T + C)</p>\n<p>当单卡共享 8 个活跃进程时，哪怕每个进程只用到 15% 的 SM，全卡总算力利用率依然惨淡地卡在 15% 左右（因为没有空间并行），但进程 A 的最坏单次内核排队延迟却从 0 毫秒暴涨至 <code>7 × 1.12 ms ≈ 7.84 ms</code>——如果一次大模型推理 Decode 步包含数十个短核函数，任何一次被时间片打断都会把端到端延迟推高数倍甚至十倍！</p>",
+      "svg": "<svg viewBox=\"0 0 880 270\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"254\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Time-Slicing 时间轴解剖：上下文切换气泡、缓存冷启动与 P99 尾延迟放大</text>\n\n  <!-- Time Axis -->\n  <line x1=\"44\" y1=\"214\" x2=\"844\" y2=\"214\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <text x=\"822\" y=\"236\" font-size=\"12\" text-anchor=\"end\" fill=\"var(--muted-foreground)\">时间 t（ms）</text>\n\n  <!-- Slice 1: Proc A -->\n  <rect x=\"52\" y=\"72\" width=\"166\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"135\" y=\"100\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">进程 A 执行</text>\n  <text x=\"135\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">时间片 1.024 ms</text>\n  <text x=\"135\" y=\"142\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">仅用 18/108 SM</text>\n\n  <!-- Switch 1 -->\n  <rect x=\"222\" y=\"72\" width=\"76\" height=\"84\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"260\" y=\"98\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">切换气泡</text>\n  <text x=\"260\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">Save/Load</text>\n  <text x=\"260\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">~50-150μs</text>\n\n  <!-- Slice 2: Proc B -->\n  <rect x=\"302\" y=\"72\" width=\"186\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"395\" y=\"100\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">进程 B 抢占执行</text>\n  <text x=\"395\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">冲刷进程 A 的 L2 缓存</text>\n  <text x=\"395\" y=\"142\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">A 处于纯排队阻塞态</text>\n\n  <!-- Switch 2 -->\n  <rect x=\"492\" y=\"72\" width=\"76\" height=\"84\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"530\" y=\"98\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">切换气泡</text>\n  <text x=\"530\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">TLB 失效</text>\n  <text x=\"530\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">状态恢复</text>\n\n  <!-- Slice 3: Proc C -->\n  <rect x=\"572\" y=\"72\" width=\"150\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"647\" y=\"100\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">进程 C 执行</text>\n  <text x=\"647\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">长 CTA 延后抢占点</text>\n  <text x=\"647\" y=\"142\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">A 尾延迟继续累加</text>\n\n  <!-- Slice 4: Proc A resumes cold -->\n  <rect x=\"726\" y=\"72\" width=\"122\" height=\"84\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"787\" y=\"100\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">A 恢复执行</text>\n  <text x=\"787\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">L2 缓存全冷</text>\n  <text x=\"787\" y=\"142\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">首波访存暴慢</text>\n\n  <!-- Latency bracket for Request arriving during Proc B -->\n  <line x1=\"230\" y1=\"184\" x2=\"726\" y2=\"184\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-start=\"url(#arr-e)\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"336\" y=\"166\" width=\"286\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.2\"/>\n  <text x=\"479\" y=\"187\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">进程 A 排队空等 = (N-1) × 时间片 + 切换税</text>\n\n  <!-- Ticks -->\n  <text x=\"52\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">t=0</text>\n  <text x=\"222\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">1.0 ms</text>\n  <text x=\"302\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">1.1 ms</text>\n  <text x=\"492\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">2.1 ms</text>\n  <text x=\"572\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">2.2 ms</text>\n  <text x=\"726\" y=\"234\" font-size=\"12\" fill=\"var(--muted-foreground)\">3.4 ms</text>\n</svg>",
+      "svg_caption": "图 6.1-2：Time-Slicing 时间轴剖析：切换气泡、L2 缓存冲刷与 (N-1) 倍排队尾延迟放大"
+    },
+    {
+      "badge": "生产避坑 · Kubernetes GPU Time-Slicing 三大隔离缺陷",
+      "title": "4. 云原生时间片超卖的三大安全黑洞：显存、QoS 与故障域",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>在 Kubernetes 集群中，NVIDIA GPU Operator 提供了一种开箱即用的 <strong>GPU Time-Slicing（时间片共享）</strong>插件配置。管理员只需设置副本数（例如 <code>replicas: 4</code>），调度器就会把 1 张物理 GPU 逻辑拆成 4 个可分配配额，允许 4 个不同 Pod 容器同时挂载同一张卡。许多团队误以为这已经实现了“把一张 80 GB 的卡切成了 4 张 20 GB 的小卡”，但在生产上线后往往迅速踩爆三大隔离缺陷：</p>\n<ol>\n  <li><strong>零显存容量隔离（显存超卖与随机 OOM 灾难）</strong>：GPU Time-Slicing 本质上只在 Kubernetes 调度计数层做“一卡多卖”，底层内核驱动完全不会为各个容器划定物理显存配额上限。4 个容器进入后，查询到的设备显存容量全部是完整的 80 GB！一旦容器 C 遇到突发长文本请求，动态申请 45 GB 显存，就会瞬间吃光物理余量，导致原本恪守预算、只用了 15 GB 显存的健康容器 A 在申请新张量时惨遭显存溢出（OOM）崩溃。</li>\n  <li><strong>零算力与访存带宽 QoS（恶邻干扰，Noisy Neighbor）</strong>：所有容器共享同一套计算阵列、同一片 L2 缓存以及同一组 HBM 显存控制器。当某个离线批量任务不断提交大网格、长耗时的矩阵乘算子时，不仅会持续拉长抢占等待边界、冲刷在线推理服务的 L2 热点权重，还会把 PCIe 拷贝引擎带宽挤占殆尽，导致在线服务的吞吐与 P99 延迟剧烈抖动，完全无法对外签署严格的 SLA 服务等级协议。</li>\n  <li><strong>零硬件故障域隔离（一错波及全卡）</strong>：多个容器共用同一套物理引擎与全局显存池。当某个测试容器中的有缺陷算子触发非法内存访问、死循环看门狗超时或引擎异常挂死（Xid 报错）时，驱动执行引擎通道恢复与重置的停顿会直接冻结同卡所有其他容器；如果引发不可恢复的硬件状态异常或双比特 ECC 显存报错触发整卡隔离，更是会导致同卡所有健康业务瞬间全军覆没。</li>\n</ol>",
+      "svg": null
+    },
+    {
+      "badge": "工程权衡 · 调参极限与技术演进路线",
+      "title": "5. 时间片调优的“吞吐—延迟”两难与空间切分的必然性",
+      "k_ids": [
+        "K6",
+        "K2"
+      ],
+      "body_html": "<p>面对原生时间片共享带来的延迟毛刺，工程团队常尝试通过内核控制接口调整 TSG 时间片长度或运行列表交错等级，但很快就会撞上物理规律构筑的“吞吐—延迟两难墙”：</p>\n<ul>\n  <li><strong>把时间片改短（例如从 1024 μs 压低到 200 μs）</strong>：虽然单个进程排队等待其他进程的最坏周期变短了，但单位时间内的上下文切换次数暴增 5 倍！假设单次切换加缓存回温综合损耗为 100 μs，那么有超过 33% 的宝贵 GPU 时钟周期全部浪费在“保存上下文—切页表—刷缓存—恢复上下文”的纯内耗中，系统陷入类似操作系统虚拟内存颠簸（Thrashing）的恶性循环，总有效吞吐断崖式下跌。</li>\n  <li><strong>把时间片改长（例如拉大到 10 ms 甚至 50 ms）</strong>：上下文切换的均摊税率降到了 1% 以下，批量吞吐大幅回升，但交互式推理和实时任务的尾延迟彻底失控，4 个进程轮转一圈就要苦等 30~150 毫秒，根本无法满足实时响应要求。</li>\n</ul>\n<p><strong>核心架构结论</strong>：在多进程独立地址空间的前提下，单纯在时间轴（Runlist Timeslice）上做文章永远无法同时解决“小算子吃不满全卡 SM”和“多进程强隔离低抖动”两个诉求。要想打破困局，只有两条泾渭分明的技术跃迁路线：</p>\n<ul>\n  <li><strong>路线一（同 TSG 空间共享）：多进程服务（MPS，第 6.2 节）</strong>——放弃进程间完全独立的 TSG 排程，用守护进程把多个客户端收敛进同一个硬件通道组，让不同进程的小核函数真正实现跨进程空间并行填满空闲 SM；</li>\n  <li><strong>路线二（硬件全栈硬切）：多实例 GPU（MIG，第 6.3 节）</strong>——直接在芯片硅片层面把 SM、L2 Cache、显存控制器与片上交叉开关切割为彼此绝缘的物理独立子卡，从根源消灭显存超卖、恶邻干扰与故障级联。</li>\n</ul>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "多进程 Time-Slicing 动态推演沙盘：从单进程轻载到四进程排队、超卖与故障波及",
+    "subtitle": "5 步交互观察独立 TSG 在 Runlist 中的串行切换、算力空转、显存 OOM 与故障级联全过程",
+    "steps": [
+      {
+        "badge": "步骤 1 · 单进程轻载",
+        "title": "单进程独占 GPU：延迟极稳，但 81.5% 算力严重闲置",
+        "desc": "进程 A 运行实时推理服务，仅需 20 组 SM 和 22 GB 显存。由于 Runlist 中只有 TSG #1 一个活跃成员，无任何上下文切换，L2 缓存持续热命中，但 88 组 SM 常年空转。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 1：单进程轻载运行，Runlist 仅 1 个活跃 TSG</text>\n  <rect x=\"26\" y=\"50\" width=\"210\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"131\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">进程 A（TSG #1 · VAS A）</text>\n  <text x=\"131\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">实时推理 Decode · 需 20 SM</text>\n  <line x1=\"236\" y1=\"86\" x2=\"296\" y2=\"86\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"304\" y=\"48\" width=\"270\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"439\" y=\"72\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">物理 GPU（108 SM · 80 GB）</text>\n  <rect x=\"322\" y=\"84\" width=\"76\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"360\" y=\"112\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">20 SM</text>\n  <text x=\"360\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">进程 A</text>\n  <rect x=\"406\" y=\"84\" width=\"150\" height=\"62\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.3\" stroke-dasharray=\"4,4\"/>\n  <text x=\"481\" y=\"112\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">88 SM 闲置</text>\n  <text x=\"481\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">利用率仅 18.5%</text>\n  <rect x=\"26\" y=\"178\" width=\"548\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"202\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Runlist 队列：[ TSG #1 ]（独享时间片，零切换、L2 全热，延迟稳定 0.40 ms）</text>\n  <text x=\"300\" y=\"224\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">运维痛点：单卡昂贵算力闲置超过 80%，触发团队开启 Time-Slicing 共享</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "活跃 TSG 数量",
+            "value": "1 个",
+            "tone": "success"
+          },
+          {
+            "label": "SM 空间利用率",
+            "value": "18.5%（浪费高）",
+            "tone": "warning"
+          },
+          {
+            "label": "进程 A P99 延迟",
+            "value": "0.40 ms（极稳）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "当前状态：单租户独占物理卡，成本利用率过低，运维决定开启 4 副本 Time-Slicing。",
+        "points": [
+          "单个进程绑定独立 VAS 与唯一活跃 TSG，独占硬件前端与全局 L2 缓存。",
+          "小批量推理任务核函数网格规模小，无法喂饱 108 组 SM，出现严重算力过剩。",
+          "由于不存在竞争对手，端到端响应延迟无排队抖动。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 四副本并发入队",
+        "title": "开启 4 副本 Time-Slicing：4 个独立 TSG 挤入同一 Runlist",
+        "desc": "集群将单卡逻辑广告为 4 份，进程 A/B/C/D 同时启动并建立各自独立的 VAS 和 TSG（#1~#4）。硬件前端将其全部编入计算引擎的同一个 Runlist，准备按 1024 μs 时间片依次轮转。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 2：开启 4 副本 Time-Slicing，4 个独立 TSG 挤入同一 Runlist</text>\n  <rect x=\"24\" y=\"48\" width=\"124\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"86\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">TSG #1 · VAS A</text>\n  <rect x=\"162\" y=\"48\" width=\"124\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"224\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">TSG #2 · VAS B</text>\n  <rect x=\"300\" y=\"48\" width=\"124\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"362\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">TSG #3 · VAS C</text>\n  <rect x=\"438\" y=\"48\" width=\"136\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"506\" y=\"75\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">TSG #4 · VAS D</text>\n\n  <line x1=\"86\" y1=\"92\" x2=\"210\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"1.5\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"224\" y1=\"92\" x2=\"270\" y2=\"122\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"362\" y1=\"92\" x2=\"330\" y2=\"122\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"506\" y1=\"92\" x2=\"390\" y2=\"122\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.5\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"46\" y=\"128\" width=\"508\" height=\"46\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"300\" y=\"156\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">计算引擎 Runlist：[ TSG #1 (1024μs) → TSG #2 → TSG #3 → TSG #4 ] 循环轮转</text>\n\n  <rect x=\"46\" y=\"186\" width=\"508\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"208\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">关键限制：不同进程页表基址（PDB）各异，硬件禁止多 TSG 同时驻留计算阵列</text>\n  <text x=\"300\" y=\"228\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">四者各自看到的都是“完整 80 GB 显存 + 108 SM”的逻辑假象</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "Runlist 排队长",
+            "value": "4 个独立 TSG",
+            "tone": "warning"
+          },
+          {
+            "label": "瞬时空间并行度",
+            "value": "仍为 1 进程",
+            "tone": "warning"
+          },
+          {
+            "label": "单次默认时间片",
+            "value": "1024 μs",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "当前状态：4 个进程同时就绪，但单时刻硬件仍仅允许 1 个 TSG 驻留计算阵列。",
+        "points": [
+          "不同进程页表基址相互独立，传统计算引擎无法将它们的线程块混排到同一时刻的不同 SM 上。",
+          "即便每个进程都只用 20 组 SM，4 者总需求仅 80 组 SM（小于 108），也必须串行排队执行。",
+          "4 个容器内看到的设备视图均是完整的 80 GB 显存与 108 SM，毫无物理配额隔离。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · 重型上下文切换",
+        "title": "1024 μs 时间片耗尽：排空流水线、搬运数十 MB 状态与冲刷 L2",
+        "desc": "TSG #1 时间片到期后，硬件等待抢占边界，将 SM 寄存器、共享内存等数十 MB 硬件状态保存回显存，随后切换页表基址加载 TSG #2，并迅速冲刷掉进程 A 留在 40 MB L2 中的热点权重。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 3：时间片到期，触发抢占保存与重型上下文切换</text>\n\n  <rect x=\"26\" y=\"52\" width=\"166\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"109\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">被换出：TSG #1</text>\n  <text x=\"109\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">1. 等待当前 CTA 边界</text>\n  <text x=\"109\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">2. 导出寄存器/共享内存</text>\n  <text x=\"109\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">3. 刷新写缓存与管道</text>\n\n  <line x1=\"192\" y1=\"105\" x2=\"230\" y2=\"105\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"236\" y=\"52\" width=\"130\" height=\"106\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"301\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">硬件切换窗口</text>\n  <text x=\"301\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">数十 MB 状态</text>\n  <text x=\"301\" y=\"122\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">往返 HBM 搬运</text>\n  <text x=\"301\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">全卡有效算力 = 0</text>\n\n  <line x1=\"366\" y1=\"105\" x2=\"404\" y2=\"105\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"410\" y=\"52\" width=\"164\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"492\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">被换入：TSG #2</text>\n  <text x=\"492\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">1. 切换 MMU 页表基址</text>\n  <text x=\"492\" y=\"118\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">2. 回填 GR 上下文状态</text>\n  <text x=\"492\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">3. 挤占 L2 缓存热点行</text>\n\n  <rect x=\"26\" y=\"176\" width=\"548\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"200\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">切换税对比：CPU 进程切换仅搬运数 KB 寄存器（约 2~5 μs）</text>\n  <text x=\"300\" y=\"222\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">GPU 全卡切换需排空流水线并搬运数十 MB 状态，耗时高出 1~2 个数量级</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "单次切换综合税",
+            "value": "~100 μs（10%）",
+            "tone": "warning"
+          },
+          {
+            "label": "A 最坏排队等待",
+            "value": "≈ 3.4 ms（+750%）",
+            "tone": "warning"
+          },
+          {
+            "label": "L2 缓存命中率",
+            "value": "切回后暴跌至冷态",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：频繁的时间片切换吞噬有效算力，进程 A 的尾延迟被邻居严重拉长。",
+        "points": [
+          "GPU 每组 SM 拥有海量寄存器与共享内存，上下文切换体积比 CPU 高出数百至数千倍。",
+          "进程 A 每次重新获得时间片时，L2 缓存和 TLB 均已被 B/C/D 污染，首波算子被迫重新访问慢速 HBM。",
+          "当相邻进程发射超长耗时 CTA 时，抢占点后移会进一步放大毛刺。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 显存超卖 OOM",
+        "title": "恶邻突发扩容：无显存硬围栏导致全局显存耗尽（OOM）",
+        "desc": "离线进程 C 突发长序列批处理，瞬间多申请 34 GB 显存。由于 Time-Slicing 没有显存分区硬件隔离，全卡 80 GB 物理显存瞬间见底，导致合规运行的进程 D 与进程 A 分配张量直接 OOM 报错。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 4：无显存硬限额，邻居突发扩增触发全卡显存超卖 OOM</text>\n\n  <rect x=\"30\" y=\"54\" width=\"540\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"81\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">物理 HBM 显存总容量：80 GB（4 个进程均无硬件显存上限围栏）</text>\n\n  <!-- Memory bar segments -->\n  <rect x=\"30\" y=\"112\" width=\"135\" height=\"50\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"97\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">进程 A</text>\n  <text x=\"97\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">22 GB 权重</text>\n\n  <rect x=\"171\" y=\"112\" width=\"135\" height=\"50\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"238\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">进程 B</text>\n  <text x=\"238\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">20 GB 缓存</text>\n\n  <rect x=\"312\" y=\"112\" width=\"155\" height=\"50\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"389\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">进程 C 突发扩容</text>\n  <text x=\"389\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">抢占 34 GB！</text>\n\n  <rect x=\"473\" y=\"112\" width=\"97\" height=\"50\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"521\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">进程 D</text>\n  <text x=\"521\" y=\"152\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">申请 10G 失败</text>\n\n  <rect x=\"30\" y=\"178\" width=\"540\" height=\"60\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"202\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">恶邻效应（Noisy Neighbor）：剩余仅 4 GB，进程 A/D 动态申请 KV Cache 立即 OOM</text>\n  <text x=\"300\" y=\"224\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Time-Slicing 仅在调度队列做逻辑超卖，对物理显存容量与带宽毫无硬切分能力</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "已用物理 HBM",
+            "value": "76 / 80 GB（危机）",
+            "tone": "warning"
+          },
+          {
+            "label": "硬件显存围栏",
+            "value": "无（逻辑超卖）",
+            "tone": "warning"
+          },
+          {
+            "label": "受波及健康进程",
+            "value": "进程 A / D OOM",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "当前状态：缺乏物理显存边界，一个租户的峰值占用直接击穿同卡其他租户的稳定性。",
+        "points": [
+          "Kubernetes GPU Time-Slicing 只切分调度器里的抽象计数，不限制底层显存分配器。",
+          "软件层虽可要求各业务自觉配置框架显存比例上限，但对非合作/第三方多租户完全缺乏强制力。",
+          "显存争抢还会同时伴随 HBM 内存控制器带宽拥塞，进一步拖慢同卡所有计算。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 故障域级联与演进",
+        "title": "单进程触发 Xid 致命故障波及整卡，倒逼架构向 MPS/MIG 演进",
+        "desc": "进程 C 中的实验性算子触发非法越界与引擎挂死，引发驱动复位与 Xid 异常。由于所有进程共享同一硬件引擎与故障域，健康进程遭遇长停顿甚至随整卡离线一同崩溃。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 5：故障域未隔离，单进程致命异常触发整卡重置级联</text>\n\n  <rect x=\"26\" y=\"54\" width=\"196\" height=\"90\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.8\"/>\n  <text x=\"124\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">进程 C 发生致命错误</text>\n  <text x=\"124\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">非法地址写穿 / 核函数死锁</text>\n  <text x=\"124\" y=\"124\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--error)\">触发 Xid 故障与引擎重置</text>\n\n  <line x1=\"222\" y1=\"99\" x2=\"274\" y2=\"99\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"282\" y=\"54\" width=\"292\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"428\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">同卡所有共享进程遭遇波及</text>\n  <text x=\"428\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 引擎复位停顿：A/B/D 延迟飙升数百毫秒</text>\n  <text x=\"428\" y=\"120\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 不可恢复硬件错误 / 显存双比特 ECC 故障</text>\n  <text x=\"428\" y=\"138\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">→ 整张 GPU 离线，健康租户全军覆没</text>\n\n  <rect x=\"26\" y=\"164\" width=\"548\" height=\"74\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"188\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">架构演进推论：为何必须超越原生 Time-Slicing？</text>\n  <text x=\"300\" y=\"210\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">1. 想打破“无空间并行 + 切换税” → 进入 6.2 节 MPS（收敛至同一 TSG 并发执行）</text>\n  <text x=\"300\" y=\"228\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">2. 想获得“显存/L2/带宽/故障域”物理强隔离 → 进入 6.3 节 MIG 硬件切分</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "硬件故障域隔离",
+            "value": "完全缺失（整卡共域）",
+            "tone": "warning"
+          },
+          {
+            "label": "生产多租户适配度",
+            "value": "仅限开发/测试轻载",
+            "tone": "warning"
+          },
+          {
+            "label": "进阶解决路径",
+            "value": "MPS（并发）/ MIG（强隔）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "推演结论：Time-Slicing 适合同信任域开发共享；生产环境需按需升级至 MPS 或 MIG。",
+        "points": [
+          "时间片切分无法提供故障隔离，不可恢复硬件错会波及同卡全部租户。",
+          "若要消除“无空间并行 + 切换税”，下一节（6.2）的 MPS 将把多进程收敛至同一 TSG 并行跑满 SM。",
+          "若要彻底隔离显存、带宽、L2 与故障域，6.3 节的 MIG 将从芯片硅片层硬切出独立物理子卡。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "彻底掌握多进程 Time-Slicing 的系统困境后，下面深入 NVIDIA 官方开源内核驱动（open-gpu-kernel-modules）的 FIFO 调度子系统，亲眼核实通道组（TSG）如何绑定独立地址空间、编码 1024 μs 默认时间片以及调节运行列表交错级别。",
+    "dictionary": [
+      {
+        "concept": "通道组对象（TSG）",
+        "symbol": "KernelChannelGroup",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group.c",
+        "note": "硬件时间片轮转的基本调度单元；原生多进程场景下每个独立进程拥有各自的 TSG 与独立页表上下文。"
+      },
+      {
+        "concept": "TSG 初始化与默认时间片赋予",
+        "symbol": "kchangrpInit_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group.c",
+        "note": "分配硬件 grpID、初始化默认交错等级、赋值默认时间片 timesliceUs，并为其建立子上下文与 VAS 映射表。"
+      },
+      {
+        "concept": "1024 μs 默认硬件时间片编码",
+        "symbol": "kfifoChannelGroupGetDefaultTimeslice_GV100",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/volta/kernel_fifo_gv100.c",
+        "note": "返回 NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3，即 128 × 8 = 1024 微秒。"
+      },
+      {
+        "concept": "动态修改 TSG 时间片内核实现",
+        "symbol": "kfifoChannelGroupSetTimeslice_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_fifo.c",
+        "note": "更新 TSG 结构体记录的 timesliceUs 并向下游调度器同步运行列表条目中的时间片配置。"
+      },
+      {
+        "concept": "控制态设置时间片与交错权重",
+        "symbol": "kchangrpapiCtrlCmdSetTimeslice_IMPL / kchangrpapiCtrlCmdSetInterleaveLevel_IMPL",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c",
+        "note": "响应控制调用并经由 GSP RPC 下发硬件运行列表参数，验证高交错级别权限，调节轮转占空比。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · TSG 创建与时间片初始化",
+        "title": "通道组初始化：独立 grpID、默认交错权重、1024 μs 时间片与独立 VAS 绑定",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group.c",
+        "lines": "L105-L235",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：每当一个独立 CUDA 进程创建计算上下文时，内核驱动都会调用 <code>kchangrpInit_IMPL</code> 为其分配一个专属的硬件通道组（TSG）。本段源码清晰揭示了原生多进程互斥的根源：（1）先为该 TSG 分配非分页状态掩码，并将交错级别初始化为默认中档（<code>KCHANGRP_DEFAULT_INTERLEAVE_LEVEL</code>）；（2）根据引擎类型映射到对应的硬件 Runlist 编号，再从通道号管理器（<code>CHID_MGR</code>）申请全局唯一的硬件通道组编号 <code>grpID</code>；（3）通过架构 HAL 接口赋予默认时间片（1024 μs），并为其建立独立的 <code>pSubctxIdHeap</code>、<code>vaSpaceMap</code> 与故障方法缓冲区 <code>pMthdBuffers</code>，最终将 <code>pVAS</code> 绑定到该 TSG 上。不同进程因属于不同 <code>grpID</code> 与不同 <code>pVAS</code>，只能进入同一条 Runlist 排队轮转。</p>",
+        "code": "NV_STATUS\nkchangrpInit_IMPL(OBJGPU *pGpu, KernelChannelGroup *pKernelChannelGroup,\n                  OBJVASPACE *pVAS, NvU32 gfid, NvBool bFixedGrpID,\n                  NvU32 requestedGrpID, NvBool bGspOwned)\n{\n    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);\n    CHID_MGR   *pChidMgr    = NULL;\n    NvU32       grpID       = 0;\n    NvU32       runlistId   = 0;\n\n    // 1. 分配子上下文掩码、状态掩码与运行列表交错等级数组，默认交错权重为 MEDIUM\n    pKernelChannelGroup->pInterleaveLevel[0] = KCHANGRP_DEFAULT_INTERLEAVE_LEVEL;\n\n    // 2. 根据引擎类型确定该 TSG 所属的计算/拷贝 Runlist 编号\n    pKernelChannelGroup->runlistId = kfifoGetDefaultRunlist_HAL(\n        pGpu, pKernelFifo, pKernelChannelGroup->engineType);\n\n    if (kfifoIsPerRunlistChramEnabled(pKernelFifo)) {\n        // 将 RM 引擎类型翻译为具体的硬件 Runlist ID\n        NV_ASSERT_OK_OR_RETURN(kfifoEngineInfoXlate_HAL(\n            pGpu, pKernelFifo, ENGINE_INFO_TYPE_RM_ENGINE_TYPE,\n            pKernelChannelGroup->engineType, ENGINE_INFO_TYPE_RUNLIST, &runlistId));\n    }\n\n    // 3. 从对应 Runlist 的 CHID 管理器分配独立硬件通道组 ID（grpID）\n    pChidMgr = kfifoGetChidMgr(pGpu, pKernelFifo, runlistId);\n    NV_ASSERT_OK_OR_RETURN(kfifoChidMgrAllocChannelGroupHwID(\n        pGpu, pKernelFifo, pChidMgr, &grpID, bFixedGrpID, bGspOwned));\n    pKernelChannelGroup->grpID = grpID;\n\n    // 4. 赋予硬件默认时间片（Volta 及后续架构为 1024 μs）\n    pKernelChannelGroup->timesliceUs =\n        kfifoChannelGroupGetDefaultTimeslice_HAL(pKernelFifo);\n\n    // 5. 初始化该 TSG 专属的子上下文堆、VAS 映射表并绑定进程虚拟地址空间 pVAS\n    constructObjEHeap(pKernelChannelGroup->pSubctxIdHeap, 0, maxSubctx, 0, 0);\n    mapInit(&pKernelChannelGroup->vaSpaceMap, portMemAllocatorGetGlobalNonPaged());\n    pKernelChannelGroup->pVAS = pVAS;  // 绑定进程专属页表空间，跨 TSG 无法同驻\n    return NV_OK;\n}"
+      },
+      {
+        "tab_label": "卡片 2 · 1024 μs 时间片编码与设置",
+        "title": "默认时间片硬件位移编码（128 << 3）与运行列表时间片更新接口",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/volta/kernel_fifo_gv100.c",
+        "lines": "L45-L52",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：GPU 硬件运行列表条目（RAMRL Entry）并非以任意 64 位整数存储时间片，而是采用“尾数超时值 + 2 的幂次缩放位移”的紧凑二进制编码，以节省片上调度器电路面积。本段源码来自 Volta 架构基准实现（被 Turing/Ampere/Hopper 等后续芯片沿用）：<code>TIMEOUT_128</code> 左移 <code>SCALE_3</code> 位精确得出 <code>128 × 8 = 1024 μs</code>。这一数字是 NVIDIA 工程团队在“数十 MB 上下文切换税”与“交互式响应延迟”之间折中选定的默认平衡点——时间片再短会导致切换开销占比陡增，时间片再长则会让多进程排队延迟迅速恶化。</p>",
+        "code": "// 路径：open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/arch/volta/kernel_fifo_gv100.c\n// 返回硬件定义的通道组（TSG）默认时间片（单位：微秒 us）\nNvU64\nkfifoChannelGroupGetDefaultTimeslice_GV100\n(\n    KernelFifo *pKernelFifo\n)\n{\n    // 基础超时尾数为 128，缩放因子为 3（即乘以 2^3 = 8）\n    // 精确结果 = 128 << 3 = 1024 微秒（约 1 毫秒）\n    return NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128\n           << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3;\n}\n\n// 关联路径：kernel_fifo.c (L1785-L1808) 动态下发修改后的时间片至调度器\n// NV_STATUS kfifoChannelGroupSetTimeslice_IMPL(..., NvU64 timesliceUs, NvBool bSkipSubmit)\n// {\n//     pKernelChannelGroup->timesliceUs = timesliceUs; // 记录新时间片微秒数\n//     return kfifoChannelGroupSetTimesliceSched(pGpu, pKernelFifo,\n//                                               pKernelChannelGroup, timesliceUs, bSkipSubmit);\n// }"
+      },
+      {
+        "tab_label": "卡片 3 · 调优控制面与 GSP 转发",
+        "title": "控制态修改时间片与交错级别：经由 GSP 固件同步且受特权检查约束",
+        "file": "open-gpu-kernel-modules/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c",
+        "lines": "L1314-L1435",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：在开启 GSP 固件卸载的现代数据中心 GPU 上，CPU 侧内核驱动并不直接操作物理运行列表寄存器，而是通过 RM Control 接口把时间片（<code>SetTimeslice</code>）与交错权重（<code>SetInterleaveLevel</code>）的变更请求封装为 RPC 发给片上 GSP 执行，然后再更新主机侧记账状态。特别值得注意的是 <code>kfifoValidateInterleaveLevelAccess</code> 权限校验：防止普通无特权租户私自将自己的 TSG 设为 <code>HIGH</code> 交错权重来饿死同卡其他进程。然而无论如何调高权重或缩短时间片，调度依然被锁死在“多 TSG 串行轮转”框架内，无法实现空间并行或显存隔离。</p>",
+        "code": "NV_STATUS\nkchangrpapiCtrlCmdSetTimeslice_IMPL(\n    KernelChannelGroupApi        *pKernelChannelGroupApi,\n    NVA06C_CTRL_TIMESLICE_PARAMS *pTsParams)\n{\n    OBJGPU             *pGpu = GPU_RES_GET_GPU(pKernelChannelGroupApi);\n    KernelChannelGroup *pKernelChannelGroup = pKernelChannelGroupApi->pKernelChannelGroup;\n    NV_STATUS           status = NV_OK;\n\n    if (pKernelChannelGroup == NULL)\n        return NV_ERR_INVALID_OBJECT; // 校验 TSG 句柄有效性\n\n    // 在 GSP 客户端或虚拟化模式下，通过 RPC 将时间片变更下发给物理侧 RM/GSP 固件\n    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)) {\n        CALL_CONTEXT *pCallContext  = resservGetTlsCallContext();\n        RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams;\n        NV_RM_RPC_CONTROL(pGpu, RES_GET_CLIENT_HANDLE(pKernelChannelGroupApi),\n                          RES_GET_HANDLE(pKernelChannelGroupApi),\n                          pRmCtrlParams->cmd, pRmCtrlParams->pParams,\n                          pRmCtrlParams->paramsSize, status);\n        if (status == NV_OK) {\n            // 物理固件写入新 Runlist 时间片成功后，同步更新主机内核缓存值\n            pKernelChannelGroup->timesliceUs = pTsParams->timesliceUs;\n        }\n        return status;\n    }\n    return NV_OK;\n}\n\nNV_STATUS\nkchangrpapiCtrlCmdSetInterleaveLevel_IMPL(\n    KernelChannelGroupApi               *pKernelChannelGroupApi,\n    NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS *pParams)\n{\n    OBJGPU *pGpu = GPU_RES_GET_GPU(pKernelChannelGroupApi);\n    // 严格校验权限：阻止普通租户越权申请 HIGH 交错级别以饿死邻居进程\n    NV_STATUS status = kfifoValidateInterleaveLevelAccess(pGpu, pParams->tsgInterleaveLevel);\n    if (status != NV_OK)\n        return status;\n\n    // 同步转发 GSP 固件并更新内核交错记录（LOW / MEDIUM / HIGH 仅改变轮转频次）\n    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)) {\n        // ... 经 NV_RM_RPC_CONTROL 下发给 GSP 重建 Runlist 交错顺序 ...\n    }\n    return kchangrpSetInterleaveLevel(pGpu, pKernelChannelGroupApi->pKernelChannelGroup,\n                                      pParams->tsgInterleaveLevel);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "原生多进程共享一张未开启 MPS 与 MIG 的 GPU 时，如果进程 A 只使用了 18 个 SM，硬件调度器会自动把进程 B 的线程块直接填补到剩余闲置的 SM 上实现空间并行。",
+        "ans": "F",
+        "ok": "判断准确！进程 A 和 B 拥有独立 VAS 与独立 TSG，计算引擎单时刻只能驻留一个 TSG 上下文，空闲 SM 无法被另一进程填补。",
+        "bad": "错误！原生多进程由于独立页表与独立通道组约束，单时刻只能有一个 TSG 驻留计算阵列，无法实现跨进程空间并行。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 NVIDIA Volta 及后续架构的内核驱动中，通道组（TSG）的默认硬件时间片编码为 128 左移 3 位，即 1024 微秒（约 1 毫秒）。",
+        "ans": "T",
+        "ok": "正确！源码中精确采用 TIMEOUT_128 << SCALE_3 计算得到 1024 μs 作为默认时间片。",
+        "bad": "错误！该陈述完全正确：Volta 及后续架构默认 TSG 时间片为 128 × 2³ = 1024 微秒。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "GPU 的上下文切换开销与现代多核 CPU 的线程上下文切换处于同一量级（均在 2~5 微秒左右），因此把 GPU 时间片压低到 50 微秒几乎不会损耗吞吐。",
+        "ans": "F",
+        "ok": "精准排雷！GPU 全卡片上寄存器与共享内存高达数十 MB，切换加上缓存冷启动耗时通常在 50~150+ 微秒，过短时间片会导致严重颠簸。",
+        "bad": "错误！GPU 片上寄存器与共享内存体积远超 CPU 数千倍，单次上下文切换耗时比 CPU 高出 1~2 个数量级，压低到 50 微秒将导致绝大部分时间浪费在切换中。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Time-Slicing 模式下，若 N 个活跃小算子进程共享同一张 GPU，即便总 SM 需求远小于整卡容量，单进程的最坏排队延迟仍会随活跃进程数 N 近似线性增长。",
+        "ans": "T",
+        "ok": "正确！因为单时刻仅能执行 1 个 TSG，新到达请求最坏需等待其余 N-1 个进程轮转完毕。",
+        "bad": "错误！由于没有空间并行，最坏排队延迟约为 (N - 1) × (时间片 + 切换税)，会随活跃进程数 N 线性恶化。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 Kubernetes 中开启 NVIDIA GPU Time-Slicing 并设置 replicas=4 后，系统会自动把 80 GB 显存硬件硬切为每容器严格上限 20 GB，避免一个容器触发全局 OOM。",
+        "ans": "F",
+        "ok": "精准避坑！Kubernetes GPU Time-Slicing 仅在调度层逻辑超卖 GPU 副本，底层不提供任何显存容量硬切分，各容器仍共享完整 80 GB 物理池。",
+        "bad": "错误！Time-Slicing 不做显存容量硬隔离，任何容器的突发分配都可以耗尽全卡显存，导致其他健康容器 OOM。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "通过将关键推理进程的 TSG 交错级别（Interleave Level）提升至 HIGH，即可让它与其他低权重进程在 GPU 上同时并行占用各自的 SM，彻底消除上下文切换。",
+        "ans": "F",
+        "ok": "概念清晰！交错级别只增加了该 TSG 在运行列表中的出现频次（时间占比），并未改变不同 TSG 之间必须串行切换的本质。",
+        "bad": "错误！交错级别仅调节 Runlist 轮转权重与频次，不能让不同 TSG 实现空间并行，上下文切换依然存在。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "原生多进程共享同一张 GPU（未启用 MPS 与 MIG）时，硬件计算引擎单时刻无法同时并发执行不同进程核函数的最根本底层原因是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 的每个 SM 只能同时运行一个线程块，不能容纳多个任务"
+          },
+          {
+            "v": "B",
+            "t": "B. 不同进程绑定各自独立的虚拟地址空间（VAS）与通道组（TSG），计算引擎单时刻仅装载一套活跃 TSG 上下文"
+          },
+          {
+            "v": "C",
+            "t": "C. PCIe 总线同一时刻只能传输一个进程的命令数据包"
+          },
+          {
+            "v": "D",
+            "t": "D. CUDA Driver API 禁止操作系统在同一节点上启动超过一个 GPU 进程"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！独立 VAS 与独立 TSG 之间的硬件上下文互斥，正是原生多进程被迫走时分复用的第一性原理。",
+        "bad": "解析：SM 本身可驻留多个线程块，PCIe 也支持多通道提交；真正阻止跨进程并发的是各进程独立的 VAS 与 TSG 硬件上下文绑定。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NVIDIA 开源内核驱动中，以下关于 Runlist 时间片（Timeslice）调度机制的表述最准确的是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 每个 CUDA Stream 无论是否属于同一进程，都必须独立占用一个 TSG 并每次切换耗费 1024 μs"
+          },
+          {
+            "v": "B",
+            "t": "B. 硬件运行列表以通道组（TSG）为轮转单位，默认时间片编码为 128 << 3 = 1024 μs，进程内多流可在其时间片内并发"
+          },
+          {
+            "v": "C",
+            "t": "C. 一旦时间片到期，哪怕进程队列中没有任何其他就绪 TSG，硬件也必须把当前上下文换出再重新加载"
+          },
+          {
+            "v": "D",
+            "t": "D. 时间片到期后，驱动必须每次陷入 Linux 内核态由 CPU 调度器手工搬运 GPU 显存"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "精准掌握！TSG 是 Runlist 轮转的容器单元，同一进程多流归属同 TSG 可在时间片内自由并发，默认时间片为 1024 μs。",
+        "bad": "解析：Runlist 轮转单位是 TSG（而非单条 Stream）；无其他竞争者时无需换出；切换由 GPU 前端硬件/GSP 主导，而非每次靠 CPU 手工搬运。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】相比多核 CPU 的进程切换，GPU 在多进程 Time-Slicing 下发生上下文切换之所以代价格外高昂，具体原因包括以下哪几项？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 全卡百余组 SM 的寄存器文件与共享内存总状态规模高达数十 MB，保存与恢复需耗费大量显存带宽与周期"
+          },
+          {
+            "v": "B",
+            "t": "B. 切换后新进程会冲刷掉 40~50 MB 全局 L2 缓存中的旧进程热点数据，造成切回后的冷启动访存惩罚"
+          },
+          {
+            "v": "C",
+            "t": "C. 计算核函数默认常在 CTA 块边界响应抢占，长耗时线程块会拖延换出时刻并造成流水线排空气泡"
+          },
+          {
+            "v": "D",
+            "t": "D. 每次时间片切换都必须通过 PCIe 将整张卡 80 GB 显存完整备份到主机系统内存中"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A（数十 MB 片上状态）、B（L2 缓存污染）、C（CTA 边界与流水线排空）共同构成 GPU 重型切换税；HBM 显存本身保留在卡上，不会因时间片切换全量拷回主机内存。",
+        "bad": "解析：正确选项为 A、B、C。时间片切换仅保存/恢复 SM 寄存器、共享内存等片上上下文到显存上下文缓冲区，并不会把 80 GB 物理显存通过 PCIe 拷回主机内存（D 错）。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "一张拥有 108 组 SM 的 GPU 以原生 Time-Slicing 方式同时运行 6 个完全相同的轻载推理进程，每个进程每次发射的核函数仅能铺满 18 组 SM。忽略切换税时，这张 GPU 的瞬时最高 SM 空间利用率最接近：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 100%（6 × 18 = 108 组 SM 恰好铺满）"
+          },
+          {
+            "v": "B",
+            "t": "B. 50%（每次同时运行 3 个进程）"
+          },
+          {
+            "v": "C",
+            "t": "C. 16.7%（单时刻仅运行 1 个进程，占用 18 / 108 SM）"
+          },
+          {
+            "v": "D",
+            "t": "D. 0%（发生死锁无法运行）"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "计算一针见血！由于缺乏空间并行，6 个独立进程无法拼满 108 SM，单时刻利用率永远被锁死在 18 / 108 ≈ 16.7%！",
+        "bad": "解析：原生 Time-Slicing 单时刻只能执行 1 个进程（TSG），因此空间利用率上限仍为单进程的 18 / 108 ≈ 16.7%，选 C。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在生产环境多租户集群中直接采用 Kubernetes GPU Time-Slicing（无 MIG、无额外硬件隔离）时，存在以下哪些致命隔离缺陷？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 缺乏硬件显存容量隔离，单个租户突发扩容会造成同卡其他租户遭遇显存溢出（OOM）"
+          },
+          {
+            "v": "B",
+            "t": "B. 缺乏 L2 缓存与显存控制器带宽隔离，重负载邻居会显著拉低在线业务的吞吐并加剧 P99 延迟抖动"
+          },
+          {
+            "v": "C",
+            "t": "C. 缺乏硬件故障域隔离，单个容器引发的严重引擎复位停顿或不可恢复硬件异常会波及同卡所有租户"
+          },
+          {
+            "v": "D",
+            "t": "D. 开启 Time-Slicing 后，容器内部无法调用任何 CUDA Tensor Core 矩阵计算指令"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "满分排雷！显存超卖 OOM、带宽/缓存恶邻干扰、故障域未隔离正是 Time-Slicing 三大硬伤；Tensor Core 在时间片内可正常使用。",
+        "bad": "解析：正确选项为 A、B、C。Time-Slicing 不禁用 Tensor Core（D 错），但完全缺少显存、QoS 与故障域三层硬隔离。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "运维人员发现 4 进程 Time-Slicing 下在线服务 P99 延迟过高，于是强行将所有 TSG 的时间片从 1024 μs 缩短至 80 μs。上线后最可能观测到的反效果是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 4 个进程自动合并为同一个虚拟地址空间并实现 100% 空间并行"
+          },
+          {
+            "v": "B",
+            "t": "B. 上下文切换频次骤增超过 10 倍，切换保存恢复与 L2 缓存冷启动吞噬大量有效周期，导致全卡吞吐剧烈塌陷"
+          },
+          {
+            "v": "C",
+            "t": "C. 显卡自动开启物理 MIG 模式，将 HBM 显存四等分"
+          },
+          {
+            "v": "D",
+            "t": "D. 每个容器的显存上限自动等比例缩小为原来的四分之一"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "洞悉本质！当时间片压缩到与 GPU 上下文切换耗时相当甚至更短时，系统将陷入严重的切换颠簸，吞吐暴跌。",
+        "bad": "解析：缩短时间片不会带来空间并行或显存隔离，只会使切换频率急剧增加，令切换税与 L2 冷启动压垮整体吞吐，选 B。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "原生多进程共享 GPU 时，每个独立进程各自绑定一套独立的 GPU ______（简称 VAS）与通道组（______），导致计算引擎在任意单一时刻只能装载并执行一个进程的硬件上下文。",
+        "blanks": [
+          {
+            "ph": "空1：页表对应的地址空间名称",
+            "std": "虚拟地址空间",
+            "accept": [
+              "虚拟地址空间",
+              "GPU虚拟地址空间",
+              "虚存地址空间",
+              "Virtual Address Space",
+              "VAS"
+            ]
+          },
+          {
+            "ph": "空2：通道组英文缩写",
+            "std": "TSG",
+            "accept": [
+              "TSG",
+              "Time-Slice Group",
+              "通道组",
+              "KernelChannelGroup"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "硬件前端调度器通过 ______（运行列表）对多个活跃通道组执行时间片轮转；在 Volta 及后续架构源码中，TSG 默认时间片经由 128 左移 3 位编码，精确等于 ______ 微秒。",
+        "blanks": [
+          {
+            "ph": "空1：运行列表英文原名",
+            "std": "Runlist",
+            "accept": [
+              "Runlist",
+              "runlist",
+              "运行列表",
+              "硬件运行列表"
+            ]
+          },
+          {
+            "ph": "空2：默认时间片精确数值（纯数字）",
+            "std": "1024",
+            "accept": [
+              "1024",
+              "1024μs",
+              "1024us",
+              "1024微秒"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "GPU 重型上下文切换不仅需要在显存间保存和恢复全卡数十 MB 的 SM ______ 文件与共享内存状态，还会导致切入的新进程冲刷全局 ______ 缓存，引发原进程切回后的冷启动性能暴跌。",
+        "blanks": [
+          {
+            "ph": "空1：每 SM 达 256 KB 的片上存储",
+            "std": "寄存器",
+            "accept": [
+              "寄存器",
+              "寄存器文件",
+              "Register",
+              "Register File"
+            ]
+          },
+          {
+            "ph": "空2：40~50 MB 级全局片上缓存",
+            "std": "L2",
+            "accept": [
+              "L2",
+              "L2 Cache",
+              "二级",
+              "L2缓存",
+              "二级缓存"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "当 N 个活跃进程以默认时间片 T 与切换税 C 共享同一张 GPU 时，单进程的最坏排队等待延迟近似等于 ______ × (T + C)；若每个进程仅用 15% SM，由于缺乏 ______ 并行，整卡瞬时算力利用率仍无法突破 15%。",
+        "blanks": [
+          {
+            "ph": "空1：等待的其余进程数量表达式",
+            "std": "N-1",
+            "accept": [
+              "N-1",
+              "(N-1)",
+              "N - 1",
+              "n-1"
+            ]
+          },
+          {
+            "ph": "空2：与时间复用相对的并行维度",
+            "std": "空间",
+            "accept": [
+              "空间",
+              "空间并行",
+              "Spatial",
+              "SM空间"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "云原生 GPU Time-Slicing 缺乏三大硬隔离：无显存硬上限易触发全局 ______ 崩溃、无缓存与显存带宽隔离易引发 ______（Noisy Neighbor）尾延迟抖动，且无硬件故障域隔离。",
+        "blanks": [
+          {
+            "ph": "空1：显存耗尽错误简称",
+            "std": "OOM",
+            "accept": [
+              "OOM",
+              "Out of Memory",
+              "显存溢出",
+              "内存溢出",
+              "cudaErrorMemoryAllocation"
+            ]
+          },
+          {
+            "ph": "空2：恶邻干扰中文名",
+            "std": "恶邻",
+            "accept": [
+              "恶邻",
+              "恶邻效应",
+              "恶邻干扰",
+              "吵闹邻居",
+              "噪音邻居",
+              "邻居干扰",
+              "Noisy Neighbor"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在内核驱动中调节 TSG 的运行列表 ______ 级别（LOW/MEDIUM/HIGH）需要经过权限校验以防低权租户饿死邻居，且它仅能调节时间片占空比；若要真正实现跨进程空间并行填满空闲 SM，需升级至 ______（多进程服务）。",
+        "blanks": [
+          {
+            "ph": "空1：Interleave 对应中文术语",
+            "std": "交错",
+            "accept": [
+              "交错",
+              "交错级别",
+              "交错等级",
+              "Interleave",
+              "Interleave Level"
+            ]
+          },
+          {
+            "ph": "空2：Multi-Process Service 简称",
+            "std": "MPS",
+            "accept": [
+              "MPS",
+              "CUDA MPS",
+              "Multi-Process Service",
+              "多进程服务"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "ks": [
+          "K1",
+          "K2",
+          "K4"
+        ],
+        "pts": 10,
+        "title": "悖论剖析：为什么 4 个各需 20% 算力的进程无法把 GPU 跑满到 80%？",
+        "prompt": "某团队在一张 108 SM 的 A100 上以原生多进程方式同时部署了 4 个相同的轻量级在线推理服务，单服务在独立压测时仅占用约 22 SM（约 20% 算力）且单次前向推理耗时 0.5 ms。团队预期部署 4 个进程后 GPU 利用率将达到 80%、延迟保持 0.5 ms，结果却观测到 SM 活跃度长期徘徊在 20% 左右且 P99 延迟飙升至 4 ms 以上。请从 VAS/TSG 硬件约束、Runlist 时间片轮转与排队延迟模型三层完整剖析根因。",
+        "demo": "1. 硬件隔离本源（VAS 与 TSG 互斥）：4 个独立推理进程分别创建了独立的 GPU 虚拟地址空间（VAS）与通道组（TSG #1~#4）。未开启 MPS/MIG 时，计算引擎在任意微观时刻只能加载一套 TSG 的硬件上下文与页表基址，绝不允许不同 TSG 的线程块同时混排到空闲 SM 上。\n2. 算力利用率为何被锁死在 20%：每个进程的时间片内，只有该进程自身的 22 组 SM 在工作，其余 86 组 SM 全部空转浪费，因此 4 个进程串行轮流上台后，整卡瞬时空间并行度始终为 1，有效 SM 利用率上限被牢牢钉死在 22/108 ≈ 20.4%，绝不会累加为 80%。\n3. 尾延迟为何暴涨至 4 ms 以上：4 个 TSG 全部挂在同一条计算 Runlist 上按默认 1024 μs（约 1 ms）轮转。若某进程推理请求恰好错过自己的时间片，最坏需等待其余 3 个进程依次跑完各自时间片并经历上下文切换税 C（约 0.1 ms/次），排队等待延迟 W_max ≈ 3 × (1.024 + 0.1) ≈ 3.37 ms，加上自身计算与 L2 缓存冷启动退化，总端到端 P99 延迟必然突破 4 ms。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确指出 4 进程拥有独立 VAS 与 TSG，硬件单时刻仅允许 1 个 TSG 驻留计算阵列，无法跨进程空间并行（4分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K4",
+            "pts": 3,
+            "label": "解释为何瞬时利用率上限仍被锁死在单进程的 ~20%（其余 86 SM 空转无法被邻居利用）（3分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "结合 Runlist 默认 1024 μs 时间片与 (N-1)×(T+C) 排队模型定量推导出 3.3~4+ ms 的 P99 延迟来源（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "pts": 10,
+        "title": "代价拆解与调参边界：为何缩短 GPU 时间片会引发吞吐塌陷？",
+        "prompt": "请从片上架构状态规模、抢占边界与缓存局部性三个维度，定量对比 CPU 进程切换与 GPU 上下文切换的代价差距，并计算说明：若某场景下 GPU 单次切换与缓存回温综合开销为 120 μs，将 TSG 时间片从默认的 1024 μs 强行压低到 180 μs 会导致有效算力占比发生怎样的变化？",
+        "demo": "1. CPU 与 GPU 上下文切换代价拆解：\n   - 状态体积差 3 个数量级：CPU 单核寄存器仅数 KB，切换仅需 2~5 μs；而现代 GPU 拥有百余组 SM，寄存器文件（27~33 MB+）与片上共享内存（16~30 MB+）合计高达数十 MB，保存与恢复必须耗费大量显存带宽与周期。\n   - 抢占延迟与流水线排空：GPU 计算核默认倾向在 CTA 块边界抢占，长耗时线程块会导致切换前流水线排空出现显著气泡。\n   - L2 与 TLB 缓存雪崩：全局 40~50 MB L2 Cache 被新进程迅速冲刷，旧进程切回时陷入全冷态访存惩罚。\n2. 定量计算有效算力占比：\n   - 默认 1024 μs 时：单周期有效计算占比 = 1024 / (1024 + 120) ≈ 89.5%，切换税约 10.5%。\n   - 压低至 180 μs 时：单周期有效计算占比 = 180 / (180 + 120) = 60.0%，高达 40% 的宝贵 GPU 周期被纯切换内耗吞噬！叠加更严重的 L2 颠簸，实际有效吞吐将剧烈塌陷。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "完整拆解数十 MB 寄存器/共享内存状态、CTA 抢占流水线排空与 L2/TLB 缓存冲刷三大重型代价（4分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "准确给出 1024/(1024+120)≈89.5% 与 180/(180+120)=60% 的定量有效占比对比（3分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K6",
+            "pts": 3,
+            "label": "阐明缩短时间片触发吞吐—延迟两难与缓存颠簸，仅靠调时间片无法替代空间共享/硬件切分（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "ks": [
+          "K5",
+          "K3",
+          "K4"
+        ],
+        "pts": 14,
+        "title": "线上事故复盘：Kubernetes 4 副本 GPU Time-Slicing 生产大面积故障诊断",
+        "prompt": "某云平台为了节省成本，将线上 80 GB 显卡配置了 Kubernetes GPU Time-Slicing（replicas=4），在同一张物理卡上混部了 2 个对外收费的在线大模型问答 Pod、1 个高并发向量检索 Pod 以及 1 个新接入的实验性离线批量处理 Pod。上线当晚先后爆发三大事故：（1）离线 Pod 处理超大批次时，两个在线问答 Pod 同时报显存不足（OOM）重启；（2）即使限制离线 Pod 显存，在线问答的 P99 首字延迟仍周期性毛刺超过 10 倍；（3）凌晨离线 Pod 自定义算子死锁触发 Xid 故障，导致同卡所有服务集体雪崩。请逐一解释三大事故的底层机理，并给出面向不同信任域与 SLA 要求的架构治理建议。",
+        "demo": "1. 事故一机理（零显存硬隔离）：Kubernetes GPU Time-Slicing 仅在调度计数层把 1 卡广告为 4 副本，底层驱动不会切分物理显存。离线 Pod 突发申请巨额显存后耗尽共享 80 GB HBM 池，导致无辜的在线问答 Pod 在动态扩展 KV Cache 时触发全局 OOM。\n2. 事故二机理（串行轮转排队 + 缓存/带宽恶邻）：4 个独立进程拥有不同 TSG，离线 Pod 的重型矩阵乘不仅占满每轮 1024 μs 时间片并可能拖延 CTA 抢占边界，还会持续冲刷全局 L2 缓存并打满 HBM 显存带宽，导致在线问答每次切回都遭遇冷缓存与多轮排队延迟叠加，P99 飙升。\n3. 事故三机理（零硬件故障域隔离）：所有 Pod 共用同一套物理计算引擎与通道调度架构，离线 Pod 触发引擎死锁或不可恢复错误（Xid）后，驱动引擎复位停顿或整卡隔离会直接级联摧毁同卡所有健康 Pod。\n4. 架构治理建议：\n   - 对外收费多租户 / 混部不信任离线实验任务：严禁使用 Time-Slicing，必须采用 MIG（多实例 GPU）在硬件层面彻底切分 SM、L2、显存控制器与故障域；\n   - 同信任域、追求极致利用率的多在线轻量服务混部：可将同优先级、做好显存配额约束的服务迁移至 MPS（多进程服务）以获得空间并行，或严格将离线批量与在线 SLA 物理隔离在不同节点/MIG 实例中。",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确诊断事故一源于 Time-Slicing 仅做逻辑副本超卖、无硬件显存围栏导致的全局 OOM（4分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确诊断事故二源于独立 TSG 串行时间片排队、抢占边界滞后与 L2/HBM 带宽恶邻效应（4分）"
+          },
+          {
+            "id": "r3_3",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确诊断事故三源于共享故障域导致的 Xid 引擎复位停顿与整卡故障级联（3分）"
+          },
+          {
+            "id": "r3_4",
+            "k": "K3",
+            "pts": 3,
+            "label": "给出清晰分层治理方案：不信任/强 SLA 混部切 MIG，同信任域求算力空间并行走 MPS（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "ks": [
+          "K1",
+          "K2",
+          "K6"
+        ],
+        "pts": 12,
+        "title": "内核控制面追踪：从开源驱动代码剖析多进程 Time-Slicing 的结构天花板",
+        "prompt": "结合 NVIDIA 开源内核驱动中的 KernelChannelGroup、kfifoChannelGroupGetDefaultTimeslice_GV100 与 kchangrpapiCtrlCmdSetInterleaveLevel_IMPL 逻辑，系统回答：（1）每个独立进程创建 TSG 时，内核为其绑定了哪些导致跨进程无法并发的关键状态？（2）为什么内核要对设置 HIGH 交错级别实施权限检查（kfifoValidateInterleaveLevelAccess）？（3）如果要从驱动底层突破“单时刻单 TSG”天花板实现跨进程并行，必须打破哪一项架构前提？",
+        "demo": "1. TSG 绑定的关键互斥状态：在 kchangrpInit_IMPL 中，驱动为每个独立进程分配唯一的硬件通道组编号 grpID、独立的虚拟地址空间指针 pVAS、专属的 Runlist 归属与 1024 μs（128 << 3）默认时间片。硬件计算引擎按 grpID 切换整套 GR 上下文与页表，从而在物理上隔离了不同 TSG 的执行窗口。\n2. HIGH 交错级别权限检查的必要性：交错级别决定该 TSG 在 Runlist 环形数组中重复插入的频次。若不通过 kfifoValidateInterleaveLevelAccess 拦截普通非特权用户，恶意或激进租户只需把自身 TSG 调为 HIGH，即可霸占绝大部分时间片槽位，造成同卡其他租户长期饥饿。\n3. 突破空间并行天花板的底层前提：必须打破“每个用户进程占用一个独立 TSG”的一对一绑定！这正是 Volta+ MPS（以及内核 KernelCtxShare 子上下文机制）的核心思想——让多个客户端进程收敛共享同一个父 TSG，而在该 TSG 内部通过多子上下文（VEID）分别指向各自的独立 pVAS，使硬件能在同一时间片内把不同客户端的核函数同时派发到空闲 SM 上。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确指出 TSG 绑定了唯一 grpID、独立 pVAS 与专属 GR 上下文，导致跨 TSG 无法同驻（4分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K2",
+            "pts": 4,
+            "label": "阐明默认 1024 μs 编码与交错级别权限校验防止无特权进程借 HIGH 频次饿死邻居（4分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "准确点出突破路径：将多进程收敛至共享父 TSG + 多子上下文独立 VAS（预告 6.2 节 MPS 底层机理）（4分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：原生多进程互斥本源与空间利用率/尾延迟模型（覆盖 Q1、Q4、Q7、Q10、Q13、Q16、Q19）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解一】单时刻 GPU 空间利用率损失 vs N 进程轮转尾延迟定量模型</text>\n\n  <rect x=\"28\" y=\"54\" width=\"400\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"228\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">维度 A：空间并行度被锁死为 1</text>\n  <text x=\"46\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 物理制约：不同进程持有独立 VAS 与 TSG 通道组</text>\n  <text x=\"46\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 算力利用率上限 = 单进程所需 SM / 全卡总 SM</text>\n  <text x=\"46\" y=\"152\" font-size=\"12\" fill=\"var(--warning)\">• 例：4 进程各需 16 SM，108 SM 卡利用率仍停留在 14.8%</text>\n  <text x=\"46\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 增加时间片切分副本数，不会提高瞬时空间并行度！</text>\n\n  <rect x=\"452\" y=\"54\" width=\"400\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"652\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">维度 B：最坏排队等待与切换税叠加</text>\n  <text x=\"470\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 设并发活跃进程数为 N，默认时间片 T = 1024 μs</text>\n  <text x=\"470\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 单次重上下文切换与缓存恢复综合开销记为 C</text>\n  <text x=\"470\" y=\"152\" font-size=\"12\" fill=\"var(--error)\">• 最坏排队延迟 W_max ≈ (N - 1) × (T + C)</text>\n  <text x=\"470\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• N=8 时，0.3 ms 推理请求排队可达 7.5~8.5 ms（暴涨 25 倍）</text>\n</svg>",
+      "svg_caption": "图解一：单时刻单 TSG 空间锁死上限与 N 进程排队延迟定量推导",
+      "body_html": "<p><strong>核心避坑结论</strong>：学习 GPU 多租户切分，第一道必须击穿的思维误区就是“把多核 CPU 经验套用到 GPU 上”。在多核 CPU 上，4 个进程可以被操作系统分别调度到 4 个物理核上同时跑；但在未开 MPS/MIG 的原生 GPU 上，<strong>4 个独立进程对应 4 个独立 VAS 和 4 个独立 TSG，它们只能排队抢占同一套计算阵列！</strong></p>\n<ul>\n  <li><strong>判断 Q1（F）、单选 Q7（B）、填空 Q13（虚拟地址空间 / TSG）</strong>：全部锚定同一本质——跨 TSG 无法空间并行。</li>\n  <li><strong>单选 Q10（C）、填空 Q16（N-1 / 空间）</strong>：6 个各需 18 SM 的进程在 108 SM 卡上并不是 <code>6×18=100%</code>，而依然是 <code>18/108 ≈ 16.7%</code>！同时排队延迟按 <code>(N-1)×(T+C)</code> 线性放大，这正是解答题 Q19 得分的核心框架。</li>\n</ul>"
+    },
+    {
+      "title": "专题二：1024 μs 默认时间片、重型切换税与调优双刃剑（覆盖 Q2、Q3、Q6、Q8、Q9、Q12、Q14、Q15、Q18、Q20、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解二】TSG 默认时间片（128 &lt;&lt; 3 = 1024 μs）与交错权重调优双刃剑</text>\n\n  <rect x=\"28\" y=\"56\" width=\"256\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"156\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">缩短时间片（如 256 μs）</text>\n  <text x=\"44\" y=\"108\" font-size=\"12\" fill=\"var(--success)\">✓ 响应更快，排队上限下降</text>\n  <text x=\"44\" y=\"132\" font-size=\"12\" fill=\"var(--error)\">✗ 切换频率暴增 4 倍</text>\n  <text x=\"44\" y=\"156\" font-size=\"12\" fill=\"var(--error)\">✗ 上下文保存占比陡升，吞吐暴跌</text>\n  <text x=\"44\" y=\"180\" font-size=\"12\" fill=\"var(--muted-foreground)\">✗ L2 还没捂热就被切走（颠簸）</text>\n\n  <rect x=\"312\" y=\"56\" width=\"256\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">默认均衡点（1024 μs）</text>\n  <text x=\"328\" y=\"108\" font-size=\"12\" fill=\"var(--foreground)\">• 硬件位移编码：TIMEOUT=128</text>\n  <text x=\"328\" y=\"132\" font-size=\"12\" fill=\"var(--foreground)\">• 缩放因子：SCALE=3（左移 3 位）</text>\n  <text x=\"328\" y=\"156\" font-size=\"12\" fill=\"var(--primary)\">• 128 × 2³ = 1024 μs ≈ 1 ms</text>\n  <text x=\"328\" y=\"180\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 兼顾吞吐与桌面/常规交互</text>\n\n  <rect x=\"596\" y=\"56\" width=\"256\" height=\"146\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"724\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">拉长时间片（如 10 ms）</text>\n  <text x=\"612\" y=\"108\" font-size=\"12\" fill=\"var(--success)\">✓ 切换税摊薄，吞吐接近单租户</text>\n  <text x=\"612\" y=\"132\" font-size=\"12\" fill=\"var(--error)\">✗ 在线服务尾延迟灾难性劣化</text>\n  <text x=\"612\" y=\"156\" font-size=\"12\" fill=\"var(--error)\">✗ 4 进程排队即可达 30 ms 以上</text>\n  <text x=\"612\" y=\"180\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 交错权重仅改变频次，不能并发</text>\n</svg>",
+      "svg_caption": "图解二：默认 1024 μs 均衡点与缩短/拉长时间片的两难陷阱",
+      "body_html": "<p><strong>源码级硬核记忆点</strong>：NVIDIA 驱动中 TSG 默认时间片由 <code>NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 &lt;&lt; NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3</code> 计算而来，即 <code>128 × 8 = 1024 μs</code>（Q2 正确、Q8 选 B、Q14 填 Runlist 与 1024）。</p>\n<ul>\n  <li><strong>为什么不能随便调短时间片（Q3 错、Q9 选 ABC、Q12 选 B、Q20 解答）</strong>：GPU 每组 SM 拥有 256 KB 寄存器和高达 164~228 KB 共享内存，全卡上下文状态达数十 MB，切换加上流水线排空与 L2 缓存冷启动综合开销约 50~150 μs。当时间片被压缩到 180 μs 时，有效算力占比立刻从 <code>1024/(1024+120)≈89.5%</code> 暴跌至 <code>180/(180+120)=60%</code>，且缓存彻底颠簸。</li>\n  <li><strong>交错权重辨析（Q6 错、Q18 填 交错 / MPS、Q22 解答）</strong>：<code>HIGH</code> 交错级别需要特权校验防饿死邻居，且它仅提高在 Runlist 里的轮转频次，绝对不会让不同 TSG 实现空间并行。</li>\n</ul>"
+    },
+    {
+      "title": "专题三：云原生 GPU Time-Slicing 三大隔离黑洞与生产排障（覆盖 Q5、Q11、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解三】Time-Slicing 三大隔离黑洞与云原生生产排查决策树</text>\n\n  <rect x=\"28\" y=\"58\" width=\"260\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">黑洞 1：零显存容量隔离</text>\n  <text x=\"44\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• K8s 仅将 1 张卡广告为 N 副本</text>\n  <text x=\"44\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 容器内均看到整卡完整 HBM</text>\n  <text x=\"44\" y=\"158\" font-size=\"12\" fill=\"var(--error)\">• 恶邻突发分配直接触发全局 OOM</text>\n  <text x=\"44\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 仅靠框架侧软限额无法防越界</text>\n\n  <rect x=\"310\" y=\"58\" width=\"260\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">黑洞 2：零算力/缓存 QoS</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 无 SM 预留，全凭时间片抢占</text>\n  <text x=\"326\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• L2 缓存与 HBM 带宽互相冲刷</text>\n  <text x=\"326\" y=\"158\" font-size=\"12\" fill=\"var(--warning)\">• 长核阻塞抢占点拉高 P99 抖动</text>\n  <text x=\"326\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 无法承诺生产 SLA 延迟上限</text>\n\n  <rect x=\"592\" y=\"58\" width=\"260\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"722\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">黑洞 3：零硬件故障隔离</text>\n  <text x=\"608\" y=\"110\" font-size=\"12\" fill=\"var(--foreground)\">• 共享全部 GR 引擎与 HBM 通道</text>\n  <text x=\"608\" y=\"134\" font-size=\"12\" fill=\"var(--foreground)\">• 引擎挂死恢复停顿波及所有进程</text>\n  <text x=\"608\" y=\"158\" font-size=\"12\" fill=\"var(--error)\">• 致命硬件错导致整卡离线</text>\n  <text x=\"608\" y=\"182\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 严禁用于不信任多租户生产环境</text>\n</svg>",
+      "svg_caption": "图解三：Time-Slicing 显存超卖、恶邻干扰与故障域级联三大黑洞全景",
+      "body_html": "<p><strong>生产红线总结</strong>：在 K8s GPU Operator 中开启 Time-Slicing 极易让团队产生“已实现多租户切分”的错觉，实际它只是最轻量的<strong>逻辑副本超卖</strong>，存在三大绝对短板：</p>\n<ol>\n  <li><strong>零显存隔离（Q5 错、Q11 含 A、Q17 空1=OOM）</strong>：容器内均看到完整 80 GB 显存，单租户突发扩容会直接把同卡健康服务打爆 OOM。</li>\n  <li><strong>零 QoS 隔离（Q11 含 B、Q17 空2=恶邻）</strong>：L2 缓存与 HBM 带宽全局争抢，长核阻塞抢占边界导致在线推理 P99 剧烈抖动。</li>\n  <li><strong>零故障域隔离（Q11 含 C、Q21 解答）</strong>：引擎挂死复位停顿与 Xid 不可恢复异常会瞬间波及同卡所有进程。</li>\n</ol>\n<p><strong>下一节预告</strong>：既然独立 TSG 串行轮转既浪费 SM 又带来重型切换税，下一节（6.2 节）我们将解剖 NVIDIA 多进程服务（MPS）如何利用守护进程与 Volta+ 硬件子上下文机制，把多进程收敛进同一个 TSG，彻底解锁跨进程空间并行！</p>"
+    }
+  ]
+}

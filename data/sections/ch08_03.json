@@ -1,0 +1,955 @@
+{
+  "id": "ch08_03",
+  "chapter": 8,
+  "section": "8.3",
+  "title": "双轨硬件同步原语：设备内流间 Event（IPC Event）与跨卡同步 Notify（cntnotify）",
+  "subtitle": "解码昇腾区别于 CUDA 的核心同步架构：精析片内 Event 池化短路优化、Stars V2 下零 Event ID 的 VMM 共享内存 IPC Event、专为多卡 HCCL 设计的单比特硬件 Notify，以及压碎 MoE 多路扇入瓶颈的 Counter Notify。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "3.3 CUDA Event 硬件信号量与精确计时",
+    "8.2 昇腾逻辑流与硬件 SQ/CQ 绑定"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "片内 Event 池化、短路与测速机理",
+      "summary": "掌握新模式动态事件号池化复用与延迟销毁、Stars 平台纯测速/流标记免分配硬件 ID 优化、WaitSendCheck 三重零开销短路，以及基于芯片硬件主频的时间戳耗时计算。"
+    },
+    {
+      "id": "K2",
+      "name": "跨卡单比特硬件原语 Notify 设计本源",
+      "summary": "深刻理解昇腾为何在 Event 之外独立设立 Notify 轨道：可导出片上硬件寄存器物理/虚拟地址，供远端 SDMA/RDMA/CCU 引擎绕过宿主 CPU 单边直写触发，并支持超节点 SDID 四级拓扑解析与白名单授权。"
+    },
+    {
+      "id": "K3",
+      "name": "Counter Notify（cntnotify）计数型升级",
+      "summary": "掌握新一代计数型硬件同步原语在多对一扇入汇合（如 MoE All-to-All）中的降维优势：累加/置值 Record 模式、阈值比较 + 自动清零 Wait 模式、槽位从 O(N) 压缩至 O(1) 且原生支持图捕获。"
+    },
+    {
+      "id": "K4",
+      "name": "Stars V2 跨进程 IPC Event 共享内存实现",
+      "summary": "穿透 Stars V2 下 IPC Event 摆脱有限硬件 Event ID 的创新架构：基于 VMM 导出设备 P2P 内存字节板与宿主控制块，用 8-bit 硬件写值与等值任务实现跨进程无锁同步与槽位引用防覆写。"
+    },
+    {
+      "id": "K5",
+      "name": "同步资源枯竭自救与方向安全校验",
+      "summary": "掌握 207007（Event 耗尽触发循环任务回收自救）与 EL0010 / 207009（Notify 耗尽）的排障分界，以及 IPC Notify 归属卡方向校验（只能在本端 Wait、远端 Record）和宿主超时唤醒机制。"
+    },
+    {
+      "id": "K6",
+      "name": "昇腾四元同步矩阵 vs CUDA 同步体系",
+      "summary": "横向对照昇腾 Event、Stars V2 IPC Event、Notify、Counter Notify 与 NVIDIA CUDA Event、IPC Event 及流内存读写原语的架构分工与工程选型红线。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "第一轨 · 片内流间同步",
+      "title": "一、片内 Event 深层机理：事件号动态池化、Stars 零槽耗测速与 WaitSendCheck 短路",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在单张昇腾加速卡内部，当计算流 A 生成的特征张量需要被拷贝流 B 或通信流 C 安全消费，或者宿主 CPU 需要精确测量一段异步算子序列的硬件执行耗时，开发者使用的第一轨同步原语正是<strong>事件（Event）</strong>。表面看它与 CUDA Event 用法相似（均提供记录 Record、流间等待 Wait、宿主阻塞同步 Synchronize、状态查询 Query 与计时 ElapsedTime），但在华为开源运行时内部，为极致榨干硬件资源并压低控制面延迟，Event 的实现暗藏四项极为精妙的底层优化：</p><ol><li><strong>纯测速/标记事件在 Stars 平台的“零硬件 ID”特权</strong>：硬件芯片的事件槽位表也是稀缺资源（耗尽会报 207007）。运行时初始化事件分配标志时，会敏锐检测该事件是否仅用于“时间线测速”或“流标记”而绝不参与硬件跨流等待；在 Stars 硬件卸载平台上，这类无等待事件<strong>根本不向驱动申请硬件事件编号</strong>，彻底实现零事件槽位开销，而计时直接利用任务完成回报中的硬件时间戳，再除以设备专属的硬件时间戳主频即可换算出毫秒级耗时。</li><li><strong>新模式动态事件号池化与延迟回收</strong>：在传统老模式下，一个事件句柄终身死绑一个固定硬件事件号，重复记录前必须显式插入重置任务。而在新模式下，事件对象与物理事件号彻底解耦——每次调用记录接口，运行时都从设备级<strong>事件池（EventPool）</strong>动态借取一个全新物理事件号，同时在内部引用表（按事件号索引）中累加所有绑定到该事件号的记录任务与等待任务数；待硬件完成所有在途任务后，引用计数归零的物理事件号立即退回事件池供下次秒级复用。即便业务线程提前调用了事件销毁接口，只要引用表尚未清空，运行时也会置位“待销毁标志”推迟对象释放，交由最后一个完成的在途任务兜底回收。</li><li><strong>WaitSendCheck 零硬件指令快速短路</strong>：向消费流提交硬件等待任务需要占用流队列槽位并触发硬件仲裁。新模式在真正分配等待任务前，会执行三重零开销短路检查：<strong>若该事件从未记录过、或记录流与等待流恰好是同一条流（同流天然先进先出保序）、或该事件最新记录状态已然到达硬件完成态</strong>，运行时直接返回成功，连一条硬件描述符都不下发！</li><li><strong>宿主等待的双路径容错与事件枯竭自救</strong>：宿主调用事件同步时，既支持无后台线程模式下直接等待关联流上的目标任务号，也支持传统模式下创建系统通知信号器并按“流编号 + 任务编号”复合键注册，待硬件中断回调完成记录时触发信号唤醒，且每 5000 毫秒自动苏醒巡检设备健康状态防止死卡永久挂死。若申请物理事件号遭遇无资源错误，运行时还会进入循环自救，调用全任务回收接口及时腾退已完成的旧事件号。</li></ol>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "第二轨 · 跨卡通信杀手锏",
+      "title": "二、为何在 Event 之外独立设计硬件 Notify？面向 HCCL 与超节点的零 CPU 单边直写",
+      "k_ids": [
+        "K2",
+        "K5"
+      ],
+      "body_html": "<p>许多从 CUDA 转型过来的架构师第一次读昇腾文档时都会产生强烈疑问：<em>“既然已经有了 Event，为什么昇腾还要另起炉灶设计一套叫做 Notify（以及新一代 Counter Notify）的独立硬件同步原语？”</em> 这个问题的答案，直指万卡大模型集合通信（HCCL）与超节点高速互联的核心痛点！</p><p>片内 Event 的本质是服务于<strong>单芯片单一任务调度器内部</strong>的流间依赖表项，虽然运行时也为跨卡 Event Wait 留了远程等待通道，但 Event 句柄本身无法直接暴露出一个“可供远端网络引擎或另一张卡的 DMA 引擎单边写入触发的硬件寄存器地址”。在 8 卡乃至千卡超节点执行全归约（AllReduce）或专家并行全对全通信（All-to-All）时，如果卡 1 把一批张量通过高速片间互联（HCCS）或融合以太网远程直接内存访问（RoCE/RDMA）写入卡 0 的显存后，还得先发中断唤醒卡 1 的宿主 CPU、再通过网络或进程间通信通知卡 0 的宿主 CPU、再由卡 0 的 CPU 下发指令放行计算流，端到端微秒级通信流水瞬间就会被数十微秒的软件往返延迟撕得粉碎。</p><p>华为在昇腾芯片 Stars 调度硬件中专门开辟了第二轨独立硬件同步单元——<strong>硬件通知器（Notify）</strong>，赋予其三大 Event 无法替代的超能力：</p><ul><li><strong>可导出片上硬件寄存器地址，实现零宿主 CPU 单边直写触发</strong>：每一个硬件 Notify 在芯片内部对应一个独立的硬件触发寄存器地址，并可通过查询接口直接获取其设备侧偏移或用户态映射虚拟地址。在 HCCL 通信流水线中，本端 NPU 0 只需在接收计算流上插一条“等待并自动复位该 Notify”指令，并将该 Notify 的硬件寄存器地址提前交换给远端 NPU 1；随后 NPU 1 的系统直接内存访问引擎（SDMA）、通信控制单元（CCU）或 RDMA 网卡在将张量数据搬运完毕的最后一拍，<strong>直接在硬件层顺手向该寄存器地址发起一次单边写操作</strong>，瞬间敲醒 NPU 0 的硬件等待流！全过程双方宿主 CPU 零参与、零中断切换！</li><li><strong>跨进程点对点授权与超节点四级拓扑寻址</strong>：针对多卡多进程分布式训练（每卡独立一个 Python Worker 进程），Notify 提供了完整的跨进程导出导入链：创建卡导出唯一密钥并可配置允许导入的进程编号白名单确保多租户安全；远端卡打开该 Notify 句柄后，自动映射跨卡虚拟地址并向内核驱动使能点对点（P2P）硬件直连通道。在超节点集群（Pod）场景下，驱动还会自动解析全局物理标识中的四级拓扑坐标（服务器编号、芯片编号、裸片 Die 编号与设备编号），实现跨节点跨芯片的无缝硬件同步。</li><li><strong>严谨的方向归属校验与快速复位通道</strong>：跨卡 IPC Notify 存在一条绝对红线——硬件寄存器物理驻留在创建卡上，因此<strong>只有创建卡本端允许对该 Notify 执行等待（Wait），远端卡只允许执行跨卡触发（Record）</strong>；运行时内核在等待入口强制比对目标物理卡号，一旦发现越权跨卡等待立刻拦截报错。此外，在支持硬件控制队列的现代平台上，重置 Notify 甚至无需走普通业务流排队，可直接通过高优先级的控制队列通道瞬发复位消息，或使用硬件原子“等待并复位”组合指令彻底消除竞态空窗。</li></ul><p>与流资源同理，芯片上的硬件 Notify 槽位也是有限配额，一旦多卡通信域或大量捕获图耗尽配额，驱动就会触发诊断码 <strong>EL0010（数字错误码 207009，Notify 资源不足）</strong>——而这正是催生下一代计数型 Notify 的直接推手！</p>",
+      "svg": "<svg viewBox=\"0 0 920 350\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"昇腾双轨硬件同步原语全景：片内Event与跨卡Notify及CounterNotify\">\n  <rect x=\"6\" y=\"6\" width=\"908\" height=\"338\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">昇腾双轨硬件同步体系：片内流间 Event 轨道 vs 跨卡/超节点 Notify &amp; Counter Notify 轨道</text>\n\n  <!-- Track 1: Intra-Device Event -->\n  <rect x=\"22\" y=\"54\" width=\"388\" height=\"272\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"216\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">第一轨：片内 Event（单卡流间保序 · 宿主等待 · 计时）</text>\n\n  <rect x=\"40\" y=\"94\" width=\"154\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"117\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">计算流 S0</text>\n  <text x=\"117\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Record (池化 eventId)</text>\n\n  <rect x=\"236\" y=\"94\" width=\"156\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"314\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">消费流 S1</text>\n  <text x=\"314\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">Wait (先短路判定)</text>\n\n  <line x1=\"194\" y1=\"123\" x2=\"232\" y2=\"123\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"40\" y=\"168\" width=\"352\" height=\"66\" rx=\"7\" fill=\"var(--primary)\" opacity=\"0.10\" stroke=\"var(--primary)\"/>\n  <text x=\"216\" y=\"190\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核心优化三件套</text>\n  <text x=\"216\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 纯测速/标记在 Stars 免分配硬件 ID  ② EventPool 动态复用</text>\n  <text x=\"216\" y=\"226\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">③ 同流/已完成态由 WaitSendCheck 零硬件指令直接短路放行</text>\n\n  <rect x=\"40\" y=\"248\" width=\"352\" height=\"62\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"216\" y=\"270\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--muted-foreground)\">物理边界与耗尽自救</text>\n  <text x=\"216\" y=\"294\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">局限于片内事件表 · 缺号(207007)可循环回收已完成任务腾退</text>\n\n  <!-- Track 2: Cross-Device Notify & CountNotify -->\n  <rect x=\"430\" y=\"54\" width=\"468\" height=\"272\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"664\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第二轨：Notify &amp; Counter Notify（跨卡 HCCL · 超节点零 CPU 同步）</text>\n\n  <!-- Remote Card(s) -->\n  <rect x=\"448\" y=\"94\" width=\"166\" height=\"106\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"531\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">远端 NPU 1..K</text>\n  <text x=\"531\" y=\"138\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SDMA / RDMA / CCU</text>\n  <text x=\"531\" y=\"158\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">获取对端寄存器虚址</text>\n  <text x=\"531\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">单边直写 · 零宿主干预</text>\n\n  <!-- Local Card Notify Hardware Registers -->\n  <rect x=\"668\" y=\"94\" width=\"212\" height=\"106\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"774\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">本端 NPU 0 硬件寄存器</text>\n  <rect x=\"682\" y=\"126\" width=\"184\" height=\"28\" rx=\"5\" fill=\"var(--success)\" opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"774\" y=\"145\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">单比特 Notify: 0 → 1 放行</text>\n  <rect x=\"682\" y=\"160\" width=\"184\" height=\"28\" rx=\"5\" fill=\"var(--primary)\" opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"774\" y=\"179\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Counter Notify: 累加 ≥ K</text>\n\n  <!-- HCCS / RoCE Arrow -->\n  <line x1=\"614\" y1=\"147\" x2=\"664\" y2=\"147\" stroke=\"var(--success)\" stroke-width=\"2.2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"639\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">HCCS</text>\n  <text x=\"639\" y=\"166\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">直写</text>\n\n  <!-- Bottom detail of Track 2 -->\n  <rect x=\"448\" y=\"216\" width=\"432\" height=\"94\" rx=\"7\" fill=\"var(--success)\" opacity=\"0.08\" stroke=\"var(--success)\"/>\n  <text x=\"664\" y=\"238\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">为何 HCCL 与 MoE All-to-All 必须依赖 Notify / Counter Notify？</text>\n  <text x=\"664\" y=\"260\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">① 支持导出硬件物理/虚拟地址，网络引擎搬完数据顺手硬件敲门</text>\n  <text x=\"664\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">② 支持超节点 SDID 四级拓扑解析与进程白名单安全导入授权</text>\n  <text x=\"664\" y=\"300\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ Counter Notify 将 K 路扇入同步压缩为 1 槽位 + 1 条阈值等待指令</text>\n</svg>",
+      "svg_caption": "图 8.3-1 昇腾双轨硬件同步原语架构全景：片内 Event 池化短路机制与跨卡/超节点 Notify 及 Counter Notify 零 CPU 硬件直写路径"
+    },
+    {
+      "badge": "新一代硬件升级 · 扇入压缩",
+      "title": "三、破除多对一扇入同步瓶颈：Counter Notify（cntnotify）的硬件计数革命",
+      "k_ids": [
+        "K3",
+        "K5"
+      ],
+      "body_html": "<p>传统单比特硬件 Notify 虽然完美解决了点对点（1 对 1）跨卡零 CPU 同步，但在当今最火热的混合专家模型（MoE）专家并行（Expert Parallelism）与大规模环/树形集合通信中，同步拓扑演变成了高扇入的<strong>多对一汇聚（Fan-in Barrier）</strong>：例如在一台 8 卡机器或 64 卡超节点上执行 All-to-All 令牌分发，接收卡 NPU 0 必须确信其余 <em>K</em> 张远端卡（如 7 张或 63 张卡）发送过来的专家令牌<strong>全部落盘完毕</strong>，才能启动本地专家矩阵乘法。</p><p>如果只靠传统的单比特 Notify（硬件状态仅有 0 和 1 两个值）来承接 <em>K</em> 路并发到达，会瞬间暴露出两大难以忍受的缺陷：若让 <em>K</em> 张卡共享同一个单比特 Notify，硬件无法分辨寄存器里的“1”究竟代表“只到了第 1 张卡”还是“7 张卡全到了”，必然丢失信号引发严重的数据踩踏错误；若为每张远端卡单独分配一个专属单比特 Notify，则每张卡需要消耗 <em>O(K)</em> 个稀缺硬件 Notify 槽位，并在计算流前串行拼接 <em>K</em> 条等待指令与复位指令！在 64 卡超节点叠加多流流水线与多档位图捕获时，单比特 Notify 槽位会瞬间枯竭并引爆 <strong>EL0010 / 207009</strong>！</p><p>为此，华为在昇腾新一代硬件调度引擎与开源运行时特性仓中推出了<strong>计数型硬件通知器（Counter Notify，源码模块 <code>cntnotify</code>）</strong>，从硬件寄存器位宽与指令语义上实现了降维打击：</p><ul><li><strong>独立硬件计数槽位与地址导出</strong>：计数型 Notify 从内核驱动申请独立的计数型硬件编号，并同样支持查询导出专属的硬件计数寄存器地址，供远端通信引擎单边直写。</li><li><strong>双模式硬件记录语义（累加 / 置值）</strong>：提交记录任务时可精确指定操作模式与操作数——既支持<strong>原子累加模式</strong>（例如每张远端卡数据搬运完毕顺手向同一寄存器原子加 1，哪怕 63 张卡微秒级并发乱序到达也绝不丢失任何一次计数），也支持<strong>直接置值模式</strong>（直接将硬件计数器写入特定阶段版本号，天然适配多阶段流水线步进）。</li><li><strong>阈值判定与自动清零等待语义</strong>：接收流仅需在计算算子之前插入<strong>唯一一条计数等待任务</strong>，携带目标比较模式、阈值数值（如 <code>value = 7</code>）以及自动清零开关（<code>isClear</code>）。硬件调度器在片上实时监视寄存器计数，直到满足阈值条件才自动放行后续计算流，并按标志顺手完成硬件原子清零以便下一轮迭代循环复用！</li><li><strong>原生无缝融合图捕获</strong>：源码中计数型 Notify 的记录与等待均直接走捕获兼容的任务分配通道，在静态图重放期间同样保持硬件零开销多路汇聚，将多对一同步的硬件槽位占用从 <em>O(K)</em> 狠狠压缩到 <strong>O(1)</strong>，流上同步指令数减少超过 85%。</li></ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "Stars V2 黑科技 · 零 Event ID",
+      "title": "四、Stars V2 跨进程 IPC Event 的颠覆实现：VMM 双共享内存 + 8-bit 硬件写/等值",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>在多进程推理部署（例如独立视觉编码进程与大语言模型解码进程共享加速卡，或推理引擎主进程与异步 KV Cache 传输守护进程零拷贝接力）中，开发者常使用跨进程事件（IPC Event）同步不同进程提交到芯片上的计算流。按照传统思维，跨进程事件似乎需要向内核驱动申请一个可跨进程共享的硬件事件编号。然而，当我们真实阅读华为开源运行时面向 Stars V2（如 Ascend 950 / David 架构）的跨进程事件源码时，会发现一套令人拍案叫绝的<strong>“去事件号化”硬件内存直等架构</strong>！</p><p>为了彻底摆脱芯片硬件事件编号表的数量约束，并支持高频连续跨进程记录而免遭槽位覆写冲突，Stars V2 IPC Event 完全依托<strong>低层虚拟内存管理（VMM）</strong>与<strong>硬件内存写值/等值指令</strong>构建：</p><ol><li><strong>构建并导出两块跨进程共享内存</strong>：初始化时，创建进程利用 VMM 虚实解耦接口（先预留虚拟地址段、再分配物理页句柄、再建立映射并导出可共享句柄），构造两块性质截然不同的共享区：第一块是位于<strong>设备侧的点对点高带宽显存（P2P HBM）</strong>，被切分为一片循环字节信号板，每一个 8 位（1 字节）槽位就是一个独立的硬件同步信标；第二块是位于<strong>宿主侧的共享控制块</strong>，内部存放跨进程互斥锁、当前循环槽位游标以及每个槽位的在途引用计数数组。创建进程将控制块共享句柄打包返回给业务层，通过套接字或共享内存传递给对端进程映射打开。</li><li><strong>Record 端发射 8-bit 硬件写值任务</strong>：当进程 A 调用记录接口时，先锁定共享槽位游标取出一个空闲字节下标 <em>i</em>，计算该槽位在设备 P2P 内存中的精确字节地址，随后直接向当前硬件流发射一条宽度为 8 比特的<strong>硬件内存写值任务</strong>（目标值为 1）。当进程 A 的前置算子全部执行完毕流过此处时，芯片 Stars V2 硬件引擎自动向该共享 HBM 字节写入数值 1。</li><li><strong>Wait 端先查引用短路、再锁槽位发射 8-bit 硬件等值任务</strong>：当进程 B 调用等待接口时，先加跨进程控制锁读取当前槽位游标的在途引用计数：如果计数为 0，说明进程 A 尚未记录或此前记录早已完成，进程 B 直接零指令成功返回！如果计数非零，进程 B 立即在锁内<strong>递增该槽位的引用计数</strong>（将这个字节槽位牢牢钉死，防止进程 A 在下一轮高频连续记录时循环回绕提前覆写它！），然后向进程 B 的接收流发射一条宽度为 8 比特的<strong>硬件内存等值任务</strong>（在片上硬件层等待该共享内存字节变为 1 才放行后续算子）。此外，如果任务分配或初始化中途失败，源码严格执行异常回滚——重新加跨进程锁递减引用计数，杜绝单个循环槽位被永久钉死泄漏。</li></ol><p>这一架构实现了三赢：第一，<strong>完全不消耗芯片有限的硬件 Event ID 与 Notify ID</strong>；第二，两个独立进程的硬件流直接在片上显存字节处完成纳秒/微秒级硬件握手，宿主 CPU 零轮询介入；第三，通过循环字节板配合跨进程引用锁，支持生产者连续高速发射而不必每次死等消费者消费完毕。</p>",
+      "svg": "<svg viewBox=\"0 0 920 330\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Stars V2 下跨进程 IPC Event 双共享内存与 8-bit 硬件写值等值架构\">\n  <rect x=\"6\" y=\"6\" width=\"908\" height=\"318\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">Stars V2 跨进程 IPC Event 颠覆设计：零硬件 Event ID · VMM 共享内存 + 8-bit 硬件写/等指令</text>\n\n  <!-- Process A (Producer) -->\n  <rect x=\"22\" y=\"54\" width=\"234\" height=\"248\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"139\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">进程 A（事件创建与 Record 端）</text>\n  <rect x=\"38\" y=\"94\" width=\"202\" height=\"54\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"139\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">1. VMM 导出两块共享句柄</text>\n  <text x=\"139\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">设备 P2P 内存 + 宿主控制块</text>\n\n  <rect x=\"38\" y=\"162\" width=\"202\" height=\"56\" rx=\"7\" fill=\"var(--primary)\" opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"139\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">2. 获取空闲槽位 curIndex</text>\n  <text x=\"139\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">定位地址: base + curIndex</text>\n\n  <rect x=\"38\" y=\"232\" width=\"202\" height=\"54\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"139\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 发射 8-bit 硬件写值任务</text>\n  <text x=\"139\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">向该字节硬件写入 1</text>\n\n  <!-- Center: Two VMM Shared Regions -->\n  <rect x=\"292\" y=\"54\" width=\"336\" height=\"248\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">跨进程 VMM 虚实解耦双共享域</text>\n\n  <!-- Shared Control Block -->\n  <rect x=\"310\" y=\"92\" width=\"300\" height=\"92\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"460\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">宿主共享控制块（ipcHandleVa）</text>\n  <text x=\"460\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 跨进程互斥锁（IpcVaLock）</text>\n  <text x=\"460\" y=\"156\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 当前循环槽位号 currentIndex</text>\n  <text x=\"460\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">• 每槽在途引用数 deviceMemRef[i]</text>\n\n  <!-- Shared P2P Device HBM -->\n  <rect x=\"310\" y=\"198\" width=\"300\" height=\"88\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"220\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">设备 P2P HBM 循环字节信号板</text>\n  <rect x=\"328\" y=\"232\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"350\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[0]=0</text>\n  <rect x=\"380\" y=\"232\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"402\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[1]=0</text>\n  <rect x=\"432\" y=\"232\" width=\"56\" height=\"32\" rx=\"4\" fill=\"var(--success)\" opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">[i]=1</text>\n  <rect x=\"496\" y=\"232\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"518\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">[i+1]</text>\n  <rect x=\"548\" y=\"232\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"570\" y=\"253\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">...</text>\n  <text x=\"460\" y=\"280\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按 1 字节粒度循环复用，不消耗硬件 Event ID</text>\n\n  <!-- Process B (Consumer) -->\n  <rect x=\"664\" y=\"54\" width=\"234\" height=\"248\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"781\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">进程 B（打开句柄与 Wait 端）</text>\n  <rect x=\"680\" y=\"94\" width=\"202\" height=\"54\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"781\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 锁住控制块检查计数</text>\n  <text x=\"781\" y=\"136\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">引用=0 即已完成，零指令返回</text>\n\n  <rect x=\"680\" y=\"162\" width=\"202\" height=\"56\" rx=\"7\" fill=\"var(--warning)\" opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"781\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 递增 deviceMemRef[i]</text>\n  <text x=\"781\" y=\"204\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">钉死槽位防后续 Record 覆写</text>\n\n  <rect x=\"680\" y=\"232\" width=\"202\" height=\"54\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"781\" y=\"254\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ 发射 8-bit 硬件等值任务</text>\n  <text x=\"781\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">片上等字节 == 1 即放行流</text>\n\n  <!-- Arrows -->\n  <line x1=\"240\" y1=\"138\" x2=\"306\" y2=\"138\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"240\" y1=\"258\" x2=\"306\" y2=\"248\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"610\" y1=\"138\" x2=\"676\" y2=\"128\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"610\" y1=\"248\" x2=\"676\" y2=\"258\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n</svg>",
+      "svg_caption": "图 8.3-2 Stars V2 跨进程 IPC Event 双 VMM 共享域、循环字节引用锁定与 8-bit 硬件写值/等值协同全流程"
+    },
+    {
+      "badge": "双平台对决 · 选型矩阵",
+      "title": "五、昇腾四元同步原语矩阵 vs NVIDIA CUDA 同步体系深度对照与选型红线",
+      "k_ids": [
+        "K6",
+        "K5"
+      ],
+      "body_html": "<p>在掌握了片内 Event、Stars V2 IPC Event、单比特 Notify 与 Counter Notify 四大原语的真实底层实现后，我们将其与 NVIDIA CUDA 同步体系置于同一坐标系中进行全景对照：</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>对比维度</th><th>昇腾片内 Event</th><th>昇腾 Stars V2 IPC Event</th><th>昇腾单比特 Notify</th><th>昇腾 Counter Notify</th><th>NVIDIA CUDA Event / 流内存操作</th></tr></thead><tbody><tr><td><strong>核心适用作用域</strong></td><td>单卡跨流保序、宿主等待、算子测速</td><td>多进程间同卡/跨卡流异步同步</td><td>跨卡/跨机 HCCL 1对1 零 CPU 通信同步</td><td>多卡/超节点多对1 扇入（MoE All-to-All）</td><td>Event 负责片内/跨进程；跨卡硬件自旋依赖流内存操作或 NVLink 原子写</td></tr><tr><td><strong>底层硬件载体</strong></td><td>事件池动态 eventId（Stars 测速免 ID）</td><td>VMM 共享 P2P 内存 8-bit 字节板 + 写/等值指令</td><td>片上单比特 Notify 硬件寄存器（可导出地址）</td><td>片上多比特计数 Notify 寄存器（可导出地址）</td><td>硬件信号量（Event）；跨卡同步需手工操作设备内存标志（WaitValue32）</td></tr><tr><td><strong>远端单边直写</strong></td><td>不支持直接导出给网络引擎直写</td><td>由各进程流通过 8-bit 写/等值指令交互</td><td>原生支持 SDMA / RDMA / CCU 单边直写</td><td>原生支持多路远端单边原子累加或置值</td><td>标准 Event 不支持；需由 NCCL 内核/网卡手工写映射内存地址</td></tr><tr><td><strong>多对一扇入效率</strong></td><td>需多事件串联等待，开销 O(K)</td><td>适合一对一/一对多，非计数聚合</td><td>需 K 槽位 + K 条 Wait/Reset，易触 EL0010</td><td>1 槽位 + 1 条阈值 Wait + 自动清零，开销 O(1)</td><td>CUDA 需手写原子加内核 + 内存阈值轮询，无内置硬件计数 Notify API</td></tr><tr><td><strong>资源耗尽错码与自救</strong></td><td>207007（循环触发全任务回收自救）</td><td>不占硬件 Event/Notify ID（受 VMM 内存约束）</td><td>EL0010 / 207009（捕获图支持回收冷图 Notify）</td><td>独立计数 Notify 池（极大降低耗尽风险）</td><td>CUDA Event 基于硬件信号量池化，极少因数量报耗尽错</td></tr></tbody></table></div><p><strong>四条生产环境同步原语选型铁律</strong>：（1）凡是仅用于性能打点计时的片内事件，务必配置禁用跨流同步的测速标志，触发 Stars 平台零硬件事件编号特权；（2）跨进程数据接力（如解耦式 PD 推理中共享显存缓冲区交接）优先选用基于 VMM 内存直等的 IPC Event，避免挤占宝贵的硬件 Notify 槽位；（3）自定义跨卡集合通信算子或单边搬运同步一律走硬件 Notify 轨道，严禁滥用宿主 CPU 阻塞等待中转，同时牢记“本端 Wait、远端 Record”的方向安全校验；（4）面对 8 卡/64 卡 MoE All-to-All 或多路梯度聚合等扇入同步，务必升级采用 <strong>Counter Notify</strong>，一举消除 EL0010 / 207009 资源枯竭与多指令串行气泡。</p>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "交互推演沙盘：四类硬件同步原语在 8 卡多进程 MoE 推理中的接力实战",
+    "subtitle": "从单卡片内 Event 短路、多进程 Stars V2 IPC Event 字节直等、单比特 Notify 零 CPU 跨卡直写，到 Counter Notify 7 对 1 硬件阈值汇聚与 EL0010 耗尽排障，五步贯通昇腾全栈同步机制。",
+    "steps": [
+      {
+        "badge": "第 1 步 · 片内 Event 短路",
+        "title": "单卡内计算流 S0 与拷贝流 S1 同步：动态池化与零指令短路",
+        "desc": "卡 0 内计算流 S0 完成前处理后记录事件 E1，从 EventPool 借取动态事件号 42；同时打点测速事件 E_prof 开启无等待标记，在 Stars 平台零硬件 ID 消耗。当 S1 等待 E1 时，若发现 S0 已执行完毕到达 RECORDED 状态，WaitSendCheck 立即零硬件指令短路放行。",
+        "metrics": [
+          {
+            "label": "E1 池化事件号",
+            "value": "动态 ID=42",
+            "tone": "primary"
+          },
+          {
+            "label": "测速 E_prof 槽耗",
+            "value": "0（Stars 免申）",
+            "tone": "success"
+          },
+          {
+            "label": "WaitSendCheck 判定",
+            "value": "已完成 → 短路",
+            "tone": "success"
+          },
+          {
+            "label": "多卡单边直写能力",
+            "value": "不支持",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "系统状态：片内流间同步已通过池化与短路做到极低开销，但接下来需要跨进程交接张量。",
+        "points": [
+          "动态事件号配合引用计数表 idMap_，任务全部完成后自动归还 EventPool，避免频繁向内核驱动申请释放。",
+          "WaitSendCheck 对“未记录、同流等待、已完成”三种场景直接短路，省去无谓的硬件 SQE 占槽开销。",
+          "单卡纯计时事件走 Stars 免 ID 路径，利用完成回报中的硬件时间戳除以设备主频精准换算耗时。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 270\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤1：片内Event池化复用与WaitSendCheck零开销短路\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"258\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Step 1：片内 Event 池化与 WaitSendCheck 零指令短路</text>\n\n  <rect x=\"24\" y=\"54\" width=\"184\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"116\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">计算流 S0 → S1</text>\n  <text x=\"116\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">新模式动态领池化 ID</text>\n  <text x=\"116\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">idMap[42] 引用 = 2</text>\n  <text x=\"116\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">Record + Wait 成对</text>\n\n  <rect x=\"234\" y=\"54\" width=\"184\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"326\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">WaitSendCheck 门禁</text>\n  <text x=\"326\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 若未 Record → 短路 ✓</text>\n  <text x=\"326\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">• 若同流 Wait → 短路 ✓</text>\n  <text x=\"326\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 已 RECORDED → 短路 ✓</text>\n\n  <rect x=\"444\" y=\"54\" width=\"172\" height=\"106\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"530\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">纯测速 Event 特权</text>\n  <text x=\"530\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">Stars 免申 eventId</text>\n  <text x=\"530\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅记硬件时间戳差</text>\n  <text x=\"530\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">按芯片主频换算 ms</text>\n\n  <line x1=\"208\" y1=\"107\" x2=\"230\" y2=\"107\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"24\" y=\"182\" width=\"592\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">片内 Event 核心优势</text>\n  <text x=\"320\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">动态事件号池化回收 + 提前短路消冗余指令，但受限于单芯片事件表无法直连远端卡网卡</text>\n</svg>"
+      },
+      {
+        "badge": "第 2 步 · Stars V2 IPC Event",
+        "title": "视觉进程 A 与 LLM 进程 B 跨进程交接：VMM 8-bit 共享内存写/等值",
+        "desc": "进程 A 将视觉特征写入共享显存后，通过 Stars V2 IPC Event 通知同卡上的进程 B。进程 A 选取循环字节板槽位 3 发射 8-bit 硬件写值任务（写 1）；进程 B 锁定共享控制块递增 ref[3] 防止槽位被提前覆写，并发射 8-bit 硬件等值任务在片上直接等该字节变为 1。",
+        "metrics": [
+          {
+            "label": "硬件 Event ID 消耗",
+            "value": "0（零槽耗）",
+            "tone": "success"
+          },
+          {
+            "label": "硬件读写位宽",
+            "value": "8-bit (1 字节)",
+            "tone": "primary"
+          },
+          {
+            "label": "共享控制块 ref[3]",
+            "value": "1 → 2（锁定）",
+            "tone": "warning"
+          },
+          {
+            "label": "宿主 CPU 轮询开销",
+            "value": "0（纯片上直等）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "系统状态：进程 A 与进程 B 绕过有限硬件 Event ID，凭 VMM 双共享域在片上完成零 CPU 跨进程接力。",
+        "points": [
+          "Stars V2 IPC Event 导出两块 VMM 共享内存：设备侧 P2P HBM 循环字节信号板与宿主侧互斥控制块。",
+          "Wait 端在发指令前先检查 ref[currentIndex]，若为 0 直接成功返回；若非 0 则先加引用钉死槽位，失败时必须严格回滚减引用。",
+          "两进程硬件流在芯片侧直接围绕共享字节完成写 1 / 等 1 握手，完全消除跨进程 CPU 通知抖动。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 270\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤2：Stars V2 IPC Event通过共享HBM 8-bit写等指令实现跨进程同步\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"258\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Step 2：Stars V2 IPC Event——VMM 共享字节 + 硬件 8-bit 写/等值</text>\n\n  <rect x=\"24\" y=\"54\" width=\"174\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"111\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">进程 A (Record)</text>\n  <text x=\"111\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">申请槽位 curIndex=3</text>\n  <text x=\"111\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">发 MemWriteValue</text>\n  <text x=\"111\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">8-bit 硬件写 1</text>\n\n  <rect x=\"228\" y=\"54\" width=\"184\" height=\"108\" rx=\"8\" fill=\"var(--warning)\" opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">共享 P2P 内存槽 [3]</text>\n  <rect x=\"250\" y=\"92\" width=\"140\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"111\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">值: 0 → 1 (1 Byte)</text>\n  <text x=\"320\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">控制块引用 ref[3] = 2</text>\n\n  <rect x=\"442\" y=\"54\" width=\"174\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"529\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">进程 B (Wait)</text>\n  <text x=\"529\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">先锁控制块 ref[3]++</text>\n  <text x=\"529\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">发 MemWaitValue</text>\n  <text x=\"529\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">片上等该字节 == 1</text>\n\n  <line x1=\"198\" y1=\"108\" x2=\"224\" y2=\"108\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"412\" y1=\"108\" x2=\"438\" y2=\"108\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"24\" y=\"182\" width=\"592\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零硬件 Event ID 消耗的架构妙招</text>\n  <text x=\"320\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">利用循环 1 字节槽位与跨进程引用锁，支持多次连续跨进程 Record/Wait 而互不覆写冲突</text>\n</svg>"
+      },
+      {
+        "badge": "第 3 步 · 单比特跨卡 Notify",
+        "title": "跨卡 1 对 1 集合通信：导出 Notify 硬件地址供远端 SDMA 单边直写",
+        "desc": "进入跨卡通信阶段，卡 0 创建硬件 Notify 并通过跨进程密钥与 PID 白名单授权给卡 1。卡 1 打开句柄使能 P2P 通道并取得卡 0 的硬件 Notify 寄存器地址。卡 1 的 SDMA 搬完张量数据后，直接通过 HCCS 链路向该寄存器地址单边写 1，瞬间放行卡 0 上阻塞的等待并自动复位指令。",
+        "metrics": [
+          {
+            "label": "远端唤醒路径",
+            "value": "HCCS 单边直写",
+            "tone": "success"
+          },
+          {
+            "label": "双方宿主 CPU 介入",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "复位方式",
+            "value": "WaitAndReset 原子",
+            "tone": "primary"
+          },
+          {
+            "label": "方向归属约束",
+            "value": "仅卡 0 允许 Wait",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "系统状态：1 对 1 跨卡通信实现了微秒级零 CPU 硬件直通，超节点下还支持 SDID 四级解析。",
+        "points": [
+          "能够直接导出硬件寄存器地址供网络/DMA 引擎单边直写，是 Notify 独立于 Event 存在的第一性原因。",
+          "CheckIpcNotifyDevId 强制校验物理卡号，严禁在非归属卡上执行 Wait，从源头杜绝跨卡乱序挂死。",
+          "对于 1 对 1 拓扑单比特 Notify 完美胜任，但当升级到 8 卡 MoE 7 对 1 汇合时，单比特局限立刻暴露。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 270\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤3：单比特跨卡IPC Notify地址导出与HCCS单边直写零CPU唤醒\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"258\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">Step 3：单比特跨卡 IPC Notify——硬件地址导出与零 CPU 单边直写</text>\n\n  <rect x=\"24\" y=\"54\" width=\"176\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"112\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">远端 NPU 1 (发送端)</text>\n  <text x=\"112\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">OpenIpcNotify + P2P</text>\n  <text x=\"112\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">SDMA 写完张量数据</text>\n  <text x=\"112\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">直写 NPU 0 寄存器址</text>\n\n  <rect x=\"234\" y=\"54\" width=\"172\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">HCCS / 超节点链路</text>\n  <text x=\"320\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">完全绕过双方 CPU ✓</text>\n  <text x=\"320\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">支持 SDID 四级解析</text>\n  <text x=\"320\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">PID 白名单安全授权</text>\n\n  <rect x=\"440\" y=\"54\" width=\"176\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"528\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">本端 NPU 0 (等待端)</text>\n  <text x=\"528\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">Notify_ID=12 置 1</text>\n  <text x=\"528\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">WaitAndReset 放行</text>\n  <text x=\"528\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">硬件原子复位归 0</text>\n\n  <line x1=\"200\" y1=\"108\" x2=\"230\" y2=\"108\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"406\" y1=\"108\" x2=\"436\" y2=\"108\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"24\" y=\"182\" width=\"592\" height=\"64\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"206\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">IPC Notify 方向安全红线（CheckIpcNotifyDevId）</text>\n  <text x=\"320\" y=\"228\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">谁创建的硬件寄存器只能由谁执行 Wait；远端卡只许向其 Record，越权跨卡 Wait 会被直接拦截</text>\n</svg>"
+      },
+      {
+        "badge": "第 4 步 · Counter Notify 扇入",
+        "title": "8 卡 MoE All-to-All 7 对 1 汇聚：Counter Notify 硬件原子累加至阈值 7",
+        "desc": "卡 0 的专家计算需等待其余 7 张卡的令牌全部到达。系统启用 Counter Notify（cntnotify），仅分配 1 个硬件计数槽位并导出地址。7 张远端卡并发以“累加 +1”模式直写同一寄存器；卡 0 计算流仅下发 1 条阈值等待指令（目标值 = 7，自动清零 = 真），计数器一到 7 硬件立即放行并归零！",
+        "metrics": [
+          {
+            "label": "占用硬件 Notify 槽",
+            "value": "7 个 → 1 个 (-85%)",
+            "tone": "success"
+          },
+          {
+            "label": "接收流等待指令数",
+            "value": "7 条 → 1 条",
+            "tone": "success"
+          },
+          {
+            "label": "当前硬件计数值",
+            "value": "0 → 7（达标放行）",
+            "tone": "primary"
+          },
+          {
+            "label": "并发丢信号风险",
+            "value": "0（硬件原子累加）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "系统状态：Counter Notify 将 O(K) 槽位与指令压缩至 O(1)，且原生兼容 ACLGraph 静态捕获。",
+        "points": [
+          "Counter Notify 支持“累加”与“置值”双记录模式，彻底解决单比特 Notify 并发写入丢失信号的结构性短板。",
+          "Wait 指令内置阈值比较与 isClear 自动清零标志，无需额外追加软件 Reset 任务，压碎流上同步气泡。",
+          "在 64 卡超节点 MoE 部署中，Counter Notify 直接将跨卡扇入同步槽位消耗压低近两个数量级。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 270\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤4：MoE 7对1多路扇入由Counter Notify单槽累加阈值一键放行\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"258\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--primary)\">Step 4：MoE 7 对 1 扇入汇聚——Counter Notify 硬件原子累加至阈值</text>\n\n  <rect x=\"24\" y=\"50\" width=\"166\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"107\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">7 张远端卡并发到达</text>\n  <text x=\"107\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NPU 1..7 各自发送</text>\n  <text x=\"107\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Mode = 累加 (+1)</text>\n  <text x=\"107\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">并发乱序写绝不丢信号</text>\n\n  <rect x=\"228\" y=\"50\" width=\"184\" height=\"118\" rx=\"8\" fill=\"var(--primary)\" opacity=\"0.14\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"320\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1 个 Counter Notify</text>\n  <rect x=\"246\" y=\"88\" width=\"148\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"109\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">硬件计数: 0 → 7 ✓</text>\n  <text x=\"320\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">命中等待阈值 value = 7</text>\n  <text x=\"320\" y=\"160\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">isClear = 真 → 自动清零</text>\n\n  <rect x=\"448\" y=\"50\" width=\"168\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"532\" y=\"74\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">本端计算流放行</text>\n  <text x=\"532\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">仅需 1 条 Wait SQE</text>\n  <text x=\"532\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">节省 85% 槽位占用</text>\n  <text x=\"532\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原生支持 ACLGraph</text>\n\n  <line x1=\"190\" y1=\"109\" x2=\"224\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"412\" y1=\"109\" x2=\"444\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"24\" y=\"184\" width=\"592\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"208\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">相对单比特 Notify 的代际飞跃</text>\n  <text x=\"320\" y=\"230\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">单比特 Notify 无法区分“到 1 次”与“到 7 次”，必须铺设 7 槽 7 Wait；Counter Notify 一槽全搞定</text>\n</svg>"
+      },
+      {
+        "badge": "第 5 步 · 配额枯竭防线",
+        "title": "极端压测下同步资源耗尽对照：207007 (Event) vs EL0010 / 207009 (Notify)",
+        "desc": "持续压测揭示两类同步资源池的独立上限与自救路径：当片内 Event 枯竭时，运行时自动循环触发全任务回收自救，仍不足报 207007；当硬件 Notify 枯竭时，除捕获图可尝试驱逐冷图 Notify 外，彻底耗尽则报 EL0010 / 207009，必须通过升级 Counter Notify 与收敛通信域根治。",
+        "metrics": [
+          {
+            "label": "Event 枯竭错码",
+            "value": "207007 (可回收自救)",
+            "tone": "primary"
+          },
+          {
+            "label": "Notify 枯竭错码",
+            "value": "EL0010 / 207009",
+            "tone": "warning"
+          },
+          {
+            "label": "IPC Event 槽位影响",
+            "value": "不占用上述两池",
+            "tone": "success"
+          },
+          {
+            "label": "选型治理核心",
+            "value": "按作用域四轨分流",
+            "tone": "success"
+          }
+        ],
+        "status_line": "系统状态：四类硬件同步原语边界与错码排障闭环全面贯通。",
+        "points": [
+          "207007 对应 Event 池枯竭，可通过关闭无用跨流同步标志（纯测速免 ID）与及时回收复用缓解。",
+          "EL0010 / 207009 对应 Notify 池枯竭，常见于多卡大通信域 + 多档位静态图过度铺设单比特 Notify。",
+          "按“片内 Event / 跨进程 Stars V2 IPC Event / 1对1 Notify / 多对1 Counter Notify”精准选型，兼得极致低延迟与高配额余量。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 270\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤5：同步资源枯竭对照与排障闭环\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"258\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"30\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--error)\">Step 5：同步资源上限防线——207007 (Event) vs EL0010 / 207009 (Notify)</text>\n\n  <rect x=\"24\" y=\"54\" width=\"286\" height=\"118\" rx=\"8\" fill=\"var(--primary)\" opacity=\"0.10\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"167\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">Event 资源耗尽（207007）</text>\n  <text x=\"167\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">遇 NO_EVENT_RESOURCES 先自救：</text>\n  <text x=\"167\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">循环 TaskReclaimAllForNoRes 回收</text>\n  <text x=\"167\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">解法：纯测速开无等待标志 + 复用池</text>\n\n  <rect x=\"330\" y=\"54\" width=\"286\" height=\"118\" rx=\"8\" fill=\"var(--error)\" opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"473\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">Notify 资源耗尽（EL0010 / 207009）</text>\n  <text x=\"473\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">多卡通信域/捕获图吞噬有限硬槽</text>\n  <text x=\"473\" y=\"124\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">捕获图失败可触发冷图 Notify 回收</text>\n  <text x=\"473\" y=\"146\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">解法：升级 Counter Notify 压降槽数</text>\n\n  <rect x=\"24\" y=\"188\" width=\"592\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"320\" y=\"210\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">四类原语黄金选型口诀</text>\n  <text x=\"320\" y=\"232\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">片内流间用 Event · 跨进程共享用 Stars V2 IPC Event · 跨卡 1对1 用 Notify · 跨卡多对1 用 Counter Notify</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将本节四大同步原语的设计机理逐一映射至华为官方开源 cann-runtime 真实 C++ 源码，完整覆盖 Event 池化与短路（event.cc）、Stars V2 跨进程共享内存写/等值（ipc_event_starsV2.cc）、单比特跨卡 Notify 地址导出与 P2P 打开（notify.cc）以及计数型 Counter Notify（count_notify.cc）。",
+    "dictionary": [
+      {
+        "concept": "片内 Event 池化分配、免 ID 优化与短路门禁",
+        "symbol": "Event::AllocEventIdResource / InitEventAllocFlag / WaitSendCheck / ElapsedTime",
+        "file": "cann-runtime/src/runtime/core/src/event/event.cc",
+        "note": "Stars 纯测速/流标记免申 eventId；WaitSendCheck 三重短路；缺事件号循环调用 TaskReclaimAllForNoRes 自救。"
+      },
+      {
+        "concept": "IPC Event 双 VMM 共享域初始化与句柄导出",
+        "symbol": "IpcEvent::Setup / IpcVaAndPaOperation / IpcHandleAllocAndExport",
+        "file": "cann-runtime/src/runtime/core/src/event/ipc_event.cc",
+        "note": "基于 VMM 虚实解耦接口分别申请导出设备 P2P HBM 信号板与宿主共享控制块 ipcHandleVa_。"
+      },
+      {
+        "concept": "Stars V2 跨进程 8-bit 硬件写/等值实现",
+        "symbol": "IpcEvent::IpcEventRecordStarsV2 / IpcEvent::IpcEventWaitStarsV2",
+        "file": "cann-runtime/src/runtime/core/src/event/ipc_event_starsV2.cc",
+        "note": "不消耗硬件 Event ID，直接基于共享设备内存字节地址发射 8-bit MemWriteValue / MemWaitValue 任务并用引用锁防覆写。"
+      },
+      {
+        "concept": "单比特跨卡硬件 Notify 地址导出与 P2P/Pod 打开",
+        "symbol": "Notify::GetNotifyAddress / Reset / CreateIpcNotify / OpenIpcNotify / CheckIpcNotifyDevId",
+        "file": "cann-runtime/src/runtime/core/src/notify/notify.cc",
+        "note": "导出 Stars 硬件寄存器地址供远端单边直写，支持 P2P 使能、超节点 ParseSDID 拓扑解析与归属卡方向校验。"
+      },
+      {
+        "concept": "计数型硬件同步原语 Counter Notify（cntnotify）",
+        "symbol": "CountNotify::Setup / Record / Wait / GetCntNotifyAddress",
+        "file": "cann-runtime/src/runtime/feature/cntnotify/count_notify.cc",
+        "note": "申请 DRV_CNT_NOTIFY_ID，支持累加/置值 Record、阈值+清零 Wait、计数寄存器地址查询及原生图捕获兼容。"
+      },
+      {
+        "concept": "AscendCL Notify 对外门面（含白名单与批量复位）",
+        "symbol": "aclrtWaitAndResetNotifyImpl / aclrtNotifyGetExportKeyImpl / aclrtNotifySetImportPidImpl",
+        "file": "cann-runtime/src/acl/aclrt_impl/notify.cpp",
+        "note": "提供原子等待复位、跨进程导出/导入 Key、批量复位以及 PID 白名单安全授权控制面接口。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "① 片内 Event 短路与免 ID",
+        "title": "Event：枯竭循环回收自救、Stars 免 ID 测速与 WaitSendCheck 短路",
+        "file": "cann-runtime/src/runtime/core/src/event/event.cc",
+        "lines": "L300-L348, L474-L513",
+        "explain_html": "<p><strong>设计目标与控制流要点</strong>：这三段核心函数浓缩了片内 Event 的全部性能黑科技：（1）<code>AllocEventIdResource</code> 在申请物理事件号遭遇 <code>RT_ERROR_DRV_NO_EVENT_RESOURCES</code> 时，不草率报错 207007，而是循环触发全任务回收 <code>TaskReclaimAllForNoRes</code> 主动释放已完成旧任务的事件号；（2）<code>InitEventAllocFlag</code> 识别无等待事件（纯测速/流标记），在 Stars 平台上直接提前 <code>return</code> 免申硬件 ID；（3）<code>WaitSendCheck</code> 在新模式下对“从未 Record、同流 Wait、已达 RECORDED 完成态”三大条件立即返回 <code>false</code>，零硬件指令短路放行。</p>",
+        "code": "// 1. 事件号分配与枯竭自救（L300-L320）：优先走 EventPool，缺号时循环回收在途完成任务腾退槽位\nrtError_t Event::AllocEventIdResource(const Stream * const stm, int32_t &newEventId) const\n{\n    rtError_t error = RT_ERROR_NONE;\n    uint32_t taskId = 0U;\n    uint16_t tryCount = 0U;\n    const bool isDisableThreadFlag = Runtime::Instance()->GetDisableThread();\n    do {\n        error = device_->IsSupportEventPool() ? device_->AllocPoolEvent(&newEventId) :\n                device_->Driver_()->EventIdAlloc(&newEventId, device_->Id_(), device_->DevGetTsId());\n        if (unlikely(error == RT_ERROR_DRV_NO_EVENT_RESOURCES)) {   // 事件池与驱动均告罄\n            tryCount++;\n            (void)device_->TaskReclaimAllForNoRes(false, taskId);   // 主动触发全任务回收，释放已完成事件槽\n            const rtError_t errorAbort = stm->CheckContextStatus(); // 检查上下文是否已中止，避免死循环\n            ERROR_RETURN(errorAbort, \"context is abort\");\n        }\n    } while ((error == RT_ERROR_DRV_NO_EVENT_RESOURCES) && (device_->GetDevStatus() == RT_ERROR_NONE) &&\n             ((!isDisableThreadFlag || (tryCount < 1000U))));       // 上限重试 1000 次后仍无解则返 207007\n    return error;\n}\n\n// 2. Stars 平台纯测速/标记事件零硬件 ID 特权（L334-L348）\nif (IsEventWithoutWaitTask()) {                                     // 仅用于时间线测速或流标记，不参与流间 Wait\n    if (device_->IsStarsPlatform()) {                               // Stars 平台直接免申请硬件 eventId！\n        return;                                                     // isIdAllocFromDrv_ 保持 false，零槽耗\n    }\n}\n\n// 3. WaitSendCheck 零硬件指令三重短路判定（L474-L513）\nbool Event::WaitSendCheck(const Stream * const stm, int32_t &eventId)\n{\n    const std::lock_guard<std::mutex> latestStateLock(recordStateMutex_);\n    eventId = eventId_;\n    if (stm->GetBindFlag()) { EventIdCountAdd(eventId); return true; } // 静态绑定模型流必须下发硬 Wait\n    if (isNewMode_) {\n        if (!HasRecord()) { return false; }                         // 短路 ①：从未 Record，无需硬件等待\n        if ((latestRecord_.streamId == stm->Id_()) && HasRecord()) {\n            return false;                                           // 短路 ②：Record 与 Wait 同流天然保序\n        }\n        if (latestRecord_.state == RECORDED) { return false; }      // 短路 ③：硬件早已执行完毕，零指令返回\n    }\n    const bool isWaitSend = (latestRecord_.state != RECORDED) || (latestRecord_.state == RECORDED && HasReset()) ||\n            ((eventFlag_ & (RT_EVENT_DDSYNC_NS | RT_EVENT_EXTERNAL)) != 0U);\n    if (isWaitSend) { EventIdCountAdd(eventId); return true; }      // 确需等待：加引用保护事件号并放行发 SQE\n    return false;\n}"
+      },
+      {
+        "tab_label": "② Stars V2 IPC Event",
+        "title": "IpcEvent Stars V2：共享设备内存 8-bit 硬件写值与等值同步",
+        "file": "cann-runtime/src/runtime/core/src/event/ipc_event_starsV2.cc",
+        "lines": "L35-L138",
+        "explain_html": "<p><strong>设计目标与核心突破</strong>：在 <code>ipc_event_starsV2.cc</code> 中，跨进程同步完全不再依赖稀缺的硬件事件号。<code>IpcEventRecordStarsV2</code> 从共享控制块获取当前循环字节槽位 <code>curIndex</code>，定位到跨进程共享的设备 P2P HBM 字节地址 <code>currentDeviceMem_ + curIndex</code>，发射一条 8-bit 硬件写值任务（<code>MemWriteValueTaskInit</code> 写入 1）；而对端进程的 <code>IpcEventWaitStarsV2</code> 先加跨进程锁 <code>IpcVaLock()</code> 判断当前槽位引用计数，若为 0 直接无指令短路成功返回，否则递增 <code>deviceMemRef[currentIndex]</code> 钉死槽位防止后续 Record 回绕覆写，再发射 8-bit 硬件等值任务（<code>MemWaitValueTaskInit</code> 等待该字节等于 1），失败分支严格减引用回滚。</p>",
+        "code": "// 进程 A Record 侧（L35-L64）：选空闲字节槽位，发射 8-bit 硬件写 1 任务到跨进程 P2P 设备内存\nuint16_t curIndex = 0U;\nerror = GetIpcRecordIndex(&curIndex);                               // 从宿主共享控制块获取可写循环槽位下标\nSaveTaskCommonInfo(tsk, stm, pos);\nuint8_t* addr = RtPtrToPtr<uint8_t*>(currentDeviceMem_) + curIndex; // 精确定位到 P2P 共享 HBM 的第 curIndex 字节\nerror = MemWriteValueTaskInit(tsk, RtPtrToPtr<void*>(addr), static_cast<uint64_t>(1U)); // 硬件向该字节写 1\ntsk->typeName = \"IPC_RECORD\";\ntsk->type = TS_TASK_TYPE_IPC_RECORD;\nMemWriteValueTaskInfo *memWriteValueTask = &tsk->u.memWriteValueTask;\nmemWriteValueTask->curIndex = curIndex;\nmemWriteValueTask->awSize = RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT;    // 严格 8-bit（1字节）写宽，最大化槽位密度\nerror = DavidSendTask(tsk, stm);                                    // 发射至 David / Stars V2 硬件队列\n\n// 进程 B Wait 侧（L91-L138）：先锁控制块判定短路/钉死槽位，再发射 8-bit 硬件等 1 任务\nuint16_t curIndex;\nIpcVaLock();                                                        // 获取跨进程共享控制块互斥锁\nif (ipcHandleVa_->deviceMemRef[ipcHandleVa_->currentIndex] == 0U) { // 计数为 0：尚未 Record 或早已完成\n    IpcVaUnLock();\n    return RT_ERROR_NONE;                                           // 零硬件指令快速短路成功返回！\n}\nipcHandleVa_->deviceMemRef[ipcHandleVa_->currentIndex]++;           // 关键！递增引用钉死该字节槽防回绕覆写\ncurIndex = ipcHandleVa_->currentIndex;\nIpcEventCountAdd();\nIpcVaUnLock();\n\nstm->StreamLock();\nerror = AllocTaskInfo(&tsk, stm, pos, MEM_WAIT_V2_SQE_NUM);         // 分配硬件内存等值任务描述符（若失败须回滚 ref--）\nSaveTaskCommonInfo(tsk, stm, pos, MEM_WAIT_V2_SQE_NUM);\nuint8_t* addr = RtPtrToPtr<uint8_t*>(currentDeviceMem_) + curIndex; // 指向与进程 A 同一物理页的第 curIndex 字节\nerror = MemWaitValueTaskInit(tsk, RtPtrToPtr<void*>(addr), 1, 0x0); // 片上硬件阻塞等待该字节变为 1\ntsk->type = TS_TASK_TYPE_IPC_WAIT;\ntsk->u.memWaitValueTask.awSize = RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT;\nerror = DavidSendTask(tsk, stm);                                    // 零 CPU 轮询，硬件就绪瞬间自动放行接收流"
+      },
+      {
+        "tab_label": "③ 跨卡单比特 Notify",
+        "title": "Notify：寄存器地址导出、归属卡校验与超节点 P2P 打开",
+        "file": "cann-runtime/src/runtime/core/src/notify/notify.cc",
+        "lines": "L178-L242, L361-L450",
+        "explain_html": "<p><strong>设计目标与跨卡通信闭环</strong>：<code>notify.cc</code> 清楚展示了 Notify 成为 HCCL 核心原语的三大底座：（1）<code>GetNotifyAddress</code> 直接向驱动查询 <code>RT_RES_TYPE_STARS_NOTIFY_RECORD</code> 对应的硬件寄存器地址，使远端 DMA/RDMA 引擎能单边直写触发；（2）<code>Reset</code> 在支持控制队列的设备上走 <code>GetCtrlSQ().SendNotifyResetMsg</code> 极速复位；（3）<code>OpenIpcNotify</code> 完整串联了跨进程打开、获取跨卡虚址、<code>EnableP2PNotify</code> 使能点对点互联以及超节点 <code>ParseSDID</code> 四级拓扑解析，同时 <code>CheckIpcNotifyDevId</code> 严防越权跨卡执行 Wait。</p>",
+        "code": "// 1. 快速硬件复位（L178-L185）：支持控制队列时免排队直发复位消息\nrtError_t Notify::Reset(Stream * const streamIn) const\n{\n    Device * const dev = streamIn->Device_();\n    if (dev->IsSupportFeature(RtOptionalFeatureType::RT_FEATURE_DEVICE_CTRL_SQ)) {\n        return dev->GetCtrlSQ().SendNotifyResetMsg(notifyid_);      // 走硬件高优控制队列（CtrlSQ）瞬时复位\n    }\n    // 不支持 CtrlSQ 时退化为向业务流提交 CMD_NOTIFY_RESET 任务并同步\n}\n\n// 2. 导出硬件寄存器地址供远端单边直写（L208-L226）\nrtError_t Notify::GetNotifyAddress(Stream * const streamIn, uint64_t &addr)\n{\n    if (IS_SUPPORT_CHIP_FEATURE(chipType, RtOptionalFeatureType::RT_FEATURE_NOTIFY_USER_VA_MAPPING)) {\n        if ((IsIpcNotify() && (!IsIpcCreator())) || (notifyVa_ != 0ULL)) {\n            addr = GetNotifyVaAddr();                               // 已映射跨卡虚址或已缓存则直接返回\n        } else {\n            rtDevResInfo resInfo = {GetTsId(), RT_PROCESS_CP1, RT_RES_TYPE_STARS_NOTIFY_RECORD, notifyid_, 0U};\n            error = NpuDriver::GetDevResAddress(deviceId_, &resInfo, &resAddr, &len); // 拉取硬件触发寄存器地址\n            addr = resAddr; notifyVa_ = resAddr;\n        }\n        return error;\n    }\n}\n\n// 3. 归属卡方向校验（L361-L384）：严禁在非创建物理卡上执行 IPC Notify Wait\nrtError_t Notify::CheckIpcNotifyDevId()\n{\n    if (isIpcNotify_) {\n        uint32_t phyDeviceId = 0U;\n        dev->Driver_()->GetDevicePhyIdByIndex(dev->Id_(), &phyDeviceId);\n        if (phyId_ != phyDeviceId) {                                // 当前上下文物理卡与寄存器归属卡不符！\n            return RT_ERROR_INVALID_VALUE;                          // 直接拦截越权 Wait，防止跨卡死锁\n        }\n    }\n    return RT_ERROR_NONE;\n}\n\n// 4. 远端打开跨卡 IPC Notify（L417-L450）：映射虚址、使能 P2P 并兼容超节点 SDID 解析\nIpcNotifyOpenPara openPara = {ipcNotifyName, flag, localDevId_, dev->DevGetTsId()};\nrtError_t error = driver_->OpenIpcNotify(openPara, &phyId_, &curNotifyId, &curTsId, &isPod, &adcDieId_);\nerror = GetIpcNotifyVa(curNotifyId, driver_, localDevId_, phyId_, vaAddr);    // 获取跨卡可直写虚址\nSetNotifyInfo(vaAddr, ipcNotifyName, curNotifyId, curTsId);\nerror = driver_->EnableP2PNotify(localDevId_, phyId_, flag);                  // 硬件开启 P2P Notify 通道\nif (isPod != 0U) {\n    error = driver_->ParseSDID(phyId_, &srvId_, &chipId_, &dieId_, &deviceId_); // 超节点解析四级拓扑坐标\n}"
+      },
+      {
+        "tab_label": "④ 计数型 Counter Notify",
+        "title": "CountNotify：累加/置值 Record、阈值清零 Wait 与捕获图原生兼容",
+        "file": "cann-runtime/src/runtime/feature/cntnotify/count_notify.cc",
+        "lines": "L83-L168",
+        "explain_html": "<p><strong>设计目标与扇入压降实效</strong>：<code>count_notify.cc</code> 仅用 180 余行就构建起了压碎多对一扇入同步瓶颈的新一代硬件同步原语。<code>Record</code> 携带 <code>{mode, value}</code> 支持多张远端卡并发原子累加而不丢信号；<code>GetCntNotifyAddress</code> 导出专属计数寄存器地址 <code>RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD</code>；<code>Wait</code> 携带 <code>{mode, value, isClear}</code> 实现单条指令阈值等待并原子清零。同时注意两处均使用 <code>AllocTaskInfoForCapture</code> 与 <code>ScopeGuard</code>，天然兼容静态图捕获并在任意异常分支自动回滚释放流锁与任务槽位。</p>",
+        "code": "// 1. Counter Notify 记录端（L83-L118）：携带 mode(累加/置值) 与 value，原生兼容 ACLGraph 捕获\nrtError_t CountNotify::Record(Stream * const streamIn, const rtCntNtyRecordInfo_t * const info)\n{\n    rtCntNtyRecordInfo_t cntInfo = {info->mode, info->value};       // 封装硬件累加或置值模式与步长值\n    Stream *dstStm = streamIn;\n    streamIn->StreamLock();\n    error = AllocTaskInfoForCapture(&recordTask, streamIn, pos, dstStm); // 捕获态与常态统一分配任务槽\n    ScopeGuard tskErrRecycle(errRecycle);                           // RAII 异常兜底：失败自动回滚并解锁\n    error = NotifyRecordTaskInit(recordTask, notifyid_, static_cast<int32_t>(deviceId_),\n        phyId_, nullptr, &cntInfo, static_cast<void *>(this), true);// 末参 true 标明为计数型 Notify 任务\n    error = DavidSendTask(recordTask, dstStm);                      // 发射硬件计数更新 SQE\n    tskErrRecycle.ReleaseGuard();\n    streamIn->StreamUnLock();\n    return SubmitTaskPostProc(dstStm, pos);\n}\n\n// 2. 导出硬件计数寄存器地址（L120-L131）：供远端通信引擎单边累加直写\nrtError_t CountNotify::GetCntNotifyAddress(uint64_t &addr, rtNotifyType_t regType)\n{\n    rtDevResInfo resInfo = {tsId_, RT_PROCESS_CP1, RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD, notifyid_, 0U};\n    uint64_t resAddr = 0U; uint32_t len = 0U;\n    const rtError_t error = NpuDriver::GetDevResAddress(deviceId_, &resInfo, &resAddr, &len);\n    addr = resAddr;\n    return error;\n}\n\n// 3. Counter Notify 等待端（L133-L168）：单指令完成多路阈值判定 + 可选硬件自动清零\nrtError_t CountNotify::Wait(Stream * const streamIn, const rtCntNtyWaitInfo_t * const info)\n{\n    CountNotifyWaitInfo cntNtfyInfo = {info->mode, info->value, info->isClear}; // 阈值模式、目标阈值、清零标志\n    Stream *dstStm = streamIn;\n    streamIn->StreamLock();\n    error = AllocTaskInfoForCapture(&waitTask, streamIn, pos, dstStm);\n    ScopeGuard tskErrRecycle(errRecycle);\n    error = NotifyWaitTaskInit(waitTask, notifyid_, info->timeout, &cntNtfyInfo, static_cast<void *>(this), true);\n    error = DavidSendTask(waitTask, dstStm);                        // 单条 SQE 承接 K 路扇入，达标即放行并清零\n    tskErrRecycle.ReleaseGuard();\n    streamIn->StreamUnLock();\n    return SubmitTaskPostProc(dstStm, pos);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在昇腾 Stars 平台上，若创建一个仅用于时间线测速或流标记（不参与跨流等待）的事件，运行时同样必须向驱动申请一个独占硬件事件编号，否则无法计算耗时。",
+        "ans": "F",
+        "ok": "判断准确！源码 InitEventAllocFlag 明确规定：Stars 平台对无等待任务事件（纯测速/流标记）直接免申硬件 eventId，实现零事件槽位开销。",
+        "bad": "错误。Stars 平台上仅用于时间线测速或流标记的无等待事件完全不需要向驱动申请硬件事件编号，仍可借助完成回报时间戳与芯片主频精准测速。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "昇腾硬件 Notify 之所以独立于 Event 成为多卡集合通信（HCCL）的同步基石，核心在于其支持导出硬件寄存器地址，使远端 SDMA/RDMA/CCU 引擎能够绕过两端宿主 CPU 单边直写触发本端等待流。",
+        "ans": "T",
+        "ok": "判断准确！硬件地址导出 + 远端单边直写零 CPU 唤醒，正是 Notify 区别于片内 Event 的第一性架构价值。",
+        "bad": "错误。该说法完全正确。Notify 可通过 GetNotifyAddress 导出硬件触发寄存器地址，支撑多卡/超节点零宿主 CPU 干预的高速硬件同步。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 8 卡 MoE All-to-All（7 对 1 扇入汇聚）场景中，采用传统单比特 Notify 与采用新一代 Counter Notify 均只需占用 1 个硬件槽位且不会丢失并发信号。",
+        "ans": "F",
+        "ok": "判断准确！单比特 Notify 仅有 0/1 状态，7 张卡共享 1 槽会导致并发写覆盖丢信号，必须占 7 槽；只有 Counter Notify 才能 1 槽原子累加至阈值 7！",
+        "bad": "错误。传统单比特 Notify 无法记录到达次数，7 路并发共享 1 个单比特槽会严重丢信号，必须消耗 7 个槽位；只有 Counter Notify 可用 1 槽 + 1 条阈值等待指令完成 7 对 1 汇合。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 Stars V2 架构下，跨进程 IPC Event 不再消耗芯片有限的硬件 Event ID，而是基于 VMM 导出的跨进程 P2P 设备内存字节信号板与 8-bit 硬件写值/等值任务实现零 CPU 跨进程同步。",
+        "ans": "T",
+        "ok": "判断准确！完全吻合 ipc_event.cc 与 ipc_event_starsV2.cc 的真实架构：双 VMM 共享域 + 8-bit MemWriteValue/MemWaitValue 硬件直通。",
+        "bad": "错误。该说法正确。Stars V2 IPC Event 通过 VMM 共享设备 P2P 内存字节板和宿主控制块，发射 8-bit 硬件写值/等值指令，零硬件 Event ID 消耗。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "若卡 0 创建并导出了一个跨卡 IPC Notify，卡 1 打开该 IPC Notify 并使能 P2P 后，卡 1 既可以对该 Notify 发起跨卡 Record，也可以在卡 1 自己的计算流上直接对该 Notify 执行 Wait。",
+        "ans": "F",
+        "ok": "判断准确！CheckIpcNotifyDevId 严格校验物理卡号：硬件寄存器驻留在创建卡（卡 0）上，只允许卡 0 执行 Wait，远端卡 1 仅允许跨卡 Record 敲响它。",
+        "bad": "错误。IPC Notify 存在严格的归属方向红线：只能由创建该寄存器的物理卡（卡 0）本端执行 Wait，远端打开卡（卡 1）执行 Wait 会被 CheckIpcNotifyDevId 拦截返回非法值错误。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在昇腾新模式片内 Event 中，当接收流发起 Wait 时，如果发现 Record 与 Wait 处于同一条流，或该事件最新记录已经到达完成态，WaitSendCheck 会直接零硬件指令短路返回成功。",
+        "ans": "T",
+        "ok": "判断准确！WaitSendCheck 在非静态绑定流上对未记录、同流等待和已完成三类场景均零 SQE 短路放行，大幅减少冗余同步指令。",
+        "bad": "错误。该说法正确。同流天然保序、已完成的事件无需等待，WaitSendCheck 直接返回 false 省去下发硬件等待任务。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在新模式片内 Event 复用过程中，用户线程在流 S0 上记录事件 E 后，又在流 S1 上等待 E，尚未等硬件执行完毕就提前调用了事件销毁接口。此时运行时如何保证不发生内存崩溃与事件号泄漏？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 立即强制 delete 事件对象并把硬件事件号强行分配给其他流"
+          },
+          {
+            "v": "B",
+            "t": "B. 检测事件引用表（idMap）尚不为空，仅置位待销毁标志推迟释放；待所有在途 Record/Wait 任务完成后将计数归零、事件号退回 EventPool，再安全析构对象"
+          },
+          {
+            "v": "C",
+            "t": "C. 销毁接口直接死锁挂起，直到操作系统强制杀死进程"
+          },
+          {
+            "v": "D",
+            "t": "D. 自动把该片内事件转换为跨卡单比特 Notify 继续等待"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！TryFreeEventIdAndCheckCanBeDelete 结合 idMap_ 引用计数与 isNeedDestroy_ 延迟销毁标志，既保证零 UAF 又确保物理事件号安全回池。",
+        "bad": "答案应选 B。源码中事件销毁在 idMap_ 非空时仅置位 isNeedDestroy_，待最后一个关联任务完成把计数归零并将 eventId 退回 EventPool 后才真正释放。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于昇腾单比特硬件 Notify 在跨进程、多卡与超节点（Pod）场景下的底层能力，以下哪些表述与开源源码完全一致？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 可通过导出硬件寄存器地址，使远端卡在数据搬运结束后单边直写唤醒本端等待流，无需两端宿主 CPU 介入"
+          },
+          {
+            "v": "B",
+            "t": "B. 在支持硬件控制队列（CtrlSQ）的平台上，Reset 可直接经由 CtrlSQ 发送复位消息而免于在业务流中排队"
+          },
+          {
+            "v": "C",
+            "t": "C. 远端打开跨进程 IPC Notify 时，会自动映射跨卡虚址、使能 P2P Notify 通道，并在超节点模式下通过 ParseSDID 解析四级拓扑坐标"
+          },
+          {
+            "v": "D",
+            "t": "D. 跨进程导出 Notify 后，系统对同宿主机任意恶意进程默认完全开放，无法设置允许导入的 PID 白名单"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 全部真实对应 notify.cc 核心路径；D 错误，aclrtNotifySetImportPidImpl 专门提供了跨进程导入 PID 白名单授权控制。",
+        "bad": "正确答案为 A、B、C。选项 D 错误，AscendCL 提供 aclrtNotifySetImportPid 接口专门用于设定允许导入该 Notify 的进程 PID 白名单。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在一个 64 卡超节点 MoE 模型中，每张卡的专家计算流在每层都需要等待来自其余 63 张卡的 All-to-All 令牌发送完成。相较于使用传统单比特 Notify，升级为 Counter Notify（cntnotify）后，每卡承接这一 63 对 1 同步所需的硬件槽位数量与接收流等待指令条数分别从多少降至多少？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从 63 槽 / 63 条 Wait 指令，降至 1 槽 / 1 条阈值 Wait 指令（并可自动清零）"
+          },
+          {
+            "v": "B",
+            "t": "B. 从 63 槽 / 63 条 Wait 指令，降至 32 槽 / 32 条 Wait 指令"
+          },
+          {
+            "v": "C",
+            "t": "C. 槽位仍需 63 个，只是等待指令合并为 1 条"
+          },
+          {
+            "v": "D",
+            "t": "D. 槽位降至 1 个，但必须在宿主 CPU 上循环轮询 63 次计数"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "回答正确！63 张远端卡以累加模式直写同一个 Counter Notify 寄存器，本端只需 1 个槽位与 1 条阈值=63 且自动清零的硬件等待指令，彻底实现 O(K)→O(1) 跃迁！",
+        "bad": "答案应选 A。Counter Notify 将 63 对 1 汇聚同步的硬件槽位与等待指令双双从 63 压缩为 1，全程片上硬件判定放行，零 CPU 轮询。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 Stars V2 跨进程 IPC Event（ipc_event_starsV2.cc）的实现中，关于 Wait 端操作共享控制块与硬件指令的下列叙述，哪些是正确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 先获取跨进程锁检查当前循环槽位引用数 deviceMemRef[currentIndex]，若为 0 则直接零指令短路返回成功"
+          },
+          {
+            "v": "B",
+            "t": "B. 当引用数非零时，必须在锁内递增 deviceMemRef[currentIndex]，锁定该字节槽位防止生产者回绕覆写"
+          },
+          {
+            "v": "C",
+            "t": "C. 发射的硬件任务为 8-bit 宽度的内存等值任务（MemWaitValueTask），片上等待共享 P2P 显存中对应字节变为 1"
+          },
+          {
+            "v": "D",
+            "t": "D. 如果后续分配任务槽失败，无需回滚 deviceMemRef[currentIndex]，硬件会在下次重启时自动清零"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 精准还原 ipc_event_starsV2.cc 源码逻辑；D 错误，任务分配或初始化失败必须重新加锁递减引用计数回滚，否则该循环槽位将被永久钉死泄漏！",
+        "bad": "正确答案为 A、B、C。选项 D 错误，源码 L110-L113 与 L125-L128 均严格在失败分支加跨进程锁执行 deviceMemRef[currentIndex]-- 回滚。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在某大规模集群任务排障中，日志同时暴露了两类报错片段：节点 X 报错 207007，节点 Y 报错 EL0010 / 207009。以下哪一项诊断与应对结论是完全准确的？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 节点 X 为硬件流配额耗尽，节点 Y 为显存 OOM 溢出"
+          },
+          {
+            "v": "B",
+            "t": "B. 节点 X 为 Event 资源耗尽（底层已尝试循环回收已完成任务仍不足），节点 Y 为硬件 Notify 资源耗尽（应优先排查 HCCL/多图单比特 Notify 占用并升级 Counter Notify）"
+          },
+          {
+            "v": "C",
+            "t": "C. 节点 X 为 Notify 耗尽，节点 Y 为单流任务缓冲满队"
+          },
+          {
+            "v": "D",
+            "t": "D. 两个错误码均表示 Stars V2 IPC Event 的 VMM 共享内存不足"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "诊断精准！牢记昇腾三连资源错码：207007 = Event 耗尽、207008 (EL0009) = Stream 耗尽、207009 (EL0010) = Notify 耗尽！",
+        "bad": "答案应选 B。207007 是 Event 资源不足，EL0010 / 207009 是 Notify 资源不足，两者分别对应第一轨与第二轨同步原语的物理配额池。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 NVIDIA CUDA 与昇腾 AscendCL 跨卡零 CPU 硬件同步体系的架构对比，以下哪一项概括最准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. CUDA 原生提供了比昇腾更多的硬件寄存器级 Counter Notify 接口，而昇腾仅支持纯软件 Event"
+          },
+          {
+            "v": "B",
+            "t": "B. 昇腾在运行时层面显式提供了双轨硬件原语（片内 Event + 可导出寄存器地址的跨卡 Notify 与计数型 Counter Notify）；CUDA 标准运行时以单一 Event 抽象为主，跨卡零 CPU 硬件同步通常需下沉至 NCCL 内核手工写显存标志或底层流内存读写操作"
+          },
+          {
+            "v": "C",
+            "t": "C. 昇腾的 Notify 只能在单张芯片内部使用，跨卡同步只能靠宿主线程阻塞 Synchronize 中转"
+          },
+          {
+            "v": "D",
+            "t": "D. CUDA Event 与昇腾 Event 在 Stars 平台上都不支持硬件时间戳测速"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "概括精准！昇腾将面向集合通信的 Notify 与 Counter Notify 提升为一等运行时硬件原语，与片内 Event 形成清晰双轨分工。",
+        "bad": "答案应选 B。昇腾将单比特 Notify 与计数型 Counter Notify 作为一等硬件原语显式暴露给 HCCL 与用户，而 CUDA 标准运行时以 Event 为主，底层靠流内存操作或通信库内核自旋实现跨卡零 CPU 同步。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "在昇腾 Stars 平台上，若片内事件仅用于时间线测速而不参与跨流等待，运行时可免除向驱动申请物理（空1）；在计算两事件耗时差时，运行时将两者的硬件时间戳差值除以设备的（空2）换算得到毫秒级耗时。",
+        "blanks": [
+          {
+            "ph": "空1：免申请的硬件编号",
+            "std": "事件ID",
+            "accept": [
+              "事件ID",
+              "eventId",
+              "硬件事件ID",
+              "硬件事件编号",
+              "事件编号",
+              "Event ID",
+              "EventID"
+            ]
+          },
+          {
+            "ph": "空2：时间换算分母参数",
+            "std": "时间戳频率",
+            "accept": [
+              "时间戳频率",
+              "硬件时间戳主频",
+              "芯片主频",
+              "主频",
+              "eventTimestampFreq",
+              "时钟频率"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "跨卡单比特硬件 Notify 支持调用地址查询接口导出其片上（空1）地址供远端通信引擎单边直写；在超节点（Pod）集群中打开跨卡 IPC Notify 时，驱动会调用拓扑解析接口从全局物理标识拆解出服务器、芯片、裸片 Die 与（空2）四级坐标。",
+        "blanks": [
+          {
+            "ph": "空1：硬件触发载体",
+            "std": "寄存器",
+            "accept": [
+              "寄存器",
+              "硬件寄存器",
+              "触发寄存器",
+              "Notify寄存器",
+              "寄存器虚拟地址",
+              "虚址"
+            ]
+          },
+          {
+            "ph": "空2：第四级拓扑编号",
+            "std": "设备ID",
+            "accept": [
+              "设备ID",
+              "deviceId",
+              "设备编号",
+              "逻辑设备ID",
+              "Device ID"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "新一代计数型硬件同步原语（Counter Notify）在记录端支持原子（空1）与直接置值两种模式；在等待端仅需一条指令即可完成阈值判定，并可配置（空2）标志在放行瞬间自动复位硬件计数器。",
+        "blanks": [
+          {
+            "ph": "空1：多路汇聚核心记录模式",
+            "std": "累加",
+            "accept": [
+              "累加",
+              "原子累加",
+              "累加模式",
+              "自增",
+              "add"
+            ]
+          },
+          {
+            "ph": "空2：自动复位标志",
+            "std": "自动清零",
+            "accept": [
+              "自动清零",
+              "清零",
+              "isClear",
+              "清零标志",
+              "自动清零标志"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "Stars V2 跨进程 IPC Event 基于 VMM 虚实解耦导出设备 P2P 内存字节板与宿主控制块，Record 端与 Wait 端分别向硬件流发射宽度为（空1）比特的内存写值与（空2）任务，全程不消耗硬件 Event ID。",
+        "blanks": [
+          {
+            "ph": "空1：读写位宽数值",
+            "std": "8",
+            "accept": [
+              "8",
+              "8bit",
+              "8-bit",
+              "8位",
+              "1字节",
+              "RT_STARS_WRITE_VALUE_SIZE_TYPE_8BIT"
+            ]
+          },
+          {
+            "ph": "空2：接收端硬件任务类型",
+            "std": "内存等值",
+            "accept": [
+              "内存等值",
+              "等值",
+              "MemWaitValue",
+              "MemWaitValueTask",
+              "硬件等值",
+              "等待内存值"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "当芯片 Event 资源不足时对外报错（空1）（底层会先循环触发全任务回收尝试腾退）；当芯片硬件 Notify 配额耗尽时，对外报错诊断码（空2）与数字错码 207009。",
+        "blanks": [
+          {
+            "ph": "空1：Event不足数字错误码",
+            "std": "207007",
+            "accept": [
+              "207007",
+              "ACL_ERROR_RT_NO_EVENT_RESOURCE",
+              "RT_ERROR_DRV_NO_EVENT_RESOURCES"
+            ]
+          },
+          {
+            "ph": "空2：Notify不足诊断码",
+            "std": "EL0010",
+            "accept": [
+              "EL0010",
+              "el0010"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "为防范同宿主机非授权进程非法打开已导出的跨进程 Notify，AscendCL 提供了配置导入（空1）白名单的接口；而在支持控制队列的现代芯片上，单比特 Notify 复位可绕过业务流队列直接走硬件（空2）通道瞬时发送。",
+        "blanks": [
+          {
+            "ph": "空1：进程身份标识",
+            "std": "PID",
+            "accept": [
+              "PID",
+              "进程ID",
+              "进程号",
+              "进程白名单",
+              "ImportPid"
+            ]
+          },
+          {
+            "ph": "空2：高优硬件控制队列简称",
+            "std": "CtrlSQ",
+            "accept": [
+              "CtrlSQ",
+              "控制队列",
+              "硬件控制队列",
+              "Ctrl SQ",
+              "CTRL_SQ"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "第一性原理剖析：为何昇腾在 Event 之外独立设计硬件 Notify 与 Counter Notify？",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3"
+        ],
+        "prompt": "假设你在面试一位资深异构基础设施架构师，请从硬件物理限制、多卡集合通信零 CPU 触发以及大模型 MoE 专家并行多路扇入三大演进阶段，完整论证：（1）片内 Event 为何无法胜任大规模多卡 HCCL 同步？（2）单比特硬件 Notify 如何破局？（3）在 64 卡超节点 MoE All-to-All 场景下，单比特 Notify 又遇到了什么瓶颈，Counter Notify 如何将其彻底压缩？",
+        "demo": "【1. 片内 Event 的物理边界】\n片内 Event 依赖单卡单一任务调度器内部的事件表项，专为同卡流间保序、宿主同步与硬件测速而生，无法直接导出供远端卡 SDMA/RDMA/CCU 网络引擎单边写入的硬件寄存器地址；若跨卡通信退化为依赖两端宿主 CPU 中转同步，数十微秒的软件往返延迟将彻底吞噬微秒级 HCCS/RoCE 通信流水。\n【2. 单比特硬件 Notify 的破局之道】\nNotify 在 Stars 硬件中独立开辟硬件信号寄存器池，支持导出片上物理/虚拟触发地址并支持跨进程白名单导入、P2P 使能及超节点 SDID 四级拓扑解析。远端 NPU 在搬运完张量数据的最后一拍，由硬件通信引擎直接单边写入本端 Notify 寄存器，零宿主 CPU 干预瞬间放行本端 WaitAndReset 等待流。\n【3. 单比特局限与 Counter Notify 降维打击】\n在 64 卡超节点 MoE All-to-All（63 对 1 扇入）中，单比特 Notify 仅有 0/1 状态，无法区分到达次数：共享一槽会并发覆写丢信号，独立分槽则每卡消耗 63 个槽位并在接收流串联 63 条 Wait+Reset 指令，极易引爆 EL0010 / 207009。新一代 Counter Notify（cntnotify）引入多比特硬件计数寄存器，支持 63 张远端卡并发以“原子累加 +1”模式直写同一寄存器地址；接收端仅需 1 个硬件槽位 + 1 条阈值等待指令（value=63, isClear=true），将槽位与指令开销从 O(K) 压缩至 O(1) 且原生兼容图捕获。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确指出 Event 局限于片内事件表、无法导出地址供远端网卡/DMA 单边直写的痛点（3分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 3,
+            "label": "阐明单比特 Notify 通过硬件寄存器地址导出、P2P/SDID 拓扑及单边直写实现零 CPU 跨卡触发（3分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K3",
+            "pts": 3,
+            "label": "点出多对一扇入下单比特 Notify“共享丢信号 / 分槽耗 O(K) 槽位易爆 EL0010”的矛盾（3分）"
+          },
+          {
+            "id": "e1_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "完整阐述 Counter Notify 累加/置值 Record 与阈值自动清零 Wait 将开销压至 O(1) 的原理（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "Stars V2 跨进程 IPC Event 的双共享内存与防覆写机制推演",
+        "pts": 12,
+        "ks": [
+          "K4",
+          "K6"
+        ],
+        "prompt": "详细拆解开源 cann/runtime 在 Stars V2 架构下如何不消耗任何硬件 Event ID 实现跨进程 IPC Event：（1）说明创建端利用 VMM 构建并导出的两块共享内存各自承担什么职责；（2）逐拍推演 Record 端与 Wait 端的并发交互协议，重点解释为何必须引入循环字节板与 deviceMemRef 引用计数锁，以及任务分配失败时若漏掉回滚将引发何种严重后果。",
+        "demo": "【1. 双 VMM 共享域分工】\n创建进程调用 VMM 虚实解耦接口（ReserveMemAddress → MallocPhysical → MapMem → ExportToShareableHandle）构建两块共享内存：\n• 设备侧 P2P HBM 共享内存（currentDeviceMem_）：充当循环 8-bit 字节信号板，每个 1 字节槽位对应一次跨进程同步信标；\n• 宿主侧共享控制块（ipcHandleVa_）：存放跨进程互斥锁（IpcVaLock）、当前循环槽位游标（currentIndex）与每槽位在途引用计数数组（deviceMemRef[]）。\n【2. Record 与 Wait 并发交互协议】\n• Record 端：从共享控制块选取一个空闲字节槽位 curIndex，定位到设备共享内存精确字节地址（base + curIndex），发射 8-bit 硬件写值任务（MemWriteValueTask，写值 1）；\n• Wait 端：先加跨进程锁读取 deviceMemRef[currentIndex]——若为 0 说明未记录或已完成，直接零指令短路返回；若非 0，则在锁内执行 deviceMemRef[currentIndex]++ 锁定该字节槽位，再发射 8-bit 硬件等值任务（MemWaitValueTask，等值 1）到接收流。\n【3. 引入循环板 + 引用锁的必要性与漏回滚后果】\n若只有一个单字节槽位，生产者高速连续发射两轮跨进程任务时，第二轮清零/重写会直接破坏第一轮尚未完成的消费者等待！循环字节板配合引用锁允许连续多轮发射落在不同字节槽位上互不干扰，只有引用归零的槽位才允许被回绕复用。若 Wait 端在递增引用后因队列满导致任务分配失败却漏掉加锁执行 deviceMemRef[idx]-- 回滚，该字节槽位的引用计数将永久无法归零，槽位被死锁占用，最终耗尽整个 P2P 共享信号板。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确描述 VMM 导出的两块共享内存（设备 P2P 循环字节板 + 宿主互斥控制块及引用数组）（3分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "完整推演 Record（8-bit 硬件写 1）与 Wait（先查引用短路、再加锁增引用、发 8-bit 硬件等 1）流程（3分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 3,
+            "label": "阐明循环字节板 + 引用锁防止连续多轮跨进程发射互相覆写的机理（3分）"
+          },
+          {
+            "id": "e2_r4",
+            "k": "K4",
+            "pts": 3,
+            "label": "精准点出任务失败漏回滚引用计数会导致槽位永久钉死泄漏的后果（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "片内 Event 性能优化与高可用排障设计",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K5"
+        ],
+        "prompt": "在大模型高频算子性能剖析与多流编排场景中，若开发者创建了数千个片内 Event 既用于跨流同步又用于每个算子的逐层计时，极易在压测中触发 207007 或引发明显的宿主发射退化。请结合开源 event.cc 的真实机制，回答：（1）运行时内置了哪三项机制来压降片内 Event 的硬件槽位占用与冗余指令？（2）当宿主调用 Event::Synchronize 阻塞等待却遭遇远端加速卡算子卡死时，运行时如何避免宿主线程永久僵死？",
+        "demo": "【1. 压降槽位与指令的三大底层优化】\n① Stars 纯测速/流标记零 ID 特权：对仅用于计时不参与跨流等待的事件（IsEventWithoutWaitTask），在 Stars 平台上直接跳过驱动事件号申请（isIdAllocFromDrv_=false），零槽耗完成硬件时间戳测速；\n② 动态事件号池化与枯竭自救：新模式下事件句柄与物理事件号解耦，每次 Record 从 EventPool 动态借用事件号，关联任务全部完成后自动归还池中；若遇 RT_ERROR_DRV_NO_EVENT_RESOURCES，循环触发全任务回收（TaskReclaimAllForNoRes）腾退已完成旧事件的槽位；\n③ WaitSendCheck 三重零指令短路：未 Record、同流 Wait、或硬件已达 RECORDED 完成态时，直接跳过硬件等待 SQE 发射。\n【2. 防卡死宿主同步容错机制】\nEvent::Synchronize 绝不会无限期死等硬件中断：在传统等待模式下，它把等待切分为最大 5000ms 的周期性分段等待（RT_REPORT_TIMEOUT_TIME）；每经过一个等待片段苏醒后，立即巡检物理设备全局状态（device_->GetDevStatus()）以及关联记录流的错误中止标志（GetFailureStatus），一旦发现设备异常或流中止立刻提前跳出返回故障错码；同时严格扣减用户传入的总超时预算，超时即置位超时标志并返回 RT_ERROR_EVENT_SYNC_TIMEOUT，彻底防止宿主线程永久僵死。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K1",
+            "pts": 3,
+            "label": "准确答出 Stars 平台无等待测速事件免申硬件 eventId 零槽耗机制（3分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K1",
+            "pts": 3,
+            "label": "完整答出动态 EventPool 池化复用 + 枯竭循环回收自救 + WaitSendCheck 三重短路优化（3分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 2,
+            "label": "说明 Event::Synchronize 采用 5000ms 周期唤醒巡检设备与流故障状态防止死等（2分）"
+          },
+          {
+            "id": "e3_r4",
+            "k": "K5",
+            "pts": 2,
+            "label": "说明累计超时预算扣减与超时返回 RT_ERROR_EVENT_SYNC_TIMEOUT 的收敛逻辑（2分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "多进程解耦推理 + 跨卡通信混合同步架构方案设计",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K3",
+          "K4",
+          "K6"
+        ],
+        "prompt": "现有一套部署在 8 卡昇腾 950（David）超节点上的多模态 MoE 大模型推理系统，包含以下四类高频同步需求：① 同卡同进程内，算子 A 在计算流与辅助拷贝流间的流间同步及逐算子耗时打点；② 同卡跨进程间，视觉编码守护进程写完显存缓冲区后唤醒 LLM 主进程读取；③ 跨卡 1 对 1 场景，KV Cache 迁移引擎从卡 2 单边写完一批 KV 块到卡 0 后直接唤醒卡 0 解码流；④ 8 卡 MoE All-to-All 场景，卡 0 需等待其余 7 张卡专家输出全部落盘后启动融合计算。请为上述四类需求分别匹配最优昇腾同步原语，阐述选型依据、安全与资源红线，并简要说明迁移自 CUDA 时需重点重构之处。",
+        "demo": "【四类需求最优昇腾同步原语匹配】\n1. 需求①（同卡同进程流间同步 + 耗时打点）：流间依赖采用新模式片内 Event（享 EventPool 池化与 WaitSendCheck 短路）；逐算子计时务必创建带无等待测速标志的片内 Event，触发 Stars 零硬件 eventId 特权，绝不挤占同步事件池。\n2. 需求②（同卡跨进程显存交接）：采用 Stars V2 跨进程 IPC Event。依托 VMM 双共享域（设备 P2P 循环字节板 + 宿主引用控制块）与 8-bit 硬件写/等值指令，完全不消耗硬件 Event/Notify ID，支持连续流水交接且零 CPU 干预。\n3. 需求③（跨卡 1 对 1 单边迁移唤醒）：采用单比特跨卡 IPC Notify。卡 0 创建 Notify、配置 PID 白名单并导出密钥；卡 2 打开并使能 P2P 后获取卡 0 寄存器地址，在 SDMA 搬完 KV 块后顺手单边直写触发；卡 0 解码流执行硬件原子 WaitAndReset（严守“仅创建卡 0 Wait、远端卡 2 Record”方向红线）。\n4. 需求④（8 卡 MoE 7 对 1 扇入汇聚）：必须选用 Counter Notify（cntnotify）。卡 0 仅分配 1 个硬件计数槽位并导出地址，其余 7 卡并发以“累加 +1”模式单边直写；卡 0 计算流仅下发 1 条阈值=7 且自动清零的 Wait 指令，将硬件槽位与指令从 7 压缩至 1，彻底避免 EL0010 / 207009 耗尽且原生支持图捕获。\n【自 CUDA 迁移重构要点】\nCUDA 生态习惯把跨卡/跨进程同步全部塞入通信库内手写显存自旋或统一套用 CUDA Event；迁移至昇腾时必须拆解为上述四轨，严禁在跨卡高并发中用宿主 Event Synchronize 中转，更严禁把多对一扇入全铺成单比特 Notify 吃干芯片配额。",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K1",
+            "pts": 2,
+            "label": "需求①正确选用新模式片内 Event + 无等待测速标志免硬件 ID（2分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K4",
+            "pts": 3,
+            "label": "需求②正确选用 Stars V2 IPC Event，阐明 VMM 8-bit 字节直等零硬件 ID 优势（3分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K2",
+            "pts": 3,
+            "label": "需求③正确选用单比特 IPC Notify，说明寄存器地址单边直写、PID 白名单及归属卡方向红线（3分）"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K3",
+            "pts": 2,
+            "label": "需求④正确选用 Counter Notify，说明原子累加 + 阈值清零压降槽位防 EL0010（2分）"
+          },
+          {
+            "id": "e4_r5",
+            "k": "K6",
+            "pts": 2,
+            "label": "提炼从 CUDA 迁移至昇腾双轨四元同步体系的工程重构要点（2分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：片内 Event 池化优化、零 ID 测速与宿主防僵死同步（覆盖 Q1, Q6, Q7, Q13, Q21）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Event动态事件号池化与WaitSendCheck短路判定流程\">\n  <rect x=\"6\" y=\"6\" width=\"868\" height=\"233\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 1：Event 新模式动态事件号生命周期与 WaitSendCheck 三重零开销短路路径</text>\n\n  <rect x=\"24\" y=\"56\" width=\"176\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"112\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Record(S0)</text>\n  <text x=\"112\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">从 EventPool 领新号</text>\n  <text x=\"112\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">idMap[id]++</text>\n\n  <rect x=\"236\" y=\"56\" width=\"212\" height=\"72\" rx=\"8\" fill=\"var(--warning)\" opacity=\"0.12\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"342\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">WaitSendCheck(S1)</text>\n  <text x=\"342\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">未Record / 同流 / 已RECORDED?</text>\n  <text x=\"342\" y=\"116\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">任一命中 → 零 SQE 直接返回!</text>\n\n  <rect x=\"484\" y=\"56\" width=\"174\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"571\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">发射硬 Wait SQE</text>\n  <text x=\"571\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">idMap[id]++ 锁定</text>\n  <text x=\"571\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨卡切 REMOTE_WAIT</text>\n\n  <rect x=\"692\" y=\"56\" width=\"164\" height=\"72\" rx=\"8\" fill=\"var(--success)\" opacity=\"0.14\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"774\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">任务完成归还池</text>\n  <text x=\"774\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">idMap[id] 减至 0</text>\n  <text x=\"774\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">退回 EventPool 复用</text>\n\n  <line x1=\"200\" y1=\"92\" x2=\"232\" y2=\"92\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"448\" y1=\"92\" x2=\"480\" y2=\"92\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"658\" y1=\"92\" x2=\"688\" y2=\"92\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"24\" y=\"150\" width=\"832\" height=\"68\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"174\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">延迟销毁与免硬件 ID 测速两大特例</text>\n  <text x=\"440\" y=\"198\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">① 纯测速/流标记在 Stars 免分配 eventId 零槽耗 ② EventDestroy 时若 idMap 非空则置待删标志，待末任务完成再释放对象</text>\n</svg>",
+      "svg_caption": "解析图 1：新模式片内 Event 的动态事件号池化、WaitSendCheck 三重短路与任务完成归还闭环",
+      "body_html": "<p><strong>核心辨析要点</strong>：片内 Event 并非笨重的一次性硬锁，开源 <code>event.cc</code> 通过三道精细剪枝把片内开销压到极致。</p><ul><li><strong>判断 Q1 &amp; 填空 Q13（Stars 免 ID 测速）</strong>：切记在 Stars 平台上，仅做时间线测速/流标记的无等待事件直接跳过驱动申请 <code>eventId_</code>，计时完全依靠完成回报硬件时间戳除以 <code>eventTimestampFreq</code>。</li><li><strong>判断 Q6 &amp; 单选 Q7（短路与延迟销毁）</strong>：<code>WaitSendCheck</code> 拦截“未 Record、同流 Wait、已 RECORDED”三大冗余场景；<code>EventDestroy</code> 若发现 <code>idMap_</code> 非空则置位 <code>isNeedDestroy_</code>，由最后一个完成任务在计数归零并回池后安全释放对象。</li><li><strong>解答 Q21 阅卷点拨</strong>：务必写全 <code>Event::Synchronize</code> 的 5000ms 周期唤醒检测设备/流异常状态，这是分布式长训防止单卡挂死拖死宿主线程的核心容错代码。</li></ul>"
+    },
+    {
+      "title": "专题二：单比特跨卡 Notify 与 Counter Notify 多路扇入革命（覆盖 Q2, Q3, Q5, Q8, Q9, Q11, Q14, Q15, Q17, Q18, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"单比特Notify多路扇入瓶颈与Counter Notify硬件计数聚合对比\">\n  <rect x=\"6\" y=\"6\" width=\"868\" height=\"233\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 2：8 卡集群 MoE All-to-All（7 对 1 汇合）同步开销对决——单比特 Notify vs Counter Notify</text>\n\n  <!-- Single bit Notify -->\n  <rect x=\"24\" y=\"54\" width=\"398\" height=\"168\" rx=\"9\" fill=\"var(--warning)\" opacity=\"0.10\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"223\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">方案 A：传统单比特 Notify（0 / 1 状态）</text>\n  <text x=\"42\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• 无法累计到达次数，并发写同一槽会丢失信号</text>\n  <text x=\"42\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 必须为 7 张对端卡分配 7 个独立硬件 Notify 槽位</text>\n  <text x=\"42\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• 接收流必须串联下发 7 条 Wait + Reset 指令</text>\n  <rect x=\"42\" y=\"172\" width=\"362\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"223\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">N 卡规模下每卡消耗 O(N) 槽位，极易触发 EL0010 / 207009</text>\n\n  <!-- Counter Notify -->\n  <rect x=\"458\" y=\"54\" width=\"398\" height=\"168\" rx=\"9\" fill=\"var(--success)\" opacity=\"0.10\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"657\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">方案 B：新一代 Counter Notify（cntnotify）</text>\n  <text x=\"476\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• 7 张远端卡并发以“累加 +1”模式直写同一硬件寄存器</text>\n  <text x=\"476\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 仅占用 1 个 DRV_CNT_NOTIFY_ID 硬件计数槽位</text>\n  <text x=\"476\" y=\"154\" font-size=\"12\" fill=\"var(--foreground)\">• 接收流下发 1 条阈值等待指令（value=7, isClear=true）</text>\n  <rect x=\"476\" y=\"172\" width=\"362\" height=\"32\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"657\" y=\"193\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">每卡槽位压降至 O(1)，指令数压降 85%+ 且无竞态丢信号</text>\n\n  <line x1=\"422\" y1=\"138\" x2=\"454\" y2=\"138\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+      "svg_caption": "解析图 2：多对一扇入同步场景下，单比特 Notify 触发 EL0010 的根因与 Counter Notify O(1) 聚合压降对比",
+      "body_html": "<p><strong>架构精髓</strong>：Event 管“芯片内”，Notify 管“芯片间 1对1”，Counter Notify 管“超节点多对1 汇聚”。</p><ul><li><strong>判断 Q2 &amp; 多选 Q8 &amp; 填空 Q14, Q18（Notify 四大能力）</strong>：导出寄存器地址供远端单边直写（零 CPU）、<code>CtrlSQ</code> 快速复位、超节点 <code>ParseSDID</code> 四级坐标解析（Server/Chip/Die/Device）、<code>aclrtNotifySetImportPid</code> PID 白名单安全授权。</li><li><strong>判断 Q5（归属卡方向红线）</strong>：<code>CheckIpcNotifyDevId</code> 强制确保只有创建该硬件寄存器的物理卡能执行 Wait，远端卡只能跨卡 Record。</li><li><strong>判断 Q3 &amp; 单选 Q9 &amp; 单选 Q11 &amp; 填空 Q15, Q17（Counter Notify 与 EL0010）</strong>：牢记资源错码三兄弟——<code>207007</code>（Event 枯竭）、<code>207008 / EL0009</code>（Stream 枯竭）、<code>207009 / EL0010</code>（Notify 枯竭）。面对 64 卡 MoE All-to-All，Counter Notify 以“累加 +1”直写与单条阈值清零 Wait 将槽位从 63 压至 1，从根源消灭 EL0010！</li></ul>"
+    },
+    {
+      "title": "专题三：Stars V2 跨进程 IPC Event 与双平台同步体系选型（覆盖 Q4, Q10, Q12, Q16, Q20, Q22）",
+      "svg": "<svg viewBox=\"0 0 880 245\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Stars V2 IPC Event 并发槽位锁定与失败回滚时序图\">\n  <rect x=\"6\" y=\"6\" width=\"868\" height=\"233\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"32\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">解析图 3：Stars V2 IPC Event 循环字节槽位引用锁定与异常回滚不变量</text>\n\n  <rect x=\"24\" y=\"56\" width=\"184\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. Record 占槽</text>\n  <text x=\"116\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">选空闲槽位 idx</text>\n  <text x=\"116\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">deviceMemRef[idx]=1</text>\n\n  <rect x=\"240\" y=\"56\" width=\"188\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"334\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">2. Wait 加锁增引用</text>\n  <text x=\"334\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">IpcVaLock 检查非 0</text>\n  <text x=\"334\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--warning)\">deviceMemRef[idx]++</text>\n\n  <rect x=\"460\" y=\"56\" width=\"184\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"552\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 硬件写/等直通</text>\n  <text x=\"552\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写 1 ↔ 等 == 1</text>\n  <text x=\"552\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">宽度 = 8-bit 字节</text>\n\n  <rect x=\"676\" y=\"56\" width=\"180\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"766\" y=\"80\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">4. 任务分配失败回滚</text>\n  <text x=\"766\" y=\"102\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">必须解锁并回退</text>\n  <text x=\"766\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">deviceMemRef[idx]--</text>\n\n  <line x1=\"208\" y1=\"95\" x2=\"236\" y2=\"95\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"428\" y1=\"95\" x2=\"456\" y2=\"95\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"644\" y1=\"95\" x2=\"672\" y2=\"95\" stroke=\"var(--error)\" stroke-width=\"1.8\" stroke-dasharray=\"4 3\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"24\" y=\"156\" width=\"832\" height=\"62\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">为什么绝不能在 Wait 失败后漏掉 deviceMemRef[idx]-- 回滚？</text>\n  <text x=\"440\" y=\"202\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">若引用计数泄漏永不归零，该循环槽位将被永久钉死不可复用，最终耗尽整个 P2P 共享信号板！</text>\n</svg>",
+      "svg_caption": "解析图 3：Stars V2 跨进程 IPC Event 的循环字节槽位引用锁定与异常回滚防护链",
+      "body_html": "<p><strong>源码级震撼细节</strong>：Stars V2 IPC Event 彻底跳出了“跨进程共享硬件事件 ID”的老路，转而采用 VMM 共享内存 + 8-bit 硬件内存写/等指令。</p><ul><li><strong>判断 Q4 &amp; 多选 Q10 &amp; 填空 Q16 &amp; 解答 Q20（双共享域与 8-bit 直等）</strong>：记住两块 VMM 共享内存的分工——设备 P2P 内存存 1 字节同步信标，宿主控制块存跨进程锁、<code>currentIndex</code> 与 <code>deviceMemRef[]</code> 引用数组。Wait 端先查引用为 0 直接短路，否则必须加锁 <code>++</code> 钉死槽位防回绕覆写，且发射失败必须加锁 <code>--</code> 回滚防槽位永久泄漏。</li><li><strong>单选 Q12 &amp; 解答 Q22（双平台同步选型）</strong>：CUDA 偏向“统一 Event + 通信库手写显存标志”，昇腾则把四类不同场景（片内 / 跨进程 / 跨卡 1对1 / 跨卡多对1）清晰拆分为四件专用硬件利器，做到各司其职、零槽位浪费、零 CPU 轮询。</li></ul>"
+    }
+  ]
+}

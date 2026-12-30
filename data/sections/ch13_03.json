@@ -1,0 +1,903 @@
+{
+  "id": "ch13_03",
+  "chapter": 13,
+  "section": "13.3",
+  "title": "宿主 CPU 亲和、中断绑核与 GIL 调度优化（NPUAffinityController / InterruptAffinity）",
+  "subtitle": "消除异构系统 Host 侧最后一公里长尾抖动与多线程死锁：深入剖析 NUMA 亲和核池切分、五类线程精细独核、PCIe SQ/CQ 硬件中断专核隔离，以及 PythonGilBridge 双重死锁防线。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "0.2 PCIe BAR、MMIO 门铃与 MSI 中断",
+    "9.2 昇腾 SQ/CQ 双环门铃与完成中断",
+    "13.1 NPUQueue 三线程协作模型",
+    "13.2 CachingAllocator 锁与同步边界"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "NUMA/PCIe 拓扑亲和与 DCMI 核池均分",
+      "summary": "理解跨 NUMA 节点访问与多卡争核导致 Host 发射抖动的物理根因，掌握通过 DCMI 发现 NPU 直连亲和 CPU 域并在同域多卡间独占均分的机制。"
+    },
+    {
+      "id": "K2",
+      "name": "NPUAffinityController 五类角色独核与防污染延迟绑核",
+      "summary": "掌握 CPU_AFFINITY_CONF 的 mode:0/1/2、冲突避让、核心不足退化策略，以及借首步 pt_autograd 线程反向绑定主线程 PID 避免子线程继承单核的精妙设计。"
+    },
+    {
+      "id": "K3",
+      "name": "PCIe MSI 中断风暴与 SQ/CQ 中断五步专核隔离",
+      "summary": "理解硬件提交/完成中断抢占发射核的危害，掌握划出头部 2 核、区分 A2/A3 双 Die 查 BDF、sysfs 与 /proc/interrupts 求交并写 smp_affinity 十六进制掩码的全流程。"
+    },
+    {
+      "id": "K4",
+      "name": "irqbalance 守护进程冲突治理与运维兜底",
+      "summary": "掌握 Rank 0 自动停用 irqbalance 防掩码覆写、正常退出恢复与异常崩溃手工重启规范，以及绑核失败造成预留 2 核闲置浪费的排障策略。"
+    },
+    {
+      "id": "K5",
+      "name": "PythonGilBridge 零硬依赖桥接与放 GIL 破死锁",
+      "summary": "理解底层 C++ 库通过原子函数表解耦 libpython 的桥接设计，掌握清队等待与锁页主机内存释放场景释放 GIL 破除循环死锁与线程饿死的原理。"
+    },
+    {
+      "id": "K6",
+      "name": "全局锁序铁律（GIL → Allocator Lock）与锁序反转防范",
+      "summary": "深入推演“持分配器锁满队放 GIL 诱发 GC 抢锁”的二次死锁路径，理解 g_used_aclop 门控与分配器内部严禁触碰 GIL 同步的工程边界。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "Host 抖动溯源 · NUMA 与 PCIe 亲和",
+      "title": "一、为何 8 卡集群总有“慢卡拖尾巴”？跨 NUMA 漂移与 DCMI 拓扑独占均分",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在多卡分布式训练与高并发在线推理中，工程师常常会遇到一个令人困惑的“木桶效应”：所有 NPU/GPU 卡执行的计算图和张量形状完全一模一样，但每步同步屏障（AllReduce / Barrier）前，总有某几张卡偶发慢上数毫秒，拉低全集群吞吐。通过系统级性能剖析（Nsys / msprof）放大宿主 CPU 时间线，元凶往往指向同一个底层现象——<strong>宿主操作系统调度器的无约束核心漂移与跨非统一内存访问（NUMA）节点转发</strong>。</p>\n<p>一台典型的 8 卡或 16 卡异构服务器通常配备 2 颗或 4 颗物理 CPU（多 Socket），每颗 CPU 拥有各自直连的本地内存通道、共享末级缓存（L3 Cache）和 PCIe 根复合体（Root Complex），不同 NPU 卡分别挂载在不同 CPU 对应的 PCIe 插槽下。如果不对线程亲和性做任何约束，Linux 通用调度器（CFS）可能随时将负责 NPU0 的 Python 主线程或后台下发线程（acl_thread）调度到远端 Socket 上运行，引发三重连锁代价：① <strong>跨片互联延迟暴增</strong>：读写本地锁页内存和向 NPU0 敲击 PCIe MMIO 门铃寄存器都必须绕道芯片间高速互联总线跨节点转发；② <strong>缓存行颠簸</strong>：线程在几十个 CPU 核心间频繁迁徙，私有一级/二级缓存（L1/L2）与分支预测表瞬间失效，导致环形队列（NPUQueue）的原子读写指针频繁发生跨核缓存行抢占（Cache Ping-Pong）；③ <strong>多卡多进程恶性争核</strong>：8 个训练进程连同各自的数据加载（DataLoader）和通信监控线程混抢同一批核心，导致关键的算子发射线程被暂时抢占让出 CPU，在加速器侧立刻化为刺眼的算力断流气泡。</p>\n<p>为从硬件拓扑根源消除这一抖动，torch_npu 的亲和信息模块（GetAffinityCPUInfo）在开启 <strong>npu_affine</strong> 模式后，会通过华为设备管理接口（DCMI）直接向驱动查询每张 NPU 卡硬件直连的 CPU 亲和核心范围。如果多张 NPU 卡共享同一个 NUMA 亲和核心池（例如 4 张 NPU 挂在拥有 48 个核心的同一个 CPU 节点下），模块会将这 48 个核心<strong>按卡数平均切分为互不重叠的独占子集</strong>（每卡分得连续 12 核，最后一张卡吸收整除余数），从物理核层面彻底斩断多卡进程之间的 CPU 争抢；若底层设备不支持 DCMI 拓扑查询，则退化为按总在线逻辑核数除以设备总数做等宽均分。</p>\n",
+      "svg": "<svg viewBox=\"0 0 920 350\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"14\" y=\"12\" width=\"892\" height=\"326\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"38\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">NUMA 亲和核池切分：NPUAffinityController（mode:2）+ NPUInterruptAffinity（bind_irq:1）全景</text>\n\n  <!-- Step 1: NUMA Discovery -->\n  <rect x=\"30\" y=\"56\" width=\"210\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"135\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. DCMI 亲和拓扑发现</text>\n  <text x=\"44\" y=\"103\" font-size=\"12\" fill=\"var(--foreground)\">• 查询每卡直连 NUMA 核域</text>\n  <text x=\"44\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 同域多卡按卡数独占均分</text>\n  <text x=\"44\" y=\"145\" font-size=\"12\" fill=\"var(--foreground)\">• 示例：NPU0 分得核 0-23</text>\n  <text x=\"44\" y=\"166\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 支持 npu0:a-b 手动覆写</text>\n\n  <line x1=\"240\" y1=\"117\" x2=\"274\" y2=\"117\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Core Pool Partition -->\n  <rect x=\"278\" y=\"56\" width=\"612\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"584\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">2. 单卡 24 核专属隔离布局（头部 2 核划给硬件中断 + 4 大关键线程各独享 1 核 + 余核给其他线程）</text>\n\n  <!-- IRQ 2 cores -->\n  <rect x=\"294\" y=\"92\" width=\"114\" height=\"72\" rx=\"6\" fill=\"var(--error)\"/>\n  <text x=\"351\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">核 0 · 核 1</text>\n  <text x=\"351\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">SQ / CQ 中断</text>\n  <text x=\"351\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">（需 Root）</text>\n\n  <!-- 4 dedicated thread cores -->\n  <rect x=\"418\" y=\"92\" width=\"84\" height=\"72\" rx=\"6\" fill=\"var(--primary)\"/>\n  <text x=\"460\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">核 2</text>\n  <text x=\"460\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">MAIN</text>\n  <text x=\"460\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">主线程</text>\n\n  <rect x=\"510\" y=\"92\" width=\"86\" height=\"72\" rx=\"6\" fill=\"var(--primary)\"/>\n  <text x=\"553\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">核 3</text>\n  <text x=\"553\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">ACL</text>\n  <text x=\"553\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">下发线程</text>\n\n  <rect x=\"604\" y=\"92\" width=\"86\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"647\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核 4</text>\n  <text x=\"647\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">RELEASE</text>\n  <text x=\"647\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">释放线程</text>\n\n  <rect x=\"698\" y=\"92\" width=\"86\" height=\"72\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"741\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">核 5</text>\n  <text x=\"741\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">WATCH</text>\n  <text x=\"741\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">HCCL 监控</text>\n\n  <!-- OTHER cores -->\n  <rect x=\"792\" y=\"92\" width=\"84\" height=\"72\" rx=\"6\" fill=\"var(--success)\"/>\n  <text x=\"834\" y=\"114\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary-foreground)\">核 6-23</text>\n  <text x=\"834\" y=\"135\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">OTHER</text>\n  <text x=\"834\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary-foreground)\">反向/并发</text>\n\n  <!-- Step 3: IRQ 5-Step Chain -->\n  <rect x=\"30\" y=\"198\" width=\"860\" height=\"124\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"222\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">3. NPUInterruptAffinity 五步硬件中断精准绑核链路（Rank 0 停用 irqbalance 防覆写）</text>\n\n  <rect x=\"46\" y=\"238\" width=\"144\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"118\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">① 转逻辑/物理 ID</text>\n  <text x=\"118\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">A3 按 /2 与 %2 拆 Die</text>\n\n  <line x1=\"190\" y1=\"272\" x2=\"212\" y2=\"272\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"216\" y=\"238\" width=\"148\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"290\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">② DCMI 查 BDF</text>\n  <text x=\"290\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">如 0000:c1:00.0</text>\n\n  <line x1=\"364\" y1=\"272\" x2=\"386\" y2=\"272\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"390\" y=\"238\" width=\"150\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"465\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">③ 扫 sysfs msi_irqs</text>\n  <text x=\"465\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">收集本卡全量 MSI 号</text>\n\n  <line x1=\"540\" y1=\"272\" x2=\"562\" y2=\"272\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"566\" y=\"238\" width=\"144\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"638\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">④ 求交定位 sq_irq</text>\n  <text x=\"638\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">匹配 /proc/interrupts</text>\n\n  <line x1=\"710\" y1=\"272\" x2=\"732\" y2=\"272\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"736\" y=\"238\" width=\"138\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--error)\"/>\n  <text x=\"805\" y=\"261\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">⑤ 写 smp_affinity</text>\n  <text x=\"805\" y=\"283\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">sq→核0，cq→核1</text>\n</svg>",
+      "svg_caption": "图 13.3-1 NUMA 亲和核池切分：NPUAffinityController 五类角色独核布局与 NPUInterruptAffinity 五步中断绑核链路"
+    },
+    {
+      "badge": "线程精细隔离 · 防污染延迟绑核",
+      "title": "二、NPUAffinityController 五类角色独核与借壳反向绑定主线程巧思",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "\n<p>拿到单张 NPU 卡专属的亲和 CPU 核心子集后，如何把进程内职责迥异的各类线程合理安放上去？torch_npu 提供了由环境变量 <strong>CPU_AFFINITY_CONF</strong> 驱动的三档控制模式与精细角色映射体系：</p>\n<p><strong>1. 三档模式与安全避让机制</strong>：① <strong>mode:0（关闭）</strong>：不干预操作系统调度，适合外部容器编排器或运维脚本已做好核心隔离的场景；② <strong>mode:1（粗粒度设备级绑核）</strong>：将本卡的所有框架线程统一绑定到该卡的整个亲和核心池内，消除了跨 NUMA 迁移和跨卡干扰，但同一进程内的主线程与后台下发线程仍可能被操作系统排到同一个核上互相抢占；③ <strong>mode:2（细粒度角色独核）</strong>：将框架内五类核心线程彻底隔离——从该卡核心池头部依次拨出 4 个独立核心，分别独占分配给 <strong>MAIN_THREAD（主线程）</strong>、<strong>ACL_THREAD（队列下发线程）</strong>、<strong>RELEASE_THREAD（参数释放线程）</strong>和 <strong>WATCHDOG_THREAD（HCCL 通信看门狗线程）</strong>，再将核心池内剩下的全部核心划归 <strong>OTHER_THREAD（反向传播及常规工作线程）</strong>共享！若极端小规格容器里单卡可用核心总数不足 5 个，控制器会打印告警并自动安全降级为所有线程共享全部可用核，绝不会发生核心越界崩溃。此外，为了避免与用户外部手动执行的绑核命令（如 taskset / numactl）冲突，初始化时会先读取当前线程掩码逐核校验：一旦发现配置目标核不在当前允许掩码内，默认放弃绑核并提示风险，除非用户显式传入 <strong>force:1</strong> 强制覆写。</p>\n<p><strong>2. 教科书级工程巧思：为何要借反向传播线程反向绑定主线程 PID？</strong>如果系统在进程刚启动、刚完成导入时就把 Python 主线程牢牢绑死到单一的核 2 上，会立刻触发一个隐蔽的 Linux 线程继承灾难——在 Linux 中，子线程与子进程默认完整继承父线程的 CPU 亲和掩码！于是主线程随后创建的多进程 DataLoader 数据加载器、OpenMP 并行算子线程池以及其他业务子线程，会统统继承“仅允许在核 2 上运行”的窄掩码，几十个工作线程活生生挤死在 1 颗 CPU 核心上，性能不升反崩！</p>\n<p>torch_npu 源码中的 <strong>StartMainThreadBind</strong>（挂接于设备守卫热路径，借助线程局部标志确保每线程只执行一次零额外开销）设计了一招极为巧妙的“借壳延迟绑核”：当主线程自身运行到此函数时（判定内核线程号等于主进程号），函数直接返回，<strong>故意放过主线程先不绑死</strong>，让后续启动期派生的各类子线程自由继承宽松掩码；等到第一步训练进入反向传播阶段，由 PyTorch Autograd 引擎派生的反向工作线程（通过读取线程名正则匹配 <strong>pt_autograd_[0-9]+</strong> 精准识别）首次触发该函数时，先把该工作线程自身绑入 OTHER 核池，再由它隔空调用系统调用 <strong>sched_setaffinity(main_thread_pid, ...)</strong> 将早已完成子线程创建的 Python 主线程精准锁定到专属单核上！既达成了主线程独享核心零抢占，又彻底杜绝了子线程亲和污染。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "硬件中断隔离 · 消除长尾毛刺",
+      "title": "三、PCIe MSI 中断风暴与 NPUInterruptAffinity 五步专核绑定及 irqbalance 治理",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "\n<p>即使把主线程和后台下发线程各自锁在了专属 CPU 核心上，极低延迟推理或超高频训练中仍会出现诡异的微秒级长尾尖刺。深入 Linux 内核中断统计（<code>/proc/interrupts</code>）就会发现真相：每当昇腾硬件提交队列（SQ）触发提交事件，或硬件完成队列（CQ）写回任务完工信号，NPU 都会通过 PCIe 总线向宿主 CPU 发射高速<strong>消息信号中断（MSI / MSI-X）</strong>——即提交触发中断（<strong>sq_send_trigger_irq</strong>）与完成更新中断（<strong>cq_update_irq</strong>）。在每秒数万次任务交互下，这些硬件中断一旦落在了正在全速运行主线程或 acl_thread 的同一个 CPU 核心上，CPU 硬件被迫立刻保存现场压栈进入内核中断上下文（Top Half / SoftIRQ），把用户态算子发射生生打断，从而制造出难以捉摸的发射毛刺。</p>\n<p><strong>1. 划出双中断专核与五步精准绑定链</strong>：当用户在配置中开启 <strong>bind_irq:1</strong>（需具备 Root 权限，即有效用户 ID 为 0，否则自动跳过并告警）且该卡亲和核心池多于 2 个核心时，亲和控制器会先从核心池最头部切出 <strong>kIrqCoreOffset = 2</strong> 个独立核心专门供该卡的硬件中断使用（并从线程核池中移除这两个核，确保中断核与业务线程核物理上零重叠）。随后由 <strong>NPUInterruptAffinity</strong> 执行严密的五步寻址与写入链路：</p>\n<ol>\n  <li><strong>用户设备号转物理设备号并识别芯片双 Die 拓扑</strong>：先调用底层运行接口由用户设备 ID 换算逻辑/物理设备 ID；针对单卡单芯的 Ascend 910B（A2 系列），卡号即物理 ID、Die 号为 0；而针对单卡双芯合封的 <strong>Ascend 910C（A3 系列）</strong>，必须严格按“卡号 = 物理 ID 整除 2、Die 号 = 物理 ID 对 2 取余”拆分，才能正确寻址到对应 Die 的 PCIe 控制器。</li>\n  <li><strong>通过 DCMI 查询 PCIe 总线地址（BDF）</strong>：读取域号、总线号、设备号与功能号，格式化为小写标准 sysfs 路径名（如 <code>0000:c1:00.0</code>）。</li>\n  <li><strong>枚举设备全量 MSI 中断号</strong>：扫描 Linux 设备文件系统目录 <code>/sys/bus/pci/devices/&lt;BDF&gt;/msi_irqs/</code>，收集该张 NPU 卡名下分配到的全部整型 IRQ 编号集合。</li>\n  <li><strong>与全局中断表求交定位 SQ 与 CQ 中断号</strong>：一次扫描并缓存 <code>/proc/interrupts</code> 中全部带有 <code>sq_send_trigger_irq</code> 标识的候选中断号，与本卡 MSI 中断集合求交集，精准锁定本卡的 <strong>sq_irq</strong>，而紧随其后的相邻中断号（<strong>cq_irq = sq_irq + 1</strong>）正是对应的完成队列更新中断。</li>\n  <li><strong>写入 32 位逗号分组十六进制掩码</strong>：将头部两个专核编号（sq_cpu 与 cq_cpu）按“每 32 核为一组、高位在前逗号分隔”的 Linux 内核规范转换为十六进制掩码（例如 CPU 0 为 <code>00000001</code>，CPU 31 为 <code>80000000</code>，CPU 32 为 <code>00000001,00000000</code>），分别写入 <code>/proc/irq/&lt;sq_irq&gt;/smp_affinity</code> 与 <code>/proc/irq/&lt;cq_irq&gt;/smp_affinity</code>，将两大硬件中断牢牢钉死在专属双核上。</li>\n</ol>\n<p><strong>2. irqbalance 守护进程冲突与运维兜底</strong>：大多数现代 Linux 服务器默认运行着 <strong>irqbalance</strong> 系统服务，它会每隔若干秒自动扫描负载均衡并<strong>覆盖改写</strong>所有中断的亲和掩码，使手动绑核瞬间失效！因此，当开启中断绑核时，torch_npu 仅在单机或分布式 <strong>Rank 0</strong> 进程启动阶段检测并调用系统命令 <code>systemctl stop irqbalance</code> 暂停该服务，同时置位重启标志，待进程正常退出时自动执行 <code>systemctl restart irqbalance</code> 恢复宿主默认状态。这里隐藏着两个极为关键的线上运维风险：① 若训练进程遭遇 <code>kill -9</code> 或段错误异常崩溃，析构恢复函数无法执行，运维人员必须手动重启 irqbalance；② 如果由于权限、容器挂载只读 <code>/proc/irq</code> 或驱动兼容原因导致中断绑核中途失败，由于头部 2 个 CPU 核心此前已经被永久从线程核池中剔除，这 2 颗核心将沦为“既无中断也不跑线程”的空置废核造成算力浪费，此时必须按日志提示显式设置 <code>bind_irq:0</code> 关闭中断绑核收回核心。</p>\n",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "多线程锁序 · GIL 桥接与防双重死锁",
+      "title": "四、PythonGilBridge 零依赖解耦、长阻塞放 GIL 与全局锁序反转死锁防线",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>在 CPython 解释器下，全局解释器锁（GIL）确保同一时刻仅有一个线程在执行 Python 字节码。一旦 Python 主线程切入底层 C++ 运行时执行可能耗时长达数毫秒的阻塞操作（如等待后台任务队列排空、同步设备或阻塞释放锁页主机内存）却没有释放 GIL，不仅会导致进程内所有其他 Python 线程（如数据预取、监控上报、分布式通信心跳线程）全部被活活饿死，更可能在昇腾异构栈中引爆<strong>两类教科书级的双向死锁</strong>！</p>\n<p><strong>1. PythonGilBridge 零硬依赖桥接架构</strong>：torch_npu 的底层核心库（c10_npu）需要同时支撑 Python 态的 PyTorch 与脱离 Python 解释器独立部署的纯 C++ 推理库（LibTorch），因此它<strong>绝不能在编译期直接链接 libpython 头文件与符号</strong>。为此，源码设计了极为轻盈的桥接层（<strong>PythonGilBridge</strong>）：在底层 C++ 仅定义一组包含“若持有则释放”、“恢复状态”和“在无 GIL 环境下同步执行回调”三个函数指针的结构体（<strong>PythonGilHooks</strong>）及原子指针槽；当 Python 扩展模块加载初始化时，才反向注入真正的 CPython GIL 操作适配器并通过 <code>call_once</code> + Release 内存序发布。纯 C++ LibTorch 场景下钩子指针保持为空，底层调用安全跳过，实现了完美的编译与运行时双解耦。</p>\n<p><strong>2. 死锁场景 A（清队不放 GIL 引发的双向死锁）与主机锁页释放放 GIL</strong>：在涉及旧版单算子在线编译（aclop / TE 算子编译引擎）的执行路径中，后台消费线程（acl_thread）在弹出算子并触发即时编译时，其底层 Python 编译器组件需要向解释器<strong>申请获取 GIL</strong>。试想此时如果 Python 主线程正在调用 <code>MakeSureQueueEmpty</code> 死等 <code>efd_empty</code>（等待 acl_thread 把队列清空），手里却死死攥着 GIL 不放——主线程等后台线程清队，后台线程等主线程放 GIL，瞬间陷入永久双向死锁！因此，<code>MakeSureQueueEmpty</code> 在检测到曾经使用过 aclop（标志 <code>g_used_aclop</code> 为真）时，必须在阻塞读 <code>efd_empty</code> 之前经由 <code>PythonGilBridge</code> 释放 GIL，并在正常返回与异常退出分支上严格配对恢复 GIL。同理，在 <code>CachingHostAllocator</code> 的锁页内存释放回调函数（<code>raw_local_deleter</code>）中，由于释放操作可能涉及队列锁与同步等待，同样会通过 <code>getPythonGilCallback</code> 在释放 GIL 的作用域内执行主机内存归还，避免饿死并发 Python 线程。</p>\n<p><strong>3. 死锁场景 B（最隐蔽的锁序反转：Allocator Lock ↔ GIL 二次死锁）</strong>：是不是“凡是遇到队列阻塞就无脑释放 GIL”就一定安全？答案是<strong>绝对不行</strong>！torch_npu 源码注释（NPUQueue.cpp 与 NPUCachingAllocator.cpp）白纸黑字记录了一起极其惊险的<strong>二次死锁（锁序反转）</strong>案例：考虑线程 A 在析构一个跨流张量时，流程为“先持有 GIL → 进入 C++ 析构拿到 <strong>DeviceCachingAllocator 递归互斥锁</strong> → 向已满的 NPUQueue 插入事件任务 → 阻塞等待 <code>efd_write</code>”。假设线程 A 此时在持有分配器锁的情况下为了“防死锁”贸然把 GIL 释放了，紧接着线程 B 抢到了 GIL 并触发 Python 垃圾回收（GC）析构另一张张量，线程 B 试图去拿同一把 <strong>DeviceCachingAllocator 锁</strong>而被阻塞！此时线程 B 握着 GIL 等线程 A 放分配器锁，而线程 A 等到队空醒来后要恢复 GIL 才能释放分配器锁——<strong>双方形成完美的 AB-BA 锁序反转死锁</strong>！</p>\n<p>因此，框架内存与调度层必须誓死捍卫一条铁律：<strong>全局锁获取顺序永远只能是 <code>GIL → Allocator Lock</code>，绝不允许持 Allocator Lock 时释放再重获 GIL 或调用可能获取 GIL 的接口</strong>！基于此铁律，torch_npu 在两处关键代码落下了防护闸：① 在 <code>NPUQueue::Enqueue</code> 满队阻塞路径中，仅当旧版 <code>g_used_aclop</code> 启用时才出于向后兼容兜底放 GIL，现代纯 aclnn 路径下坚决不在满队处放 GIL，彻底根除二次死锁；② 在 <code>NPUCachingAllocator</code> 的 VMM 解映射（<code>unmapHandles</code>）与终极 OOM 同步前，严禁调用可能触碰 GIL 的上层流同步封装，并在 OOM 全设备同步前先以 <code>UnlockGuard</code> 提前释出分配器锁，完美守住全局单向锁序。</p>\n",
+      "svg": "<svg viewBox=\"0 0 920 340\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"14\" y=\"12\" width=\"892\" height=\"316\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"38\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">GIL 双重死锁陷阱与全局锁序铁律（GIL → Allocator Lock）对照</text>\n\n  <!-- Left: Deadlock 1 -->\n  <rect x=\"30\" y=\"54\" width=\"420\" height=\"200\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"240\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">死锁场景 A：清队不放 GIL（双向等待循环）</text>\n\n  <rect x=\"46\" y=\"94\" width=\"176\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"134\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Python 主线程</text>\n  <text x=\"134\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">持有 GIL，死等 efd_empty</text>\n  <text x=\"134\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（等待 acl_thread 清队）</text>\n\n  <rect x=\"258\" y=\"94\" width=\"176\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"346\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">后台 acl_thread</text>\n  <text x=\"346\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">触发旧版 aclop / TE 编译</text>\n  <text x=\"346\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">（阻塞申请 Python GIL）</text>\n\n  <line x1=\"222\" y1=\"114\" x2=\"254\" y2=\"114\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"258\" y1=\"144\" x2=\"226\" y2=\"144\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"46\" y=\"178\" width=\"388\" height=\"62\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"240\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">破局：PythonGilBridge 在清队阻塞前临时释放 GIL</text>\n  <text x=\"240\" y=\"223\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">C++ 核心层不硬链接 libpython，通过原子钩子函数表解耦放锁/恢复</text>\n\n  <!-- Right: Deadlock 2 -->\n  <rect x=\"470\" y=\"54\" width=\"420\" height=\"200\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"680\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">死锁场景 B：持分配器锁放 GIL（锁序反转）</text>\n\n  <rect x=\"486\" y=\"94\" width=\"178\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"575\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">线程 A（析构张量）</text>\n  <text x=\"575\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">持 Allocator 锁 → 队满</text>\n  <text x=\"575\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">若贸然释放 GIL 等 efd</text>\n\n  <rect x=\"696\" y=\"94\" width=\"178\" height=\"68\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"785\" y=\"117\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">线程 B（抢到 GIL）</text>\n  <text x=\"785\" y=\"137\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">触发 GC 析构另一张量</text>\n  <text x=\"785\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">阻塞抢 Allocator 锁！</text>\n\n  <line x1=\"664\" y1=\"114\" x2=\"692\" y2=\"114\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n  <line x1=\"696\" y1=\"144\" x2=\"668\" y2=\"144\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"486\" y=\"178\" width=\"388\" height=\"62\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"680\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">破局：g_used_aclop 门控 + 死守 GIL → Allocator 锁序</text>\n  <text x=\"680\" y=\"223\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">纯 aclnn 路径绝不在满队放 GIL；分配器内同步前必须先解锁</text>\n\n  <!-- Bottom rule bar -->\n  <rect x=\"30\" y=\"268\" width=\"860\" height=\"46\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"460\" y=\"296\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">系统锁序铁律：任何长阻塞同步/主机锁页释放前可经桥接释放 GIL，但绝不可在持有底层分配器锁时重入申请或反转 GIL 锁序</text>\n</svg>",
+      "svg_caption": "图 13.3-2 清队不放 GIL 双向死锁 vs 持分配器锁放 GIL 引发的锁序反转二次死锁对照"
+    },
+    {
+      "badge": "配置速查 · 生产调优与排障清单",
+      "title": "五、宿主 CPU 亲和、中断绑核与 GIL 调优参数及风险对照总表",
+      "k_ids": [
+        "K1",
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>下表将本节涉及的全部 <code>CPU_AFFINITY_CONF</code> 选项、中断绑核前提条件以及 GIL 与分配器锁序规范浓缩为生产级速查手册，便于在集群上线调优与线上故障定界时快速检索：</p>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>机制 / 配置项</th>\n        <th>取值或规则</th>\n        <th>核心工程作用</th>\n        <th>常见陷阱与生产避坑要点</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>mode:0 / 1 / 2</strong></td>\n        <td>0=关，1=设备粗绑，2=角色细绑</td>\n        <td>mode:2 为 MAIN/ACL/RELEASE/WATCHDOG 各独享 1 核，余核给 OTHER</td>\n        <td>核数不足 5 核自动回退全员共享；推理高并发强推 mode:2</td>\n      </tr>\n      <tr>\n        <td><strong>npu_affine:1</strong></td>\n        <td>0=简单均分，1=DCMI 拓扑发现</td>\n        <td>通过 DCMI 获取 NPU 直连 NUMA 核域并在同域多卡间独占均分</td>\n        <td>可配合 <code>npu0:0-15</code> 局部覆写特定卡核心区间</td>\n      </tr>\n      <tr>\n        <td><strong>lazy_bind / pt_autograd</strong></td>\n        <td>默认 lazy_bind=1</td>\n        <td>借首步反向线程反向绑定主线程 PID，防止子线程继承单核掩码</td>\n        <td>若设为 lazy_bind=0 过早绑主线程，DataLoader 子进程易挤爆单核</td>\n      </tr>\n      <tr>\n        <td><strong>force:1</strong></td>\n        <td>0=冲突避让，1=强制覆写</td>\n        <td>跳过 <code>checkThreadAffinityConflict</code> 强制应用框架绑核</td>\n        <td>容器已被外部 cgroup/cpuset 硬限核时开 force:1 可能导致绑定失败</td>\n      </tr>\n      <tr>\n        <td><strong>bind_irq:1</strong></td>\n        <td>需 Root 权限且核池 &gt; 2 核</td>\n        <td>头部划出 2 核专绑 <code>sq_send_trigger_irq</code> 与 <code>cq_update_irq</code></td>\n        <td>停用 irqbalance 若进程异常被杀须手工重启；绑核失败会白白空置 2 核</td>\n      </tr>\n      <tr>\n        <td><strong>GIL 桥接与锁序</strong></td>\n        <td>全局锁序 <code>GIL → Allocator</code></td>\n        <td>清队等待与锁页释放放 GIL 破死锁/防饿死；桥接保持 LibTorch 零依赖</td>\n        <td>绝不在持分配器锁时释放重获 GIL（防 GC 二次死锁）；OOM 同步前必先放分配器锁</td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "宿主 CPU 亲和切分、硬件中断绑核与 GIL 防死锁动态推演沙盘",
+    "subtitle": "5 步沉浸式演绎 8 卡异构节点从无约束争核抖动，到 NUMA 亲和均分、五类线程精细隔离、SQ/CQ 硬中断专核绑定及 GIL 双重死锁防线的完整落地过程。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 无绑核抖动",
+        "title": "默认全核混跑状态：跨 NUMA 漂移、多卡争核与硬中断抢占发射核",
+        "desc": "未配置 CPU_AFFINITY_CONF（mode=0）时，8 个训练进程连同各自后台 acl_thread 与 DataLoader 线程在 192 核双 Socket 宿主上自由迁徙。NPU0 的主线程被调度到远端 NUMA 节点，每次写门铃与读锁页内存均跨片转发；同时 NPU0 高频产生的 SQ/CQ PCIe 中断频繁落到正在发射算子的同一核心上，导致 Step 尾延迟 P99 剧烈抖动。",
+        "metrics": [
+          {
+            "label": "跨 NUMA 访存比例",
+            "value": "高（随机迁徙）",
+            "tone": "warning"
+          },
+          {
+            "label": "发射核软中断抢占",
+            "value": "频繁打断用户态",
+            "tone": "warning"
+          },
+          {
+            "label": "NPU0 核池隔离度",
+            "value": "0%（全机混争）",
+            "tone": "warning"
+          },
+          {
+            "label": "Step 耗时 P99 抖动",
+            "value": "+18% ~ +35%",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "mode = 0 ｜ 主线程、acl_thread、DataLoader 与 PCIe 硬中断同核混跑",
+        "points": [
+          "在多卡同步训练中，只要任意一张卡因宿主争核偶发抖动，AllReduce 屏障就会拖慢全体集群。",
+          "跨核迁移还会使 NPUQueue 原子读写指针的缓存行在多核 L1/L2 间来回失效（Cache Ping-Pong）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 1：未绑核状态 —— 跨 NUMA 迁移与软中断抢占引发发射抖动</text>\n  <rect x=\"26\" y=\"54\" width=\"276\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"164\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">NUMA 节点 0（直连 NPU0）</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 主线程与 acl_thread 漂移争核</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">• SQ/CQ 硬中断频繁打断同一核心</text>\n  <text x=\"40\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">• L1/L2 Cache 与分支预测反复冲刷</text>\n\n  <rect x=\"338\" y=\"54\" width=\"276\" height=\"92\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"476\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">NUMA 节点 1（远端 Socket）</text>\n  <text x=\"352\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• OS 调度器将主线程迁移至此</text>\n  <text x=\"352\" y=\"118\" font-size=\"12\" fill=\"var(--error)\">• 访存与 PCIe 门铃须跨片互联转发</text>\n  <text x=\"352\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">• Step 耗时 P99 长尾飙升形成气泡</text>\n\n  <line x1=\"302\" y1=\"100\" x2=\"334\" y2=\"100\" stroke=\"var(--error)\" stroke-width=\"2\" stroke-dasharray=\"4 3\" marker-end=\"url(#arr-e)\"/>\n  <rect x=\"26\" y=\"162\" width=\"588\" height=\"52\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"184\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">痛点根源：多卡分布式场景下 8/16 个训练进程全核混跑，叠加 irqbalance 乱漂中断</text>\n  <text x=\"320\" y=\"203\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">NPU 算力越强，宿主侧微秒级发射抖动越容易传导为 AI Core 断流气泡</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 拓扑切分与留核",
+        "title": "启用 npu_affine 与 bind_irq：DCMI 均分 NUMA 核域并从头部切出 2 个中断专核",
+        "desc": "配置 CPU_AFFINITY_CONF=mode:2,npu_affine:1,bind_irq:1。GetAffinityCPUInfo 调用 DCMI 查询到 NUMA0（核 0-47）直连 NPU0 与 NPU1，独占均分给 NPU0 [0-23]、NPU1 [24-47]。接着冲突检测确认全部目标核在进程掩码内；parseBindIrqMode 校验 Root 权限（euid==0）通过后，从 NPU0 核池头部划走核 0 和核 1 存入 kDevicesIrqCores[0]，剩下 [2-23] 供框架线程使用。",
+        "metrics": [
+          {
+            "label": "NPU0 原始亲和核",
+            "value": "核 0-23（NUMA0 本地）",
+            "tone": "primary"
+          },
+          {
+            "label": "划出 IRQ 专核",
+            "value": "核 0（SQ）/ 核 1（CQ）",
+            "tone": "warning"
+          },
+          {
+            "label": "剩余线程核池",
+            "value": "核 2-23（22 核）",
+            "tone": "success"
+          },
+          {
+            "label": "多卡核心重叠数",
+            "value": "0（物理完全独占）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "kDevicesIrqCores[0] = {0, 1} ｜ kDevicesAffCores[0] = {2..23}",
+        "points": [
+          "只有在 euid == 0 且单卡核数大于 2 时才允许划出 IRQ 专核，防止无权限或少核环境导致线程无核可用。",
+          "若用户外部已通过 taskset 收紧核集且与配置冲突，默认避让打印提示，除非显式加 force:1。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 2：解析 CPU_AFFINITY_CONF，拓扑均分核池并划出 2 个中断专核</text>\n  <rect x=\"26\" y=\"52\" width=\"588\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"79\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">配置示例：CPU_AFFINITY_CONF=mode:2,npu_affine:1,bind_irq:1</text>\n\n  <rect x=\"26\" y=\"110\" width=\"182\" height=\"100\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"117\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">① 查亲和并独占均分</text>\n  <text x=\"117\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">NUMA0 48核 / 2卡</text>\n  <text x=\"117\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">NPU0: [0-23]</text>\n  <text x=\"117\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">NPU1: [24-47]</text>\n\n  <line x1=\"208\" y1=\"160\" x2=\"232\" y2=\"160\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"110\" width=\"180\" height=\"100\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"326\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 冲突检测与兜底</text>\n  <text x=\"326\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">核对当前线程掩码</text>\n  <text x=\"326\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">冲突则避让外部设置</text>\n  <text x=\"326\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">force:1 可强制覆盖</text>\n\n  <line x1=\"416\" y1=\"160\" x2=\"440\" y2=\"160\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"444\" y=\"110\" width=\"170\" height=\"100\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"529\" y=\"132\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">③ 划出 2 核给 IRQ</text>\n  <text x=\"529\" y=\"154\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">校验 Root (euid==0)</text>\n  <text x=\"529\" y=\"175\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">IRQ 核: [0, 1]</text>\n  <text x=\"529\" y=\"196\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">线程核池: [2-23]</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 角色独核与延迟绑主",
+        "title": "mode:2 为四类关键线程各分配 1 颗专核，借首步 pt_autograd 反向绑定主线程防污染",
+        "desc": "getCpuAffinityMap 从 NPU0 的 22 核池中依次拨出核 2→MAIN_THREAD、核 3→ACL_THREAD、核 4→RELEASE_THREAD、核 5→WATCHDOG_THREAD，剩余 18 核 [6-23] 全部分配给 OTHER_THREAD。初始化期主线程暂不自我绑死（避免 fork/派生的 DataLoader 子线程全部继承窄掩码挤死在核 2）；待首步反向线程 pt_autograd_0 启动触发 StartMainThreadBind 后，先将自身绑入 [6-23]，再隔空用 sched_setaffinity 把 main_thread_pid 精准锁到核 2。",
+        "metrics": [
+          {
+            "label": "主线程 / ACL 下发核",
+            "value": "核 2 / 核 3（双核零争抢）",
+            "tone": "success"
+          },
+          {
+            "label": "释放 / HCCL 监控核",
+            "value": "核 4 / 核 5",
+            "tone": "primary"
+          },
+          {
+            "label": "反向/其他并发核池",
+            "value": "核 6-23（18 核）",
+            "tone": "primary"
+          },
+          {
+            "label": "子线程单核污染风险",
+            "value": "已根除（延迟反向绑定）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "pt_autograd_0 反向调用 sched_setaffinity(main_pid, {2}) 完成主线程精准落位",
+        "points": [
+          "主线程（生产）与 acl_thread（消费）分别独享相邻本地物理核，NPUQueue 流水吞吐最稳定。",
+          "若小规格环境可用核少于 5 核，自动退化为全员共享可用核心，避免部分关键线程分配不到核心。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 3：mode:2 五类角色独核隔离 + pt_autograd 延迟反向绑主线程</text>\n  <rect x=\"26\" y=\"54\" width=\"278\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"165\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">四大关键线程各独占 1 核</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 核 2 → MAIN_THREAD（主线程）</text>\n  <text x=\"40\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 核 3 → ACL_THREAD（队列下发）</text>\n  <text x=\"40\" y=\"136\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 核 4/5 → RELEASE / HCCL WATCHDOG</text>\n\n  <rect x=\"330\" y=\"54\" width=\"284\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"472\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">延迟绑定主线程防子线程污染</text>\n  <text x=\"344\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 初始化期暂不把主线程绑死单核</text>\n  <text x=\"344\" y=\"118\" font-size=\"12\" fill=\"var(--foreground)\">• 首步反向 pt_autograd_0 线程启动后</text>\n  <text x=\"344\" y=\"136\" font-size=\"12\" fill=\"var(--success)\">• 反向调用 sched_setaffinity 绑主 PID</text>\n\n  <rect x=\"26\" y=\"160\" width=\"588\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"182\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">巧思解读：若过早将主线程绑死到核 2，后续派生的 DataLoader / OpenMP 子线程将全部继承挤爆核 2！</text>\n  <text x=\"320\" y=\"201\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">而等首步反向线程就位后再反向绑定主线程 PID，既保护主线程独占核 2，又不污染其他工作线程（核 6-23）</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 中断专核落位",
+        "title": "Rank 0 停用 irqbalance，经 BDF/sysfs/interrupts 求交把 SQ/CQ 中断钉死到核 0 和核 1",
+        "desc": "StartMainThreadBind 内的 once_flag 触发中断绑定：Rank 0 先执行 systemctl stop irqbalance 并标记退出重启，防止系统守护进程覆写配置。接着将逻辑设备号转为物理 ID（A3 双 Die 需按 /2 与 %2 换算 card/die），通过 DCMI 查到 PCIe BDF（如 0000:c1:00.0），读取 sysfs 下 msi_irqs 与 /proc/interrupts 的 sq_send_trigger_irq 求交得到 sq_irq=240 及 cq_irq=241，写入十六进制掩码 00000001 与 00000002。",
+        "metrics": [
+          {
+            "label": "sq_send_trigger_irq",
+            "value": "IRQ 240 → 核 0 (00000001)",
+            "tone": "success"
+          },
+          {
+            "label": "cq_update_irq",
+            "value": "IRQ 241 → 核 1 (00000002)",
+            "tone": "success"
+          },
+          {
+            "label": "irqbalance 状态",
+            "value": "已暂停（正常退出自动恢复）",
+            "tone": "warning"
+          },
+          {
+            "label": "发射核中断打断次数",
+            "value": "0 次/秒（物理隔离）",
+            "tone": "success"
+          }
+        ],
+        "status_line": "/proc/irq/240/smp_affinity = 00000001 ｜ /proc/irq/241/smp_affinity = 00000002",
+        "points": [
+          "因为仅 Rank 0 负责停用与重启 irqbalance，避免了多卡多进程并发操作 systemd 引发竞态。",
+          "若绑核步骤中途失败，必须告警提示运维设 bind_irq:0，否则已被划走的核 0、核 1 将永远白白闲置。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 4：停用 irqbalance，精准定位并写入 SQ/CQ 硬件中断亲和掩码</text>\n  <rect x=\"26\" y=\"54\" width=\"178\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"115\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">Rank 0 停用守护服务</text>\n  <text x=\"115\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">systemctl stop</text>\n  <text x=\"115\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">irqbalance（退出重启）</text>\n\n  <line x1=\"204\" y1=\"97\" x2=\"232\" y2=\"97\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"54\" width=\"184\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"328\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">sysfs ∩ /proc 找中断号</text>\n  <text x=\"328\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">查 BDF msi_irqs 集合</text>\n  <text x=\"328\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">命中 sq_irq=240, cq=241</text>\n\n  <line x1=\"420\" y1=\"97\" x2=\"448\" y2=\"97\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"452\" y=\"54\" width=\"162\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"533\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">写 /proc/irq 掩码</text>\n  <text x=\"533\" y=\"100\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">IRQ 240 → 00000001</text>\n  <text x=\"533\" y=\"121\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">IRQ 241 → 00000002</text>\n\n  <rect x=\"26\" y=\"158\" width=\"588\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">隔离成效：硬件 SQ/CQ 中断牢牢锁在核 0 与核 1，彻底不再抢占核 2（主线程）与核 3（acl_thread）</text>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">掩码每 32 核一组逗号分隔（如 CPU 32 → 00000001,00000000）；若进程异常被 kill 须手动重启 irqbalance</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · GIL 防线与锁序",
+        "title": "PythonGilBridge 在长阻塞清队与锁页释放点安全放 GIL，同时以锁序铁律严防二次死锁",
+        "desc": "运行中主线程触发 MakeSureQueueEmpty 等待清队（旧版 aclop 开启时）或释放锁页主机内存（raw_local_deleter）。c10_npu 通过原子注册的 PythonGilBridge 钩子临时释放 GIL，既防止后台 acl_thread 触发 TE 编译抢 GIL 导致循环死锁，又避免饿死其他 Python 线程；同时在 NPUQueue 满队阻塞路径中严守 g_used_aclop 门控，纯 aclnn 下绝不持分配器锁释放 GIL，守住“GIL → Allocator Lock”全局单向锁序。",
+        "metrics": [
+          {
+            "label": "底层 C++ 对 libpython 依赖",
+            "value": "0（桥接函数表解耦）",
+            "tone": "success"
+          },
+          {
+            "label": "aclop 清队双向死锁",
+            "value": "已消除（释放+配对恢复）",
+            "tone": "success"
+          },
+          {
+            "label": "纯 aclnn 满队放 GIL",
+            "value": "禁止（防 GC 锁序反转）",
+            "tone": "primary"
+          },
+          {
+            "label": "全局锁序契约",
+            "value": "永远 GIL → Allocator Lock",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "宿主 CPU 亲和 + 中断隔离 + GIL 零死锁三道防线全面闭环，Host 侧长尾彻底收敛",
+        "points": [
+          "桥接钩子经 once_flag + release 原子发布，保证热路径 acquire 读取零锁且兼容纯 C++ LibTorch。",
+          "牢记两类死锁的根本差异：清队等 acl_thread 是“GIL ↔ 消费线程”死锁，持分配器锁放 GIL 则是“Allocator ↔ GIL”锁序反转死锁。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"10\" y=\"10\" width=\"620\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"34\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--foreground)\">步骤 5：PythonGilBridge 桥接放 GIL 防饿死与 g_used_aclop 防锁序反转</text>\n  <rect x=\"26\" y=\"54\" width=\"184\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"118\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">Python 绑定初始化</text>\n  <text x=\"118\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">注册 PythonGilHooks</text>\n  <text x=\"118\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">原子发布至 c10_npu</text>\n\n  <line x1=\"210\" y1=\"97\" x2=\"238\" y2=\"97\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"242\" y=\"54\" width=\"180\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"332\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">安全释放 GIL 场景</text>\n  <text x=\"332\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">清队等 efd_empty（aclop）</text>\n  <text x=\"332\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">锁页内存 raw_local_deleter</text>\n\n  <line x1=\"422\" y1=\"97\" x2=\"450\" y2=\"97\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"454\" y=\"54\" width=\"160\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.6\"/>\n  <text x=\"534\" y=\"76\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">严防锁序反转</text>\n  <text x=\"534\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">死守 GIL → Allocator</text>\n  <text x=\"534\" y=\"119\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">纯 aclnn 满队不放 GIL</text>\n\n  <rect x=\"26\" y=\"158\" width=\"588\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"320\" y=\"180\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">架构美感：LibTorch 纯 C++ 构建时钩子为空安全跳过，Python 态则无缝解开长阻塞 GIL 锁</text>\n  <text x=\"320\" y=\"199\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">同步结束或异常返回前必须严格配对调用 restore(gil_state)，确保解释器状态零泄漏</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面将宿主 CPU 亲和切分、PCIe 硬件中断专核隔离与 Python GIL 无依赖桥接的核心设计，精准映射到华为开源 torch_npu 三大核心 C++ 源码文件。请先读懂每张卡片顶部的中文设计逻辑，再逐行对照注释源码。",
+    "dictionary": [
+      {
+        "concept": "线程亲和配置解析、五类独核与延迟绑主线程",
+        "symbol": "parseBindIrqMode / getCpuAffinityMap / StartMainThreadBind",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUAffinityController.cpp",
+        "note": "解析 CPU_AFFINITY_CONF，划出 2 个 IRQ 专核，实现 mode:2 五类线程映射及借 pt_autograd 线程反向绑定主线程 PID。"
+      },
+      {
+        "concept": "DCMI 硬件 NUMA 亲和核心发现与多卡均分",
+        "symbol": "GetExclusiveAffinityCPU / GetAffinityCores",
+        "file": "torch_npu/torch_npu/csrc/core/npu/GetAffinityCPUInfo.cpp",
+        "note": "调用 DcmiGetAffinityCpuInfoByDeviceId 发现每张 NPU 亲和 CPU 域，并在同亲和域多卡间独占均分连续核子集。"
+      },
+      {
+        "concept": "PCIe BDF 寻址、MSI 求交与 SQ/CQ 中断绑核",
+        "symbol": "getPciAddress / findDeviceSqIrq / writeDeviceIrqAffinity / bindIrqAffinity / stopIrqbalance",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUInterruptAffinity.cpp",
+        "note": "兼容 A2 单 Die 与 A3 双 Die，通过 sysfs msi_irqs 与 /proc/interrupts 定位 sq_irq/cq_irq 并写入 smp_affinity。"
+      },
+      {
+        "concept": "C++ 核心层与 Python GIL 零硬依赖原子桥接",
+        "symbol": "PythonGilHooks / registerPythonGilHooks / getPythonGilHooks / getPythonGilCallback",
+        "file": "torch_npu/torch_npu/csrc/core/npu/PythonGilBridge.cpp",
+        "note": "使用 once_flag 与 release/acquire 原子指针发布 GIL 释放与恢复回调，使 c10_npu 兼容纯 C++ LibTorch 构建。"
+      },
+      {
+        "concept": "任务队列清队放 GIL 与满队锁序反转门控",
+        "symbol": "Repository::MakeSureQueueEmpty / Repository::Enqueue",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUQueue.cpp",
+        "note": "展示清队等待 efd_empty 释放 GIL 防 TE 编译死锁，以及满队等 efd_write 用 g_used_aclop 门控防分配器锁序反转。"
+      },
+      {
+        "concept": "锁页主机内存释放路径的 GIL 释放回调",
+        "symbol": "raw_local_deleter",
+        "file": "torch_npu/torch_npu/csrc/core/npu/CachingHostAllocator.cpp",
+        "note": "在释放锁页主机内存时经 getPythonGilCallback 释放 GIL，防止同步等待阻塞并发 Python 线程。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 线程亲和与借壳绑主",
+        "title": "头部划 IRQ 核、mode:2 角色映射与 pt_autograd 反向绑主线程（NPUAffinityController.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUAffinityController.cpp",
+        "lines": "159-185, 377-403, 525-599",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>既要把同一进程内高热的关键线程（主线程、ACL 消费线程、释放线程、HCCL 看门狗）以及硬件中断彻底隔离到各自独占的本地 NUMA 核上，又要避免在进程初始化早期过早绑死主线程导致后续派生的 DataLoader/工作子线程全部继承窄掩码挤死在单核上。</p><p><strong>核心控制流与边界保护：</strong>1）<code>parseBindIrqMode</code> 确认 Root 权限且核数大于 2 后，从核池头部切出 2 核给 <code>kDevicesIrqCores</code>；2）<code>getCpuAffinityMap</code> 在核数不足 5 时安全降级全员共享，核数充足时前 4 类线程各独享 1 核，余核归 <code>OTHER_THREAD</code>；3）<code>StartMainThreadBind</code> 跳过主线程自身，等待首步反向线程 <code>pt_autograd_0</code> 就位后再由其反向 <code>sched_setaffinity(main_thread_pid, ...)</code> 精准绑定主线程。</p>",
+        "code": "// 1. 解析 bind_irq：校验 Root 权限并从每卡核池头部切出 kIrqCoreOffset(2) 个专核\nvoid parseBindIrqMode(const std::string& inputStr, int device_nums, std::vector<CoreIdList>& devices_aff_cores) {\n  if (!kBindIrq) return;\n  if (::geteuid() != 0) {                      // 写 /proc/irq/*/smp_affinity 必须具备 Root 权限\n    ASCEND_LOGW(\"IRQ binding requires root privilege, skipped.\");\n    kBindIrq = false;\n    return;\n  }\n  for (int i = 0; i < device_nums; ++i) {\n    auto cores = devices_aff_cores[i].size();\n    if (cores > kIrqCoreOffset) {              // 仅当核数 > 2 时才切分，确保线程池不为空\n      auto it = devices_aff_cores[i].begin();\n      std::advance(it, kIrqCoreOffset);        // 划出前 2 个核心专供 SQ/CQ 硬件中断\n      kDevicesIrqCores[i] = CoreIdList(devices_aff_cores[i].begin(), it);\n      devices_aff_cores[i].erase(devices_aff_cores[i].begin(), it); // 从线程核池剔除实现物理隔离\n    }\n  }\n}\n\n// 2. mode:2 精细角色核映射：4 大关键线程各独享 1 核，剩余核全归 OTHER_THREAD\nThreadCoreMap getCpuAffinityMap(c10::DeviceIndex device_id, const std::vector<CoreIdList>& devices_aff_cores) {\n  ThreadCoreMap threadCoreMap;\n  CoreIdList cores = devices_aff_cores[device_id];\n  if (cores.size() < kThreadTypeList.size()) { // 可用核心少于 5 个时安全退化：全员共享可用核心\n    for (auto thread_type : kThreadTypeList) {\n      threadCoreMap[thread_type] = cores;\n    }\n    return threadCoreMap;\n  }\n  for (auto thread_type : kThreadTypeList) {\n    if (thread_type != ThreadType::OTHER_THREAD) {\n      CoreId first_core = *cores.begin();      // 依次取出头部 1 核独占分配给 MAIN/ACL/RELEASE/WATCHDOG\n      threadCoreMap[thread_type].insert(first_core);\n      cores.erase(first_core);\n    } else {\n      threadCoreMap[ThreadType::OTHER_THREAD] = cores; // 余下全部核心归反向及常规并发线程\n    }\n  }\n  return threadCoreMap;\n}\n\n// 3. 借首步 pt_autograd 线程延迟反向绑定主线程 PID，彻底避免子线程继承单核污染\nvoid StartMainThreadBind(c10::DeviceIndex device_id) {\n  static thread_local bool bind_main_executed = false; // 每线程仅执行一次，消除热路径损耗\n  if (bind_main_executed) return;\n  bind_main_executed = true;\n\n  auto main_thread_pid = getpid();\n  if (syscall(SYS_gettid) == main_thread_pid) {\n    return; // 主线程自身到达时故意先不绑核，避免后续创建的子线程继承单核掩码！\n  }\n  SetThreadAffinity(device_id);                // 先绑定当前子线程自身\n  std::string thread_name = getThreadName();\n  if (!std::regex_match(thread_name, std::regex(\"pt_autograd_[0-9]+\"))) {\n    return; // 仅识别首步反向传播工作线程作为触发锚点\n  }\n  CoreIdList core_list = getCoreList(device_id, ThreadType::MAIN_THREAD);\n  cpu_set_t mask;\n  CPU_ZERO(&mask);\n  for (auto core : core_list) CPU_SET(core, &mask);\n  // 隔空反向将 Python 主线程（main_thread_pid）锁定到其专属核心\n  sched_setaffinity(main_thread_pid, sizeof(mask), &mask);\n}"
+      },
+      {
+        "tab_label": "卡片 2 · PCIe SQ/CQ 中断绑核",
+        "title": "A2/A3 双 Die PCIe BDF 寻址、MSI 求交与 smp_affinity 写入（NPUInterruptAffinity.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/NPUInterruptAffinity.cpp",
+        "lines": "67-136, 203-243, 265-330",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>阻断 NPU 高频提交（<code>sq_send_trigger_irq</code>）与完成（<code>cq_update_irq</code>）PCIe MSI 硬件中断落到主线程或 <code>acl_thread</code> 核心上造成软中断抢占与发射长尾毛刺。</p><p><strong>核心控制流：</strong>1）<code>cpuToMask</code> 按每 32 核一组逗号分隔生成 Linux 内核十六进制亲和掩码；2）<code>getPciAddress</code> 区分 A2 单 Die 与 A3（910C）双 Die（<code>card_id=phys/2, die_id=phys%2</code>）调 DCMI 获取 BDF；3）<code>bindIrqAffinity</code> 读取 <code>/sys/bus/pci/devices/&lt;BDF&gt;/msi_irqs/</code> 并与 <code>/proc/interrupts</code> 中 <code>sq_send_trigger_irq</code> 求交精准定位 <code>sq_irq</code>，再把 <code>sq_irq</code> 与 <code>cq_irq = sq_irq + 1</code> 分别钉死到预留双核。</p>",
+        "code": "// 1. 将 CPU 核编号转换为 Linux /proc/irq/*/smp_affinity 十六进制逗号分组掩码\n// 例：CPU 0 -> \"00000001\"，CPU 32 -> \"00000001,00000000\"\nstd::string cpuToMask(unsigned int cpu) {\n  unsigned int group = cpu / 32;               // 每 32 个逻辑核构成一个 8 位十六进制组\n  unsigned int bit = cpu % 32;\n  unsigned int value = 1u << bit;\n  char buf[512];\n  std::snprintf(buf, sizeof(buf), \"%08x\", value);\n  std::string mask(buf);\n  for (unsigned int i = 0; i < group; i++) {\n    mask += \",00000000\";                       // 低位组补零并用逗号拼接\n  }\n  return mask;\n}\n\n// 2. 通过 DCMI 查询 NPU 设备的 PCIe BDF 地址，兼容 A2 单 Die 与 A3(910C) 双 Die\nstd::string getPciAddress(int physical_id) {\n  c10_npu::dcmi::DcmiPcieInfo pcie_info = {};\n  static const auto soc = c10_npu::GetSocVersion();\n  int card_id = 0, die_id = 0;\n  if (soc >= c10_npu::SocVersion::Ascend910_9391 && soc < c10_npu::SocVersion::Ascend950) {\n    card_id = physical_id / 2;                 // A3 双芯合封：每卡 2 Die，拆算卡号与 Die 号\n    die_id = physical_id % 2;\n  } else if (soc >= c10_npu::SocVersion::Ascend910B1 && soc < c10_npu::SocVersion::Ascend310B1) {\n    card_id = physical_id;                     // A2 单 Die：卡号直接等于物理 ID\n  }\n  if (c10_npu::dcmi::DcmiGetDevicePcieInfoV2(card_id, die_id, &pcie_info) != 0) return \"\";\n  char buf[32];\n  // 格式化为标准小写 sysfs BDF 目录名，例如 \"0000:c1:00.0\"\n  std::snprintf(buf, sizeof(buf), \"%04x:%02x:%02x.%01x\",\n      pcie_info.domain, pcie_info.bdf_busid, pcie_info.bdf_deviceid, pcie_info.bdf_funcid);\n  return std::string(buf);\n}\n\n// 3. 写入 SQ 与 CQ 硬件中断的 smp_affinity（cq_irq 紧邻位于 sq_irq + 1）\nbool writeDeviceIrqAffinity(int physical_id, const std::string& pci_addr,\n                            int sq_irq, unsigned int sq_cpu, unsigned int cq_cpu) {\n  int cq_irq = sq_irq + 1;                     // 完成队列更新中断紧随提交中断之后\n  if (!writeSmpAffinity(physical_id, sq_irq, cpuToMask(sq_cpu))) return false;\n  if (!writeSmpAffinity(physical_id, cq_irq, cpuToMask(cq_cpu))) return false;\n  return true;\n}\n\n// 4. 五步中断绑核总控入口\nbool bindIrqAffinity(int device_id, const CoreIdList& irq_cores) {\n  if (irq_cores.size() < 2) return false;      // 至少需要 2 颗专核分别隔离 SQ 与 CQ 中断\n  auto it = irq_cores.begin();\n  unsigned int sq_cpu = *it++;\n  unsigned int cq_cpu = *it;\n  int32_t logic_id = 0;\n  if (c10_npu::acl::AclrtGetLogicDevIdByUserDevId(device_id, &logic_id) != ACL_SUCCESS) return false;\n  std::string pci_addr = getPciAddress(logic_id); // 查 BDF 地址\n  std::set<int> msi_irqs = collectMsiIrqs(logic_id, pci_addr);           // 扫 sysfs msi_irqs\n  const auto& sq_candidates = getSqSendTriggerIrqs(logic_id);            // 扫 /proc/interrupts\n  int sq_irq = findDeviceSqIrq(msi_irqs, sq_candidates);                 // 求交确定本卡 sq_irq\n  if (sq_irq < 0) return false;\n  return writeDeviceIrqAffinity(logic_id, pci_addr, sq_irq, sq_cpu, cq_cpu);\n}"
+      },
+      {
+        "tab_label": "卡片 3 · PythonGilBridge 桥接与防死锁",
+        "title": "零依赖 GIL 钩子桥接注册与防双向/锁序反转死锁（PythonGilBridge.cpp）",
+        "file": "torch_npu/torch_npu/csrc/core/npu/PythonGilBridge.cpp",
+        "lines": "1-33",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>一方面让纯 C++ 底层库 <code>c10_npu</code> 不依赖 <code>libpython</code> 即可编译部署于 LibTorch；另一方面在 Python 运行态为 <code>MakeSureQueueEmpty</code>（清队等 <code>efd_empty</code> 时防 <code>acl_thread</code> 调 TE 编译死锁）与 <code>CachingHostAllocator</code> 锁页内存释放提供无锁安全释放/恢复 GIL 的通道。</p><p><strong>锁序设计权衡：</strong>钩子表由 <code>c10::call_once</code> 配合 <code>memory_order_release</code> 单次原子发布，调用方以 <code>memory_order_acquire</code> 零锁读取。同时务必铭记全局锁序铁律 <code>GIL → Allocator Lock</code>：在 <code>NPUQueue::Enqueue</code> 满队路径中，仅当 <code>g_used_aclop</code> 为真才调用 <code>getPythonGilCallback()</code>，防止纯 <code>aclnn</code> 下持分配器锁放 GIL 诱发 GC 析构二次死锁。</p>",
+        "code": "#include \"torch_npu/csrc/core/npu/PythonGilBridge.h\"\n#include <atomic>\n#include <c10/util/CallOnce.h>\n#include <c10/util/Exception.h>\n\nnamespace c10_npu::impl {\nnamespace {\n// 两个进程级原子指针：纯 C++ LibTorch 构建下保持 nullptr，零 libpython 硬依赖\nstd::atomic<const PythonGilHooks*> python_gil_state_hooks{nullptr};\nstd::atomic<PythonGilCallback> python_gil_executor{nullptr};\n} // namespace\n\n// Python 扩展模块加载（InitNpuBindings.cpp）时调用一次，反向注入 GIL 操作函数表\nvoid registerPythonGilHooks(const PythonGilHooks* hooks) {\n  TORCH_CHECK(\n      hooks != nullptr && hooks->release_if_held != nullptr && hooks->restore != nullptr &&\n      hooks->run_with_gil_released != nullptr);\n  static c10::once_flag register_once;\n  c10::call_once(register_once, [hooks] {\n    // 以 release 语义发布函数表，确保表内函数指针先于可见性对所有工作线程生效\n    python_gil_state_hooks.store(hooks, std::memory_order_release);\n    python_gil_executor.store(hooks->run_with_gil_released, std::memory_order_release);\n  });\n}\n\n// 供 NPUQueue::MakeSureQueueEmpty 获取：在等待 efd_empty 前 release_if_held，返回前 restore\nconst PythonGilHooks* getPythonGilHooks() {\n  return python_gil_state_hooks.load(std::memory_order_acquire);\n}\n\n// 供 CachingHostAllocator::raw_local_deleter 与 aclop 满队等待获取作用域放锁执行器\nPythonGilCallback getPythonGilCallback() {\n  return python_gil_executor.load(std::memory_order_acquire);\n}\n\n} // namespace c10_npu::impl"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "q1",
+        "k": "K1",
+        "pts": 2,
+        "text": "当多张 NPU 卡挂载在同一个 NUMA 节点下且开启 npu_affine:1 时，GetAffinityCPUInfo 会让这几张卡共用同一份完整的 NUMA 核心列表以最大化核数弹性。",
+        "ans": "F",
+        "ok": "判断正确！为了防止同节点多卡进程争抢 CPU 核心，GetExclusiveAffinityCPU 会将该 NUMA 亲和核池按卡数平均切分为互不重叠的独占核心子集。",
+        "bad": "判断错误。源码 GetExclusiveAffinityCPU 显式按 per_dev_cores = cores.size() / dev_list.size() 为同亲和域各卡切分互不重叠的独占核池，而非全员混用。"
+      },
+      {
+        "id": "q2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 CPU_AFFINITY_CONF 的 mode:2 下，若单卡可用核心池仅包含 4 个核心（少于 5 类线程角色数），NPUAffinityController 会抛出致命异常终止训练进程。",
+        "ans": "F",
+        "ok": "判断正确！getCpuAffinityMap 检测到 cores.size() < 5 时会打印告警并安全降级为所有 5 类线程共享这 4 个可用核心，不会崩溃。",
+        "bad": "判断错误。源码中当可用核数不足 5 核时并不会抛异常，而是优雅降级为所有线程角色共享当前可用核心列表。"
+      },
+      {
+        "id": "q3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 Ascend 910C（A3 双芯合封系列）上查询 PCIe BDF 实施中断绑核时，可直接将物理设备 ID 原样作为 card_id 且令 die_id 恒为 0。",
+        "ans": "F",
+        "ok": "判断正确！A3 系列每卡包含 2 个 Die，getPciAddress 必须按 card_id = physical_id / 2、die_id = physical_id % 2 拆算；单卡单 Die 的 A2 系列才是 card_id = physical_id。",
+        "bad": "判断错误。A3（910C）为双 Die 架构，physical_id = card_id * 2 + die_id，必须整除 2 与取余 2 换算，否则查到错误的 PCIe BDF。"
+      },
+      {
+        "id": "q4",
+        "k": "K4",
+        "pts": 2,
+        "text": "若开启 bind_irq:1 的多卡训练进程运行期间被外部命令 kill -9 异常强杀，系统会自动恢复此前暂停的 irqbalance 守护服务，无需运维人工干预。",
+        "ans": "F",
+        "ok": "判断正确！kill -9 无法执行正常退出清理路径（restartIrqbalance），日志明确警告异常退出后需运维手动执行 sudo systemctl restart irqbalance。",
+        "bad": "判断错误。SIGKILL 会直接终止进程绕过析构与清理钩子，因此异常崩溃或被强杀后必须由管理员手动重启 irqbalance 服务。"
+      },
+      {
+        "id": "q5",
+        "k": "K5",
+        "pts": 2,
+        "text": "torch_npu 的 c10_npu 底层核心库为了实现长阻塞释放 GIL，必须在编译期静态或动态链接 libpython 并直接调用 PyEval_SaveThread。",
+        "ans": "F",
+        "ok": "判断正确！c10_npu 需兼容脱离 Python 的纯 C++ LibTorch 构建，因此通过 PythonGilBridge 定义原子函数表，由 Python 扩展模块加载时反向注入实现零硬依赖解耦。",
+        "bad": "判断错误。PythonGilBridge 的核心存在价值正是让 c10_npu 底层 C++ 库彻底摆脱对 libpython 的编译期链接依赖。"
+      },
+      {
+        "id": "q6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在张量析构路径中，如果线程 A 已经持有 DeviceCachingAllocator 互斥锁并遇到 NPUQueue 队满阻塞，此时释放 GIL 可能会与另一条抢到 GIL 触发 GC 析构张量的线程 B 形成锁序反转死锁。",
+        "ans": "T",
+        "ok": "判断正确！线程 A 持分配器锁等重获 GIL，线程 B 持 GIL 等获取分配器锁，构成典型 AB-BA 锁序反转死锁；全局锁序必须死守 GIL → Allocator Lock。",
+        "bad": "判断错误。这正是 NPUQueue.cpp 第 711-727 行注释详细分析的真实死锁缺陷：持分配器锁放 GIL 会破坏 GIL → Allocator Lock 的全局锁序。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "q7",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "一台双 Socket 服务器共有 96 个逻辑 CPU 核（NUMA0 为核 0-47，NUMA1 为核 48-95），4 张 NPU 均挂载在 NUMA0 上。开启 CPU_AFFINITY_CONF=mode:2,npu_affine:1,bind_irq:1（具备 Root 权限）后，NPU2 的线程可用核池与 IRQ 专核分配结果是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. IRQ 专核为 [24, 25]，线程可用核池为 [26-35]（共 10 核）"
+          },
+          {
+            "v": "B",
+            "t": "B. IRQ 专核为 [0, 1]，线程可用核池为 [0-47]（与其余 3 张卡共享）"
+          },
+          {
+            "v": "C",
+            "t": "C. IRQ 专核为 [48, 49]，线程可用核池为 [50-71]（跨 NUMA 均分）"
+          },
+          {
+            "v": "D",
+            "t": "D. IRQ 专核为空，NPU2 全部线程共享 [24-35]"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "计算完全正确！48 核均分 4 张卡每卡 12 核：NPU0=[0-11]、NPU1=[12-23]、NPU2=[24-35]、NPU3=[36-47]；再从 NPU2 头部划出 2 个 IRQ 专核 [24, 25]，剩余 [26-35] 共 10 核供线程角色分配。",
+        "bad": "解析：同属 NUMA0 的 4 卡独占均分 48 核，每卡 12 核，故 NPU2 初始分得 [24-35]；开启 bind_irq:1 后头部切出 2 核 [24, 25] 给 SQ/CQ 中断，线程核池余 [26-35]。"
+      },
+      {
+        "id": "q8",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NPUAffinityController.cpp 的 StartMainThreadBind 中，为何源码刻意在主线程自身调用时直接返回，而要等到名为 pt_autograd_[0-9]+ 的反向工作线程首次触发时，再由它调用 sched_setaffinity 绑定主线程 PID？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 Linux 内核禁止线程修改自身的 CPU 亲和掩码，只能由其他线程代为修改"
+          },
+          {
+            "v": "B",
+            "t": "B. 防止主线程在初始化早期过早被绑死到单核后，后续派生的 DataLoader 和各类子线程继承该单核掩码而全部挤死在同一核心上"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为主线程在前向传播阶段不需要使用 CPU，只在反向传播阶段才消耗 CPU 资源"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了把主线程和所有反向传播工作线程合并绑定到同一颗 CPU 核心上共享 L1 缓存"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！Linux 子线程/子进程默认继承父线程亲和掩码，延迟到首步反向线程启动后再反向绑定主线程 PID，既保护主线程独核又避免污染前期派生的并发工作线程。",
+        "bad": "解析：Linux 完全允许线程自绑亲和（排除 A）；该“借壳延迟绑主”设计的核心动机正是避免主线程早期绑死单核造成子线程继承单核掩码的性能雪崩。"
+      },
+      {
+        "id": "q9",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）关于 NPUInterruptAffinity 定位并写入硬件中断亲和掩码的实现细节，下列哪些表述与源码完全吻合？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通过对 /sys/bus/pci/devices/<BDF>/msi_irqs/ 集合与 /proc/interrupts 中 sq_send_trigger_irq 列表求交集，精准找到属于本卡的 sq_irq"
+          },
+          {
+            "v": "B",
+            "t": "B. 定位到 sq_irq 后，完成队列中断号直接按 cq_irq = sq_irq + 1 确定，并绑定到第二个预留中断专核"
+          },
+          {
+            "v": "C",
+            "t": "C. 对于大于等于 32 号的逻辑 CPU，cpuToMask 按每 32 核一组逗号分隔输出十六进制掩码（如 CPU 32 输出 00000001,00000000）"
+          },
+          {
+            "v": "D",
+            "t": "D. 即使进程没有 Root 权限，仍可通过普通用户权限直接覆写 /proc/irq/<irq>/smp_affinity 完成硬件中断绑核"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 完整对应 NPUInterruptAffinity.cpp 的交集寻址、相邻 cq_irq 与 32 位逗号掩码规则；D 错误，写 /proc/irq 必须具备 Root 权限（euid == 0）。",
+        "bad": "解析：修改 /proc/irq/*/smp_affinity 属于特权内核参数修改，非 Root 用户在 parseBindIrqMode 阶段即会直接跳过并打印告警（排除 D）。"
+      },
+      {
+        "id": "q10",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "开启 bind_irq:1 后，如果由于容器环境 /proc/irq 为只读挂载导致运行时 bindIrqAffinity 返回失败，日志为何强烈建议用户将 CPU_AFFINITY_CONF 中的 bind_irq 显式设为 0？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 否则 NPU 驱动会直接拒绝响应任何算子发射请求"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为解析阶段已提前从该卡线程核池头部切走了 2 个核心，绑核失败后这 2 颗核既未承接中断也不运行线程，会白白闲置造成 CPU 算力损失"
+          },
+          {
+            "v": "C",
+            "t": "C. 否则 irqbalance 服务会被永久卸载无法再次安装"
+          },
+          {
+            "v": "D",
+            "t": "D. 否则主线程会被绑定到 0 号核上且无法响应中断"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！parseBindIrqMode 在初始化解析配置时就已经把头部 2 核从 devices_aff_cores 中 erase 移除了，若后续实际写 /proc/irq 失败，这 2 核就会变成无人使用的空核浪费。",
+        "bad": "解析：NPUAffinityController.cpp 第 551-555 行告警明确指出：绑核失败将导致已预留的 2 颗 CPU 核心空置未用，拉低整体性能，故须关闭 bind_irq 回收核心。"
+      },
+      {
+        "id": "q11",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "（多选）在 torch_npu 源码中，哪些真实场景借助 PythonGilBridge 进行了 GIL 释放操作，以防止死锁或避免饿死并发 Python 线程？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Repository::MakeSureQueueEmpty 在开启过 aclop 时等待 efd_empty 清队前释放 GIL，返回或出错前配对恢复"
+          },
+          {
+            "v": "B",
+            "t": "B. CachingHostAllocator 的 raw_local_deleter 释放锁页主机内存时经由 getPythonGilCallback 在无 GIL 状态下执行"
+          },
+          {
+            "v": "C",
+            "t": "C. InitNpuBindings.cpp 模块初始化时反向注册 PythonGilHooks，通过 once_flag 和 release 内存序原子发布"
+          },
+          {
+            "v": "D",
+            "t": "D. NPUCachingAllocator 的 ExpandableSegment::unmapHandles 每次解映射前主动获取 GIL 并运行 Python 垃圾回收"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全对！A、B、C 均是真实源码链路；D 严重违背锁序铁律，unmapHandles 注释明确严禁触发可能获取 GIL 的流同步（因为此时正持有分配器锁）。",
+        "bad": "解析：unmapHandles 持有分配器互斥锁，绝不能反向获取 GIL（排除 D）；A、B、C 分别对应 NPUQueue.cpp、CachingHostAllocator.cpp 与 InitNpuBindings.cpp 的真实实现。"
+      },
+      {
+        "id": "q12",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "为什么在 NPUQueue::Enqueue 遭遇队列满等待 efd_write 时，源码仅在 g_used_aclop 为真时才释放 GIL，而在纯 aclnn 现代路径下坚决不释放 GIL？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 aclnn 算子在满队时绝对不会阻塞在 efd_write 上"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为张量析构入队事件时可能正持有 DeviceCachingAllocator 锁，若放 GIL 会被另一线程触发 GC 抢同一分配器锁造成锁序反转死锁；而纯 aclnn 后台线程无需抢 GIL 编译，不放 GIL 更安全"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 CPython 不允许在 eventfd_read 期间释放 GIL"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为纯 aclnn 模式下 Python 进程已经彻底移除了 GIL"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！这是一道直击锁序本质的压轴选择题：旧版 aclop 的后台 TE 编译需要 GIL 不得不放，而纯 aclnn 不再需要后台抢 GIL，不放 GIL 即可彻底根除“持分配器锁放 GIL 引发 GC 二次死锁”的隐患。",
+        "bad": "解析：对照 NPUQueue.cpp 第 711-727 行注释，纯 aclnn 路径下 acl_thread 不再依赖 Python TE 编译器，因此不在满队处放 GIL 才能彻底杜绝 Allocator Lock ↔ GIL 的锁序反转死锁。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "q13",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "配置环境变量 CPU_AFFINITY_CONF 中的 ______=1 后，框架调用设备管理接口（______）自动发现每张 NPU 直连的本地 NUMA CPU 亲和核心范围。",
+        "blanks": [
+          {
+            "ph": "填写硬件亲和配置键名",
+            "std": "npu_affine",
+            "accept": [
+              "npu_affine",
+              "npu_affine:1"
+            ]
+          },
+          {
+            "ph": "填写设备管理接口缩写",
+            "std": "DCMI",
+            "accept": [
+              "DCMI",
+              "dcmi",
+              "DcmiGetAffinityCpuInfoByDeviceId"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q14",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 mode:2 精细绑核下，除主线程、释放线程和 HCCL 监控线程外，负责 NPUQueue 后台消费下发的 ______ 也会独享 1 颗核心；而主线程的延迟反向绑核由匹配正则 ______ 的首步反向工作线程触发。",
+        "blanks": [
+          {
+            "ph": "填写消费线程角色或名称",
+            "std": "ACL_THREAD",
+            "accept": [
+              "ACL_THREAD",
+              "acl_thread",
+              "ACL消费线程",
+              "消费线程"
+            ]
+          },
+          {
+            "ph": "填写反向线程名前缀/正则",
+            "std": "pt_autograd_[0-9]+",
+            "accept": [
+              "pt_autograd_[0-9]+",
+              "pt_autograd_",
+              "pt_autograd",
+              "pt_autograd_0"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q15",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "开启 bind_irq:1 后，控制器从每卡核池头部划出 ______ 颗专核，分别用于绑定提交触发中断（sq_send_trigger_irq）和完成更新中断（______），并写入 /proc/irq/<irq>/smp_affinity。",
+        "blanks": [
+          {
+            "ph": "填写划出核数（数字）",
+            "std": "2",
+            "accept": [
+              "2",
+              "2颗",
+              "2个",
+              "kIrqCoreOffset"
+            ]
+          },
+          {
+            "ph": "填写完成中断名或编号关系",
+            "std": "cq_update_irq",
+            "accept": [
+              "cq_update_irq",
+              "sq_irq + 1",
+              "sq_irq+1",
+              "CQ更新中断",
+              "CQ中断"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q16",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "为防止系统中断均衡守护进程周期性覆写手动配置的亲和掩码，仅分布式 ______ 进程在启动绑核时暂停 ______ 服务，并在进程正常退出时自动重启恢复。",
+        "blanks": [
+          {
+            "ph": "填写执行停服的进程 Rank",
+            "std": "Rank 0",
+            "accept": [
+              "Rank 0",
+              "rank 0",
+              "rank0",
+              "0",
+              "rank_id == 0"
+            ]
+          },
+          {
+            "ph": "填写系统守护进程名",
+            "std": "irqbalance",
+            "accept": [
+              "irqbalance",
+              "irqbalance.service"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q17",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "torch_npu 通过 ______ 桥接层以原子函数表解耦 c10_npu 与 libpython，其中包含按需释放 GIL、恢复状态以及作用域执行回调三个函数指针的结构体名为 ______ 。",
+        "blanks": [
+          {
+            "ph": "填写桥接组件名",
+            "std": "PythonGilBridge",
+            "accept": [
+              "PythonGilBridge",
+              "GIL桥接层"
+            ]
+          },
+          {
+            "ph": "填写钩子结构体名",
+            "std": "PythonGilHooks",
+            "accept": [
+              "PythonGilHooks",
+              "c10_npu::impl::PythonGilHooks"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "q18",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "为杜绝二次死锁，框架内存与调度层必须严守 ______ → ______ 的全局单向锁获取顺序，任何已持有底层分配器锁的代码路径均严禁反向获取或释放重获 GIL。",
+        "blanks": [
+          {
+            "ph": "填写外层先获取的锁",
+            "std": "GIL",
+            "accept": [
+              "GIL",
+              "Python GIL",
+              "全局解释器锁"
+            ]
+          },
+          {
+            "ph": "填写内层后获取的锁",
+            "std": "Allocator Lock",
+            "accept": [
+              "Allocator Lock",
+              "Allocator锁",
+              "分配器锁",
+              "DeviceCachingAllocator锁",
+              "分配器互斥锁"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "q19",
+        "title": "NUMA 核池切分、角色独核隔离与延迟反向绑主线程机理",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某 8 卡 Ascend 910B 推理服务器拥有 192 个逻辑核（4 个 NUMA 节点，每节点 48 核并挂接 2 张 NPU）。团队准备启用 CPU_AFFINITY_CONF=mode:2,npu_affine:1 压低首 Token 与解码尾延迟。（1）请计算 NPU0 最终获得的核范围及五类线程角色各自的绑定结果；（2）深度阐释为何框架不直接在导入 torch_npu 时就将 Python 主线程绑死在目标核上，而要设计借壳 pt_autograd 线程延迟反向绑定主线程 PID 的机制；（3）若外部运维通过 taskset -c 0-7 启动进程且未加 force:1，会发生什么行为？",
+        "demo": "（1）核池与五类角色计算：NUMA0 有 48 核（核 0-47）且挂接 NPU0、NPU1 两张卡，npu_affine:1 经 DCMI 均分后，NPU0 独占 [0-23]（24 核），NPU1 独占 [24-47]。在 mode:2（未开 bind_irq）下，NPU0 的五类角色分配为：核 0 → MAIN_THREAD（主线程）、核 1 → ACL_THREAD（NPUQueue 下发线程）、核 2 → RELEASE_THREAD（参数释放线程）、核 3 → WATCHDOG_THREAD（HCCL 监控线程），剩余 20 核 [4-23] 全部划归 OTHER_THREAD（反向及并发工作线程）。\n（2）延迟反向绑主线程机理：在 Linux 进程模型下，所有新派生的子线程（如 OpenMP 线程池、Python 业务工作线程）和 fork 出的子进程（如 DataLoader worker）默认继承父线程当前的 CPU 亲和掩码。若在进程初始化阶段就过早将主线程绑死在单一的核 0 上，随后创建的几十个子线程/子进程会全被死死锁在核 0 上互相踩踏，反而导致严重性能退化！因此 StartMainThreadBind 在主线程自身调用时故意跳过，等到第一步进入反向传播、由 PyTorch Autograd 引擎派生的 pt_autograd_0 线程首次到达时，再由该线程调用 sched_setaffinity(main_thread_pid, {核0}) 隔空锁定主线程，此时其他子线程已按宽松掩码完成初始化，既保证主线程独占核 0 零干扰，又完全避免子线程单核污染。\n（3）冲突避让行为：初始化时 checkThreadAffinityConflict 会通过 pthread_getaffinity_np 读取当前线程掩码（仅含核 0-7），校验配置目标核 [0-23] 时发现核 8-23 不在当前掩码中，判定存在外部亲和冲突，于是打印告警并放弃本次框架级绑核，尊重外部 taskset 限制（除非显式追加 force:1 跳过冲突检查）。",
+        "rubric": [
+          {
+            "id": "r19_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确算出 NUMA0 均分后 NPU0 获 [0-23]，且 mode:2 下 4 大关键线程各占 0/1/2/3 核、OTHER 占 [4-23]（4分）"
+          },
+          {
+            "id": "r19_2",
+            "k": "K2",
+            "pts": 5,
+            "label": "透彻解释 Linux 子线程/子进程继承父线程掩码的污染灾难，及借 pt_autograd 线程用 sched_setaffinity 反向绑主 PID 的巧思（5分）"
+          },
+          {
+            "id": "r19_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确指出 checkThreadAffinityConflict 检测到核 8-23 不在 taskset 掩码内会默认避让放弃绑核，及 force:1 覆写语义（3分）"
+          }
+        ]
+      },
+      {
+        "id": "q20",
+        "title": "Ascend 910C（A3 双 Die）PCIe 硬件中断专核绑定与运维风险排查",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "在双芯合封的 Ascend 910C（A3）集群上部署超高 QPS 推理服务时，需要开启 bind_irq:1 将 SQ/CQ 硬件中断从算子发射核彻底隔离。（1）请完整写出物理设备 ID = 5 的 NPU 芯片从获取 PCIe BDF 到写入 /proc/irq/*/smp_affinity 的五步源码级流程，并计算若分配给它的两个中断专核分别为 CPU 32 和 CPU 33，对应的十六进制掩码字符串各是多少；（2）分析为何必须由 Rank 0 停用 irqbalance，以及在容器化 K8s 生产环境中开启 bind_irq:1 可能面临的三大落地风险与应对预案。",
+        "demo": "（1）物理 ID = 5（A3 双 Die）五步中断绑核流程与掩码计算：① 拓扑拆算：A3 每卡 2 Die，card_id = 5 / 2 = 2，die_id = 5 % 2 = 1；② DCMI 查 BDF：调用 DcmiGetDevicePcieInfoV2(2, 1, &pcie_info)，按小写格式化如 0000:c1:00.0；③ 扫描 sysfs：遍历 /sys/bus/pci/devices/0000:c1:00.0/msi_irqs/ 收集该 Die 名下全部 MSI 中断号集合；④ 求交定位中断号：从 /proc/interrupts 缓存列表中筛选所有 sq_send_trigger_irq 候选号并与本 Die 的 MSI 集合求交，得到 sq_irq，相邻 cq_irq = sq_irq + 1；⑤ 掩码换算与写入：CPU 32 位于 group=32/32=1, bit=0 → 掩码为 \"00000001,00000000\" 写入 /proc/irq/<sq_irq>/smp_affinity；CPU 33 位于 group=1, bit=1 → 掩码为 \"00000002,00000000\" 写入 /proc/irq/<cq_irq>/smp_affinity。\n（2）irqbalance 原因与 K8s 三大落地风险：① 停用 irqbalance 是为了防止该守护服务周期性扫描并覆盖我们手工写入的 smp_affinity；限定仅 Rank 0 操作可防多进程并发停启 systemd 竞态。② 容器/K8s 三大风险与预案：风险一，普通非特权容器缺少 Root 权限或 /proc/irq 为只读挂载，写掩码失败不仅绑核无效，还会导致预留的 2 颗 CPU 核心从线程核池白白流失空置（应对：无特权容器务必设 bind_irq:0，或由宿主机 DaemonSet 统一静态绑定中断）；风险二，容器内通常无 systemd/systemctl，无法操作宿主机 irqbalance（应对：在宿主机节点初始化脚本中前置禁用 irqbalance）；风险三，进程若遇 OOM Killer/SIGKILL 异常崩溃无法执行 restartIrqbalance，需在节点健康检查中补齐恢复或明确宿主采用静态 IRQ 规划策略。",
+        "rubric": [
+          {
+            "id": "r20_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确拆算 A3 物理 ID 5 对应 card_id=2, die_id=1，并写全 BDF→sysfs msi_irqs→/proc/interrupts 求交→sq_irq/cq_irq=sq_irq+1 五步链路（4分）"
+          },
+          {
+            "id": "r20_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "精准算出 CPU 32 掩码为 00000001,00000000，CPU 33 掩码为 00000002,00000000（3分）"
+          },
+          {
+            "id": "r20_3",
+            "k": "K4",
+            "pts": 5,
+            "label": "说明 Rank 0 停 irqbalance 防覆写与并发竞态，并点明容器只读权限致 2 核浪费、容器无 systemctl 及异常强杀需手工恢复三大生产风险（5分）"
+          }
+        ]
+      },
+      {
+        "id": "q21",
+        "title": "GIL 双重死锁推演与 PythonGilBridge 架构防御分析",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "请结合 PythonGilBridge.cpp、NPUQueue.cpp 与 CachingHostAllocator.cpp 源码：（1）说明为何不能直接在 c10_npu 中调用 CPython 原生释放 GIL API，而要设计 PythonGilBridge 原子函数表桥接层；（2）分别用线程时序推演“清队不放 GIL 引发的死锁 A”与“持分配器锁放 GIL 引发的锁序反转死锁 B”；（3）解释为何现代纯 aclnn 路径可以彻底关闭满队释放 GIL，并总结 AI 框架底层涉及 GIL 与互斥锁时的通用防死锁工程铁律。",
+        "demo": "（1）PythonGilBridge 解耦设计动机：c10_npu 作为底层设备运行时核心库，必须同时服务于 Python 态 PyTorch 和脱离 Python 解释器的纯 C++ LibTorch 推理部署，不能硬编码链接 libpython。PythonGilBridge 在 c10_npu 内仅定义 PythonGilHooks 函数指针结构体与原子指针，由 Python 扩展初始化（InitNpuBindings.cpp）时用 once_flag + release 原子反向注入；LibTorch 模式下钩子为空安全跳过，实现零依赖解耦与热路径无锁 acquire 读取。\n（2）两类死锁线程时序推演：\n• 死锁 A（清队不放 GIL）：主线程持 GIL 调用 MakeSureQueueEmpty 阻塞在 efd_empty 等待后台 acl_thread 消费清空队列 → 后台 acl_thread 出队遇到旧版 aclop 算子触发 TE 在线编译，底层 Python 编译器组件尝试申请 GIL 而阻塞 → 主线程握 GIL 等后台清队，后台等主线程放 GIL，形成永久双向死锁！解法是在清队阻塞前经 PythonGilBridge 临时释放 GIL 并在返回前恢复。\n• 死锁 B（锁序反转）：线程 A 析构跨流张量，顺序拿到 GIL → DeviceCachingAllocator 锁 → 向已满 NPUQueue 插入释放事件并阻塞在 efd_write → 若线程 A 在此贸然释放 GIL，线程 B 随即抢到 GIL 并触发 Python GC 析构另一张张量，尝试获取同一把 DeviceCachingAllocator 锁而卡死 → 线程 B 持 GIL 等线程 A 放分配器锁，线程 A 等队空醒来要重获 GIL 才能退栈放分配器锁，形成 AB-BA 锁序反转死锁！\n（3）纯 aclnn 门控与防死锁铁律：纯 aclnn 算子采用预编译静态/动态二进制算子库，后台 acl_thread 下发不再回调 Python TE 编译器抢 GIL，因此用 g_used_aclop 门控关闭满队放 GIL 既无死锁 A 风险，又根除了死锁 B。通用工程铁律：① 严格定义并全栈遵守全局单向锁序（永远 GIL → Allocator Lock → 底层队列锁）；② 凡在底层锁内部需要长阻塞设备同步（如 OOM 终极同步），必先临时释出底层锁再同步；③ 对独立于分配器锁的长阻塞路径（如清队与锁页内存释放），通过桥接释放 GIL 并保证异常与正常路径严格配对恢复。",
+        "rubric": [
+          {
+            "id": "r21_1",
+            "k": "K5",
+            "pts": 3,
+            "label": "准确阐明兼容 LibTorch 零 libpython 依赖的桥接动机及 once_flag + release/acquire 原子发布机制（3分）"
+          },
+          {
+            "id": "r21_2",
+            "k": "K5",
+            "pts": 3,
+            "label": "清晰推演清队等待 efd_empty 不放 GIL 撞上 acl_thread 触发 aclop/TE 编译抢 GIL 的死锁 A（3分）"
+          },
+          {
+            "id": "r21_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "清晰推演持分配器锁满队放 GIL 遇线程 B 触发 GC 抢同一分配器锁的 AB-BA 锁序反转死锁 B（4分）"
+          },
+          {
+            "id": "r21_4",
+            "k": "K6",
+            "pts": 2,
+            "label": "点明纯 aclnn 不再回调 Python 编译故 g_used_aclop 门控生效，并提炼单向锁序工程铁律（2分）"
+          }
+        ]
+      },
+      {
+        "id": "q22",
+        "title": "线上训练死锁与 Host 抖动联合故障诊断实战",
+        "pts": 10,
+        "ks": [
+          "K2",
+          "K4",
+          "K6"
+        ],
+        "prompt": "某千亿模型在昇腾集群上线性能调优后出现两个怪象：怪象一，开启 CPU_AFFINITY_CONF=mode:2,lazy_bind:0 后，数据预处理吞吐暴跌 70%，观察 top 发现 16 个 DataLoader worker 进程挤在同一颗 CPU 核心上跑满 100%；怪象二，某自定义 C++ 扩展在持有自研显存池全局锁的情况下调用了 NPUStream::stream() 并释放了 GIL，并发压测下偶发整机挂死。请分别给出这两个生产故障的精准根因定位与修复方案。",
+        "demo": "1）怪象一（DataLoader 全部挤死单核）根因与修复：\n• 根因：用户将默认开启的 lazy_bind=1 改为了 lazy_bind:0（即时绑核），导致在进程初始化早期（创建 DataLoader 多进程 worker 之前），主线程就被强行绑定到了 mode:2 分配的单颗核心（MAIN_THREAD 专属 1 核）上。随后 PyTorch DataLoader 通过 fork 派生 16 个 worker 子进程时，操作系统将父进程单核 CPU 亲和掩码原样遗传给了全部 16 个 worker，导致全部数据预处理挤爆在 1 颗核心上吞吐暴跌 70%。\n• 修复：恢复默认的 lazy_bind:1，让框架利用首步 pt_autograd 反向线程延迟绑定主线程 PID；或者在 DataLoader worker 初始化钩子（worker_init_fn）中显式重设子进程的 CPU 亲和掩码至对应 NUMA 的 OTHER 核心池。\n2）怪象二（持自研显存池锁调用取流清队并放 GIL 偶发死锁）根因与修复：\n• 根因：违反了全局单向锁序（GIL → 显存池锁）。线程 1 在持有自研显存池全局锁期间释放 GIL 并调用无参 stream()（隐式触发 MakeSureQueueEmpty 阻塞等待），此时线程 2 抢到 GIL 后进入 Python 回调/GC 路径试图申请或释放自研显存池内存而被阻塞在显存池锁上；当线程 1 清队完毕准备恢复 GIL 时被线程 2 卡住，形成彻底的 AB-BA 循环死锁。\n• 修复：① 严守单向锁序，将 stream() 调用与 GIL 释放彻底移出显存池全局锁临界区之外（或采用 UnlockGuard 临时放开显存池锁后再执行清队/同步）；② 若该扩展仅需读取原生流指针而非直发算子，应改用免排空接口 stream(false) 避免不必要阻塞。",
+        "rubric": [
+          {
+            "id": "r22_1",
+            "k": "K2",
+            "pts": 5,
+            "label": "精准定位 lazy_bind:0 过早绑死主线程单核导致 fork 派生的 16 个 DataLoader 遗传单核掩码，并给出恢复 lazy_bind:1 或 worker_init_fn 重设亲和方案（5分）"
+          },
+          {
+            "id": "r22_2",
+            "k": "K6",
+            "pts": 5,
+            "label": "精准指出持自研显存池锁期间放 GIL 并调 stream() 阻塞破坏 GIL→池锁单向锁序形成 AB-BA 死锁，并给出移出锁外/临时解锁/改用 stream(false) 方案（5分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：NUMA 亲和切分、mode:0/1/2 角色独核与延迟绑主线程（对应 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"210\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 1：CPU_AFFINITY_CONF 三种绑核模式与核数不足安全退化矩阵</text>\n\n  <rect x=\"34\" y=\"56\" width=\"256\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"162\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--muted-foreground)\">mode:0（默认关闭）</text>\n  <text x=\"48\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• 完全交由 Linux CFS 调度</text>\n  <text x=\"48\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 不主动调用 pthread_setaffinity</text>\n  <text x=\"48\" y=\"154\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 适用：外部已由 taskset/K8s</text>\n  <text x=\"48\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">  或容器编排精确隔离核心场景</text>\n\n  <rect x=\"312\" y=\"56\" width=\"256\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">mode:1（设备级粗绑核）</text>\n  <text x=\"326\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• 本卡所有线程共享整段亲和核池</text>\n  <text x=\"326\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 消除跨 NUMA 漂移与跨卡争核</text>\n  <text x=\"326\" y=\"154\" font-size=\"12\" fill=\"var(--warning)\">• 风险：主线程与 acl_thread 仍可能</text>\n  <text x=\"326\" y=\"176\" font-size=\"12\" fill=\"var(--warning)\">  被 OS 排到同一核上相互抢占</text>\n\n  <rect x=\"590\" y=\"56\" width=\"256\" height=\"142\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"718\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">mode:2（角色级细粒度独核）</text>\n  <text x=\"604\" y=\"106\" font-size=\"12\" fill=\"var(--foreground)\">• MAIN/ACL/RELEASE/WATCH 各 1 核</text>\n  <text x=\"604\" y=\"130\" font-size=\"12\" fill=\"var(--foreground)\">• 剩余核心归 OTHER_THREAD 共享</text>\n  <text x=\"604\" y=\"154\" font-size=\"12\" fill=\"var(--primary)\">• 核数 &lt; 5 时自动降级全员共享池</text>\n  <text x=\"604\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">• 发射零互扰，推理/训练 P99 最稳</text>\n</svg>",
+      "svg_caption": "解析图 1：CPU_AFFINITY_CONF 三档绑核模式对比及核心数不足自动降级策略",
+      "body_html": "\n<p><strong>核心审题要点：</strong>吃透“先按卡独占均分 NUMA 核池 → 若开中断绑核再从头部切走 2 核 → mode:2 依次拨给 4 大关键线程各 1 核 → 借首步反向线程反向绑主 PID”四步顺序。</p>\n<ul>\n  <li><strong>Q1（✗）与 Q7（A）</strong>：同 NUMA 域多卡绝不共享同一份核表，而是独占均分（48/4 = 12 核/卡），NPU2 得 [24-35]；开启 <code>bind_irq:1</code> 后头部切出 [24, 25] 专供 IRQ，线程池余 [26-35]。</li>\n  <li><strong>Q2（✗）、Q8（B）、Q14 与 Q19</strong>：核数不足 5 核安全回退全员共享；延迟借 <code>pt_autograd_[0-9]+</code> 反向绑定主线程 PID 是防止 Linux 子线程/fork 子进程继承单核掩码的典范工程设计（对应 Q22 怪象一关闭 <code>lazy_bind</code> 导致 DataLoader 挤爆单核）。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：A2/A3 双 Die 硬件中断五步精准绑核与 irqbalance 治理（对应 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 2：A2 单 Die vs A3(910C) 双 Die PCIe 寻址与 cpuToMask 十六进制掩码换算</text>\n\n  <rect x=\"30\" y=\"54\" width=\"398\" height=\"160\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"229\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">设备 ID → 卡号/Die 号 → BDF 映射</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• Ascend 910B（A2 单 Die）：card = phys_id，die = 0</text>\n  <text x=\"44\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• Ascend 910C（A3 双 Die）：card = phys / 2，die = phys % 2</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 格式化小写十六进制：%04x:%02x:%02x.%01x</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">• 交集定位 sq_irq 后，相邻 cq_irq = sq_irq + 1</text>\n  <text x=\"44\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 注意：若单卡核池 &lt;= 2，跳过 IRQ 绑核防线程无核可用</text>\n\n  <rect x=\"452\" y=\"54\" width=\"398\" height=\"160\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"651\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">cpuToMask(cpu) 32位分组掩码规则</text>\n  <text x=\"466\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• group = cpu / 32，bit = cpu % 32，val = 1u &lt;&lt; bit</text>\n  <text x=\"466\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 示例 CPU 0  → group=0, bit=0  → \"00000001\"</text>\n  <text x=\"466\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 示例 CPU 31 → group=0, bit=31 → \"80000000\"</text>\n  <text x=\"466\" y=\"176\" font-size=\"12\" fill=\"var(--primary)\">• 示例 CPU 32 → group=1, bit=0  → \"00000001,00000000\"</text>\n  <text x=\"466\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 示例 CPU 66 → group=2, bit=2  → \"00000004,00000000,00000000\"</text>\n</svg>",
+      "svg_caption": "解析图 2：A2/A3 设备 ID 到 PCIe BDF 拓扑映射及 cpuToMask 32 位逗号分组掩码换算",
+      "body_html": "\n<p><strong>核心审题要点：</strong>重点掌握 Ascend 910C（A3 双 Die）的 <code>/2</code> 与 <code>%2</code> 拆算、<code>cpuToMask</code> 跨 32 核逗号掩码拼接，以及容器化环境落地风险。</p>\n<ul>\n  <li><strong>Q3（✗）、Q9（ABC）与 Q15（2 / cq_update_irq）</strong>：A3 物理 ID = 5 对应 <code>card_id=2, die_id=1</code>；通过 <code>sysfs/msi_irqs</code> 与 <code>/proc/interrupts</code> 求交定出 <code>sq_irq</code> 后，完成中断紧邻在 <code>sq_irq + 1</code>；CPU 32 跨过第一组 32 位，掩码为 <code>00000001,00000000</code>。</li>\n  <li><strong>Q4（✗）、Q10（B）、Q16（Rank 0 / irqbalance）与 Q20</strong>：仅 Rank 0 停启 <code>irqbalance</code>；进程遇 <code>kill -9</code> 不会触发正常退出恢复，须运维重启；容器若无特权导致写 <code>/proc/irq</code> 失败，已被提前划走的头部 2 核会沦为空置废核，必须设 <code>bind_irq:0</code> 收回。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：PythonGilBridge 无依赖桥接与 GIL 双向死锁破局（对应 Q5、Q11、Q17、Q21）",
+      "svg": "<svg viewBox=\"0 0 880 240\" xmlns=\"http://www.w3.org/2000/svg\" style=\"width:100%;height:auto;\">\n  <rect x=\"12\" y=\"10\" width=\"856\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"34\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">图解 3：PythonGilBridge 跨动态库零依赖桥接与三大调用点锁序判定</text>\n\n  <rect x=\"30\" y=\"54\" width=\"248\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"154\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">1. 初始化期反向注入</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• torch_npu._C 加载初始化</text>\n  <text x=\"44\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 调用 registerPythonGilHooks</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• once_flag + release 原子发布</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" fill=\"var(--success)\">• LibTorch 构建无依赖不报错</text>\n  <text x=\"44\" y=\"198\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 生命周期覆盖整个进程</text>\n\n  <line x1=\"278\" y1=\"133\" x2=\"306\" y2=\"133\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"310\" y=\"54\" width=\"260\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">2. 必须释放 GIL 的长阻塞点</text>\n  <text x=\"324\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• MakeSureQueueEmpty 等待清队</text>\n  <text x=\"324\" y=\"126\" font-size=\"12\" fill=\"var(--muted-foreground)\">  （aclop 编译时防与 acl_thread 死锁）</text>\n  <text x=\"324\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• CachingHostAllocator 锁页释放</text>\n  <text x=\"324\" y=\"174\" font-size=\"12\" fill=\"var(--muted-foreground)\">  （raw_local_deleter 防饿死他线程）</text>\n  <text x=\"324\" y=\"198\" font-size=\"12\" fill=\"var(--success)\">• 异常与正常路径均须配对恢复</text>\n\n  <line x1=\"570\" y1=\"133\" x2=\"598\" y2=\"133\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"602\" y=\"54\" width=\"248\" height=\"158\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"726\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">3. 禁止反转锁序的高危点</text>\n  <text x=\"616\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• Enqueue 队满可能正持 Alloc 锁</text>\n  <text x=\"616\" y=\"126\" font-size=\"12\" fill=\"var(--error)\">• 放 GIL 将诱发 GC 抢 Alloc 锁死锁</text>\n  <text x=\"616\" y=\"152\" font-size=\"12\" fill=\"var(--foreground)\">• 仅 g_used_aclop 才保留兜底放锁</text>\n  <text x=\"616\" y=\"174\" font-size=\"12\" fill=\"var(--foreground)\">• unmapHandles 禁调触碰 GIL 同步</text>\n  <text x=\"616\" y=\"198\" font-size=\"12\" fill=\"var(--primary)\">• 铁律：永远 GIL → Allocator</text>\n</svg>",
+      "svg_caption": "解析图 3：PythonGilBridge 跨动态库反向注入机制与长阻塞放 GIL / 防锁序反转边界",
+      "body_html": "\n<p><strong>核心审题要点：</strong>区分“为何要桥接”与“哪些点能放 GIL、哪些点绝对不能放 GIL”。</p>\n<ul>\n  <li><strong>Q5（✗）与 Q17（PythonGilBridge / PythonGilHooks）</strong>：<code>c10_npu</code> 必须兼容纯 C++ LibTorch，因此不链接 <code>libpython</code>，改为定义原子函数指针结构体由 Python 模块初始化时反向注册。</li>\n  <li><strong>Q11（ABC）与 Q21</strong>：<code>MakeSureQueueEmpty</code>（旧版 aclop 路径）释放 GIL 是为了打破“主线程持 GIL 等清队 ↔ 后台线程调 TE 编译等 GIL”死锁；<code>CachingHostAllocator::raw_local_deleter</code> 释放 GIL 是为防止锁页释放阻塞饿死并发 Python 线程；而 <code>unmapHandles</code> 持有分配器锁，严禁触碰 GIL。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题四：全局锁序铁律（GIL → Allocator Lock）与线上联合故障排查（对应 Q6、Q12、Q18、Q22）",
+      "svg": null,
+      "svg_caption": null,
+      "body_html": "\n<p><strong>核心审题要点：</strong>这是操作系统死锁（哲学家就餐/AB-BA 循环等待）在真实顶级 AI 框架工程中的最佳注脚。</p>\n<ul>\n  <li><strong>Q6（✓）、Q12（B）与 Q18（GIL / Allocator Lock）</strong>：全局锁序永远只能由外向内保持 <code>GIL → Allocator Lock</code>。如果线程 A 持有分配器锁在队列满时贸然释放 GIL，线程 B 抢到 GIL 触发 GC 析构张量请求同一把分配器锁，立刻形成不可恢复的 AB-BA 死锁！现代纯 <code>aclnn</code> 路径不再需要后台回调 Python TE 编译器，因此 <code>g_used_aclop</code> 门控直接关闭满队放 GIL，从根源上消灭了这起隐蔽死锁。</li>\n  <li><strong>Q22 实战复盘</strong>：编写任何自定义 C++ 扩展或内存池时，切忌在持有自研互斥锁的同时调用会隐式触发清队同步或释放重获 GIL 的接口；要么彻底把同步挪到锁外，要么仅读取流句柄时走免排空的 <code>stream(false)</code> 快路径。</li>\n</ul>\n"
+    }
+  ]
+}

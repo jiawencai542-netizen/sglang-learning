@@ -1,0 +1,910 @@
+{
+  "id": "ch10_03",
+  "chapter": 10,
+  "section": "10.3",
+  "title": "AI CPU 异构调度子系统（aicpu_sched）：非规整控制流卸载、Sharder 分片与零 Host 往返",
+  "subtitle": "揭秘昇腾片上通用标量核集群的底层运行时：从 StarsV2 双通道发射、事件驱动线程池与 seccomp 安全沙箱，到 Sharder 非阻塞工作协助防死锁，以及片上模型下沉彻底消除 PCIe 往返。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "7.1 达芬奇异构执行单元（AI CPU）",
+    "10.2 FFTS+ 硬件子图与多引擎协同"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "片上 AI CPU 定位与非规整控制流卸载",
+      "summary": "理解密集分支、变长动态形状、稀疏查表、采样及通信控制等非规整算子为何既不适合 AI Core 硬跑也不宜退回 Host CPU，以及片上 AI CPU 带来的零 PCIe 往返优势。"
+    },
+    {
+      "id": "K2",
+      "name": "AI CPU 双发射通道与符号寻址分流",
+      "summary": "掌握常规 StarsV2 硬件提交队列路径与 AI CPU 专用流直驱路径的差异，以及 Host AI CPU（直用 SVM 地址）与 Device AI CPU（查装设备侧 SO/Kernel 符号址）的分流机制。"
+    },
+    {
+      "id": "K3",
+      "name": "esched 事件驱动绑核线程池调度",
+      "summary": "掌握 aicpu_sched 按物理核数 1:1 创建绑核工作线程、向片上事件调度器（esched）订阅 6 类核心事件位图，并依托信号量同步拉起全员就绪的初始化架构。"
+    },
+    {
+      "id": "K4",
+      "name": "Sharder 非阻塞多核分片与防死锁机制",
+      "summary": "掌握 Sharder 以 2×核数为上限的二次向上取整均衡切分算法、闭包队列派发，以及调用线程通过主动工作协助（Work-Helping）避免线程池死锁并配合信号量汇合的精巧设计。"
+    },
+    {
+      "id": "K5",
+      "name": "片上模型下沉队列闭环与优先级仲裁",
+      "summary": "掌握片上模型管理器如何通过拉取模式队列、非空/非满事件驱动、片上 HCCL 初始化与单调升级的 PID/事件优先级规则，实现端到端零 Host 往返执行。"
+    },
+    {
+      "id": "K6",
+      "name": "SVM 兄弟进程组零拷贝与 seccomp 沙箱",
+      "summary": "掌握跨进程共享虚拟内存（SVM）兄弟组绑定消除设备与 AI CPU 间数据搬运的原理，以及通过 Linux seccomp 系统调用白名单隔离第三方自定义算子的安全底线。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "第一板块 · 异构卸载痛点与双发射通道",
+      "title": "一、为什么昇腾芯片内部要内置通用 AI CPU 集群？——非规整算子卸载与双路发射",
+      "k_ids": [
+        "K1",
+        "K2"
+      ],
+      "body_html": "<p>达芬奇架构的 AI Core（AIC 矩阵核与 AIV 向量核）为了把每一平方毫米硅片的算力密度压榨到极致，采用了高度规整的宽向量与大脉动阵列微架构。这种设计在面对稠密矩阵乘、卷积与规整逐元素运算时所向披靡，但在面对大模型与现代深度学习管线中无处不在的<strong>非规整控制流算子</strong>时却会束手束脚——例如：充满深层嵌套条件分支与指针跳转的动态路由算子、输出尺寸在运行期才能确定的变长张量过滤（如非极大值抑制、动态掩码筛选）、随机游走/离散分布采样、复杂稀疏哈希查表、字符串/图像处理，以及分布式嵌入表与同步事件控制面逻辑。</p><p>如果把这类非规整算子硬塞进 AI Core 执行，不仅硬件指令发射流水线会被频繁的分支跳转打得支离破碎、算力利用率跌至个位数，甚至因为缺乏通用操作系统动态库支持与灵活堆管理而根本无法表达；反之，如果把这类算子退回<strong>宿主服务器 CPU（Host CPU）</strong>去执行，则必须先触发流同步等待上游 AI Core 完成，再经 PCIe 总线把中间张量拷贝到宿主内存（D2H），等宿主 CPU 算完后再拷回设备 HBM（H2D）并重新发射后续核函数——单次跨 PCIe 折返就会制造 <strong>80 至 300 微秒</strong> 的惨烈停顿气泡！</p><p>华为昇腾给出的破局之道极具前瞻性：<strong>直接在 NPU 芯片硅片内部集成一组多核通用标量处理器——AI CPU 集群</strong>（典型配置为 8 至 16 颗高性能 ARM 通用标量核），与 AI Core 共享同一片片外 HBM 显存与高速片上互联，并构建了专职的片上运行时调度子系统（<code>aicpu_sched</code>）。这样一来，当计算图流转到非规整算子时，张量数据原地不动留在 HBM 中，片上调度器只需几微秒便可唤醒片上 AI CPU 集群接手处理，算完后原地通知下游 AI Core 接力，彻底实现<strong>“零 Host 往返、零 PCIe 搬运”</strong>！</p><div class=\"tb-table-wrap\"><table class=\"tb-table\"><thead><tr><th>执行承载方案</th><th>分支与动态形状适配</th><th>数据迁移与控制面往返</th><th>典型触发延迟</th><th>适用负载特征</th></tr></thead><tbody><tr><td><strong>AI Core 硬跑</strong></td><td>极差（宽向量/脉动阵列遇分支严重空转）</td><td>数据留片上，但难以表达复杂标量逻辑</td><td>亚微秒 ~ 微秒级</td><td>规整稠密矩阵乘、规则向量融合算子</td></tr><tr><td><strong>退回 Host CPU</strong></td><td>极强（完整通用核与 OS 生态）</td><td>必须同步流 + 经 PCIe 执行 D2H/H2D 双向搬运</td><td>80 ~ 300+ 微秒</td><td>仅限离线预处理或单次耗时超毫秒级的重型任务</td></tr><tr><td><strong>片上 AI CPU 卸载</strong></td><td>极强（多核通用标量核 + 动态库支持）</td><td>共享片上 HBM / SVM，零 PCIe 搬运与零宿主同步</td><td>数微秒级</td><td>动态形状推导、稀疏检索、Top-K/随机采样、片上控制流</td></tr></tbody></table></div><p>在运行时的任务发射入口（StarsV2 发射层），针对不同的部署形态，AI CPU 算子划分出清晰的<strong>双通道发射路径与符号寻址分流</strong>：</p><ul><li><strong>常规流 StarsV2 硬件队列路径：</strong>当业务把 AI CPU 算子与 AI Core 算子混合提交到同一条常规流时，运行时加流锁保护、兼容 ACLGraph 图捕获分配任务槽，优先使用片上参数池装载参数，将算子封装为标准硬件任务项送入 StarsV2 提交队列。只有当前序 AI Core 任务全部完成后，Stars 才严格保序地向片上事件调度器派发该 AI CPU 任务，彻底免除宿主侧人工插同步屏障。</li><li><strong>AI CPU 专用流直驱路径：</strong>若流在创建时显式打上了 AI CPU 专用流标记，运行时便绕过常规 Stars 硬件提交队列，直接调用片上处理通道下发任务，把控制面包装开销压缩到极限。</li><li><strong>Host AI CPU 与 Device AI CPU 符号地址分流：</strong>对于开启了宿主侧 AI CPU 标志的算子，运行时直接使用图引擎（GE）传入的共享虚拟内存（SVM）指针传递动态库名与核函数名；而对于运行在芯片片上的 Device AI CPU 算子，运行时必须先通过设备参数加载器查询或映射出动态库名与核函数名对应的设备侧内存地址，再写入任务描述符，确保片上进程能够直接寻址并加载目标算子符号。</li></ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "第二板块 · 片上事件驱动与安全沙箱",
+      "title": "二、aicpu_sched 架构解剖：绑核事件线程池、SVM 兄弟组共享与 seccomp 安全沙箱",
+      "k_ids": [
+        "K3",
+        "K6"
+      ],
+      "body_html": "<p>片上 AI CPU 调度进程（<code>aicpu_sched</code>，包含系统内置模型调度与用户自定义算子调度两大守护服务）运行在昇腾芯片片上操作系统中，它的核心使命是以极低延迟承接来自 Stars 硬件或 FFTS+ 引擎派发的海量异步算子，并在严格安全隔离的前提下榨干多颗片上标量核的吞吐。</p><p>整个调度子系统的初始化与运转遵循四道严密的工程设计：</p><ol><li><strong>1 : 1 物理绑核工作线程池：</strong>启动时，线程池管理器向底层驱动查询当前分配给本设备的 AI CPU 物理核总数，为每一颗核精确创建 1 条常驻工作线程，并立即调用核亲和绑定接口将该线程死锁在对应的物理核上，消除操作系统跨核迁移引发的一级/二级指令数据缓存冷启动抖动。主控线程通过与核数相等的信号量数组严密等待：只有当所有工作线程完成上下文绑定、事件订阅、绑核与安全策略安装后逐一发回就绪信号，调度服务才对外宣告启动成功。</li><li><strong>基于片上事件调度器（esched）的 6 类事件位图订阅：</strong>片上工作线程绝不使用消耗空转电力的死循环轮询，而是通过驱动接口向芯片片上<strong>事件调度器（Event Scheduler，简称 esched）</strong>一次性订阅包含 6 大事件比特位的事件掩码——涵盖常规 TS/HWTS 算子事件、FFTS+ 子图回调事件、AI CPU 通用消息事件、TS 控制消息事件、Sharder 多核分片子任务事件以及随机核事件。随后工作线程进入事件消费主循环，任一类硬件或软件事件抵达时由 esched 精准唤醒空闲核心即刻执行。</li><li><strong>跨进程 SVM 兄弟组零拷贝内存绑定：</strong>在 PCIe 主从协作进程模式下，用户业务进程运行在宿主服务器 x86/ARM 主机上，而自定义 AI CPU 调度进程运行在 NPU 芯片内部，二者属于跨物理主机的不同进程。为了避免 AI CPU 访问张量时还要做繁琐的地址翻译与数据拷贝，调度进程启动时会主动调用驱动的<strong>兄弟进程内存绑定接口</strong>，将宿主进程号（Host PID）、片上调度进程号与虚拟算力切分编号（VF ID）绑定至同一个<strong>共享虚拟内存（SVM）兄弟组</strong>（在关闭安全校验模式下甚至可启用无分配权限的只读/受限共享组）。绑定成功后，宿主分配的张量虚拟地址在片上 AI CPU 眼中完全一致，直接解引用指针即可读写 HBM，彻底实现零拷贝协同！</li><li><strong>Linux seccomp 系统调用白名单沙箱隔离：</strong>AI CPU 调度进程支持动态加载用户编译的第三方自定义 C++ 算子动态库（.so）。如果不加任何限制，一个带有缺陷甚至恶意的自定义算子可以直接在芯片内部调用非法网络套接字、派生子进程或破坏片上系统文件，危及整张加速卡的多租户安全。为此，每一条工作线程在正式进入事件循环前，都必须执行<strong>安全计算沙箱初始化（SecureCompute）</strong>：利用 Linux 内核的 <strong>seccomp</strong> 机制构建严格的系统调用白名单（仅放行内存映射、互斥锁、文件读取、休眠、获取核号与随机数等三十余个基础计算所需调用，并可选加载运维配置的扩展白名单文件），其余一切未授权系统调用在内核入口即刻被拒绝，从操作系统内核态筑牢芯片内部的多租户安全防线。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 920 410\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"AI CPU 事件驱动调度子系统、SVM 兄弟组共享与 seccomp 沙箱全景图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"394\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">昇腾片上 AI CPU 异构调度子系统（aicpu_sched）全链路事件驱动架构</text>\n\n  <!-- Left: Stars + Event Scheduler (esched) -->\n  <rect x=\"24\" y=\"56\" width=\"234\" height=\"148\" rx=\"10\" fill=\"rgba(109,40,217,0.07)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"141\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">硬件提交与双路发射入口</text>\n  <rect x=\"40\" y=\"94\" width=\"202\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"141\" y=\"114\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">常规流：StarsV2 SQE 派发</text>\n  <text x=\"141\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">参数池 + SO/Kernel 设备址</text>\n  <rect x=\"40\" y=\"148\" width=\"202\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"141\" y=\"168\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">AI CPU 专用流：直驱下沉</text>\n  <text x=\"141\" y=\"186\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">零 Stars 绕行 · 低延迟触发</text>\n\n  <!-- esched Box -->\n  <rect x=\"24\" y=\"228\" width=\"234\" height=\"152\" rx=\"10\" fill=\"rgba(217,119,6,0.08)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"141\" y=\"252\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">片上事件调度器（esched）</text>\n  <text x=\"141\" y=\"276\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按 6 类事件位图路由投递：</text>\n  <text x=\"141\" y=\"298\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">TS/HWTS 核 · FFTS+ 消息</text>\n  <text x=\"141\" y=\"318\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Sharder 分片 · 随机核事件</text>\n  <text x=\"141\" y=\"338\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">AI CPU 消息 · 队列非空/非满</text>\n  <text x=\"141\" y=\"362\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">支持 PID 级与事件级优先级</text>\n\n  <line x1=\"141\" y1=\"204\" x2=\"141\" y2=\"224\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle: AI CPU Worker ThreadPool -->\n  <rect x=\"294\" y=\"56\" width=\"332\" height=\"324\" rx=\"10\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">片上 AI CPU 绑核工作线程池（1 线程 : 1 物理核）</text>\n\n  <rect x=\"312\" y=\"96\" width=\"144\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"384\" y=\"118\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Worker #0（绑核 0）</text>\n  <text x=\"384\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">订阅 6 类事件位图</text>\n  <text x=\"384\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">加载 seccomp 白名单</text>\n\n  <rect x=\"468\" y=\"96\" width=\"140\" height=\"72\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"538\" y=\"118\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Worker #1..N-1</text>\n  <text x=\"538\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">独立绑核防迁移</text>\n  <text x=\"538\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">常驻事件消费循环</text>\n\n  <!-- Seccomp Sandbox -->\n  <rect x=\"312\" y=\"184\" width=\"296\" height=\"82\" rx=\"8\" fill=\"rgba(239,68,68,0.07)\" stroke=\"var(--error)\"/>\n  <text x=\"460\" y=\"206\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">安全计算沙箱（Linux seccomp 系统调用白名单）</text>\n  <text x=\"460\" y=\"228\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">仅放行内存映射、互斥锁、时钟与基础 I/O</text>\n  <text x=\"460\" y=\"248\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">拦截越权网络/进程调用 · 隔离自定义第三方算子</text>\n\n  <!-- Sharder & Model Manager -->\n  <rect x=\"312\" y=\"282\" width=\"296\" height=\"82\" rx=\"8\" fill=\"rgba(109,40,217,0.08)\" stroke=\"var(--primary)\"/>\n  <text x=\"460\" y=\"304\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">片上两大核心执行引擎</text>\n  <text x=\"460\" y=\"326\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. SharderNonBlock：多核动态分片并行加速</text>\n  <text x=\"460\" y=\"348\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. AicpuModelManager：片上模型拉取队列闭环</text>\n\n  <line x1=\"258\" y1=\"300\" x2=\"290\" y2=\"300\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n  <path d=\"M 258 264 L 278 264 L 278 132 L 290 132\" fill=\"none\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Right: SVM Memory Sharing & Zero Host Round-Trip -->\n  <rect x=\"656\" y=\"56\" width=\"240\" height=\"324\" rx=\"10\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"776\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">零 Host 往返内存与计算协同</text>\n\n  <rect x=\"672\" y=\"96\" width=\"208\" height=\"88\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"776\" y=\"118\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">SVM 兄弟进程组绑定</text>\n  <text x=\"776\" y=\"140\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">绑定宿主 PID 与片上进程</text>\n  <text x=\"776\" y=\"160\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">统一虚拟地址 · 零拷贝直读 HBM</text>\n\n  <rect x=\"672\" y=\"200\" width=\"208\" height=\"78\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"776\" y=\"222\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">直驱下游 AI Core / HCCL</text>\n  <text x=\"776\" y=\"244\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">输出动态形状/路由索引</text>\n  <text x=\"776\" y=\"264\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">片上唤醒后续矩阵与通信</text>\n\n  <rect x=\"672\" y=\"294\" width=\"208\" height=\"70\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\"/>\n  <text x=\"776\" y=\"318\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">彻底免除 PCIe 折返</text>\n  <text x=\"776\" y=\"342\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">延迟从百微秒压至数微秒</text>\n\n  <line x1=\"626\" y1=\"140\" x2=\"668\" y2=\"140\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"626\" y1=\"240\" x2=\"668\" y2=\"240\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n</svg>",
+      "svg_caption": "图 10.3-1：aicpu_sched 片上事件驱动调度全景——Stars/esched 路由、1:1 绑核线程池、seccomp 安全沙箱与跨进程 SVM 兄弟组零拷贝协同。"
+    },
+    {
+      "badge": "第三板块 · Sharder 多核分片与防死锁",
+      "title": "三、Sharder 非阻塞多核分片引擎：2×核数切分与“工作协助（Work-Helping）”防死锁",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "<p>单个 AI CPU 算子被 esched 路由到 1 条工作线程上启动后，如果待处理的数据规模较大（例如数十万维的词表采样、大批量稀疏索引排序或图像解码），仅靠这一颗标量核单枪匹马串行计算会成为整张计算图的慢腿。但如果允许算子开发者在核函数内部随意创建和销毁原生线程，不仅线程创建开销巨大，更会因为几十个线程争抢几颗物理核导致灾难性的上下文切换风暴。</p><p>为此，开源 CANN 在 <code>aicpu_sched</code> 中打造了专职的多核并行切分框架——<strong>非阻塞分片调度器（SharderNonBlock）</strong>。它向算子暴露简洁的并行循环接口（传入总元素量、每单位最小粒度以及处理区间的回调函数），并在底层巧妙地解决了“负载均衡切分”与“线程池防死锁”两大经典并发系统难题：</p><ul><li><strong>2×核数上限与二次向上取整均衡切分算法：</strong>分片并非越多越好——分片过细会让事件提交开销反超计算本身；分片过少（例如仅等于核数）则一旦某个核被其他系统中断短暂拖慢，就会产生严重长尾拖尾。Sharder 将最大允许分片数精准锚定为<strong>物理 AI CPU 核数的 2 倍</strong>（<code>maxShardNum = 2 × 核数</code>）。切分过程采用极为精妙的<strong>两次向上取整</strong>：先按单单位粒度估算初值并与 <code>2 × 核数</code> 取较小值得到上限片数，再用总元素量除以该片数向上取整反算出均衡的每片块长，最后再用总元素量除以该块长做第二次向上取整得出最终实际分片数。如果最终算出只需 1 片，或者系统只有单核，则直接原地调用回调函数，彻底省去事件队列开销！举个源码注释中的经典例子：当总量为 118、最小粒度为 2、AI CPU 为 13 核时，最大上限 26 片，反算块长 = ceil(118 / 26) = 5，第二次取整得真实片数 = ceil(118 / 5) = 24 片（前 23 片各 5 项、末片 3 项），既避免了最后 2 个空分片事件浪费，又保证了极高的负载均衡度。</li><li><strong>闭包入队与批量事件派发：</strong>确定分片数后，Sharder 分配唯一递增的并行批次编号，在局部栈上初始化一个剩余分片原子计数器（初值等于分片数）与一个局部同步信号量（初值 0），然后把每个分片区间打包成捕获该计数器与信号量的闭包函数，批量压入按批次编号索引的任务队列，并向片上 esched 提交分片核事件，唤醒其余空闲的 AI CPU 工作线程并发领跑。每个闭包内部还包裹了异常捕获逻辑，确保即便用户算子逻辑抛出异常也能正常释放信号量，绝不拖垮整个片上多线程服务。</li><li><strong>核心杀手锏——“工作协助（Work-Helping）”杜绝线程池死锁：</strong>这是并发运行时设计中最容易踩坑、也最见功力的地方！试想：全芯片共有 8 颗 AI CPU 核，恰好有 8 个算子同时分别占住了全部 8 条工作线程，并且它们都调用了并行分片接口把子任务塞进共享队列。如果发起分片的线程提交完事件后傻傻地直接阻塞在信号量上等待其他线程帮它执行，那么 8 条线程全部陷入永久阻塞、没有任何一条空闲线程能去消费队列——<strong>整个芯片 AI CPU 集群瞬间发生彻底死锁！</strong>SharderNonBlock 的解决方式堪称教科书典范：发起者线程提交完分片事件后，<strong>绝不立即阻塞等待信号量</strong>，而是第一时间进入自参与执行循环（<code>DoTaskItself</code>），自己主动从分片队列中拉取并消化分片，直到待领分片原子计数器归零！只有确认所有分片都已被自己或其他空闲核领走后，发起者线程才执行与分片数相等次数的信号量等待，确保正在其他核上运行的最后几个分片彻底计算落盘后再安全返回。这种“先共同抢干、再汇合收尾”的非阻塞工作协助设计，既彻底根治了嵌套或高并发下的线程池死锁，又避免了发起者核心的算力闲置。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 920 350\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"SharderNonBlock 多核均衡分片与 Work-Helping 防死锁执行流程图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"334\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">SharderNonBlock 多核分片引擎：2×核数切分与“工作协助（Work-Helping）”防死锁机制</text>\n\n  <!-- Step 1: CeilMultiple Balance -->\n  <rect x=\"24\" y=\"58\" width=\"202\" height=\"126\" rx=\"8\" fill=\"rgba(109,40,217,0.08)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"125\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. 均衡切分计算</text>\n  <text x=\"125\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">上限 = 2 × AI CPU 核数</text>\n  <text x=\"125\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">二次向上取整均衡块长</text>\n  <text x=\"125\" y=\"150\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">若分片数=1 则原地直跑</text>\n  <text x=\"125\" y=\"170\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">避免细碎事件调度风暴</text>\n\n  <line x1=\"226\" y1=\"120\" x2=\"262\" y2=\"120\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2: Closure Queue + Event Submit -->\n  <rect x=\"268\" y=\"58\" width=\"212\" height=\"126\" rx=\"8\" fill=\"rgba(217,119,6,0.08)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"374\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">2. 闭包入队与事件提交</text>\n  <text x=\"374\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">区间 [start, limit) 打包闭包</text>\n  <text x=\"374\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按 parallelId 批量入映射队</text>\n  <text x=\"374\" y=\"150\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">向 esched 发分片事件</text>\n  <text x=\"374\" y=\"170\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">唤醒其余空闲 AI CPU 核</text>\n\n  <line x1=\"480\" y1=\"120\" x2=\"516\" y2=\"120\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <!-- Step 3: Work-Helping (Critical Anti-Deadlock) -->\n  <rect x=\"522\" y=\"58\" width=\"204\" height=\"126\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"624\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">3. 调用核自参与执行</text>\n  <text x=\"624\" y=\"106\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">绝不干等信号量（防死锁）</text>\n  <text x=\"624\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">循环从共享队列领分片</text>\n  <text x=\"624\" y=\"150\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">直至剩余计数原子归零</text>\n  <text x=\"624\" y=\"170\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">全核满载 · 无空等浪费</text>\n\n  <line x1=\"726\" y1=\"120\" x2=\"758\" y2=\"120\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 4: Sem Join -->\n  <rect x=\"764\" y=\"58\" width=\"132\" height=\"126\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"830\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">4. 信号量汇合</text>\n  <text x=\"830\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">每片完 post 1</text>\n  <text x=\"830\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">等待满 N 次</text>\n  <text x=\"830\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">销毁并收束</text>\n\n  <!-- Bottom comparison box: Why Work-Helping prevents Deadlock -->\n  <rect x=\"24\" y=\"206\" width=\"872\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"460\" y=\"232\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">为什么“调用核自参与执行（Work-Helping）”是多线程池防死锁的命门？</text>\n  <rect x=\"42\" y=\"246\" width=\"406\" height=\"62\" rx=\"6\" fill=\"rgba(239,68,68,0.07)\" stroke=\"var(--error)\"/>\n  <text x=\"245\" y=\"268\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">若采用传统阻塞等待（反例）</text>\n  <text x=\"245\" y=\"292\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">8 个核同时发起分片并全部阻塞等信号量 → 无人领任务 → 彻底死锁！</text>\n\n  <rect x=\"472\" y=\"246\" width=\"406\" height=\"62\" rx=\"6\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\"/>\n  <text x=\"675\" y=\"268\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">SharderNonBlock 非阻塞工作协助（正解）</text>\n  <text x=\"675\" y=\"292\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">即使其余核全忙，调用线程自身仍不断拉取并消化分片 → 永不死锁！</text>\n</svg>",
+      "svg_caption": "图 10.3-2：SharderNonBlock 基于 2×核数的均衡分片流程，以及“调用核主动工作协助（Work-Helping）+ 信号量两阶段汇合”彻底根治死锁的并发机制。"
+    },
+    {
+      "badge": "第四板块 · 片上模型下沉闭环",
+      "title": "四、片上模型下沉与事件驱动队列：AicpuModelManager 如何彻底实现零 Host 往返？",
+      "k_ids": [
+        "K5"
+      ],
+      "body_html": "<p>除了作为单算子卸载引擎协助 AI Core 处理非规整控制流之外，<code>aicpu_sched</code> 还承担着另一项重量级使命——通过片上<strong>模型管理器（AicpuModelManager）</strong>直接在芯片内部托管整个下沉模型的输入输出驱动与异步流水闭环，使整条推理或推荐检索链路在运行期完全摆脱宿主 CPU 的逐请求轮询！</p><p>在静态图整体下沉或数据流式服务（例如超大规模推荐系统的实时 Embedding 查表与在线推理）中，传统架构要求宿主进程不断把请求塞入队列、轮询设备状态、再把结果拷出。而在片上模型下沉模式下，模型加载阶段便会将该模型涉及的流信息、任务列表、动态张量描述（通过类型-长度-值 TLV 格式解析形状与数据类型）以及输入输出消息队列配置一次性下沉到片上 AI CPU 侧。随后，AicpuModelManager 完成三项关键配置，彻底构筑起芯片内部的自治闭环：</p><ol><li><strong>输入队列拉取模式与“空→非空”事件驱动：</strong>当模型绑定了设备侧输入消息队列时，管理器通过底层驱动接口将该输入队列的工作模式设定为<strong>拉取模式（Pull Mode）</strong>，并向片上事件调度器订阅该队列的<strong>“队列由空变非空”事件</strong>。平时无请求到达时，片上模型线程完全零 CPU 占用静默待命；一旦前端数据流（例如网卡 DMA、另一颗芯片或预处理引擎）往该输入队列写入新请求，硬件/驱动立即发出非空事件精准唤醒片上 AI CPU 线程拉取数据并触发整张下沉模型计算。</li><li><strong>输出队列“满→非满”背压恢复机制：</strong>同理，针对模型绑定的输出消息队列，管理器订阅其<strong>“队列由满变非满”事件</strong>。当下游消费缓慢导致输出队列积压写满时，片上执行器自动进入背压暂停，防止盲目覆盖或自旋空耗；一旦下游取走数据腾出空位，非满事件瞬间恢复片上流水线运转。</li><li><strong>片上 HCCL 通信自初始化与单调升级优先级仲裁：</strong>对于涉及跨卡分布式查表（Embedding 模型类型）或跨卡同步事件（SyncEvent 模型类型）的下沉模型，AicpuModelManager 甚至无需借助宿主 CPU 中转，直接在片上按引用计数按需加载 HCCL 动态库并初始化片上集合通信域，待模型卸载引用归零时安全析构并卸载库文件。同时，针对多模型共享同一颗芯片的场景，管理器支持通过校验头合法的消息配置<strong>进程级（PID）优先级与事件级优先级</strong>（覆盖队列非空与非满两类核心事件），且遵循严格的<strong>单调只升不降原则</strong>：只有当新下发模型的优先级高于当前设备已生效的最高优先级（数值更小代表优先级更高）时，才向 esched 驱动下发提权设置，防止后来加载的低优先级后台任务意外拉低高优先级在线推理业务的响应 SLA。</li></ol>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "第五板块 · 跨平台对比与工程定量法则",
+      "title": "五、昇腾片上 AI CPU 卸载 vs NVIDIA CUDA 控制面方案及工程选型定量法则",
+      "k_ids": [
+        "K1",
+        "K4",
+        "K6"
+      ],
+      "body_html": "<p>把昇腾的片上 AI CPU 异构调度体系与 NVIDIA CUDA 生态放在同一张标尺上横向对比，能够帮我们瞬间看穿两大技术阵营在异构控制面上的核心设计哲学分野：</p><ul><li><strong>NVIDIA CUDA 路径：</strong>由于标准数据中心 GPU（如 A100/H100）芯片硅片内<strong>不包含面向用户算子的通用标量 CPU 集群</strong>（片上 GSP 处理器仅服务于闭源内核驱动控制面，不运行用户算子），面对复杂非规整算子，CUDA 工程师主要有两条路：要么在流上插入主机回调（LaunchHostFunc）或同步回退到宿主 x86 CPU（代价是昂贵的 PCIe 往返与全局流停顿，唯有 Grace-Hopper 借助 NVLink-C2C 一致性互联才能显著压低往返延迟）；要么硬写成极复杂的单线程束 GPU 核函数并辅以 CUDA Graph 条件节点（IF/WHILE）在设备侧消化，但遇到复杂动态内存结构或三方 C++ 生态库时仍难以直接复用。</li><li><strong>华为昇腾路径：</strong>依托芯片片上原生集成的多核 ARM AI CPU 集群 + <code>aicpu_sched</code> + <code>SharderNonBlock</code> + SVM 兄弟组零拷贝，直接在加速器内部开辟了“通用标量算子特区”。所有充满复杂分支、动态输出形状与现成 C++ 算法的非规整逻辑都能原生编译运行在片上 AI CPU 上，延迟比退回 Host CPU 低一个量级以上，同时又完全保留了 AI Core 对稠密矩阵和规整向量的纯粹高密度优势。</li></ul><p>在生产级昇腾算子与大模型调度工程实践中，关于是否启用片上 AI CPU 卸载以及如何调优 Sharder 分片粒度，可遵循以下三条定量黄金法则：</p><ol><li><strong>AI Core 优先、AI CPU 兜底法则：</strong>切忌因为 AI CPU 编程方便就把本可规整向量化的逐元素算子扔给 AI CPU！片上 AI CPU 的绝对浮点吞吐与 HBM 访存带宽远低于 48 颗 AIV 核；只有当算子存在重度不可预测分支、动态变长输出或强标量依赖，导致在 AIV 上向量化效率极低时，AI CPU 卸载才能带来正向收益。</li><li><strong>Sharder 粒度门槛法则：</strong>调用并行分片时，单个分片的纯计算耗时必须显著大于一次片上 esched 事件投递与唤醒开销（通常建议单分片计算耗时至少达到 15~30 微秒以上）。因此合理设置 <code>perUnitSize</code> 最小分片粒度至关重要——若数据总量很小，让二次取整自然回落至 <code>shardNum = 1</code> 在当前线程直跑，往往比强行拆片快得多。</li><li><strong>安全沙箱与自定义白名单合规法则：</strong>开发第三方自定义 AI CPU 算子时，必须确保算子逻辑纯净（不发起网络通信、不创建外部子进程、不越界操作文件系统），严禁在生产环境为了图省事全局关闭安全校验，确需额外安全系统调用时应通过标准运维白名单机制受控审批放行。</li></ol>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "非规整算子片上 AI CPU 卸载、Sharder 分片与防死锁推演沙盘",
+    "subtitle": "以大模型推理中“动态词表过滤 + Top-K 采样”算子为例，5 步追踪数据如何零拷贝留在 HBM 中，由片上 AI CPU 多核分片并行消化并驱动下游接力。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 双路入队触发",
+        "title": "AI Core 写完 Logits，StarsV2 保序派发片上 AI CPU 算子",
+        "desc": "上游 AI Core 核将大词表 Logits 原位写入 HBM。紧随其后的动态采样算子通过 StarsV2 常规流完成符号地址解析与参数池装载，由 Stars 硬件保序投递至片上 esched。",
+        "metrics": [
+          {
+            "label": "PCIe 数据拷贝",
+            "value": "0 字节（原地留 HBM）",
+            "tone": "success"
+          },
+          {
+            "label": "符号解析方式",
+            "value": "SO/Kernel 设备址",
+            "tone": "primary"
+          },
+          {
+            "label": "AI CPU 队列状态",
+            "value": "事件已入 esched",
+            "tone": "warning"
+          },
+          {
+            "label": "Host CPU 状态",
+            "value": "零同步等待",
+            "tone": "success"
+          }
+        ],
+        "status_line": "控制流无缝交棒：无需同步回 Host CPU，片上事件调度器瞬时接管任务。",
+        "points": [
+          "在常规流上，AI CPU 任务与 AI Core 任务严格共用同一套 StarsV2 保序队列，天然满足数据依赖。",
+          "若任务运行在 AI CPU 专用流上，还可进一步跳过硬件 SQ 直驱片上处理路径。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤1：动态 Top-K 采样任务经 StarsV2 队列或片上流触发\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：非规整动态算子入队——StarsV2 查符号表并触发片上事件</text>\n\n  <rect x=\"24\" y=\"56\" width=\"268\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">AI Core 算完 Logits 写 HBM</text>\n  <text x=\"158\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">后续算子：动态词表筛选 + 随机采样</text>\n  <text x=\"158\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">充满分支跳转与变长输出形状</text>\n  <text x=\"158\" y=\"150\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">不回传 Host，交由片上 AI CPU 接管</text>\n\n  <line x1=\"292\" y1=\"110\" x2=\"342\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"348\" y=\"56\" width=\"268\" height=\"108\" rx=\"8\" fill=\"rgba(217,119,6,0.10)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"482\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">StarsV2 发射准备与事件路由</text>\n  <text x=\"482\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按 SO 名与 Kernel 名查设备符号址</text>\n  <text x=\"482\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">参数入片上参数池（免临时申请）</text>\n  <text x=\"482\" y=\"150\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">Stars 向 esched 投递任务事件</text>\n\n  <rect x=\"24\" y=\"186\" width=\"592\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"212\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">与传统 Host CPU 回退模式的对比</text>\n  <text x=\"320\" y=\"236\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">Host 回退：需同步流 → PCIe D2H 拷张量 → Host 算完再 H2D（单次折返 &gt; 100 微秒）</text>\n  <text x=\"320\" y=\"260\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">片上 AI CPU：数据原地不动留在 HBM，esched 片上中断耗时仅数微秒</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 绑核唤醒与沙箱",
+        "title": "esched 唤醒绑核 Worker，经 SVM 兄弟组零拷贝读取 HBM",
+        "desc": "esched 匹配到任务事件位图后立即唤醒绑定在物理核 0 的工作线程；该线程在 Linux seccomp 系统调用白名单沙箱保护下，依托已绑定的 SVM 兄弟组直接解引用 HBM 虚拟地址。",
+        "metrics": [
+          {
+            "label": "活跃 AI CPU 核",
+            "value": "Worker #0（已绑核）",
+            "tone": "success"
+          },
+          {
+            "label": "内存访问模式",
+            "value": "SVM 兄弟组零拷贝",
+            "tone": "primary"
+          },
+          {
+            "label": "安全沙箱状态",
+            "value": "seccomp 白名单生效",
+            "tone": "warning"
+          },
+          {
+            "label": "唤醒延迟",
+            "value": "数微秒级",
+            "tone": "success"
+          }
+        ],
+        "status_line": "就地安全执行：既享有零拷贝 HBM 直读低延迟，又被内核态 seccomp 严密限制系统调用权限。",
+        "points": [
+          "每个 AI CPU 工作线程启动时一次性订阅 6 类事件位图并绑核，运行期零跨核缓存颠簸。",
+          "SVM 兄弟组绑定把宿主进程地址空间安全映射到片上调度进程，彻底省去 D2H/H2D 搬运。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤2：esched 唤醒绑核 AI CPU 线程并经 SVM 零拷贝直读 HBM\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：esched 唤醒绑核 Worker → SVM 兄弟组零拷贝读取设备张量</text>\n\n  <rect x=\"24\" y=\"54\" width=\"176\" height=\"114\" rx=\"8\" fill=\"rgba(217,119,6,0.12)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"112\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">esched 事件调度</text>\n  <text x=\"112\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">匹配 6 类订阅掩码</text>\n  <text x=\"112\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按事件优先级排队</text>\n  <text x=\"112\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">唤醒空闲 Worker #0</text>\n\n  <line x1=\"200\" y1=\"110\" x2=\"236\" y2=\"110\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"242\" y=\"54\" width=\"184\" height=\"114\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"334\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">AI CPU Worker #0</text>\n  <text x=\"334\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">绑定物理 CPU 核 0</text>\n  <text x=\"334\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">受 seccomp 沙箱保护</text>\n  <text x=\"334\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">解析算子动态库入口</text>\n\n  <line x1=\"426\" y1=\"110\" x2=\"462\" y2=\"110\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"468\" y=\"54\" width=\"148\" height=\"114\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"542\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">共享 SVM HBM</text>\n  <text x=\"542\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">已绑定兄弟进程组</text>\n  <text x=\"542\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">直接解引用虚址</text>\n  <text x=\"542\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">0 字节额外搬运</text>\n\n  <rect x=\"24\" y=\"190\" width=\"592\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"320\" y=\"216\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">安全隔离底线：为何 Worker 启动时必须安装 seccomp 过滤器？</text>\n  <text x=\"320\" y=\"240\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">用户自定义 AI CPU 算子（.so）直接加载进片上进程运行，seccomp 白名单仅放行安全系统调用</text>\n  <text x=\"320\" y=\"262\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">任何非法提权、套接字或危险进程派生操作都会在内核入口被立即拒止并返回错误码</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · Sharder 均衡切分",
+        "title": "SharderNonBlock 按 2×核数上限二次取整切分 24 个均衡分片",
+        "desc": "算子内部调用并行循环接口（设总量 118、粒度 2、13 核）。Sharder 先以 2×13=26 为上限反算均衡块长 5，二次向上取整得真实 24 片，打包闭包入队并向 esched 广播分片事件。",
+        "metrics": [
+          {
+            "label": "分片上限（2×核）",
+            "value": "26 片（13 核）",
+            "tone": "primary"
+          },
+          {
+            "label": "二次取整结果",
+            "value": "24 片 × 5 单元",
+            "tone": "success"
+          },
+          {
+            "label": "待领分片计数器",
+            "value": "24（原子初值）",
+            "tone": "warning"
+          },
+          {
+            "label": "派发事件类型",
+            "value": "EVENT_SPLIT_KERNEL",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "精准切分完成：消除 2 个无意义的空分片事件，准备唤醒其余 12 颗片上标量核并发加速。",
+        "points": [
+          "若计算出的真实分片数为 1 或仅单核可用，Sharder 会直接原地直跑，避免白白付出事件派发开销。",
+          "每个分片闭包均内置异常捕获与信号量释放保护，防止用户算子抛错拖死整个并发池。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤3：SharderNonBlock 将大批量采样切分为 2×核数分片并发提交\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：Sharder 按“2×核数”上限均衡分片并向 esched 派发分片事件</text>\n\n  <rect x=\"24\" y=\"54\" width=\"246\" height=\"114\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"147\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">ParallelFor 切分算例</text>\n  <text x=\"147\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">总任务量 total = 118，核数 = 13</text>\n  <text x=\"147\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">分片上限 = 2 × 13 = 26 片</text>\n  <text x=\"147\" y=\"148\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">二次取整 → 24 片，每片 5 单元</text>\n\n  <line x1=\"270\" y1=\"110\" x2=\"314\" y2=\"110\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"320\" y=\"54\" width=\"296\" height=\"114\" rx=\"8\" fill=\"rgba(217,119,6,0.10)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"468\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">闭包队列 + 批量事件派发</text>\n  <text x=\"468\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">24 个 [start, limit) 闭包压入映射表</text>\n  <text x=\"468\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">原子计数器 cpuNumCounter 初值 = 24</text>\n  <text x=\"468\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">提交 EVENT_SPLIT_KERNEL 唤醒其余核</text>\n\n  <rect x=\"24\" y=\"190\" width=\"592\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"320\" y=\"216\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">为何要做“二次向上取整”而不是直接按最大分片数硬切？</text>\n  <text x=\"320\" y=\"240\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">若直接按 26 片硬切 118：ceil(118/26)=5，实际 23 片各 5 + 末片 3 = 24 片即可装完</text>\n  <text x=\"320\" y=\"262\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">二次取整消除 2 个空片事件派发，负载均衡度更高且事件开销更小</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 工作协助防死锁",
+        "title": "其余 12 核并发消费，发起者核立即进入 Work-Helping 自参与执行",
+        "desc": "提交完分片事件后，Worker #0 绝不原地干等信号量，而是立即进入 DoTaskItself 循环与其余 12 个被唤醒的核一同抢领并计算分片，彻底杜绝满池高并发死锁，待全部领完后通过信号量汇合。",
+        "metrics": [
+          {
+            "label": "全集群并发核",
+            "value": "13 / 13 满载并行",
+            "tone": "success"
+          },
+          {
+            "label": "线程池死锁风险",
+            "value": "0（工作协助免疫）",
+            "tone": "success"
+          },
+          {
+            "label": "两阶段汇合",
+            "value": "原子计数 + sem_wait",
+            "tone": "primary"
+          },
+          {
+            "label": "剩余未领分片",
+            "value": "24 → ... → 0",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "多核满载收束：原子计数归零后经 24 次信号量等待确认在途分片全部落盘。",
+        "points": [
+          "哪怕所有 13 个核同时发起嵌套分片，工作协助机制也能保证每条线程持续消费队列、永不死锁。",
+          "切记：待领计数器归零只表示任务已被全部领走，必须紧接信号量等待才能保证最后几片已计算完成。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤4：多核并行消化分片，调用线程执行 Work-Helping 防死锁\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：多核并发消费 + 调用核主动工作协助（DoTaskItself）防死锁</text>\n\n  <rect x=\"24\" y=\"54\" width=\"286\" height=\"114\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"167\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">发起者 Worker #0（工作协助）</text>\n  <text x=\"167\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">提交分片后绝不阻塞干等信号量</text>\n  <text x=\"167\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">进入 DoTaskItself 循环抢领分片</text>\n  <text x=\"167\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">捕获闭包内异常防打崩整个服务</text>\n\n  <rect x=\"330\" y=\"54\" width=\"286\" height=\"114\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"473\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">其余 AI CPU Worker #1..#12</text>\n  <text x=\"473\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">响应 EVENT_SPLIT_KERNEL 被唤醒</text>\n  <text x=\"473\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">并发 Pop 剩余分片闭包并计算</text>\n  <text x=\"473\" y=\"152\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">每完一片执行 sem_post 报到</text>\n\n  <rect x=\"24\" y=\"188\" width=\"592\" height=\"88\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"320\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">双重收敛机制：原子计数控抢领 + 信号量控同步</text>\n  <text x=\"320\" y=\"238\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. 剩余待领计数 cpuNumCounter 递减归零 → 结束抢领，退出 Work-Helping 循环</text>\n  <text x=\"320\" y=\"260\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. 连续执行 24 次 sem_wait → 确保正在其他核上执行的最后几片彻底落盘才返回</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 片上闭环接力",
+        "title": "结果原位落 HBM 驱动下游 AI Core，片上模型队列持续自治吞吐",
+        "desc": "动态采样输出与新形状原位写回 HBM，回报 Stars 立即接力下一层 AI Core 计算；在模型下沉场景下，AicpuModelManager 更通过 PULL 队列与非空/非满事件驱动实现全程零 Host 往返自治。",
+        "metrics": [
+          {
+            "label": "端到端 Host 往返",
+            "value": "0 次",
+            "tone": "success"
+          },
+          {
+            "label": "节省同步气泡",
+            "value": "节省 100~250 微秒",
+            "tone": "success"
+          },
+          {
+            "label": "队列驱动模式",
+            "value": "PULL + 非空/非满事件",
+            "tone": "primary"
+          },
+          {
+            "label": "优先级治理",
+            "value": "单调只升不降",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "片上异构闭环达成：AI Core 专注稠密算力，AI CPU 消化非规整控制流，宿主 CPU 彻底解放。",
+        "points": [
+          "AicpuModelManager 还能在片上直接初始化并管理 HCCL 通信域，免除跨卡查表模型的宿主控制面折返。",
+          "单调只升不降的 PID/事件优先级仲裁保障高优在线推理服务绝不被低优模型降级干扰。"
+        ],
+        "svg": "<svg viewBox=\"0 0 640 300\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"步骤5：片上模型拉取队列闭环与下游 AI Core 无缝接力\">\n  <rect x=\"6\" y=\"6\" width=\"628\" height=\"288\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"320\" y=\"30\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：结果原位写 HBM + 片上拉取消息队列闭环（全程零 Host 往返）</text>\n\n  <rect x=\"24\" y=\"54\" width=\"184\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"116\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">AI CPU 汇合收束</text>\n  <text x=\"116\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">采样结果原位落 HBM</text>\n  <text x=\"116\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">更新动态输出 Shape</text>\n  <text x=\"116\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">回报 Stars 完成事件</text>\n\n  <line x1=\"208\" y1=\"106\" x2=\"246\" y2=\"106\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"252\" y=\"54\" width=\"176\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"340\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">下游 AI Core / HCCL</text>\n  <text x=\"340\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">立即接力下步推理</text>\n  <text x=\"340\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">或片上 HCCL 同步</text>\n  <text x=\"340\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">零 PCIe 往返停顿</text>\n\n  <line x1=\"428\" y1=\"106\" x2=\"460\" y2=\"106\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"466\" y=\"54\" width=\"150\" height=\"106\" rx=\"8\" fill=\"rgba(217,119,6,0.10)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"541\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">片上模型消息队列</text>\n  <text x=\"541\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">输入队列 PULL 模式</text>\n  <text x=\"541\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">订阅非空/非满事件</text>\n  <text x=\"541\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">持续吞吐零宿主轮询</text>\n\n  <rect x=\"24\" y=\"186\" width=\"592\" height=\"90\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"320\" y=\"212\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">端到端闭环红利总结</text>\n  <text x=\"320\" y=\"236\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">高密度算力归 AI Core，不规则控制流与多核标量分片归片上 AI CPU，通信与队列全片上闭环</text>\n  <text x=\"320\" y=\"260\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">宿主 CPU 彻底摆脱非规整算子同步泥潭，释放为纯粹的高层编排与业务服务资源</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "下面把非规整算子双路径发射、片上事件驱动线程池、seccomp 安全沙箱、Sharder 非阻塞工作协助分片以及片上模型下沉队列闭环，一一锚定到华为开源 cann-runtime 的 4 个核心真实 C++ 源码文件。",
+    "dictionary": [
+      {
+        "concept": "StarsV2 AI CPU 双路发射入口",
+        "symbol": "StreamLaunchCpuKernel / StreamLaunchCpuKernelForAicpuStream",
+        "file": "cann-runtime/src/runtime/core/src/launch/aicpu_starsv2.cc",
+        "note": "区分 RT_STREAM_AICPU 专用流与常规 StarsV2 队列路径，完成参数池装载及 Host SVM 与 Device SO/Kernel 符号地址分流。"
+      },
+      {
+        "concept": "片上绑核工作线程池与 seccomp 沙箱",
+        "symbol": "ThreadPool::Work / ThreadPool::SecureCompute",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_cust_schedule/core/aicpusd_worker.cpp",
+        "note": "按核绑核、向 esched 订阅 6 类 EVENT_MASK 位图，并通过 Linux seccomp 白名单隔离第三方自定义算子。"
+      },
+      {
+        "concept": "跨进程 SVM 兄弟组零拷贝绑定",
+        "symbol": "ComputeProcess::Start / RegisterScheduleTask",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_cust_schedule/core/aicpusd_threads_process.cpp",
+        "note": "在 PCIe 进程模式下调用 halMemBindSibling 绑定宿主与片上 SVM 兄弟组，并将分片提交/拉取回调注册给 SharderNonBlock。"
+      },
+      {
+        "concept": "Sharder 2×核数均衡分片与工作协助",
+        "symbol": "SharderNonBlock::ParallelFor / ExecuteParallelFor / DoTaskItself",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_sharder/aicpu_sharder.cc",
+        "note": "实施二次 CeilMultiple 均衡分片、闭包入队，调用核进入 DoTaskItself 主动协助消费防死锁，并用 sem_wait 汇合。"
+      },
+      {
+        "concept": "片上模型拉取队列与事件订阅",
+        "symbol": "AicpuModelManager::ProcessModelConfigMsg",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_schedule/core/aicpusd_model_execute.cpp",
+        "note": "将输入消息队列设为 QUEUE_MODE_PULL 并订阅非空/非满事件，实现零 Host 往返的片上模型驱动闭环。"
+      },
+      {
+        "concept": "片上事件优先级单调升级仲裁",
+        "symbol": "AicpuModelManager::SetPidPriority / SetEventPriority",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_schedule/core/aicpusd_model_execute.cpp",
+        "note": "调用 halEschedSetPidPriority 与 halEschedSetEventPriority，严格按只升不降原则保障高优业务响应。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "1. StarsV2 AI CPU 发射",
+        "title": "StreamLaunchCpuKernel — 专用流分流、参数池与 Host/Device 符号寻址",
+        "file": "cann-runtime/src/runtime/core/src/launch/aicpu_starsv2.cc",
+        "lines": "L172-L251",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>同一套运行时接口必须同时兼容“混排在常规 AI Core 流中的 AI CPU 算子”（需保序走 Stars 队列并支持图捕获）与“AI CPU 专用流”（追求直驱低延迟），还要兼顾 Host 侧共享 SVM 算子与片上 Device 侧动态库算子的符号寻址差异。</p><p><strong>核心控制流：</strong>(1) 先检查流标志是否含 <code>RT_STREAM_AICPU</code>，命中则直接走专用流快速路径 <code>StreamLaunchCpuKernelForAicpuStream</code>；(2) 常规路径先校验流状态并评估是否启用参数池 <code>UseArgsPool</code>，加流锁分配任务槽并用 <code>ScopeGuard</code> 绑定全链路回滚器；(3) 装载参数后按标志判断是 Host AI CPU（直用 GE SVM 地址）还是 Device AI CPU（经 <code>GetKernelInfoDevAddr</code> 获取设备侧 SO 名与 Kernel 名地址）；(4) 区分自定义/内置 AI CPU 类型并经 <code>DavidSendTask</code> 提交硬件队列。</p>",
+        "code": "rtError_t StreamLaunchCpuKernel(const rtKernelLaunchNames_t * const launchNames, const uint32_t coreDim,\n    const rtArgsEx_t * const argsInfo, Stream * const stm, const uint32_t flag, const uint64_t timeout)\n{\n    ArgLoader * const devArgLdr = stm->Device_()->ArgLoader_();\n    const char_t * const launchSoName = launchNames->soName;\n    const char_t * const kernelName   = launchNames->kernelName;\n    // 分流 1：若为 AI CPU 专用流，直接绕过常规硬件 SQ 走片上直驱通道\n    if ((stm->Flags() & RT_STREAM_AICPU) != 0U) {\n        return StreamLaunchCpuKernelForAicpuStream(launchNames, coreDim, argsInfo, stm, flag);\n    }\n    DavidArgLoaderResult result = {nullptr, nullptr, nullptr, UINT32_MAX, nullptr, nullptr};\n    TaskInfo *kernelTask = nullptr;\n    uint32_t pos = 0xFFFFU;\n    Stream *dstStm = stm;\n    // 构造 RAII 异常回滚保护：任一环节失败自动回收参数、回退任务槽并释放流锁\n    std::function<void()> const errRecycle = [&result, &kernelTask, &stm, &pos, &dstStm]() {\n        StreamLaunchKernelRecycle(result, kernelTask, nullptr, stm);\n        TaskRollBack(dstStm, pos);\n        stm->StreamUnLock();\n    };\n    ERROR_RETURN_MSG_INNER(CheckTaskCanSend(stm), \"stream status invalid\");\n    bool useArgPool = UseArgsPool(static_cast<DavidStream *>(stm), argsInfo, false);\n\n    stm->StreamLock();\n    rtError_t error = AllocTaskInfoForCapture(&kernelTask, stm, pos, dstStm); // 兼容 ACLGraph 捕获\n    ScopeGuard tskErrRecycle(errRecycle);\n    ERROR_RETURN_MSG_INNER(error, \"Alloc task failed\");\n    SaveTaskCommonInfo(kernelTask, dstStm, pos);\n    AicpuTaskInit(kernelTask, static_cast<uint16_t>(coreDim), flag);\n    error = static_cast<DavidStream *>(dstStm)->LoadArgsInfo(argsInfo, useArgPool, &result);\n    ERROR_RETURN_MSG_INNER(error, \"Failed to load args\");\n    SetArgsAicpu(argsInfo, nullptr, kernelTask, &result);\n\n    // 分流 2：Host AI CPU 直接复用 GE 的 SVM 地址；Device AI CPU 需映射设备侧 SO/Kernel 符号地址\n    if (((flag & 0x30U) >> 0x4U) == KERNEL_HOST_AICPU_FLAG) {\n        SetNameArgs(kernelTask, static_cast<const void *>(launchSoName), static_cast<const void *>(kernelName));\n    } else {\n        void *soNameAddr = nullptr, *kernelNameAddr = nullptr;\n        if (launchSoName != nullptr) {\n            error = devArgLdr->GetKernelInfoDevAddr(launchSoName, KernelInfoType::SO_NAME, &soNameAddr);\n            ERROR_RETURN_MSG_INNER(error, \"Get SO device addr failed\");\n        }\n        if (kernelName != nullptr) {\n            error = devArgLdr->GetKernelInfoDevAddr(kernelName, KernelInfoType::KERNEL_NAME, &kernelNameAddr);\n            ERROR_RETURN_MSG_INNER(error, \"Get kernel device addr failed\");\n        }\n        SetNameArgs(kernelTask, soNameAddr, kernelNameAddr);\n    }\n    AicpuTaskInfo *aicpuTask = &(kernelTask->u.aicpuTaskInfo);\n    aicpuTask->aicpuKernelType = ((flag & RT_KERNEL_CUSTOM_AICPU) != 0U) ?\n                                 TS_AICPU_KERNEL_CUSTOM_AICPU : TS_AICPU_KERNEL_AICPU;\n    aicpuTask->timeout = timeout;\n    error = DavidSendTask(kernelTask, dstStm); // 保序写入 StarsV2 提交队列\n    ERROR_RETURN_MSG_INNER(error, \"Submit task failed\");\n    tskErrRecycle.ReleaseGuard(); // 提交成功，解除回滚守卫\n    stm->StreamUnLock();\n    return SubmitTaskPostProc(dstStm, pos);\n}"
+      },
+      {
+        "tab_label": "2. 绑核工作线程与 seccomp",
+        "title": "ThreadPool::Work & SecureCompute — 6 类事件位图订阅与系统调用白名单",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_cust_schedule/core/aicpusd_worker.cpp",
+        "lines": "L31-L39, L173-L279",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>片上 AI CPU 调度线程既要以微秒级响应 Stars、FFTS+、Sharder 等 6 类异构事件并避免跨核迁移开销，又要加载第三方自定义算子动态库，存在严重的安全越权隐患。</p><p><strong>核心控制流：</strong>(1) 顶部定义 <code>EVENT_MASK</code> 汇总 6 大片上事件比特位；(2) 每个工作线程进入 <code>ThreadPool::Work</code> 后先绑定设备/Host PID/VF 上下文，随即调用 <code>halEschedSubscribeEvent</code> 向片上事件调度器订阅全部 6 类事件；(3) 调用 <code>SetAffinity</code> 将线程固定在对应物理核上；(4) 调用 <code>SecureCompute</code> 使用 <code>seccomp_init(SCMP_ACT_ERRNO(1U))</code> 默认拒绝一切未授权系统调用，仅放行基础内存/锁/文件白名单并加载扩展白名单；(5) 最后通过 <code>PostSem</code> 通知主线程就绪并进入永久 <code>LoopProcess</code> 事件消费循环。</p>",
+        "code": "// 订阅 6 类片上核心事件：随机核、TS/HWTS 核、AI CPU 消息、TS 控制、Sharder 分片与 FFTS+ 消息\nconstexpr uint32_t EVENT_MASK =\n    (1U << static_cast<uint32_t>(EVENT_RANDOM_KERNEL))  | (1U << static_cast<uint32_t>(EVENT_TS_HWTS_KERNEL)) |\n    (1U << static_cast<uint32_t>(EVENT_AICPU_MSG))      | (1U << static_cast<uint32_t>(EVENT_TS_CTRL_MSG))    |\n    (1U << static_cast<uint32_t>(EVENT_SPLIT_KERNEL))   | (1U << static_cast<uint32_t>(EVENT_FFTS_PLUS_MSG));\n\nint32_t ThreadPool::SecureCompute(const uint32_t threadIndex)\n{\n    // 若运行于 AOSCore 或显式关闭安全校验，则跳过 seccomp 过滤器安装\n    if ((FeatureCtrl::IsAosCore() || (!AicpuDrvManager::GetInstance().GetSafeVerifyFlag()))) {\n        threadStatus_[threadIndex] = ThreadStatus::THREAD_RUNNING;\n        return AICPU_SCHEDULE_OK;\n    }\n    // 仅放行基础内存映射、futex 锁、读写与时钟等必要系统调用，封堵越权网络/进程派生\n    std::unordered_set<int32_t> filterSystemCalls = {\n        SCMP_SYS(open), SCMP_SYS(close), SCMP_SYS(futex), SCMP_SYS(ioctl), SCMP_SYS(mmap),\n        SCMP_SYS(mprotect), SCMP_SYS(munmap), SCMP_SYS(read), SCMP_SYS(write), SCMP_SYS(getcpu) /* ... */\n    };\n    ExpandSysCallList(filterSystemCalls); // 合入 /var/aicpu_custom_syscall_whitelist 授权扩展\n    const scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ERRNO(1U)); // 默认动作：拦截并返回 EPERM\n    for (auto syscallNo : filterSystemCalls) {\n        if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, syscallNo, 0U) != 0) { return AICPU_SCHEDULE_ERROR_COMMON_ERROR; }\n    }\n    if (seccomp_load(ctx) != 0) { return AICPU_SCHEDULE_ERROR_COMMON_ERROR; } // 安装进内核态生效\n    threadStatus_[threadIndex] = ThreadStatus::THREAD_RUNNING;\n    return AICPU_SCHEDULE_OK;\n}\n\nvoid ThreadPool::Work(const uint32_t threadIndex)\n{\n    const uint32_t deviceId = AicpuDrvManager::GetInstance().GetDeviceId();\n    aicpu::aicpuContext_t context = {0U, deviceId, AicpuDrvManager::GetInstance().GetHostPid(),\n                                     AicpuDrvManager::GetInstance().GetVfId()};\n    if (aicpu::aicpuSetContext(&context) != aicpu::AICPU_ERROR_NONE) { ThreadPool::Instance().PostSem(threadIndex); return; }\n    // 向片上 esched 订阅 6 类事件位图，摆脱忙等轮询\n    if (halEschedSubscribeEvent(deviceId, DEFAULT_GROUP_ID, threadIndex, EVENT_MASK) != DRV_ERROR_NONE) {\n        ThreadPool::Instance().PostSem(threadIndex); return;\n    }\n    // 物理核亲和绑定 + 安装 seccomp 沙箱，全部成功后唤醒主控线程并进入常驻事件循环\n    if (ThreadPool::Instance().SetAffinity(threadIndex, deviceId) != AICPU_SCHEDULE_OK) { ThreadPool::Instance().PostSem(threadIndex); return; }\n    if (ThreadPool::Instance().SecureCompute(threadIndex) != AICPU_SCHEDULE_OK) { ThreadPool::Instance().PostSem(threadIndex); return; }\n    ThreadPool::Instance().PostSem(threadIndex);\n    (void)aicpu::SetAicpuThreadIndex(threadIndex);\n    AicpuEventManager::GetInstance().LoopProcess(threadIndex); // 常驻消费片上事件\n}"
+      },
+      {
+        "tab_label": "3. Sharder 分片与防死锁",
+        "title": "SharderNonBlock::ParallelFor & DoTaskItself — 2×核数切分与工作协助",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_sharder/aicpu_sharder.cc",
+        "lines": "L84-L217",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>单个重型非规整算子（如大词表采样、大规模稀疏索引）需要吃满多颗片上 AI CPU 核并行提速，但固定线程池下如果所有线程同时发起分片并原地等待，就会引发经典的线程池死锁。</p><p><strong>核心控制流：</strong>(1) <code>ParallelFor</code> 以 <code>maxShardNum = 2 * cpuCoreNum_</code> 为上限执行两次 <code>CeilMultiple</code> 均衡切分，若算出仅 1 片或单核则原地直跑；(2) <code>ExecuteParallelFor</code> 将每个 <code>[start, limit)</code> 打包成带 <code>try/catch</code> 异常捕获和 <code>sem_post</code> 的闭包，批量入队并提交 <code>EVENT_SPLIT_KERNEL</code>；(3) 发起者线程绝不先干等信号量，而是立刻调用 <code>DoTaskItself</code> 主动循环抢领并执行分片，直至待领原子计数 <code>cpuNumCounter</code> 归零；(4) 最后循环 <code>sem_wait</code> 满 <code>shardNum</code> 次确保他核在途分片全部落盘才销毁信号量返回。</p>",
+        "code": "void SharderNonBlock::ParallelFor(const int64_t total, const int64_t perUnitSize, const SharderWork &work)\n{\n    uint32_t parallelId = 0U;\n    { const std::lock_guard<std::mutex> lk(parallelIdMutex_); parallelId = (++parallelId_).load(); }\n    if ((total <= 0) || (work == nullptr)) { return; }\n    if ((splitKernelScheduler_ == nullptr) || (splitKernelGetProcesser_ == nullptr) || (cpuCoreNum_ <= 1U)) {\n        work(0, total); return; // 单核或未注册调度器时直接原地执行\n    }\n    // 为压低调度延迟并兼顾负载均衡，最大分片数锁定为物理核数的 2 倍\n    const int64_t maxShardNum = static_cast<int64_t>(cpuCoreNum_) * 2;\n    // 二次 CeilMultiple 均衡切分（例：total=118, unit=2, core=13 -> blockSize=5, shardNum=24）\n    int64_t blockSize = std::max(int64_t{1}, std::min(total, perUnitSize));\n    int64_t shardNum  = std::min(maxShardNum, CeilMultiple(total, blockSize));\n    blockSize = CeilMultiple(total, shardNum);\n    shardNum  = CeilMultiple(total, blockSize);\n    if (shardNum == 1) { work(0, total); return; } // 仅需 1 片免发事件\n    ExecuteParallelFor(total, shardNum, blockSize, work, parallelId);\n}\n\nvoid SharderNonBlock::ExecuteParallelFor(const int64_t total, const int64_t shardNum,\n                                         const int64_t blockSize, const SharderWork &work, const uint32_t parallelId)\n{\n    std::atomic<int64_t> cpuNumCounter(shardNum); // 记录尚未被任何核领走的剩余分片数\n    sem_t aicpuSem;\n    if (sem_init(&aicpuSem, 0, 0U) == -1) { work(0, total); return; }\n    std::queue<aicpu::Closure> taskQueue;\n    for (int64_t start = 0; start < total; start += blockSize) {\n        const auto limit = std::min(start + blockSize, total);\n        taskQueue.push([&aicpuSem, &work, &cpuNumCounter, start, limit]() {\n            cpuNumCounter--; // 领走分片时立刻递减待领计数\n            try { work(start, limit); } catch (std::exception &e) { /* 隔离异常防打崩服务 */ }\n            (void)sem_post(&aicpuSem); // 本分片计算彻底完毕，报到汇合\n        });\n    }\n    if (splitKernelScheduler_(parallelId, shardNum, taskQueue) != 0U) { (void)sem_destroy(&aicpuSem); return; }\n\n    // 关键防死锁设计：调用线程主动进入 Work-Helping 循环参与消费，绝不干等！\n    DoTaskItself(parallelId, cpuNumCounter, shardNum);\n    // 两阶段收束：待领归零后必须等满 shardNum 次 sem_wait，确认他核在途分片全部算完落盘\n    for (int64_t i = 0; i < shardNum; ++i) { (void)sem_wait(&aicpuSem); }\n    (void)sem_destroy(&aicpuSem);\n}\n\nvoid SharderNonBlock::DoTaskItself(const uint32_t parallelId, std::atomic<int64_t> &cpuNumCounter, const int64_t shardNum) const\n{\n    bool ret = true;\n    while ((cpuNumCounter > 0) && ret) { // 只要队列尚有未领分片，当前线程就持续主动拉取执行\n        ret = splitKernelGetProcesser_();\n    }\n}"
+      },
+      {
+        "tab_label": "4. 片上模型队列与优先级",
+        "title": "AicpuModelManager::ProcessModelConfigMsg & SetPidPriority — 零 Host 往返闭环",
+        "file": "cann-runtime/src/aicpu_sched/aicpu_schedule/core/aicpusd_model_execute.cpp",
+        "lines": "L459-L595",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>在线推理与大规模分布式查表若由宿主 CPU 逐请求推送并轮询结果，会引入严重的跨 PCIe 控制面往返抖动；同时多模型混部时若缺乏单调优先级仲裁，低优任务可能拉低关键在线服务的调度优先级。</p><p><strong>核心控制流：</strong>(1) <code>ProcessModelConfigMsg</code> 校验模型号后，将输入队列通过 <code>halQueueSet</code> 设为 <code>QUEUE_MODE_PULL</code> 拉取模式，并分别向片上事件调度器订阅输入队列的“非空”事件与输出队列的“非满”背压恢复事件，构筑片上自治流水；(2) <code>SetPidPriority</code> 与 <code>SetEventPriority</code> 采用严格单调升级策略——仅当新请求优先级严格优于当前生效值（数值更小）时才加锁调用 <code>halEschedSetPidPriority</code> 与 <code>halEschedSetEventPriority</code> 提权，拒绝任何降级操作。</p>",
+        "code": "StatusCode AicpuModelManager::ProcessModelConfigMsg(const AicpuModelConfig &cfg)\n{\n    if (cfg.runtimeModelId >= MAX_MODEL_COUNT) { return AICPU_SCHEDULE_ERROR_PARAMETER_NOT_VALID; }\n    extModelIds_[cfg.runtimeModelId] = cfg.geModelId;\n    if ((cfg.inputMsgQueue <= 0) && (cfg.outputMsgQueue <= 0)) { return AICPU_SCHEDULE_OK; }\n\n    if (cfg.inputMsgQueue >= 0) {\n        // 将片上模型输入消息队列设为 PULL 拉取工作模式\n        QueueSetInput inPut = {};\n        inPut.queSetWorkMode.qid = cfg.inputMsgQueue;\n        inPut.queSetWorkMode.workMode = QUEUE_MODE_PULL;\n        QueueSetInputPara inPutParam = {static_cast<void *>(&inPut), sizeof(QueueSetInput)};\n        if (halQueueSet(0U, QUEUE_SET_WORK_MODE, &inPutParam) != DRV_ERROR_NONE) { return AICPU_SCHEDULE_ERROR_FROM_DRV; }\n        // 订阅“队列由空变非空”事件：有数据入队即片上唤醒，彻底免除 Host 轮询\n        const auto subRet = AicpuDrvManager::GetInstance().SubscribeQueueNotEmptyEvent(cfg.inputMsgQueue);\n        if (subRet != AICPU_SCHEDULE_OK) { return subRet; }\n    }\n    if (cfg.outputMsgQueue >= 0) {\n        // 订阅“队列由满变非满”事件：下游取走结果后即时解除背压恢复产出\n        const auto subRet = AicpuDrvManager::GetInstance().SubscribeQueueNotFullEvent(cfg.outputMsgQueue);\n        if (subRet != AICPU_SCHEDULE_OK) { return subRet; }\n    }\n    msgQMap_[cfg.runtimeModelId] = std::make_pair(cfg.inputMsgQueue, cfg.outputMsgQueue);\n    return AICPU_SCHEDULE_OK;\n}\n\nStatusCode AicpuModelManager::SetEventPriority(const AicpuPriInfo &cfg, const std::vector<uint32_t> &deviceVec)\n{\n    // 单调只升不降原则：优先级数值越小级别越高，若新请求低于当前级别则直接忽略\n    if ((cfg.eventPriority == INVALID_ESCAPE_PRI_VALUE) ||\n        ((cfg.eventPriority > curEventPri_) && (curEventPri_ != INVALID_ESCAPE_PRI_VALUE))) {\n        return AICPU_SCHEDULE_OK;\n    }\n    const std::lock_guard<std::mutex> lockForSetEvnPri(mutexForSetEvnPri_);\n    for (size_t i = 0U; i < deviceVec.size(); i++) {\n        // 同步提升队列非空（唤醒）与队列非满（背压恢复）两类关键事件的片上调度优先级\n        if (halEschedSetEventPriority(deviceVec[i], EVENT_QUEUE_EMPTY_TO_NOT_EMPTY,\n            static_cast<SCHEDULE_PRIORITY>(cfg.eventPriority)) != DRV_ERROR_NONE) { return AICPU_SCHEDULE_ERROR_DRV_ERR; }\n        if (halEschedSetEventPriority(deviceVec[i], EVENT_QUEUE_FULL_TO_NOT_FULL,\n            static_cast<SCHEDULE_PRIORITY>(cfg.eventPriority)) != DRV_ERROR_NONE) { return AICPU_SCHEDULE_ERROR_DRV_ERR; }\n    }\n    curEventPri_ = cfg.eventPriority;\n    return AICPU_SCHEDULE_OK;\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "片上 AI CPU 的设计目的是用通用标量核彻底取代 AI Core 执行所有神经网络层，从而避免编写复杂的矩阵与向量融合算子。",
+        "ans": "F",
+        "ok": "判断正确！AI CPU 的浮点吞吐与访存带宽远低于 AI Core，其核心定位是精准承接重度分支、动态形状、稀疏查表与采样等非规整控制流算子，与 AI Core 形成优势互补。",
+        "bad": "判断错误。AI Core 承担 80% 以上的高密度稠密矩阵和规则向量计算；片上 AI CPU 专攻非规整控制流算子以消除退回 Host CPU 的 PCIe 往返停顿。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在 StarsV2 发射层中，当目标流携带 AI CPU 专用流标志（RT_STREAM_AICPU）时，运行时会绕过常规硬件提交队列（SQ），直接进入片上专用处理通道下发任务。",
+        "ans": "T",
+        "ok": "判断正确！aicpu_starsv2.cc 明确检查了流标志中的 RT_STREAM_AICPU 位，命中则走专用的低开销直驱路径。",
+        "bad": "判断错误。开源代码确实区分了常规 StarsV2 硬件提交队列路径与 RT_STREAM_AICPU 专用流直驱路径。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "aicpu_sched 中的工作线程为了压低事件响应延迟，会在不绑核的条件下死循环轮询内存标志位以捕获任务。",
+        "ans": "F",
+        "ok": "判断正确！工作线程恰恰相反：按物理核数 1:1 严格绑核（防缓存颠簸），并通过 halEschedSubscribeEvent 向片上事件调度器订阅 6 类事件位图，由事件唤醒消费。",
+        "bad": "判断错误。开源实现既严格执行了物理核亲和绑定（SetAffinity），又采用片上 esched 6 类事件位图订阅驱动而非忙等死循环轮询。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 SharderNonBlock 并行分片执行中，一旦剩余待领分片原子计数器（cpuNumCounter）减至 0，发起者线程即可立刻安全返回，无需再等待同步信号量。",
+        "ans": "F",
+        "ok": "判断正确！非常精准地识别了并发陷阱：cpuNumCounter 归零仅意味着所有分片都被领走开始跑了，其他核上可能还有正在运行的在途分片，必须继续完成满 shardNum 次 sem_wait 才能确保全部落盘！",
+        "bad": "判断错误。cpuNumCounter 是在闭包开始执行前递减的，归零只表示无人再需领任务；必须紧接满 shardNum 次 sem_wait 等待所有在途闭包执行完 sem_post 才能安全返回。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "AicpuModelManager 在配置多模型共享设备的事件调度优先级时，如果后来加载的低优先级模型下发了较低优先级配置，系统会拒绝降级，保持当前更高的生效优先级。",
+        "ans": "T",
+        "ok": "判断正确！SetPidPriority 与 SetEventPriority 严格执行“只升不降”单调原则，防止后台低优模型拖垮高优在线服务。",
+        "bad": "判断错误。源码中明确判断若新请求优先级数值大于（即级别低于）当前值则直接返回成功不做降级修改。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "为了防止第三方自定义 AI CPU 算子越权调用危险系统调用破坏芯片多租户安全，aicpu_sched 工作线程在进入事件循环前会安装基于 Linux seccomp 的系统调用白名单沙箱。",
+        "ans": "T",
+        "ok": "判断正确！SecureCompute 使用 seccomp 默认拒绝策略仅放行三十余个基础计算系统调用及合规扩展白名单，在内核态构筑隔离底线。",
+        "bad": "判断错误。aicpusd_worker.cpp 中的 SecureCompute 正是通过 Linux seccomp 白名单在内核入口拦截未授权系统调用的。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在大语言模型推理管线中，将“动态词表过滤 + 变长索引重排”卸载到片上 AI CPU 集群执行，相比退回宿主服务器 CPU（Host CPU）执行，其最本质的性能优势是（ ）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 片上 ARM 标量核的单核主频比高端 x86 服务器 CPU 高 10 倍"
+          },
+          {
+            "v": "B",
+            "t": "B. 数据原地驻留 HBM 并通过 SVM 零拷贝直读，彻底消除了流同步与跨 PCIe 的 D2H/H2D 双向往返停顿"
+          },
+          {
+            "v": "C",
+            "t": "C. 片上 AI CPU 内置了比 AIC 更大的脉动矩阵乘法器"
+          },
+          {
+            "v": "D",
+            "t": "D. 片上 AI CPU 执行时无需遵守任何流内保序约束"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！片上 AI CPU 并不拼单核主频，而是凭“数据留片上、零 PCIe 往返、与 Stars 保序联动”把百微秒级同步停顿压至数微秒。",
+        "bad": "正确答案是 B。片上 AI CPU 的核心系统红利是“近存零拷贝 + 零 PCIe 往返同步气泡”，避免为几微秒的非规整标量逻辑付出上百微秒的 Host 折返代价。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": false,
+        "text": "在 StarsV2 的 StreamLaunchCpuKernel 实现中，针对带“Host AI CPU 标志”与普通“Device 片上 AI CPU”两类算子，运行时传递动态库名（soName）与核函数名（kernelName）的核心差异是（ ）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. Host AI CPU 直接复用图引擎（GE）的 SVM 地址；Device AI CPU 则通过 ArgLoader 查询/获取设备侧符号地址"
+          },
+          {
+            "v": "B",
+            "t": "B. Device AI CPU 直接使用宿主栈上的局部字符串指针，无需设备侧地址"
+          },
+          {
+            "v": "C",
+            "t": "C. Host AI CPU 必须先把动态库编译成 AIC 矩阵指令码再执行"
+          },
+          {
+            "v": "D",
+            "t": "D. 两者完全一致，均只能写死固定的内置核函数编号"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "精准命中源码细节！Host AI CPU 直接复用 GE SVM 地址，而 Device AI CPU 经 ArgLoader 查装 SO_NAME 与 KERNEL_NAME 的设备地址。",
+        "bad": "正确答案是 A。aicpu_starsv2.cc L211-L229 清晰展示了这一分流：Host AI CPU 直接传入 GE SVM 指针，Device AI CPU 经 GetKernelInfoDevAddr 获取设备侧符号地址。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 aicpu_sched 工作线程池初始化（ThreadPool::CreateWorker 与 Work）过程中，以下哪些步骤属于真实执行的初始化闭环？（ ）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 按驱动上报的物理 AI CPU 核数创建等量线程，并调用 SetAffinity 将每个线程固定到对应物理核"
+          },
+          {
+            "v": "B",
+            "t": "B. 调用 halEschedSubscribeEvent 一次性订阅涵盖 TS/HWTS、FFTS+、Sharder 分片等 6 类事件的位图"
+          },
+          {
+            "v": "C",
+            "t": "C. 主控线程通过信号量数组等待全部工作线程完成初始化且状态转为 RUNNING 后再对外放行"
+          },
+          {
+            "v": "D",
+            "t": "D. 每当收到 1 个新算子事件时临时 fork 1 个全新子进程执行，算完后立即销毁"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 完整对应 aicpusd_worker.cpp 的高可靠低延迟线程池启动闭环；D 会引入巨大进程创建开销，完全错误。",
+        "bad": "正确答案是 A、B、C。片上调度器采用预创建 1:1 绑核常驻线程池 + esched 事件位图订阅 + 信号量就绪屏障，绝不会按任务临时 fork 进程。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "某片上 AI CPU 集群共有 8 颗可用核。现有一个总元素量为 100、最小分片粒度 perUnitSize 为 2 的任务调用 SharderNonBlock::ParallelFor。依据源码中的“2×核数上限 + 二次 CeilMultiple 向上取整”算法，最终实际生成的分片数 shardNum 与每片块长 blockSize 分别是（ ）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. shardNum = 50, blockSize = 2"
+          },
+          {
+            "v": "B",
+            "t": "B. shardNum = 16, blockSize = 7"
+          },
+          {
+            "v": "C",
+            "t": "C. shardNum = 15, blockSize = 7"
+          },
+          {
+            "v": "D",
+            "t": "D. shardNum = 8, blockSize = 13"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精算无误！maxShard = 2×8 = 16；初算 shard = min(16, ceil(100/2)) = 16；反算 blockSize = ceil(100/16) = 7；二次取整 shardNum = ceil(100/7) = 15（14×7 + 2 = 100），恰好省去 1 个空片事件！",
+        "bad": "正确答案是 C（shardNum=15, blockSize=7）。注意一定要做第二次 CeilMultiple：ceil(100/16)=7 后，ceil(100/7)=15，而非停留在 16。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】以下关于 AicpuModelManager 片上模型下沉闭环与零 Host 往返机制的表述，正确的有（ ）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 将模型输入消息队列设为 PULL（拉取）模式并订阅“空→非空”事件，有数据即片上自动唤醒"
+          },
+          {
+            "v": "B",
+            "t": "B. 针对输出消息队列订阅“满→非满”事件，实现下游背压后的自动恢复，避免盲目自旋"
+          },
+          {
+            "v": "C",
+            "t": "C. 支持在片上按引用计数加载 HCCL 动态库并初始化 Embedding 或 SyncEvent 类型的集合通信域"
+          },
+          {
+            "v": "D",
+            "t": "D. 模型每次消费 1 条输入队列数据前，都必须通过 RPC 请示宿主 CPU 批准才能拉取"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全选正确！A、B、C 完整概括了 aicpusd_model_execute.cpp 构筑的片上零 Host 往返闭环；D 与片上自治目标完全背道而驰。",
+        "bad": "正确答案是 A、B、C。片上模型下沉正是通过 PULL 队列、非空/非满事件和片上 HCCL 彻底摆脱宿主 CPU 的逐请求干预。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 PCIe 进程模式下，片上自定义 AI CPU 调度进程调用 halMemBindSibling 将自身与宿主进程绑定至同一个 SVM 兄弟组，其核心系统价值是（ ）。",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 让片上 AI CPU 进程可以任意篡改宿主操作系统的内核代码段"
+          },
+          {
+            "v": "B",
+            "t": "B. 让片上 AI CPU 与宿主业务进程共享统一的虚拟地址空间视图，直接零拷贝读写设备 HBM 张量"
+          },
+          {
+            "v": "C",
+            "t": "C. 自动将所有 AI CPU 算子翻译为 CUDA PTX 指令运行"
+          },
+          {
+            "v": "D",
+            "t": "D. 绕过 seccomp 安全沙箱，解除全部系统调用限制"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "回答正确！SVM 兄弟组绑定在隔离进程间打通受控的统一虚拟地址视图，使片上 AI CPU 直接解引用张量地址零拷贝访问 HBM。",
+        "bad": "正确答案是 B。halMemBindSibling 的核心价值是共享虚拟地址空间（SVM）实现零拷贝张量访问，且完全不破坏 seccomp 安全隔离。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fill1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "片上 AI CPU 集群专门承接充满条件分支、变长输出形状与稀疏查表的 [空1] 控制流算子，使张量原地留在 HBM 中处理，彻底消除退回宿主 CPU 带来的跨 [空2] 总线往返气泡。",
+        "blanks": [
+          {
+            "ph": "空1：算子形态特征（3个字）",
+            "std": "非规整（不规则）",
+            "accept": [
+              "非规整",
+              "不规则",
+              "非规则",
+              "动态"
+            ]
+          },
+          {
+            "ph": "空2：宿主与加速器互联总线简称",
+            "std": "PCIe",
+            "accept": [
+              "PCIe",
+              "PCI-E",
+              "PCIE"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在 StarsV2 发射层，带 [空1] 标志的专用流会绕过常规硬件 SQ 直驱片上处理；而在普通流上发射片上 Device AI CPU 算子时，运行时需通过参数加载器查询动态库名与核函数名对应的 [空2] 侧地址。",
+        "blanks": [
+          {
+            "ph": "空1：AI CPU 专用流标志名称",
+            "std": "RT_STREAM_AICPU（AI CPU 专用流）",
+            "accept": [
+              "RT_STREAM_AICPU",
+              "AICPU",
+              "AI CPU专用流",
+              "AICPU专用流"
+            ]
+          },
+          {
+            "ph": "空2：地址归属侧",
+            "std": "Device（设备）",
+            "accept": [
+              "Device",
+              "设备",
+              "设备侧",
+              "NPU"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "aicpu_sched 按物理核数 1:1 创建工作线程并执行物理核 [空1] 绑定，随后向芯片片上事件调度器 [空2] 一次性订阅包含 TS/HWTS、FFTS+ 与 Sharder 分片在内的 6 类事件位图。",
+        "blanks": [
+          {
+            "ph": "空1：绑核技术标准中文术语",
+            "std": "亲和（核亲和 / Affinity）",
+            "accept": [
+              "亲和",
+              "亲和性",
+              "核亲和",
+              "Affinity",
+              "CPU亲和"
+            ]
+          },
+          {
+            "ph": "空2：片上事件调度器简称",
+            "std": "esched（Event Scheduler）",
+            "accept": [
+              "esched",
+              "Event Scheduler",
+              "halEsched",
+              "事件调度器"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "SharderNonBlock 为兼顾负载均衡与低事件开销，将最大分片上限设为物理 AI CPU 核数的 [空1] 倍；且调用线程提交分片事件后立即进入 [空2]（工作协助）循环亲自抢领执行，彻底杜绝线程池死锁。",
+        "blanks": [
+          {
+            "ph": "空1：核数倍增系数（数字）",
+            "std": "2",
+            "accept": [
+              "2",
+              "2倍",
+              "两",
+              "两倍"
+            ]
+          },
+          {
+            "ph": "空2：调用线程自参与机制名称（中英文均可）",
+            "std": "DoTaskItself（Work-Helping / 自参与执行）",
+            "accept": [
+              "DoTaskItself",
+              "Work-Helping",
+              "WorkHelping",
+              "工作协助",
+              "自参与",
+              "自参与执行",
+              "自执行"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "片上模型管理器将模型输入队列配置为 [空1]（拉取）模式并订阅队列“空→非空”事件驱动唤醒；同时对输出队列订阅“[空2]”事件以实现背压自动恢复。",
+        "blanks": [
+          {
+            "ph": "空1：输入队列工作模式",
+            "std": "PULL（QUEUE_MODE_PULL / 拉取）",
+            "accept": [
+              "PULL",
+              "QUEUE_MODE_PULL",
+              "拉取",
+              "拉取模式"
+            ]
+          },
+          {
+            "ph": "空2：输出队列解除背压的事件转变状态",
+            "std": "满→非满（QUEUE_FULL_TO_NOT_FULL / 非满）",
+            "accept": [
+              "满→非满",
+              "满到非满",
+              "满变非满",
+              "非满",
+              "NotFull",
+              "EVENT_QUEUE_FULL_TO_NOT_FULL",
+              "QUEUE_FULL_TO_NOT_FULL"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fill6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "PCIe 进程模式下，片上 AI CPU 进程通过绑定跨进程 [空1] 兄弟组实现零拷贝读写 HBM；并在进入事件循环前加载 Linux 内核 [空2] 系统调用白名单沙箱隔离第三方自定义算子。",
+        "blanks": [
+          {
+            "ph": "空1：共享虚拟内存简称",
+            "std": "SVM（共享虚拟内存）",
+            "accept": [
+              "SVM",
+              "共享虚拟内存",
+              "Shared Virtual Memory"
+            ]
+          },
+          {
+            "ph": "空2：Linux 内核系统调用过滤沙箱机制名",
+            "std": "seccomp",
+            "accept": [
+              "seccomp",
+              "SECCOMP",
+              "Seccomp沙箱"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "非规整控制流卸载架构与跨平台（CUDA vs 昇腾）深度比较",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K6"
+        ],
+        "prompt": "某大模型推理框架在解码阶段需要插入一个“动态惩罚词表过滤 + 变长 Top-P 采样”算子（输入 256 KB Logits，纯标量分支逻辑耗时约 18 微秒）。（1）从芯片微架构与数据搬运成本两方面，对比“AI Core 硬跑”、“退回 Host CPU 执行”与“卸载至昇腾片上 AI CPU 执行”三种路径的优劣；（2）说明在常规流上通过 StarsV2 发射片上 AI CPU 算子时，如何确保保序性以及如何通过 SVM 兄弟组绑定消除数据拷贝；（3）简要对比标准 NVIDIA GPU（不含用户态片上通用核）遇到同类算子时的处理方案与局限。",
+        "demo": "（1）三种执行路径全面对比：\n- AI Core 硬跑：AIC/AIV 为规整脉动/宽向量单元，遇到动态词表过滤与变长采样中的密集不可预测条件分支时，向量通道大量掩码失活、流水线频繁冲刷，且难以直接调用复杂标量排序与数据结构库；\n- 退回 Host CPU：虽能流畅执行复杂分支，但必须触发流同步，将 256 KB Logits 经 PCIe D2H 拷至主机内存，Host 算完 18us 后再 H2D 拷回设备并重新发射后续核；仅 PCIe 同步与双向往返气泡就高达 100~200us，远超 18us 纯计算本身；\n- 卸载至片上 AI CPU：数据原地留在片上 HBM 中，片上多核 ARM 标量核集群天然擅长复杂分支与动态形状，唤醒延迟仅数微秒，总耗时可压至 ~25us 级别，提速数倍。\n（2）保序性与 SVM 零拷贝机制：\n- 保序性：在常规流上，该 AI CPU 算子与前序 AI Core 算子一同走 StarsV2 硬件提交队列（StreamLaunchCpuKernel → DavidSendTask），硬件严格按 SQ 顺序待前序 Logits 落盘后再向片上 esched 投递事件，无需宿主人工同步；\n- 零拷贝：在 PCIe 进程模式下，片上调度进程启动时调用 halMemBindSibling 将自身与宿主进程绑定至同一个 SVM 兄弟组，共享统一虚拟地址视图，AI CPU 算子直接解引用 HBM 虚址读写 Logits，0 字节数据搬运。\n（3）与标准 NVIDIA GPU 对比：\n标准 GPU（如 A100/H100）芯片内无面向用户算子的通用 CPU（GSP 仅服务闭源驱动），只能要么退回 Host CPU（或插入 LaunchHostFunc 阻断流并承受 PCIe 往返，唯有 Grace-Hopper 借助 NVLink-C2C 才显著缓解），要么耗费极大工程代价手写单线程束 GPU 核与 CUDA Graph 条件节点；昇腾通过原生片上 AI CPU 特区兼顾了通用灵活性与零 Host 往返。",
+        "rubric": [
+          {
+            "id": "r_es1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "清晰对比 AI Core 分支劣化、Host CPU 百微秒 PCIe 同步往返气泡与片上 AI CPU 近存数微秒卸载的定量差异（4分）"
+          },
+          {
+            "id": "r_es1_2",
+            "k": "K2",
+            "pts": 4,
+            "label": "准确阐明 StarsV2 同流硬件 SQ 保序机制（以及 RT_STREAM_AICPU 专用流对比）与 SVM 兄弟组绑定零拷贝原理（4分）"
+          },
+          {
+            "id": "r_es1_3",
+            "k": "K6",
+            "pts": 4,
+            "label": "客观对比 NVIDIA GPU（无用户态片上 CPU，依赖 Host 回退/LaunchHostFunc 或手写 GPU 核/C2C）的架构差异（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "SharderNonBlock 切分算术与高并发防死锁机理深度剖析",
+        "pts": 14,
+        "ks": [
+          "K4"
+        ],
+        "prompt": "某昇腾芯片配置了 12 颗片上 AI CPU 物理核（即 12 条固定绑核工作线程）。（1）现有一个总量 total = 200、最小粒度 perUnitSize = 4 的非规整算子调用 SharderNonBlock::ParallelFor，请一步步写出“2×核数上限 + 二次 CeilMultiple”的完整推导过程，算出最终的 blockSize 与 shardNum，并解释为何要做第二次取整；（2）假设此刻全芯片恰好有 12 个独立流上的 AI CPU 算子同时被调度到这 12 条工作线程上运行，且全部调用了 ParallelFor。如果不采用工作协助机制、直接阻塞等待信号量会发生什么？SharderNonBlock 是如何通过 DoTaskItself 彻底化解死锁的？（3）为何在 DoTaskItself 退出（cpuNumCounter 归零）之后，仍必须循环执行 shardNum 次 sem_wait？",
+        "demo": "（1）二次 CeilMultiple 均衡切分推导（核数 = 12，total = 200，perUnitSize = 4）：\n- 第一步：计算最大分片上限 maxShardNum = 2 × 12 = 24；\n- 第二步：初始块长 blockSize = max(1, min(200, 4)) = 4，初算分片数 = ceil(200 / 4) = 50；\n- 第三步：受上限截断 shardNum = min(24, 50) = 24；\n- 第四步：反算均衡块长 blockSize = ceil(200 / 24) = 9；\n- 第五步（第二次向上取整）：复算真实所需分片数 shardNum = ceil(200 / 9) = 23（前 22 片各 9 单元共 198，第 23 片 2 单元）。\n第二次取整的价值在于：按块长 9 切分 200 实际只需 23 片，如果不做二次取整仍按 24 片发事件，会平白多派发 1 个空任务事件并造成最后一片负载空转。\n（2）高并发线程池死锁危机与 Work-Helping 解法：\n当 12 个算子同时占满全部 12 条固定工作线程且各自向共享队列提交子分片时，系统内已经没有任何第 13 条空闲工作线程。若这 12 条发起者线程提交完后都原地阻塞在 sem_wait 上“等别的空闲核帮我算”，则 12 条线程彼此互等、共享分片队列无人消费，整个 AI CPU 调度集群瞬间彻底死锁！\nSharderNonBlock 通过 DoTaskItself 实施“非阻塞工作协助（Work-Helping）”：发起者线程提交分片事件后，绝不干等，而是立刻化身消费者反复调用 splitKernelGetProcesser 从队列拉取并执行分片，直至待领计数 cpuNumCounter 归零。哪怕全芯片 12 条线程全满，所有线程依然在高速协同消化队列，彻底免疫线程池死锁。\n（3）两阶段收束（为何仍需 sem_wait）：\n在每个分片闭包中，cpuNumCounter-- 是在开始执行 work(start, limit) 之前执行的，而 sem_post(&aicpuSem) 是在 work 彻底执行完毕之后触发的。因此 cpuNumCounter == 0 仅仅表明“所有 23 个分片都已被各核领走（队列已空）”，此时其余核上可能仍有若干分片正算到一半！如果直接返回，下游 AI Core 就会读到半截脏结果。必须继续执行满 23 次 sem_wait，确保最后一片在途计算彻底落盘才安全返回。",
+        "rubric": [
+          {
+            "id": "r_es2_1",
+            "k": "K4",
+            "pts": 5,
+            "label": "完整准确推导出 maxShard=24 → blockSize=ceil(200/24)=9 → 真实 shardNum=ceil(200/9)=23，并解释消除空分片事件的意义（5分）"
+          },
+          {
+            "id": "r_es2_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "清晰还原 12 核满占并发分片引发的线程池死锁场景，并讲透 DoTaskItself 工作协助如何令发起者自消费彻底根治死锁（5分）"
+          },
+          {
+            "id": "r_es2_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "精准区分 cpuNumCounter--（领走时机）与 sem_post（算完时机）的时间差，阐明两阶段收束防止下游读脏数据的必要性（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "片上工作线程池事件架构与多租户安全沙箱设计",
+        "pts": 10,
+        "ks": [
+          "K3",
+          "K6"
+        ],
+        "prompt": "结合开源 aicpu_sched 中自定义算子守护进程（aicpusd_worker）的设计，回答以下三个核心系统工程问题：（1）为何工作线程池坚持“按物理核数 1:1 创建 + 绑定物理核亲和 + esched 6 类事件位图订阅”，而不采用按需动态创建线程或忙等轮询？（2）主控线程如何确保所有工作线程完成上下文设置、事件订阅、绑核与安全策略加载后才正式对外提供服务？（3）详述 SecureCompute 基于 Linux seccomp 的安全防线如何既阻止恶意/缺陷第三方自定义算子越权破坏，又为合法业务留出合规扩展口？",
+        "demo": "（1）1:1 绑核 + esched 事件驱动的设计理由：\n- 避免线程创建与上下文切换开销：片上 AI CPU 任务通常仅十几到几十微秒，若按需创建销毁线程，OS 线程创建开销就会反超算子本身；\n- 物理核亲和（SetAffinity）：1:1 固定在独立物理核上，防止线程在不同物理核间迁移导致指令/数据 L1/L2 Cache 失效抖动；\n- esched 6 类事件位图订阅：一次性订阅 TS/HWTS、FFTS+、Sharder 分片、随机核、AI CPU 消息与 TS 控制消息，无任务时睡眠零空耗，有事件抵达时由片上调度器微秒级精准唤醒。\n（2）主控启动就绪同步屏障：\nCreateWorker 按物理核数分配等长的信号量数组（初值均为 0）与状态数组（初值 THREAD_INIT）。每条工作线程在依次成功完成 aicpuSetContext、halEschedSubscribeEvent、SetAffinity 与 SecureCompute（将状态置为 THREAD_RUNNING）后，调用 PostSem 释放对应信号量；若任一步失败也会释放信号量并保留非 RUNNING 状态。主控线程依次 sem_wait 所有信号量并核查全员状态均为 THREAD_RUNNING 才宣告启动成功，确保零竞态、绝不丢首包事件。\n（3）seccomp 白名单沙箱与合规扩展口：\n自定义 AI CPU 算子以第三方 .so 动态库形式直接运行在片上调度进程地址空间内，风险极高。SecureCompute 通过 Linux 内核 seccomp_init(SCMP_ACT_ERRNO(1U)) 确立“默认全拒”原则，仅通过 seccomp_rule_add 放行 mmap/futex/ioctl/read/write/getcpu 等三十余个计算必需的基础系统调用，彻底阻断网络套接字、危险进程派生与越权文件修改；同时支持通过受控系统文件（/var/aicpu_custom_syscall_whitelist）按名解析并合入经运维审批的扩展系统调用，兼顾强隔离与工程弹性。",
+        "rubric": [
+          {
+            "id": "r_es3_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确分析 1:1 预创建、物理核亲和绑定防 Cache 抖动、以及 esched 6 类事件位图订阅替代忙等轮询的系统收益（4分）"
+          },
+          {
+            "id": "r_es3_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "完整描述主控线程依托等长信号量数组与 ThreadStatus 状态核验确保全员就绪的启动同步屏障机制（3分）"
+          },
+          {
+            "id": "r_es3_3",
+            "k": "K6",
+            "pts": 3,
+            "label": "阐明 seccomp 默认拒绝白名单在内核态拦截非法系统调用的原理及白名单配置文件合规扩展口（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "大规模在线推荐系统零 Host 往返片上自治方案设计",
+        "pts": 10,
+        "ks": [
+          "K5",
+          "K3"
+        ],
+        "prompt": "某互联网大厂在昇腾集群上部署百亿特征实时推荐系统，高优先级在线推理模型 M1 与低优先级离线特征更新模型 M2 共享同一张 NPU 卡，且 M1 需要执行跨卡分布式 Embedding 查表与持续流式请求吞吐。请基于 AicpuModelManager 的真实架构设计片上零 Host 往返方案：（1）如何配置 M1 的输入/输出消息队列，实现“有请求即微秒唤醒、下游堵车即优雅背压、全程零 Host CPU 轮询”？（2）M1 的跨卡 Embedding 通信如何在片上自闭环初始化与安全回收？（3）当低优先级模型 M2 稍后加载并尝试下发较低的 PID/事件优先级配置时，系统如何保障高优先级模型 M1 的 SLA 不受降级影响？",
+        "demo": "（1）片上双事件驱动队列与背压闭环：\n- 输入侧：在模型下沉配置阶段，AicpuModelManager 调用驱动接口将 M1 的输入消息队列工作模式设为 PULL（拉取模式），并向片上 esched 订阅该队列的“由空变非空（EVENT_QUEUE_EMPTY_TO_NOT_EMPTY）”事件。数据一入队即由片上事件唤醒模型执行，彻底消除宿主 CPU 逐请求推送与轮询；\n- 输出侧：为 M1 的输出消息队列订阅“由满变非满（EVENT_QUEUE_FULL_TO_NOT_FULL）”事件。一旦下游消费变慢导致队列写满，片上执行器立即挂起背压而不空转丢包；待下游取走结果腾出槽位，非满事件瞬时恢复生产。\n（2）片上 HCCL 通信自初始化与引用计数回收：\n将 M1 的模型类型标记为 kModelWithEmbedding，AicpuModelManager 在全局互斥锁保护下自动加载片上 HCCL 动态库，依据下沉的 RankTable 与 RoleTable 地址在芯片内部直接初始化分布式 Embedding 通信域，并用引用计数（hcclCommEmbRefs_）追踪活跃模型数；当 M1 加载失败触发回滚守卫（GuardHccl）或卸载退出使引用计数归零时，自动销毁通信域并卸载动态库，防止设备通信资源泄漏。\n（3）单调只升不降的优先级仲裁保障 SLA：\n当高优模型 M1 加载后，SetPidPriority 与 SetEventPriority 已将设备的进程优先级及上述两类队列事件优先级提升至高优档位（较小数值）。当低优模型 M2 随后加载并下发数值更大的低优先级配置时，管理器检测到新优先级低于当前生效值，直接跳过驱动调用并返回成功，严守“单调只升不降”铁律，彻底杜绝低优业务反向拉低在线推理服务的调度响应。",
+        "rubric": [
+          {
+            "id": "r_es4_1",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确设计输入队列 QUEUE_MODE_PULL + 空变非空唤醒，以及输出队列满变非满背压恢复的零 Host 往返闭环（4分）"
+          },
+          {
+            "id": "r_es4_2",
+            "k": "K5",
+            "pts": 3,
+            "label": "阐明片上按需加载 HCCL 动态库、基于 Embedding 类型初始化片上通信域及引用计数守卫安全回收机制（3分）"
+          },
+          {
+            "id": "r_es4_3",
+            "k": "K3",
+            "pts": 3,
+            "label": "清晰讲出 PID 与队列事件优先级“数值小即高优、单调只升不降”的仲裁逻辑，确保 M1 不被 M2 降级干扰（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一解析（K1 / K2 / K6）：片上 AI CPU 定位、双发射分流与 SVM/seccomp 安全底座（对应判断 1/2/6、选择 1/2/6、填空 1/2/6、解答 1/3）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"AI CPU 双发射通道与宿主/设备符号地址解析路径对比\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"234\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：StarsV2 AI CPU 算子发射双通道与 Host/Device 符号寻址分流图</text>\n\n  <rect x=\"28\" y=\"88\" width=\"188\" height=\"72\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"122\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">检查目标流标记</text>\n  <text x=\"122\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">是否带 AI CPU 专用流位？</text>\n\n  <line x1=\"216\" y1=\"104\" x2=\"282\" y2=\"82\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n  <line x1=\"216\" y1=\"142\" x2=\"282\" y2=\"174\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"288\" y=\"54\" width=\"268\" height=\"62\" rx=\"8\" fill=\"rgba(217,119,6,0.10)\" stroke=\"var(--warning)\"/>\n  <text x=\"422\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">是：走 AI CPU 专用流直驱通道</text>\n  <text x=\"422\" y=\"100\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">绕过常规硬件 SQ，直入 ProcAicpuTask</text>\n\n  <rect x=\"288\" y=\"142\" width=\"268\" height=\"74\" rx=\"8\" fill=\"rgba(16,185,129,0.10)\" stroke=\"var(--success)\"/>\n  <text x=\"422\" y=\"166\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">否：走常规 StarsV2 硬件提交队列</text>\n  <text x=\"422\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">支持图捕获、流锁、参数池与事务回滚</text>\n  <text x=\"422\" y=\"206\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">经 DavidSendTask 写入 SQ 并由 Stars 派发</text>\n\n  <line x1=\"556\" y1=\"126\" x2=\"602\" y2=\"126\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"608\" y=\"54\" width=\"244\" height=\"162\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"730\" y=\"80\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">SO / Kernel 名称地址分流</text>\n  <text x=\"730\" y=\"108\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">Host AI CPU 标记命中：</text>\n  <text x=\"730\" y=\"130\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">直接使用 GE 共享 SVM 指针</text>\n  <text x=\"730\" y=\"162\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">片上 Device AI CPU：</text>\n  <text x=\"730\" y=\"184\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">经 ArgLoader 查/装设备侧</text>\n  <text x=\"730\" y=\"202\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">SO_NAME 与 KERNEL_NAME 址</text>\n</svg>",
+      "svg_caption": "解析图 1：StarsV2 AI CPU 算子常规队列与专用流双发射路径，以及 Host SVM 与 Device 符号寻址分流图。",
+      "body_html": "<p><strong>核心定位辨析（判断 1、选择 1）：</strong>AI CPU 与 AI Core 不是替代关系，而是“<strong>高密度规则算力 + 灵活标量控制流</strong>”的黄金搭档。判断非规整算子是否应卸载至片上 AI CPU，核心看两笔账：如果放 AI Core 会因重度分支导致向量通道严重闲置，而退回 Host CPU 又会付出百微秒级同步与 PCIe 往返代价，那么卸载至片上 AI CPU（零拷贝近存 HBM + 数微秒 esched 唤醒）就是最优解。</p><p><strong>源码级双分流与安全隔离（选择 2/6、解答 3）：</strong>① 常规流走 StarsV2 硬件 SQ 保序兼容图捕获，<code>RT_STREAM_AICPU</code> 专用流则直驱省去 SQ 包装；② Host AI CPU 复写 GE SVM 指针，Device AI CPU 须经 <code>ArgLoader</code> 查询设备侧 SO/Kernel 地址；③ 跨进程 <code>halMemBindSibling</code> 打通零拷贝共享内存视图，同时每条工作线程必须安装 Linux <strong>seccomp</strong> 系统调用白名单防止第三方自定义算子越权破坏多租户环境。</p>"
+    },
+    {
+      "title": "专题二解析（K4）：SharderNonBlock 均衡分片算术与 Work-Helping 防死锁（对应判断 4、选择 4、填空 4、解答 2）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"SharderNonBlock 防死锁与二次向上取整算例图解\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"234\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：Sharder 二次向上取整算例推导与非阻塞工作协助（Work-Helping）状态机</text>\n\n  <rect x=\"28\" y=\"56\" width=\"390\" height=\"166\" rx=\"8\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"223\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">二次 CeilMultiple 均衡算例（total=100, unit=2, 核数=8）</text>\n  <text x=\"223\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. 分片上限 maxShard = 2 × 8 = 16</text>\n  <text x=\"223\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. 初算 shard = min(16, ceil(100/2)) = 16</text>\n  <text x=\"223\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">3. 反算每片块长 blockSize = ceil(100/16) = 7</text>\n  <text x=\"223\" y=\"180\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">4. 复算真实片数 shardNum = ceil(100/7) = 15 片！</text>\n  <text x=\"223\" y=\"204\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">（前 14 片各 7 单元 + 第 15 片 2 单元，省去 1 个空事件）</text>\n\n  <rect x=\"444\" y=\"56\" width=\"408\" height=\"166\" rx=\"8\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"648\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Work-Helping 两阶段收束（绝不漏算也绝不死锁）</text>\n  <text x=\"648\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 A（领任务循环）：while (cpuNumCounter &gt; 0)</text>\n  <text x=\"648\" y=\"132\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">调用核亲自调用 splitKernelGetProcesser 抢领并执行</text>\n  <text x=\"648\" y=\"156\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">阶段 B（收尾汇合）：连续 sem_wait N 次</text>\n  <text x=\"648\" y=\"180\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">注意：counter==0 只代表全部已领走，未必已算完！</text>\n  <text x=\"648\" y=\"204\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">必须用 sem_wait 确保他核在途分片全部落盘才返回</text>\n</svg>",
+      "svg_caption": "解析图 2：Sharder 二次向上取整（ceil）消除空分片的完整算例，以及“领走计数 + 信号量等待”两阶段防死锁收束模型。",
+      "body_html": "<p><strong>高频计算题通关公式（选择 4、解答 2）：</strong>遇到 Sharder 分片计算题，按以下 4 步套算百发百中：① <code>maxShard = 2 × 核数</code>；② <code>s1 = min(maxShard, ceil(total / perUnitSize))</code>；③ <code>blockSize = ceil(total / s1)</code>；④ <code>shardNum = ceil(total / blockSize)</code>。切记第 ④ 步的第二次向上取整！例如 8 核切 total=100、粒度 2 时，<code>blockSize = ceil(100/16) = 7</code>，二次取整 <code>shardNum = ceil(100/7) = 15</code>（不是 16！）。</p><p><strong>并发两连坑排雷（判断 4、解答 2）：</strong>① <strong>为什么不直接 sem_wait？</strong>因为所有固定工作线程同时发起分片时会全员阻塞、无人领任务酿成死锁，必须靠发起者先进入 <code>DoTaskItself</code> 主动工作协助（Work-Helping）；② <strong>为什么待领计数归零后还得 sem_wait？</strong>因为 <code>cpuNumCounter--</code> 在闭包刚被领走时执行，归零时他核上的末片尚未算完，必须靠满额 <code>sem_wait</code> 确认全部算完落盘！</p>"
+    },
+    {
+      "title": "专题三解析（K3 / K5）：esched 绑核线程池与片上模型队列零 Host 往返闭环（对应判断 3/5、选择 3/5、填空 3/5、解答 4）",
+      "svg": "<svg viewBox=\"0 0 880 250\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"片上模型事件驱动队列闭环与 Host 往返延迟对比图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"234\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：AicpuModelManager 片上拉取消息队列与事件优先级闭环（零 Host 往返）</text>\n\n  <rect x=\"28\" y=\"64\" width=\"188\" height=\"96\" rx=\"8\" fill=\"rgba(217,119,6,0.10)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"122\" y=\"90\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">输入消息队列（PULL）</text>\n  <text x=\"122\" y=\"114\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">设为拉取工作模式</text>\n  <text x=\"122\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">订阅“空→非空”事件</text>\n\n  <line x1=\"216\" y1=\"112\" x2=\"256\" y2=\"112\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"262\" y=\"64\" width=\"336\" height=\"96\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"430\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">AicpuModelManager（片上自治执行）</text>\n  <text x=\"430\" y=\"114\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">非空事件即刻唤醒 → 片上拉取数据执行下沉模型</text>\n  <text x=\"430\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">支持 PID/事件优先级提升与 Embedding/SyncEvent HCCL</text>\n\n  <line x1=\"598\" y1=\"112\" x2=\"638\" y2=\"112\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"644\" y=\"64\" width=\"208\" height=\"96\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"748\" y=\"90\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">输出消息队列（背压）</text>\n  <text x=\"748\" y=\"114\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">满队列时自动暂停产出</text>\n  <text x=\"748\" y=\"138\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">订阅“满→非满”恢复</text>\n\n  <rect x=\"28\" y=\"180\" width=\"824\" height=\"44\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"207\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">优先级单调升级规则：仅当新请求的 PID 或事件优先级严格高于当前值（数值更小）时才下发驱动提升，防止低优模型降级高优服务</text>\n</svg>",
+      "svg_caption": "解析图 3：AicpuModelManager 基于 PULL 输入队列（空→非空唤醒）与输出队列（满→非满背压）构筑的片上自治闭环。",
+      "body_html": "<p><strong>事件驱动与零轮询哲学（判断 3、选择 3/5）：</strong>无论是 <code>aicpusd_worker</code> 订阅涵盖 TS/HWTS、FFTS+、Sharder 在内的 6 类事件位图，还是 <code>AicpuModelManager</code> 对输入队列设 <code>QUEUE_MODE_PULL</code> 并订阅“空→非空”、对输出队列订阅“满→非满”，核心思想高度一致——<strong>全部依托片上硬件/内核事件调度器（esched）异步唤醒</strong>，既压低微秒级响应延迟，又杜绝轮询空烧算力与 Host 跨 PCIe 折返。</p><p><strong>优先级单调仲裁防劣化（判断 5、解答 4）：</strong>多模型混部时记住一条铁律：在 esched 中数值越小优先级越高，管理器严格保证 PID 优先级与队列事件优先级<strong>只升不降</strong>，后加载的低优任务绝不能把设备已有高优服务的调度级别拉低。</p>"
+    }
+  ]
+}

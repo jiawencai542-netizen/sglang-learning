@@ -1,0 +1,894 @@
+{
+  "id": "ch09_04",
+  "chapter": 9,
+  "section": "9.4",
+  "title": "运行时至驱动内核态桥接：npu_driver（V100/V200/V201）、队列映射与 DCache 锁",
+  "subtitle": "打通昇腾用户态运行时到内核态 HDK/HAL 驱动的最后一公里：拆解 NpuDriver 跨 V100/V200/V201 三代差异屏蔽、弱符号防线、RTSQ/Mbuf 队列映射与 David 2MB 大页 VMM DCache 锁核栈保护机理。",
+  "stars": "★★★★☆",
+  "prerequisites": [
+    "7.3 开源 cann/runtime 分层代码全景",
+    "7.4 CANN 与 HDK 驱动 ABI 强配套契约",
+    "9.2 SQ/CQ 与 RTSQ 双环机制"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "NpuDriver 自注册、运行拓扑探测与弱符号防线",
+      "summary": "理解 Driver 抽象工厂自注册机理、drvGetPlatformInfo 三态运行模式向 AI CPU 部署拓扑的映射规则，以及应对 CANN 与 HDK 版本错配的弱符号判空防崩溃机制。"
+    },
+    {
+      "id": "K2",
+      "name": "V100 / V200 / V201 三代驱动差异屏蔽架构",
+      "summary": "清晰分辨三代驱动特化层的真实职责：V100 离线 P2P 拦截、V200（David）UB 灵衢互联探测与跨卡 Notify 虚址映射、V201 驱动事件线程初始化与低功耗哨兵模式探测。"
+    },
+    {
+      "id": "K3",
+      "name": "SQ/CQ 跨代参数适配与双轨寄存器虚址映射",
+      "summary": "掌握 NormalSqCqAllocate 按芯片/虚机模式动态调整队列深度与 CQE 尺寸的适配规则，以及传统 halSqCqQuery 与 David halResAddrMap 双轨映射硬件 RTSQ 虚址的机理。"
+    },
+    {
+      "id": "K4",
+      "name": "Mbuf 弹性内存队列、权限治理与 iovec 自动聚合",
+      "summary": "理解 Mbuf 弹性高/低水位配置、DVPP 128B 对齐大页分配、零拷贝引用复制与跨进程三权授予（manage/read/write），以及分散入队超过 128 块时的自动合并防越界保护。"
+    },
+    {
+      "id": "K5",
+      "name": "DCache 锁核栈性能根因与跨进程幂等状态探查",
+      "summary": "理解高强度张量访存将标量核栈逐出片上 DCache 引发的性能悬崖，以及通过 halTsdrvCtl 向 TS 查锁状态实现多进程幂等跳过重锁与固定 VA 一致性校验的机理。"
+    },
+    {
+      "id": "K6",
+      "name": "两代 DCache 锁演进：OPB 控制字 vs David VMM 四步曲",
+      "summary": "对比传统 OPB 路径（halMemCtl 映射）与 David VMM 路径（2MB 大页 halMemCreate → ReserveRange → 精确 Reserve → Map、逆序释放与 schemMode=1 锁定核函数发射）。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块 1 · 抽象工厂桥接与 ABI 弱符号防线",
+      "title": "NpuDriver 如何站在用户态与内核态交界处，屏蔽仿真器、部署形态与驱动版本碎片？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>经过前三节的学习，我们已经看清了 Stars 硬件调度器、SQ/CQ 双环、DQS 条件流与 TSD 进程托管的全部上层控制面逻辑。现在我们来到第 9 章的最后一道关口——<strong>用户态运行时如何安全、高效、跨代际地穿透到操作系统内核态 HDK/HAL 驱动程序？</strong>如果让上层的流管理、任务编码和内存模块直接散乱调用上百个底层 HAL 驱动 C 函数，不仅仿真器（Cmodel）和跨平台移植将彻底瘫痪，而且只要集群中某台机器的 HDK 内核驱动版本略低于 CANN 软件栈，进程启动或运行到新特性分支时就会瞬间触发未定义符号链接失败或空指针段错误。</p>\n<p>华为开源 <code>cann-runtime</code> 在驱动桥接层交出了一套高度工程化的解耦答卷——<strong>抽象 <code>Driver</code> 基类 + <code>DriverFactory</code> 自注册工厂 + <code>NpuDriver</code> 分模块实现</strong>：</p>\n<ul>\n<li><strong>静态自注册与无侵入多后端</strong>：驱动层通过静态全局注册器将硬件驱动实现 <code>NpuDriver</code> 登记到全局驱动工厂中；上层所有运行时模块只持有抽象 <code>Driver</code> 指针，从而在不改动一行核心调度逻辑的前提下无缝切换真实昇腾 NPU 卡、片上仿真器（Cmodel）或轻量端侧形态。</li>\n<li><strong>启动期全维度运行环境自探测</strong>：<code>NpuDriver</code> 构造伊始便向驱动发起三轮关键探测——第一，查询平台运行模式并自动决定片上 AI CPU 的部署拓扑：<strong>离线单机模式（Offline）映射为跨进程部署</strong>、<strong>云端主从分离在线模式（Online）映射为跨操作系统部署</strong>、<strong>调度专用模式（AicpuSched）映射为跨线程部署</strong>；第二，拉取当前芯片静态特性位集（<code>featureSet</code>）与硬件参数表（<code>properties</code>），使上层一切特性开关变为 O(1) 位查询；第三，遍历设备探测环境形态、宿主机物理/虚拟机属性（<code>sysMode</code>）以及内存平铺编址模式（<code>addrMode</code>），为后续队列深度调整和重连退避埋下依据。</li>\n<li><strong>弱符号判空防崩溃防线</strong>：CANN 工具链升级迭代远快于数据中心宿主机内核驱动升级周期。对于新增的高阶驱动接口（如 VMM 物理页句柄、Mbuf 弹性池、远程资源虚址映射、驱动事件线程），运行时在链接期将其声明为弱符号，并在 <code>NpuDriver</code> 每个封装方法入口第一行执行<strong>函数指针地址判空检查</strong>：若老版驱动动态库中缺失该符号，绝不盲目跳转导致段错误，而是打印告警日志并礼貌返回“特性不支持”错误码，由上层优雅回退至兼容通路。</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 920 368\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"NpuDriver 跨 V100/V200/V201 三代驱动桥接与弱符号防线全景图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"352\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">运行时至内核态驱动桥接架构：Driver 抽象层 × NpuDriver × V100 / V200 / V201 跨代适配</text>\n\n  <!-- Top Layer: Runtime Core -->\n  <rect x=\"26\" y=\"52\" width=\"868\" height=\"58\" rx=\"8\" fill=\"rgba(109,40,217,0.08)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"76\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">上层 CANN Runtime Core（Stream / Context / TaskSubmit / DeviceSqCqPool / DQS）</text>\n  <text x=\"460\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">仅面向抽象基类 Driver 接口编程，通过 DriverFactory 自注册透明切换硬件 NpuDriver 或仿真 CmodelDriver</text>\n\n  <line x1=\"460\" y1=\"110\" x2=\"460\" y2=\"128\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Middle Layer: Unified NpuDriver + Weak Symbol Guard -->\n  <rect x=\"26\" y=\"132\" width=\"868\" height=\"72\" rx=\"8\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"156\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">统一驱动适配基座：NpuDriver（npu_driver.cc / _res.cc / _queue.cc / _mem.cc）</text>\n  <text x=\"460\" y=\"177\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">启动探测运行模式（Offline/Online/AicpuSched）→ 映射 AI CPU 部署拓扑 + 弱符号判空守卫（&amp;halXxx == nullptr 防崩溃）</text>\n  <text x=\"460\" y=\"195\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">按芯片特性位自动切换 SQ/CQ 深度(1024/2048/4096)、CQE 尺寸、寄存器虚址映射及 Mbuf 弹性队列</text>\n\n  <line x1=\"166\" y1=\"204\" x2=\"166\" y2=\"226\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"460\" y1=\"204\" x2=\"460\" y2=\"226\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"754\" y1=\"204\" x2=\"754\" y2=\"226\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Three Generation Boxes -->\n  <rect x=\"26\" y=\"230\" width=\"276\" height=\"114\" rx=\"8\" fill=\"rgba(245,158,11,0.08)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"164\" y=\"253\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">V100 驱动特化（v100/）</text>\n  <text x=\"164\" y=\"274\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">适配：910A / 310P / 910B / 910C</text>\n  <text x=\"164\" y=\"294\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 无 UB 互联（恒返回 false）</text>\n  <text x=\"164\" y=\"313\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 离线拦截不支持的 P2P 内存策略</text>\n  <text x=\"164\" y=\"332\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• halSqCqQuery 查 SQ 寄存器虚址</text>\n\n  <rect x=\"322\" y=\"230\" width=\"276\" height=\"114\" rx=\"8\" fill=\"rgba(109,40,217,0.08)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"253\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">V200 驱动特化（v200/）</text>\n  <text x=\"460\" y=\"274\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">适配：Ascend 950（David）/ CloudV5</text>\n  <text x=\"460\" y=\"294\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• 探测总线类型(0:PCIe 1:HCCS 2:UB)</text>\n  <text x=\"460\" y=\"313\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• halResAddrMapV2 映射跨卡 Notify VA</text>\n  <text x=\"460\" y=\"332\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">• VMM 2MB 大页 DCache 锁核栈</text>\n\n  <rect x=\"618\" y=\"230\" width=\"276\" height=\"114\" rx=\"8\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"756\" y=\"253\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">V201 驱动特化（v201/）</text>\n  <text x=\"756\" y=\"274\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">适配：新一代端边/车规演进芯片</text>\n  <text x=\"756\" y=\"294\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• halDrvEventThreadInit 驱动事件线程</text>\n  <text x=\"756\" y=\"313\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• 中心通知(11)+Die数探测哨兵模式</text>\n  <text x=\"756\" y=\"332\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">• 复用 David VMM DCache 锁与 DQS</text>\n</svg>",
+      "svg_caption": "图 9.4-1：NpuDriver 统一桥接底座、运行形态自探测、弱符号防线及 V100 / V200 / V201 三代特化分工全景"
+    },
+    {
+      "badge": "板块 2 · 三代驱动特化层演进解析",
+      "title": "透视 V100 / V200 / V201 三套驱动特化层：每一代究竟在屏蔽哪些核心硬件演进？",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>在开源代码仓库中，除了公共的 <code>npu_driver.cc</code>、资源文件、队列文件与内存文件外，还按代际清晰拆分出 <strong><code>v100</code>、<code>v200</code>、<code>v201</code> 三个特化驱动文件</strong>，在编译构建时分别静态编入 <code>libruntime_v100.so</code>、<code>libruntime_v200.so</code> 与 <code>libruntime_v201.so</code>。许多初学者常把 V100/V200/V201 误解为简单的 910A/910B/910C 一一对应，其实对照真实构建脚本与源码会发现其划分极为精妙且充满硬件演进信息量：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n<thead><tr><th>特化版本</th><th>服务运行库与代表芯片家族</th><th>核心硬件差异屏蔽职责（源码实证）</th></tr></thead>\n<tbody>\n<tr><td><strong>V100 特化层</strong></td><td><code>libruntime_v100.so</code>（覆盖早期 910A/310P 及主力 Stars v1 芯片 910B / 910C）</td><td>① 物理上不具备灵衢超节点总线，UB 互联探测恒返回 <code>false</code>；② 离线模式下显式拦截不支持的 P2P HBM/DDR 及 P2P 大页内存策略（防止非法访存）；③ 远程 Notify 虚址映射与哨兵模式均为空实现直返成功。</td></tr>\n<tr><td><strong>V200 特化层</strong></td><td><code>libruntime_v200.so</code>（覆盖新一代云端 <strong>Ascend 950PR/950DT David</strong> 与 Cloud V5）</td><td>① <strong>超节点总线类型探测</strong>：调用驱动系统信息接口读取主机-设备物理连接类型——精确区分 <strong>0（PCIe）、1（HCCS）与 2（UB 灵衢）</strong>，驱动上层动态切换 UB 参数加载器与每 64 任务队头更新心跳；② <strong>跨卡 Notify 虚址直接映射</strong>：支持经 <code>halResAddrMapV2</code> 将本卡或跨卡（先检远端映射特性并置远端 ID 标志）的 Stars Notify 记录寄存器直映入进程虚址空间。</td></tr>\n<tr><td><strong>V201 特化层</strong></td><td><code>libruntime_v201.so</code>（覆盖新一代端边/车规演进芯片家族，如 MC62/MC32 系列）</td><td>① <strong>驱动侧异步事件线程初始化</strong>：显式拉起驱动异步事件处理线程承接底层回调；② <strong>低功耗哨兵模式（Sentinel Mode）联合探测</strong>：读取中心通知寄存器第 11 号槽位的低功耗状态字并联合查询芯片可用 AI Core Die 数量——一旦检测到状态为 <code>1</code>（正在进入低功耗）、<code>3</code>（已处低功耗态）或可用计算 Die 数为 <code>0</code>，立即置位全局哨兵模式保护端边车规场景下的能耗与安全！</td></tr>\n</tbody></table></div>\n<p>通过这种“公共桥接层承载 95% 通用驱动封装 + 编译期三代特化桩屏蔽 5% 代际硬件分化”的架构，开源 CANN Runtime 得以用高度复用的单一代码基线，同时横跨云端万卡超节点集群与端边车规低功耗智驾平台。</p>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 3 · 队列跨代映射与 Mbuf 内存队列治理",
+      "title": "从硬件 RTSQ 用户态映射到 Mbuf 弹性队列：驱动层如何兼顾极速零拷贝与防越界安全？",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>在队列与通道映射层面，<code>NpuDriver</code> 承担着两类关键映射职责——面向算子发射的<strong>硬件 SQ/CQ 控制队列映射</strong>，以及面向数据流编排（DQS / QueueSchedule）的<strong>Mbuf 共享内存队列治理</strong>。</p>\n<p><strong>第一类：硬件 SQ/CQ 跨代参数适配与寄存器双轨映射</strong>。向内核申请一对标准硬件 SQ/CQ 时，不同芯片的硬件队列规格差异巨大：早期芯片 CQE 仅 12 字节、SQ/CQ 深度均为 1024；910B 等 Stars v1 芯片切换为 16 字节虚拟 CQE、SQ 深度升至 2048（部分芯片支持 4096）；950 David 平台则启用扩展消息体携带 SIMT 核栈参数并采用 David 专属虚拟 CQE 规格。此外，驱动层还暗藏两项极贴心的生产适配细节：① 在<strong>虚拟机平铺地址模式</strong>（<code>RUN_MACHINE_VIRTUAL</code> 且非零地址模式）下自动切换专用 CQ 深度防止虚拟机内存超耗；② 在平铺地址设备上遇到瞬态资源争用时，内置最多 10 次、每次休眠 <strong>300 毫秒</strong>的重试退避机制。至于获取硬件 SQ 寄存器虚拟地址，同样存在清晰的双轨演进：传统芯片调用 <code>halSqCqQuery</code> 查询寄存器基址并手工将高低两个 32 位整数组合为 64 位虚拟地址；支持用户态映射的 David 平台则调用 <code>halResAddrMap</code>，指定资源类型为 <code>RES_ADDR_TYPE_STARS_RTSQ</code>，直接把硬件提交队列映射入用户进程虚拟地址空间，打通了 9.2 节中用户态 <code>pos &lt;&lt; 6</code> 零拷贝填槽的物理底座！</p>\n<p><strong>第二类：Mbuf 内存池与数据队列的全栈治理</strong>。对于 DQS 与 QueueSchedule 依赖的共享内存队列，<code>npu_driver_queue.cc</code> 提供了堪称完备的内核态桥接能力：</p>\n<ul>\n<li><strong>弹性内存池与大页对齐</strong>：初始化 Mbuf 池时支持按分组配置总容量、块大小、最大单块尺寸与<strong>弹性伸缩水位（高水位自动扩容、低水位回缩回收）</strong>；面向视觉预处理（DVPP）场景申请 Mbuf 时强制采用 <strong>128 字节对齐与大页优先标志</strong>，契合媒体硬件 DMA 引擎对齐约束。</li>\n<li><strong>零拷贝引用与跨进程精细授权</strong>：通过复制 Mbuf 引用计数（<code>MbufCopyBufRef</code>）与链式拼接（<code>MbufChainAppend</code>），支撑广播策略下“一份数据零拷贝扇出多下游”；通过队列导出/导入（<code>Import/UnImport</code>）实现跨设备共享，并通过权限授予接口（<code>MemQueueGrant</code>）针对指定进程号（PID）独立细粒度授予<strong>管理（manage）、读（read）、写（write）</strong>三项权限，防止非授权进程越权篡改队列数据。</li>\n<li><strong>分散/聚集向量入队防越界聚合保护</strong>：在向量化批量入队接口（<code>MemQueueEnQueueBuff</code>）中，内核驱动单次接受的分散缓冲段数存在上限（默认 <strong>128 段</strong>）。一旦业务传入超过 128 个零碎内存段，运行时既不盲目截断丢数据，也不放任数组越界破坏内核栈，而是先逐段累加长度并执行<strong>无符号整数加法溢出校验</strong>，随后分配一块连续临时缓冲将全部零碎段聚合拷贝为<strong>单个连续段（count = 1）</strong>入队，并在驱动调用返回后立即释放临时缓冲，以极小的兜底拷贝代价换取绝对的内存安全性。</li>\n</ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 4 · 片上缓存钉死黑科技：DCache 锁核栈保护",
+      "title": "为何 Ascend 950（David）要大动干戈用 VMM 2MB 大页把核栈锁进片上 DCache？",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>学习完驱动队列映射，我们最后揭开昇腾 950（David）驱动源码中最硬核、最容易令初学者一头雾水的底层机制——<strong>数据缓存锁（DCache Lock）核栈保护</strong>。</p>\n<p>先从第一性原理发问：<strong>AI Core 里的矩阵与向量核在跑深度学习算子时，为什么需要“把栈锁进 DCache”？</strong>在早期的简单算子中，所有循环和变量几乎都能塞进少量标量寄存器，几乎不用访问内存栈。但在现代大模型复杂融合算子与 David 引入的类 SIMT 通用编程模型中，算子内部存在深层函数调用、复杂局部变量溢出和条件分叉上下文保存，每一个物理计算核都需要一块高速私有核栈（如每核 32 KB）。平时这块核栈的数据缓存在片上高速数据缓存（DCache）中，标量读写只需几个时钟周期；然而，一旦算子开始执行超高带宽的稠密矩阵乘或大张量流式读写，汹涌澎湃的张量访存流量就会像洪水一样反复冲刷片上缓存！如果核栈所在的缓存行没有硬件锁定保护，它们会被缓存替换算法瞬间<strong>逐出 DCache 跌落到遥远的 HBM/DDR 主存中</strong>。随后每执行一条函数调用、压栈或读局部变量指令，标量控制单元都会陷入数十倍延迟的缓存缺失停顿，直接把整条矩阵/向量发射流水线拖入断流深渊。</p>\n<p><strong>DCache 锁（DCache Lock）</strong>的硬件解法干脆利落：在设备初始化阶段，运行时向芯片划定一块固定虚拟地址的核栈内存区，并向每个物理计算核发射一条内置的专用硬件锁定微核函数，利用处理器专属缓存锁定指令将核栈对应的缓存行<strong>永久钉死（Pin/Lock）在片上 DCache 中</strong>，免疫一切后续张量访存的替换冲刷！</p>\n<p>围绕这一硬件机制，开源驱动层演进出极为严谨的<strong>跨进程幂等探查</strong>与<strong>两代内存定址实现</strong>：</p>\n<ul>\n<li><strong>多进程幂等探查防重复锁定（<code>QueryDcacheLockStatus</code>）</strong>：同一张物理 NPU 卡上可能同时运行多个业务进程。运行时在锁栈前，先通过驱动控制通道向片上 TS 固件发送查询控制消息（<code>OP_QUERY_DCACHE_LOCK_STATUS</code>），携带当前进程映射出的核栈基址。如果 TS 返回状态字非零，说明同一张卡早已被先启动的进程完成了硬件 DCache 锁定，当前进程直接将本地已锁标志置真并跳过重复发核；同时核对 TS 返回的基址与本地基址是否完全一致并输出维测日志。</li>\n<li><strong>旧代 OPB 路径 vs 新代 David VMM 2MB 大页四步曲</strong>：在早期 OPB 路径中，驱动层通过老式内存控制字先查询固定地址，再调用进程拷贝内存映射完成绑定，释放也只需单步解除映射。演进至 <strong>Ascend 950（David）</strong>后，DCache 锁核栈全面拥抱现代低层虚拟内存管理（VMM）架构，严格执行四步曲：① 将核栈总容量按 <strong>2 MB 大页粒度向上取整</strong>，调用 <code>halMemCreate</code> 在设备 HBM 侧创建大页物理内存句柄；② 调用 <code>halMemGetAddressReserveRange</code> 查询内核专属的 <strong>DCache 预留虚拟地址总区间</strong>，再按 <strong><code>deviceId × 每卡固定偏移步长</code></strong> 计算出该张卡全系统唯一确定的虚拟基址 <code>readVaAddr</code>——这正是确保同一张卡上不同进程拿到完全相同核栈虚拟地址的秘密所在；③ 调用 <code>halMemAddressReserve</code> 强制在 <code>readVaAddr</code> 处精确预留虚址，并严格校验返回的实际地址必须与预期完全相等（绝不容许系统随机漂移）；④ 调用 <code>halMemMap</code> 将物理 HBM 大页句柄绑定到该确定性虚址上。若中间任意一步失败，立即逆序清理前序句柄；进程退出时严格按 <strong><code>Unmap（解绑） → AddressFree（释虚址） → Release（释物理句柄）</code></strong> 三步逆序释放。最后，由 <code>DcacheLockSendTask</code> 构造 24 字节（3 个 64 位占位符）参数并设置特殊调度模式（<code>schemMode = 1</code>），将编译内置的 <code>dcache_lock_aic/aiv</code> 核函数发射至芯片所有核心完成永久钉栈！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 920 330\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"David 平台基于 VMM 2MB 大页的 DCache 锁核栈四步曲与多进程幂等机制图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"314\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Ascend 950（David）DCache 锁核栈保护全链路：VMM 四步定址 + 幂等探查 + 锁定核发射</text>\n\n  <!-- Step 1 -->\n  <rect x=\"24\" y=\"58\" width=\"194\" height=\"122\" rx=\"8\" fill=\"rgba(109,40,217,0.09)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"121\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. 申请物理大页句柄</text>\n  <text x=\"121\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按 2MB 粒度向上取整</text>\n  <text x=\"121\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">halMemCreate</text>\n  <text x=\"121\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">MEM_HUGE_PAGE_TYPE</text>\n  <text x=\"121\" y=\"168\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">设备侧 HBM 物理页</text>\n\n  <line x1=\"218\" y1=\"119\" x2=\"242\" y2=\"119\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 2 -->\n  <rect x=\"248\" y=\"58\" width=\"204\" height=\"122\" rx=\"8\" fill=\"rgba(109,40,217,0.09)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"350\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">2. 定位专属预留虚址</text>\n  <text x=\"350\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">查询 DCache 预留区基址</text>\n  <text x=\"350\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">offset = devId × 步长</text>\n  <text x=\"350\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">halMemAddressReserve</text>\n  <text x=\"350\" y=\"168\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">严检 outAddr == readVa</text>\n\n  <line x1=\"452\" y1=\"119\" x2=\"476\" y2=\"119\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Step 3 -->\n  <rect x=\"482\" y=\"58\" width=\"194\" height=\"122\" rx=\"8\" fill=\"rgba(16,185,129,0.09)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"579\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">3. 虚实映射与幂等探查</text>\n  <text x=\"579\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">halMemMap 绑定虚实</text>\n  <text x=\"579\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">调 halTsdrvCtl 查 TS</text>\n  <text x=\"579\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">status != 0 已锁定</text>\n  <text x=\"579\" y=\"168\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">多进程共享 VA 免重锁</text>\n\n  <line x1=\"676\" y1=\"119\" x2=\"700\" y2=\"119\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <!-- Step 4 -->\n  <rect x=\"706\" y=\"58\" width=\"190\" height=\"122\" rx=\"8\" fill=\"rgba(245,158,11,0.10)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"801\" y=\"82\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">4. 发射硬件锁栈核</text>\n  <text x=\"801\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">DcacheLockSendTask</text>\n  <text x=\"801\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">schemMode=1 / 24B 占位</text>\n  <text x=\"801\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">dcache_lock_aic/aiv</text>\n  <text x=\"801\" y=\"168\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">永久钉死核栈于 DCache</text>\n\n  <!-- Bottom Comparison Strip -->\n  <rect x=\"24\" y=\"200\" width=\"872\" height=\"102\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"460\" y=\"226\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">为何必须锁定核栈？——消除高强度张量访存将标量核栈冲出片上缓存的性能悬崖</text>\n  <text x=\"460\" y=\"250\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 若核栈被逐出 DCache 落入 HBM，每次标量函数调用与局部变量读写延迟飙升数十倍；锁入 DCache 确保纳秒级确定性访问</text>\n  <text x=\"460\" y=\"272\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">• 释放严格逆序：halMemUnmap → halMemAddressFree → halMemRelease；老芯片（OPB 路径）则走 halMemCtl 控制字映射</text>\n  <text x=\"460\" y=\"293\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">• 驱动为每张卡提供固定偏移确定性 VA，使同卡多进程查得的 stackPhyBase 完全一致，避免冲突覆写</text>\n</svg>",
+      "svg_caption": "图 9.4-2：Ascend 950（David）DCache 锁核栈 VMM 2MB 大页四步定址、TS 幂等探查与专用锁定核发射全流程"
+    }
+  ],
+  "sandbox": {
+    "title": "NpuDriver 跨代驱动桥接、队列映射与 David DCache 锁核栈推演沙盘",
+    "subtitle": "5 步穿透运行时到内核驱动的底层交互：从自注册探测、V100/V200/V201 跨代特化、RTSQ 映射与超 128 块 Mbuf 聚合，到 David VMM 2MB 大页 DCache 永久钉栈全闭环。",
+    "steps": [
+      {
+        "badge": "步骤 1 · 驱动自注册探测",
+        "title": "NpuDriver 自注册构造，探测运行模式、AI CPU 部署拓扑与弱符号守卫",
+        "desc": "进程初始化运行时，DriverFactory 实例化已静态自注册的 NpuDriver。构造函数通过 drvGetPlatformInfo 将运行模式映射为跨进程/跨 OS/跨线程部署拓扑，同步拉取芯片特性集与虚拟机/平铺地址状态，并用弱符号判空防旧版驱动崩溃。",
+        "metrics": [
+          {
+            "label": "工厂绑定方式",
+            "value": "静态自注册解耦后端",
+            "tone": "primary"
+          },
+          {
+            "label": "云端 Online 映射",
+            "value": "AICPU_DEPLOY_CROSS_OS",
+            "tone": "primary"
+          },
+          {
+            "label": "ABI 兼容防线",
+            "value": "弱符号 &amp;halXxx 判空",
+            "tone": "success"
+          },
+          {
+            "label": "缺失符号行为",
+            "value": "优雅返回不支持不崩溃",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：统一驱动基座就绪，上层核心模块与底层硬件形态及驱动版本彻底解耦。",
+        "points": [
+          "离线单机（Offline）自动映射为跨进程部署，在线云端（Online）映射为跨 OS，AicpuSched 映射为跨线程。",
+          "所有高阶 HAL 新增符号均带函数地址判空守卫，彻底消除 CANN 新版本跑在旧 HDK 驱动上的段错误风险。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"驱动桥接推演步骤 1\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：NpuDriver 自注册初始化——探测运行模式、AI CPU 部署拓扑与芯片特性集</text>\n  <rect x=\"24\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">DriverFactory</text>\n  <text x=\"118\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">静态全局自注册</text>\n  <text x=\"118\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 构造 NpuDriver</text>\n  <line x1=\"212\" y1=\"112\" x2=\"228\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">drvGetPlatformInfo</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">识别 Online/Offline</text>\n  <text x=\"326\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 映射部署模式</text>\n  <line x1=\"420\" y1=\"112\" x2=\"436\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">设备属性表加载</text>\n  <text x=\"534\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">featureSet/properties</text>\n  <text x=\"534\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 探测虚机/平铺</text>\n  <line x1=\"628\" y1=\"112\" x2=\"644\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"742\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">弱符号 ABI 防线</text>\n  <text x=\"742\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">判空 &amp;halXxx</text>\n  <text x=\"742\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 降级不崩溃</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">统一底座启动：将物理差异抽象为运行模式枚举、特性位集与安全弱符号守卫，向上屏蔽驱动版本碎片</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Offline 映射跨进程、Online 映射跨 OS、AicpuSched 映射跨线程；旧版 HDK 缺失新符号时优雅报不支持。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 三代特化分流",
+        "title": "V100 / V200（UB 与跨卡 Notify）/ V201（事件线程与哨兵态）各司其职",
+        "desc": "不同芯片家族加载对应特化驱动层：V100 服务 910A/B/C 并拦截离线不支持的 P2P 策略；V200 服务 950 David 探测 PCIe(0)/HCCS(1)/UB(2) 互联并经 halResAddrMapV2 映射远程 Notify 虚址；V201 服务端边演进芯片初始化驱动事件线程并探测低功耗哨兵态。",
+        "metrics": [
+          {
+            "label": "V200 UB 总线枚举",
+            "value": "0:PCIe / 1:HCCS / 2:UB",
+            "tone": "primary"
+          },
+          {
+            "label": "V200 跨卡 Notify",
+            "value": "halResAddrMapV2 远端映射",
+            "tone": "success"
+          },
+          {
+            "label": "V201 哨兵触发",
+            "value": "模式 1/3 或 Die 数 == 0",
+            "tone": "warning"
+          },
+          {
+            "label": "V100 离线保护",
+            "value": "拦截 P2P HBM/DDR 策略",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：V200 成功探测 UB 灵衢互联与跨卡 Notify 映射能力，激活超节点调度特性。",
+        "points": [
+          "多卡场景调用 GetIpcNotifyVa 前会先核验驱动是否具备 FEATURE_APM_RES_MAP_REMOTE 能力位，单卡直通。",
+          "V201 通过中心通知索引 11 联合 AI Core Die 数量判定低功耗哨兵态，保障端边/车规能效安全。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"驱动桥接推演步骤 2\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：跨代特化路由——V100 / V200（UB 互联与跨卡 Notify）/ V201（哨兵模式）分流</text>\n  <rect x=\"24\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"118\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">V100 特化库</text>\n  <text x=\"118\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">910A/910B/910C</text>\n  <text x=\"118\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">○ 拦截离线 P2P</text>\n  <line x1=\"212\" y1=\"112\" x2=\"228\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.16)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">V200 特化库</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Ascend 950 David</text>\n  <text x=\"326\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 探测 UB 灵衢</text>\n  <line x1=\"420\" y1=\"112\" x2=\"436\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">跨卡 Notify 映射</text>\n  <text x=\"534\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">halResAddrMapV2</text>\n  <text x=\"534\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 远端 VA 就绪</text>\n  <line x1=\"628\" y1=\"112\" x2=\"644\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.3\"/>\n  <text x=\"742\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">V201 端边演进</text>\n  <text x=\"742\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">驱动事件线程/低功耗</text>\n  <text x=\"742\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">○ 哨兵模式探测</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">编译期分库 + 运行期探测：V200 通过 INFO_TYPE_HD_CONNECT_TYPE 精准区分 PCIe(0) / HCCS(1) / UB(2)</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">V201 则面向端边车规芯片启用 halDrvEventThreadInit 与中心通知(11)+Die 数联合判定低功耗哨兵态。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 队列映射与 Mbuf 治理",
+        "title": "David 直映硬件 RTSQ 至用户态，Mbuf 支持弹性伸缩、三权授权与超限聚合",
+        "desc": "NormalSqCqAllocate 按芯片与虚拟机状态适配 1K~4K 队列深度，David 通过 halResAddrMap 直接将 RTSQ 映射至用户态虚址；Mbuf 内存队列支持高/低水位弹性伸缩、跨进程 manage/read/write 三权授予，且分散入队超过 128 段时自动溢出校验并聚合为 1 段防内核越界。",
+        "metrics": [
+          {
+            "label": "David SQ 映射",
+            "value": "halResAddrMap(RTSQ)",
+            "tone": "success"
+          },
+          {
+            "label": "平铺设备重试",
+            "value": "最多 10 次 × 300ms",
+            "tone": "primary"
+          },
+          {
+            "label": "iovec 分散段上限",
+            "value": "128 段（超限自动聚合）",
+            "tone": "warning"
+          },
+          {
+            "label": "DVPP Mbuf 对齐",
+            "value": "128B 对齐 + 大页优先",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：硬件提交环直映用户态零拷贝填槽，Mbuf 队列高安全防越界与跨进程零拷贝共享全就绪。",
+        "points": [
+          "传统芯片依赖 halSqCqQuery 拼接高低 32 位寄存器虚址，David 直接通过 halResAddrMap 完成用户态映射。",
+          "MemQueueEnQueueBuff 超 128 段时执行 SIZE_MAX 防加法溢出校验，聚合入队后立即释放临时缓冲。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"驱动桥接推演步骤 3\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：硬件队列映射与 Mbuf 内存队列治理——RTSQ 用户态映射与超限 iovec 自动聚合</text>\n  <rect x=\"24\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">SQ/CQ 参数适配</text>\n  <text x=\"118\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">12B→16B / 1K→4K</text>\n  <text x=\"118\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 虚机深兼容</text>\n  <line x1=\"212\" y1=\"112\" x2=\"228\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.16)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">David SQ 映射</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">halResAddrMap</text>\n  <text x=\"326\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● RTSQ 直映用户态</text>\n  <line x1=\"420\" y1=\"112\" x2=\"436\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.10)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Mbuf 弹性与授权</text>\n  <text x=\"534\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">高/低水位 + 3权限</text>\n  <text x=\"534\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 跨进程零拷贝</text>\n  <line x1=\"628\" y1=\"112\" x2=\"644\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"742\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">EnQueueBuff 防护</text>\n  <text x=\"742\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">buffCnt &gt; 128</text>\n  <text x=\"742\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 自动聚合合并</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">队列映射闭环：David 用 halResAddrMap 把 RTSQ 直接映射到用户进程，打通零拷贝 64B SQE 填槽</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Mbuf 分散入队若块数超 128 块上限，GetBuffIovec 自动分配临时连续缓冲并拷贝合并为 1 块，防内核越界。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · VMM 2MB 大页定址",
+        "title": "David DCache 锁核栈执行 VMM 四步定址并向 TS 发起跨进程幂等查锁",
+        "desc": "为防张量访存将标量核栈冲出 DCache，David 按 2MB 粒度向上取整创建设备 HBM 大页句柄，查 DCache 专属预留区并按 devId×步长精确预留确定性虚址（严禁地址漂移）完成绑定；随后调 halTsdrvCtl 向 TS 查锁状态实现同卡多进程幂等防重锁。",
+        "metrics": [
+          {
+            "label": "物理页粒度与介质",
+            "value": "2MB 向上取整 · HBM 大页",
+            "tone": "primary"
+          },
+          {
+            "label": "虚拟地址确定性",
+            "value": "严检 outAddr == readVa",
+            "tone": "warning"
+          },
+          {
+            "label": "多进程查锁通道",
+            "value": "halTsdrvCtl 查 TS 状态",
+            "tone": "primary"
+          },
+          {
+            "label": "跨进程幂等性",
+            "value": "status!=0 跳过重锁",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：2MB HBM 大页精确映射至该卡确定性 DCache 虚址，TS 确认首次初始化需执行硬件锁栈。",
+        "points": [
+          "按 deviceId × DCACHE_LOCK_DEVICE_OFFSET 计算固定虚拟地址，保证同卡多进程看到的核栈 VA 绝对一致。",
+          "若四步中任意一步失败，立即逆序释放已创建句柄，绝不遗留悬空 HBM 大页映射。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"驱动桥接推演步骤 4\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：DCache 锁核栈保护——VMM 2MB 大页四步定址与跨进程幂等状态探查</text>\n  <rect x=\"24\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">halMemCreate</text>\n  <text x=\"118\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">2MB 大页向上取整</text>\n  <text x=\"118\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● HBM 物理句柄</text>\n  <line x1=\"212\" y1=\"112\" x2=\"228\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">ReserveRange</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">devId × 固定偏移</text>\n  <text x=\"326\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 确定性 VA</text>\n  <line x1=\"420\" y1=\"112\" x2=\"436\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.16)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Reserve + Map</text>\n  <text x=\"534\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">严检 out==readVa</text>\n  <text x=\"534\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 虚实绑定完成</text>\n  <line x1=\"628\" y1=\"112\" x2=\"644\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"742\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">QueryDcacheLock</text>\n  <text x=\"742\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">halTsdrvCtl 查 TS</text>\n  <text x=\"742\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 判重防重复锁</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">David VMM 四步定址：保证同一物理卡上所有进程映射出完全一致的固定核栈虚拟地址</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">查 TS 状态若发现同卡已有前序进程完成锁定（ackInfo.status != 0），直接置标志跳过重锁并比对 VA 一致性。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 发射锁栈核与逆序释放",
+        "title": "发射内置锁栈核永久钉死核栈于片上 DCache，退场按 Unmap→Free→Release 逆序归还",
+        "desc": "DcacheLockSendTask 构造 24 字节占位参数并设 schemMode=1，向所有物理计算核发射内置锁定核函数，利用硬件指令将核栈缓存行永久钉死在片上 DCache 中免疫大矩阵冲刷；进程退出时严格逆序解绑、释放虚址、归还大页句柄。",
+        "metrics": [
+          {
+            "label": "锁定核调度配置",
+            "value": "schemMode=1 / 24B 占位",
+            "tone": "warning"
+          },
+          {
+            "label": "核栈缓存命中率",
+            "value": "100% 钉死片上 DCache",
+            "tone": "success"
+          },
+          {
+            "label": "标量访存抖动",
+            "value": "彻底消除（免跌落 HBM）",
+            "tone": "success"
+          },
+          {
+            "label": "退出释放顺序",
+            "value": "Unmap → Free → Release",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：核栈全程享受片上 DCache 纳秒级确定性访问，退出时三步逆序释放零泄漏。",
+        "points": [
+          "老一代 OPB 芯片走 halMemCtl(GET_DCACHE_ADDR + PROCESS_CP_MMAP)，David 全面升级至标准 VMM 接口体系。",
+          "逆序释放顺序不可颠倒：必须先解除虚实页表映射（Unmap），再归还虚拟区间（AddressFree），最后释放物理句柄（Release）。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"驱动桥接推演步骤 5\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：发射专用锁定核函数钉死核栈于片上 DCache，退出时 VMM 严格逆序释放</text>\n  <rect x=\"24\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">DcacheLockSendTask</text>\n  <text x=\"118\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">schemMode=1 / 24B</text>\n  <text x=\"118\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 发射锁定核</text>\n  <line x1=\"212\" y1=\"112\" x2=\"228\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.18)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">AIC/AIV 硬件执行</text>\n  <text x=\"326\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">执行 DCache 锁指令</text>\n  <text x=\"326\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 核栈永不逐出</text>\n  <line x1=\"420\" y1=\"112\" x2=\"436\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">业务密集张量算子</text>\n  <text x=\"534\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">高频大矩阵冲刷缓存</text>\n  <text x=\"534\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 核栈零抖动</text>\n  <line x1=\"628\" y1=\"112\" x2=\"644\" y2=\"112\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"58\" width=\"188\" height=\"108\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"742\" y=\"84\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">FreeDcacheAddr</text>\n  <text x=\"742\" y=\"110\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Unmap→Free→Rel</text>\n  <text x=\"742\" y=\"142\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 逆序零泄漏</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">全生命周期闭环：核栈被永久钉死在片上高速 DCache 中免疫张量冲刷，进程退出严格逆序归还大页与虚址</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">若释放顺序错乱（如未 Unmap 先 Release），极易导致内核页表悬空引用或驱动资源泄漏。</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了 NpuDriver 跨代适配、队列虚址映射、Mbuf 弹性治理与 David DCache 锁核栈保护的底层原理后，让我们直击华为开源 cann-runtime 驱动桥接层三份核心真实源码：npu_driver.cc、npu_driver_queue.cc 与 npu_driver_dcache_lock_david.cpp。",
+    "dictionary": [
+      {
+        "concept": "NpuDriver 工厂自注册与三态运行拓扑探测",
+        "symbol": "NpuDriver::NpuDriver() / DriverFactory::RegDriver()",
+        "file": "cann-runtime/src/runtime/driver/npu_driver.cc",
+        "note": "调用 drvGetPlatformInfo 将 Offline/Online/AicpuSched 映射为跨进程/跨 OS/跨线程，并拉取芯片特性集与虚机模式"
+      },
+      {
+        "concept": "V200（David）UB 互联探测与跨卡 Notify 虚址映射",
+        "symbol": "GetConnectUbFlagFromDrv() / GetIpcNotifyVa()",
+        "file": "cann-runtime/src/runtime/driver/v200/npu_driver.cc",
+        "note": "查 INFO_TYPE_HD_CONNECT_TYPE（0:PCIe 1:HCCS 2:UB），调 halResAddrMapV2 映射本地或远端跨卡 Notify VA"
+      },
+      {
+        "concept": "V201 驱动事件线程与低功耗哨兵模式探测",
+        "symbol": "InitDrvEventThread() / GetDrvSentinelMode()",
+        "file": "cann-runtime/src/runtime/driver/v201/npu_driver.cc",
+        "note": "调 halDrvEventThreadInit 起事件线程，结合中心通知(11)与 Die 数判定哨兵态（1/3 或 dieNum==0）"
+      },
+      {
+        "concept": "David 用户态硬件 RTSQ 虚址直接映射",
+        "symbol": "NpuDriver::GetSqRegVirtualAddrBySqidForDavid()",
+        "file": "cann-runtime/src/runtime/driver/npu_driver_standard_soc.cc",
+        "note": "调用 halResAddrMap 传入 RES_ADDR_TYPE_STARS_RTSQ 将硬件提交队列基址直接映射至用户进程虚拟空间"
+      },
+      {
+        "concept": "Mbuf 弹性池、三权授予与超 128 段向量聚合入队",
+        "symbol": "NpuDriver::MbufInit() / MemQueueGrant() / MemQueueEnQueueBuff()",
+        "file": "cann-runtime/src/runtime/driver/npu_driver_queue.cc",
+        "note": "支持高/低水位弹性伸缩、跨进程 manage/read/write 授权，GetBuffIovec 在超 128 段时自动溢出校验并聚合"
+      },
+      {
+        "concept": "David VMM 2MB 大页 DCache 锁核栈与 TS 幂等探查",
+        "symbol": "AllocAddrForDcache() / DcacheLockSendTask() / FreeDcacheAddr()",
+        "file": "cann-runtime/src/runtime/driver/npu_driver_dcache_lock_david.cpp",
+        "note": "2MB 取整 halMemCreate → ReserveRange(DCACHE) → 固定 VA Reserve → Map，逆序释放；幂等探查见 dcache_lock_common.cpp"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · NpuDriver 初始化与拓扑探测",
+        "title": "NpuDriver 工厂自注册、运行模式向 AI CPU 部署拓扑映射与环境全探查",
+        "file": "cann-runtime/src/runtime/driver/npu_driver.cc",
+        "lines": "L24-L94",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>同一套开源运行时二进制必须无修改兼容离线单机、云端 PCIe/HCCS 主从分离、端边合设、虚拟机穿透以及不同芯片型号。如果在业务热路径反复查驱动环境信息，既耦合又低效。</p><p><strong>核心控制流：</strong>第 24 行通过全局静态初始化自动向 <code>DriverFactory</code> 注册 <code>NpuDriver</code> 实例构造器；构造函数首先调 <code>drvGetPlatformInfo</code> 识别平台运行模式，并据此精确推导 <code>aicpuDeploy_</code>（<code>OFFLINE→CROSS_PROCESS</code>、<code>ONLINE→CROSS_OS</code>、<code>AICPU_SCHED→CROSS_THREAD</code>）；紧接着一次性拉取当前芯片的静态特性位表 <code>featureSet_</code> 与硬件参数表 <code>properties_</code>；最后轮询可用设备探测环境类型 <code>envType_</code>、物理机/虚拟机模式 <code>sysMode_</code> 与平铺地址标志 <code>addrMode_</code>，将全量底层硬件上下文沉淀为只读内存成员供后续零开销查询。</p>",
+        "code": "// 静态自注册：将硬件驱动实现 NpuDriver 注册至全局 DriverFactory，彻底解耦上层业务与后端形态\nbool g_npuDriverRegResult = DriverFactory::RegDriver(NPU_DRIVER, &NpuDriver::Instance_);\n\nNpuDriver::NpuDriver() : Driver()\n{\n    uint32_t info = static_cast<uint32_t>(RT_RUN_MODE_RESERVED);\n    drvError_t drvRet = drvGetPlatformInfo(&info); // 第 1 步：探测平台运行模式（离线/在线/AI CPU 调度）\n    if (drvRet != DRV_ERROR_NONE) { return; }\n    runMode_ = info;\n    chipType_ = Runtime::Instance()->GetChipType();\n    (void)GET_CHIP_FEATURE_SET(chipType_, featureSet_); // 加载静态芯片特性位表（供 O(1) IsSupportFeature 查询）\n    (void)GET_DEV_PROPERTIES(chipType_, properties_);   // 加载静态硬件规格（如 rtsqDepth / cqeSize）\n\n    // 第 2 步：将平台运行模式映射为 AI CPU 算子部署拓扑，直接决定后续 TSD 与调度通路形态\n    switch (info) {\n        case RT_RUN_MODE_OFFLINE:\n            aicpuDeploy_ = static_cast<uint32_t>(AICPU_DEPLOY_CROSS_PROCESS); // 单机离线 → 跨进程部署\n            break;\n        case RT_RUN_MODE_ONLINE:\n            aicpuDeploy_ = static_cast<uint32_t>(AICPU_DEPLOY_CROSS_OS);      // 云端主从 → 跨 OS 托管\n            break;\n        case RT_RUN_MODE_AICPU_SCHED:\n            aicpuDeploy_ = static_cast<uint32_t>(AICPU_DEPLOY_CROSS_THREAD);  // 轻量化合设 → 进程内跨线程\n            break;\n        default:\n            break;\n    }\n\n    // 第 3 步：探测部署环境（ENV）、物理/虚拟机形态（RUN_MACH）与平铺地址模式（ADDR_MODE）\n    uint32_t devCnt = 0U;\n    drvRet = halGetDeviceInfo(RT_DEV_ZERO, MODULE_TYPE_SYSTEM, INFO_TYPE_ENV, &envType_);\n    if (drvRet != DRV_ERROR_NONE) {\n        if (drvGetDevNum(&devCnt) != DRV_ERROR_NONE) { devCnt = RT_MAX_DEV_NUM; }\n        for (uint32_t i = 0U; i < devCnt; i++) {\n            drvRet = halGetDeviceInfo(i, MODULE_TYPE_SYSTEM, INFO_TYPE_ENV, &envType_);\n            if (drvRet == DRV_ERROR_NONE) { break; }\n        }\n    }\n    (void)drvGetDevNum(&devCnt);\n    for (uint32_t i = 0U; i < devCnt; i++) {\n        const drvError_t err1 = halGetDeviceInfo(i, MODULE_TYPE_SYSTEM, INFO_TYPE_RUN_MACH, &sysMode_);\n        const drvError_t err2 = halGetDeviceInfo(i, MODULE_TYPE_SYSTEM, INFO_TYPE_ADDR_MODE, &addrMode_);\n        if (err1 == DRV_ERROR_NONE && err2 == DRV_ERROR_NONE) { break; }\n    }\n}"
+      },
+      {
+        "tab_label": "卡 2 · Mbuf 授权与超限 iovec 聚合",
+        "title": "Mbuf 队列跨进程三权授予与分散向量超 128 块防越界自动聚合入队",
+        "file": "cann-runtime/src/runtime/driver/npu_driver_queue.cc",
+        "lines": "L842-L860, L914-L995",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>多进程共享内存队列（Mbuf Queue）既要防范非授权进程越权读写破坏队列状态，又要抵御业务层传入超过内核限制（<code>g_maxBufCnt=128</code>）的海量零碎分散内存段导致内核向量数组越界或加法整数溢出。</p><p><strong>核心控制流：</strong>（1）<code>MemQueueGrant</code> 先对弱符号 <code>&amp;halQueueGrant</code> 判空防老驱动崩溃，再精细拆解并转发 <code>manage/read/write</code> 三项权限给指定 PID；（2）<code>MemQueueEnQueueBuff</code> 判断分散段数 <code>buffCount</code> 若大于 <code>128</code> 则把内核向量计数压为 <code>1</code>，并交由 <code>GetBuffIovec</code> 处理：小于等于 128 段走零拷贝直填 <code>buff_iovec</code>；超限时先逐段检查 <code>len &gt; SIZE_MAX - curLen</code> 杜绝无符号整数回绕溢出，分配临时连续缓冲通过 <code>drvMemcpy</code> 聚合拼装为单个连续段，标记 <code>baseNeedFree=true</code>，待 <code>halQueueEnQueueBuff</code> 执行完毕立即释放临时缓冲，同时把 <code>DRV_ERROR_QUEUE_FULL</code> 识别为可重试正常背压状态。</p>",
+        "code": "// 跨进程内存队列精细授权：独立控制指定 PID 的管理(manage)、读(read)、写(write)三项权限\nrtError_t NpuDriver::MemQueueGrant(const int32_t devId, const uint32_t qid, const int32_t pid,\n                                   const rtMemQueueShareAttr_t * const attr)\n{\n    // 弱符号 ABI 守卫：老版本驱动缺失该符号时礼貌报错不崩溃\n    COND_RETURN_WARN(&halQueueGrant == nullptr, RT_ERROR_FEATURE_NOT_SUPPORT, \"halQueueGrant does not exist.\");\n    QueueShareAttr drvAttr = {};\n    drvAttr.manage = attr->manage;\n    drvAttr.read   = attr->read;\n    drvAttr.write  = attr->write;\n    const drvError_t drvRet = halQueueGrant(static_cast<uint32_t>(devId), static_cast<int32_t>(qid), pid, drvAttr);\n    return (drvRet != DRV_ERROR_NONE) ? RT_GET_DRV_ERRCODE(drvRet) : RT_ERROR_NONE;\n}\n\n// 构造内核分散/聚集 I/O 向量：<=128 段直通零拷贝，>128 段防溢出校验后自动聚合为单段\nstatic rtError_t GetBuffIovec(struct buff_iovec * const vec, const rtMemQueueBuff_t * const inBuf, bool &baseNeedFree)\n{\n    baseNeedFree = false;\n    if (vec->count == inBuf->buffCount) { // 常规路径（<=128 段）：直接填写各段基址与长度，零拷贝\n        for (uint32_t i = 0U; i < inBuf->buffCount; ++i) {\n            vec->ptr[i].iovec_base = inBuf->buffInfo[i].addr;\n            vec->ptr[i].len        = inBuf->buffInfo[i].len;\n        }\n        return RT_ERROR_NONE;\n    }\n    // 超限聚合兜底路径（>128 段）：先做严格无符号加法溢出校验，防恶意或异常参数回绕\n    size_t len = 0U;\n    for (uint32_t i = 0U; i < inBuf->buffCount; ++i) {\n        COND_RETURN_ERROR(len > (SIZE_MAX - inBuf->buffInfo[i].len), RT_ERROR_INVALID_VALUE, \"Overflow\");\n        len += inBuf->buffInfo[i].len;\n    }\n    COND_RETURN_ERROR(len == 0U, RT_ERROR_INVALID_VALUE, \"malloc len can not be 0\");\n    char_t *tempBuff = new (std::nothrow) char_t[len];\n    COND_RETURN_ERROR(tempBuff == nullptr, RT_ERROR_MEMORY_ALLOCATION, \"malloc failed\");\n    size_t offset = 0U;\n    for (uint32_t i = 0U; i < inBuf->buffCount; ++i) {\n        const drvError_t drvRet = drvMemcpy(static_cast<DVdeviceptr>(RtPtrToPtr<uintptr_t>(tempBuff) + offset),\n            (len - offset), RtPtrToPtr<DVdeviceptr>(inBuf->buffInfo[i].addr), inBuf->buffInfo[i].len);\n        if (drvRet != DRV_ERROR_NONE) { delete [] tempBuff; return RT_GET_DRV_ERRCODE(drvRet); }\n        offset += inBuf->buffInfo[i].len;\n    }\n    baseNeedFree = true;\n    vec->ptr[0].iovec_base = tempBuff; // 聚合为单段连续缓冲交付内核\n    vec->ptr[0].len        = len;\n    return RT_ERROR_NONE;\n}\n\n// 分散缓冲向量化入队：超 g_maxBufCnt(128) 自动触发单段聚合，并在入队后立即释放临时缓冲\nrtError_t NpuDriver::MemQueueEnQueueBuff(const int32_t devId, const uint32_t qid,\n                                         const rtMemQueueBuff_t * const inBuf, const int32_t timeout)\n{\n    COND_RETURN_WARN(&halQueueEnQueueBuff == nullptr, RT_ERROR_FEATURE_NOT_SUPPORT, \"not exist.\");\n    uint32_t buffCnt = (inBuf->buffCount > g_maxBufCnt) ? 1U : inBuf->buffCount; // 超 128 段降维为 1 段\n    const size_t totalLen = sizeof(struct buff_iovec) + (buffCnt * sizeof(struct iovec_info));\n    const std::unique_ptr<char_t[]> vecUniquePtr(new (std::nothrow) char_t[totalLen]);\n    COND_RETURN_ERROR(vecUniquePtr == nullptr, RT_ERROR_MEMORY_ALLOCATION, \"malloc failed\");\n    struct buff_iovec * const vec = RtPtrToPtr<buff_iovec *>(vecUniquePtr.get());\n    vec->context_base = inBuf->contextAddr; vec->context_len = inBuf->contextLen; vec->count = buffCnt;\n    bool baseNeedFree = false;\n    const rtError_t ret = GetBuffIovec(vec, inBuf, baseNeedFree);\n    COND_RETURN_ERROR(ret != RT_ERROR_NONE, ret, \"GetBuffIovec failed\");\n    const drvError_t drvRet = halQueueEnQueueBuff(static_cast<uint32_t>(devId), qid, vec, timeout);\n    if (baseNeedFree) { delete [] RtPtrToPtr<char_t *>(vec->ptr[0].iovec_base); } // 用毕立即释临时聚合块\n    COND_RETURN_WARN(drvRet == DRV_ERROR_QUEUE_FULL, RT_GET_DRV_ERRCODE(drvRet), \"queue full\");\n    return (drvRet != DRV_ERROR_NONE) ? RT_GET_DRV_ERRCODE(drvRet) : RT_ERROR_NONE;\n}"
+      },
+      {
+        "tab_label": "卡 3 · David VMM DCache 锁核栈",
+        "title": "Ascend 950（David）基于 2MB 大页 VMM 四步定址的 DCache 锁核栈与逆序释放",
+        "file": "cann-runtime/src/runtime/driver/npu_driver_dcache_lock_david.cpp",
+        "lines": "L22-L118",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>Ascend 950（David）核栈必须永久钉死在片上高速 DCache 中防止被大张量访存冲刷逐出，且同一物理卡上的多个进程必须映射到完全一致的确定性虚拟基址以便共享 TS 锁定状态。</p><p><strong>核心控制流：</strong>（1）<code>AllocAddrForDcache</code> 先对 4 个 VMM 弱符号逐一判空，随后按 <strong>2 MB 粒度向上取整</strong>调用 <code>halMemCreate</code> 申请设备 HBM 大页物理句柄；再查 <code>MEM_ADDR_RESERVE_TYPE_DCACHE</code> 预留总区并按 <code>deviceId * DCACHE_LOCK_DEVICE_OFFSET</code> 定位该卡专属固定虚址 <code>readVaAddr</code>；接着调用 <code>halMemAddressReserve</code> 强制在该固定地址预留（严格校验 <code>outAddr == readVaAddr</code> 杜绝漂移），最后 <code>halMemMap</code> 完成虚实绑定（任一步出错均精准逆序回滚）；（2）<code>DcacheLockSendTask</code> 以 <code>schemMode=1</code> 和 24 字节占位参数发射内置锁定核函数完成硬件级钉栈；（3）<code>FreeDcacheAddr</code> 严格遵循 <code>halMemUnmap → halMemAddressFree → halMemRelease</code> 逆序归还全部资源。</p>",
+        "code": "// 发射内置硬件锁核栈微核函数（dcache_lock_aic/aiv），在各计算核上执行 DCache 永久锁定指令\nrtError_t DcacheLockSendTask(Context *ctx, const uint32_t blockDim, const void * const funcAddr, Stream *stream)\n{\n    constexpr uint32_t argsSize = 24U; // 核函数约定需要 3 个 uint64 占位参数（3 × 8B = 24B）\n    std::array<uint8_t, argsSize> argsHost{0};\n    rtArgsEx_t argsInfo = {};\n    argsInfo.args = argsHost.data(); argsInfo.argsSize = argsSize;\n    rtTaskCfgInfo_t cfgInfo = {};\n    cfgInfo.schemMode = 1U; // 启用专用核栈锁定调度模式\n    return StreamLaunchKernelV1(funcAddr, blockDim, &argsInfo, stream, 0U, &cfgInfo);\n}\n\n// David VMM 四步定址分配 DCache 锁核栈空间：确保 2MB HBM 大页 + 跨进程确定性固定 VA\nrtError_t AllocAddrForDcache(const uint32_t deviceId, void *&dcacheAddr, const uint64_t size, void *&drvHandle)\n{\n    // 弱符号四连防线：确保底层 HDK 支持完整 VMM 虚实解耦接口\n    COND_RETURN_WARN(&halMemCreate == nullptr || &halMemGetAddressReserveRange == nullptr ||\n                     &halMemAddressReserve == nullptr || &halMemMap == nullptr,\n                     RT_ERROR_FEATURE_NOT_SUPPORT, \"VMM hal api missing\");\n    struct drv_mem_prop prop = {};\n    drv_mem_handle_t *handle = nullptr;\n    prop.side = MEM_DEV_SIDE; prop.devid = deviceId;\n    prop.pg_type = MEM_HUGE_PAGE_TYPE; prop.mem_type = MEM_HBM_TYPE; prop.module_id = MODULEID_RUNTIME;\n    // 第 1 步：按 2MB（MEM_CTRL_TWO_M_GRANULARITY）向上取整并申请设备侧 HBM 物理大页句柄\n    const uint64_t readSize = (size % MEM_CTRL_TWO_M_GRANULARITY == 0U) ? size :\n        ((size / MEM_CTRL_TWO_M_GRANULARITY + 1U) * MEM_CTRL_TWO_M_GRANULARITY);\n    if (halMemCreate(&handle, readSize, &prop, 0U) != DRV_ERROR_NONE || handle == nullptr) {\n        return RT_ERROR_DCACHE_MEM_ALLOC_FAIL;\n    }\n    // 第 2 步：查询内核专属 DCache 虚址预留总区，按 devId * 步长算出该卡确定性固定 VA\n    void *addr = nullptr; size_t outSize = 0;\n    const uint64_t offset = deviceId * DCACHE_LOCK_DEVICE_OFFSET;\n    if (halMemGetAddressReserveRange(&addr, &outSize, MEM_ADDR_RESERVE_TYPE_DCACHE, 0U) != DRV_ERROR_NONE ||\n        addr == nullptr || static_cast<uint64_t>(outSize) < offset) {\n        (void)halMemRelease(handle); return RT_ERROR_DCACHE_MEM_ALLOC_FAIL;\n    }\n    // 第 3 步：强制在目标固定 VA 处预留虚址，严格校验 outAddr == readVaAddr 杜绝地址漂移\n    void *readVaAddr = RtPtrToPtr<void *>(RtPtrToPtr<uint8_t *>(addr) + offset);\n    void *outAddr = nullptr;\n    if (halMemAddressReserve(&outAddr, readSize, 0U, readVaAddr, MEM_NORMAL_PAGE_TYPE) != DRV_ERROR_NONE ||\n        outAddr != readVaAddr) {\n        (void)halMemRelease(handle); return RT_ERROR_DCACHE_MEM_ALLOC_FAIL;\n    }\n    // 第 4 步：将物理 HBM 大页句柄映射绑定到固定虚址，失败立即回滚虚址与物理句柄\n    if (halMemMap(outAddr, readSize, 0, handle, 0ULL) != DRV_ERROR_NONE) {\n        (void)halMemFree(outAddr); (void)halMemRelease(handle); return RT_ERROR_DCACHE_MEM_ALLOC_FAIL;\n    }\n    dcacheAddr = outAddr; drvHandle = RtPtrToPtr<void *>(handle);\n    return RT_ERROR_NONE;\n}\n\n// 严格逆序释放：先解绑页表（Unmap） → 再释虚址（AddressFree） → 最后归还物理页句柄（Release）\nvoid FreeDcacheAddr(const uint32_t deviceId, void *&dcacheAddr, void *&drvHandle)\n{\n    (void)deviceId;\n    if (dcacheAddr != nullptr && drvHandle != nullptr) {\n        (void)halMemUnmap(dcacheAddr);\n        (void)halMemAddressFree(dcacheAddr);\n        (void)halMemRelease(RtPtrToPtr<drv_mem_handle_t *>(drvHandle));\n        dcacheAddr = nullptr; drvHandle = nullptr;\n    }\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在开源 NpuDriver 中，当新版 CANN 运行时部署在较旧版本的宿主机 HDK 驱动上时，由于新增的 HAL 接口采用弱符号声明并在调用前做函数指针判空检查，缺失接口会礼貌返回不支持错误码而不会引发空指针段错误崩溃。",
+        "ans": "T",
+        "ok": "掌握非常准确！&halXxx == nullptr 弱符号守卫是 cann-runtime 跨越不同 HDK 驱动版本平稳运行的核心 ABI 防线。",
+        "bad": "该说法是正确的。NpuDriver 广泛对新增 HAL 接口进行函数地址判空，缺失即返回 RT_ERROR_FEATURE_NOT_SUPPORT 或 RT_ERROR_DRV_NOT_SUPPORT。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在开源驱动目录划分中，driver/v100/npu_driver.cc 仅服务于早期的 Ascend 910A，而 Ascend 910B 和 910C 全部编译使用 driver/v200/npu_driver.cc。",
+        "ans": "F",
+        "ok": "火眼金睛！这是极易踩中的经典陷阱：910B 与 910C 共用 libruntime_v100.so 及 v100 驱动层；driver/v200/npu_driver.cc 服务的是新一代 Ascend 950（David）与 Cloud V5！",
+        "bad": "该说法错误。910B/910C 与 910A 共用 libruntime_v100.so（driver/v100），v200 对应 950 David/CloudV5，v201 对应新一代端边/车规演进芯片。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 Ascend 950（David）平台上，获取硬件 SQ 寄存器虚拟地址不再使用旧式 halSqCqQuery 拼接高低 32 位，而是调用 halResAddrMap 并传入 RES_ADDR_TYPE_STARS_RTSQ 将硬件提交队列直接映射至用户进程虚拟地址空间。",
+        "ans": "T",
+        "ok": "精准锚定真实源码！npu_driver_standard_soc.cc 的 GetSqRegVirtualAddrBySqidForDavid 正是靠 halResAddrMap 打通用户态零拷贝填槽。",
+        "bad": "该说法是正确的。David 启用了 RT_FEATURE_STREAM_MAP_SQ_ADDR_TO_USER_SPACE 特性，通过 halResAddrMap 直接映射硬件 RTSQ 至用户态。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "当业务层调用 NpuDriver::MemQueueEnQueueBuff 一次性传入 200 个零碎内存段（超过内核 128 段上限）时，驱动桥接层会直接丢弃第 129 到 200 段的数据只保留前 128 段入队。",
+        "ans": "F",
+        "ok": "安全边界意识满分！GetBuffIovec 绝不截断丢数据，而是执行严格加法溢出校验后，动态分配一块连续临时缓冲将 200 段全部聚合拷贝为 1 个连续段安全入队，用毕立即释放。",
+        "bad": "该说法错误。超过 g_maxBufCnt=128 时，GetBuffIovec 会把全部零碎段聚合拷贝到一块临时连续缓冲并按 count=1 安全入队，绝不丢数据。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在多进程共享同一张 Ascend 950 物理卡的场景下，后启动的进程在执行 DCache 锁核栈前会通过 halTsdrvCtl 向 TS 查锁状态；若发现前序进程已完成锁定（status != 0），可直接置标志跳过重复发射锁定核函数。",
+        "ans": "T",
+        "ok": "多进程幂等治理掌握透彻！npu_driver_dcache_lock_common.cpp 的 QueryDcacheLockStatus 专门负责查锁判重并核对固定 VA 一致性。",
+        "bad": "该说法是正确的。由于驱动为每张卡分配跨进程一致的确定性固定 VA，同卡后续进程查得 status != 0 时无需重复锁栈。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "释放 David 平台通过 VMM 分配并映射的 DCache 核栈内存时，应当先调用 halMemRelease 释放物理页句柄，再调用 halMemUnmap 解除页表映射，最后调用 halMemAddressFree 归还虚拟地址。",
+        "ans": "F",
+        "ok": "顺序死守铁律！VMM 释放必须严格逆序：先 halMemUnmap（解绑页表） → 再 halMemAddressFree（归还虚址） → 最后 halMemRelease（释物理句柄），绝不可颠倒。",
+        "bad": "该说法错误。FreeDcacheAddr 严格按 Unmap → AddressFree → Release 的逆序释放，先释物理句柄会导致页表悬空引用风险。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NpuDriver 构造函数中，运行时依据 drvGetPlatformInfo 返回的三种平台运行模式——离线（OFFLINE）、云端在线（ONLINE）与 AI CPU 调度（AICPU_SCHED），依次将 AI CPU 部署拓扑映射为？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 跨线程 → 跨进程 → 跨 OS"
+          },
+          {
+            "v": "B",
+            "t": "B. 跨进程（CROSS_PROCESS） → 跨 OS（CROSS_OS） → 跨线程（CROSS_THREAD）"
+          },
+          {
+            "v": "C",
+            "t": "C. 全部统一映射为跨 OS"
+          },
+          {
+            "v": "D",
+            "t": "D. 跨 OS → 跨线程 → 跨进程"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "三态映射一丝不差！Offline 对应单机跨进程，Online 对应云端主从跨 OS，AicpuSched 对应轻量合设进程内跨线程。",
+        "bad": "正确答案是 B。请对照 npu_driver.cc L45-L55：OFFLINE→CROSS_PROCESS、ONLINE→CROSS_OS、AICPU_SCHED→CROSS_THREAD。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "对照开源 cann-runtime 中 v100 / v200 / v201 三套驱动特化层的真实源码，下列哪些描述准确无误？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. v200 通过 halGetDeviceInfo 查询 INFO_TYPE_HD_CONNECT_TYPE，精确识别物理互联总线类型（0=PCIe、1=HCCS、2=UB 灵衢）"
+          },
+          {
+            "v": "B",
+            "t": "B. v200 的 GetIpcNotifyVa 在跨卡场景下先检查 FEATURE_APM_RES_MAP_REMOTE 特性，再调 halResAddrMapV2 映射远端 Notify 虚址"
+          },
+          {
+            "v": "C",
+            "t": "C. v201 的 GetDrvSentinelMode 当中心通知(11)状态为 1/3（进入或处于低功耗）或可用计算 Die 数为 0 时，将运行时置为哨兵低功耗模式"
+          },
+          {
+            "v": "D",
+            "t": "D. v100 在离线模式下允许任意申请 P2P HBM 和 P2P DDR 内存策略，不做任何限制"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "A、B、C 全中！D 说反了——v100/npu_driver.cc 的 IsOfflineNotSupportMemType 明确在离线模式下将 P2P HBM、P2P DDR 及含 P2P 掩码的内存策略判定为不支持并拦截。",
+        "bad": "正确答案是 A、B、C。D 错误，v100 在离线模式下会显式拦截不支持的 P2P 内存类型。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 NpuDriver::NormalSqCqAllocate 中，除了按芯片特性动态设置 SQ/CQ 深度（1024/2048/4096）和 CQE 尺寸外，针对“平铺地址设备（g_isAddrFlatDevice）”申请瞬态失败的场景，驱动层内置了什么防抖动容错策略？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 无限忙等死循环直至 CPU 过热降频"
+          },
+          {
+            "v": "B",
+            "t": "B. 按重试计数（如 10 次）循环重试，每次重试前调用 mmSleep 休眠 300 毫秒等待资源释放"
+          },
+          {
+            "v": "C",
+            "t": "C. 立即强行杀死同一台机器上的其他用户容器进程"
+          },
+          {
+            "v": "D",
+            "t": "D. 自动把队列深度缩减为 1 槽继续强行运行"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "细节记得真牢！npu_driver_res.cc L1528-L1535 明确对平铺地址设备在失败时每隔 300ms 重试一次（默认最多 10 次），优雅平滑瞬态资源抖动。",
+        "bad": "正确答案是 B。平铺地址设备申请 SQ/CQ 瞬态失败时会按 retryCount 间隔 300ms 重试，避免瞬态抖动引发业务崩溃。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": true,
+        "text": "关于 NpuDriver 在 npu_driver_queue.cc 中提供的 Mbuf 与共享内存队列治理能力，下列哪些功能是真实具备的？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. MbufInit 支持为内存池配置弹性伸缩开关、弹性比例及高/低水位线（elasticHighLevel / elasticLowLevel）"
+          },
+          {
+            "v": "B",
+            "t": "B. MbufAllocEx 面向 DVPP 媒体场景申请内存时，强制 128 字节对齐并附带 BUFF_SP_DVPP 与大页优先标志"
+          },
+          {
+            "v": "C",
+            "t": "C. MemQueueGrant 支持对指定进程 PID 细粒度独立授予 manage（管理）、read（读）和 write（写）三项权限"
+          },
+          {
+            "v": "D",
+            "t": "D. MbufCopyBufRef 通过增加底层引用计数实现零拷贝复制句柄，避免大规模张量内存拷贝"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四项全对！弹性水位、DVPP 128B 大页对齐、跨进程三权隔离和引用计数零拷贝构成昇腾内存队列的四大工程支柱。",
+        "bad": "正确答案是 A、B、C、D。四项均为 npu_driver_queue.cc 真实源码实现的 Mbuf 队列治理能力。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "在 Ascend 950（David）上，运行时之所以专门引入硬件级 DCache 锁核栈保护机制，最根本的微架构性能动因是什么？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为芯片没有配备全局 HBM 显存，只能把全部模型权重塞进 DCache"
+          },
+          {
+            "v": "B",
+            "t": "B. 防止高吞吐稠密张量访存流量将 AI Core 私有标量核栈冲刷逐出片上 DCache 跌落至高延迟 HBM，保障标量函数调用与局部变量的纳秒级确定性访问"
+          },
+          {
+            "v": "C",
+            "t": "C. 为了禁止操作系统调度任何片上 AI CPU 线程"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了把 Host 主机的 L3 缓存映射到昇腾芯片上"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "第一性原理透彻！大矩阵/向量访存的流式冲刷极易把小而高频的标量核栈踢出片上缓存，永久钉死在 DCache 中彻底消除了标量栈缺失导致的流水线停顿。",
+        "bad": "正确答案是 B。DCache 锁核栈的核心价值是让私有核栈免疫高带宽张量访存冲刷，维持确定性的片上缓存命中率。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 David 平台的 AllocAddrForDcache VMM 四步定址实现中，为何在调用 halMemAddressReserve 预留虚拟地址后，还要严格校验返回的实际地址必须精确等于目标地址（outAddr != readVaAddr 即报错回滚）？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为核栈只能放在虚拟地址 0x0 处"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为不同进程共享同一张卡的片上硬件 DCache 锁状态，驱动按 devId×步长划定的固定 VA 绝不允许随机漂移，否则跨进程核栈地址冲突且无法复用 TS 锁定记录"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 C++ 语言不支持两个指针不相等"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为 halMemMap 只能映射奇数地址"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "洞察本质！多进程共享同一片上硬件锁定状态的前提就是每张卡的核栈虚拟地址严格固定（devId × 步长）且零漂移，任何地址漂移都必须立即回滚拒绝。",
+        "bad": "正确答案是 B。确定性固定 VA 是同卡多进程共享 DCache 锁状态、避免硬件缓存槽位冲突覆写的硬性前提。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "NpuDriver 在构造时通过 drvGetPlatformInfo 探测运行模式：云端主从分离在线模式（ONLINE）映射为（______）部署拓扑；在调用新版 HAL 驱动符号前统一采用（______）判空防线以避免旧版 HDK 触发段错误。",
+        "blanks": [
+          {
+            "ph": "空1：ONLINE 对应的 AI CPU 部署拓扑",
+            "std": "跨 OS（AICPU_DEPLOY_CROSS_OS）",
+            "accept": [
+              "CROSS_OS",
+              "AICPU_DEPLOY_CROSS_OS",
+              "跨OS",
+              "跨操作系统"
+            ]
+          },
+          {
+            "ph": "空2：防范驱动版本错配的链接符号检查机制",
+            "std": "弱符号判空（&halXxx == nullptr）",
+            "accept": [
+              "弱符号",
+              "弱符号判空",
+              "函数指针判空",
+              "判空",
+              "弱符号守卫"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "在三代驱动特化层中，v200 面向 Ascend 950（David）探测物理互联总线类型（0=PCIe、1=HCCS、2=（______））；v201 则通过中心通知与 Die 数量联合探测（______）模式以保障端边低功耗安全。",
+        "blanks": [
+          {
+            "ph": "空1：互联类型值为 2 对应的新一代超节点总线",
+            "std": "UB（灵衢统一总线）",
+            "accept": [
+              "UB",
+              "ub",
+              "灵衢",
+              "UB灵衢",
+              "Unified Bus",
+              "HOST_DEVICE_CONNECT_TYPE_UB"
+            ]
+          },
+          {
+            "ph": "空2：v201 探测的低功耗工作模式名称",
+            "std": "哨兵模式（Sentinel Mode）",
+            "accept": [
+              "哨兵模式",
+              "哨兵",
+              "Sentinel",
+              "Sentinel Mode",
+              "低功耗哨兵模式"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在获取硬件 SQ 寄存器虚拟地址时，传统芯片调用 halSqCqQuery 拼接高低 32 位，而 David 平台调用（______）直接将硬件 RTSQ 映射到用户态；平铺地址设备申请 SQ/CQ 瞬态失败时每隔（______）毫秒自动重试。",
+        "blanks": [
+          {
+            "ph": "空1：David 映射 RTSQ 到用户态的 HAL 接口",
+            "std": "halResAddrMap",
+            "accept": [
+              "halResAddrMap",
+              "halResAddrMap()",
+              "资源地址映射"
+            ]
+          },
+          {
+            "ph": "空2：平铺地址设备重试间隔毫秒数",
+            "std": "300",
+            "accept": [
+              "300",
+              "300ms",
+              "300毫秒"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在 Mbuf 内存队列治理中，分散缓冲批量入队（MemQueueEnQueueBuff）单次支持的最大零拷贝段数为（______）段，超出后自动执行防整数溢出校验并聚合拷贝为 1 段；跨进程队列授权（MemQueueGrant）独立管控管理、读和（______）三项权限。",
+        "blanks": [
+          {
+            "ph": "空1：单次零拷贝分散缓冲段上限值",
+            "std": "128",
+            "accept": [
+              "128",
+              "128段",
+              "128块",
+              "MAX_BUF_CNT"
+            ]
+          },
+          {
+            "ph": "空2：MemQueueGrant 的第三项权限",
+            "std": "写（write）",
+            "accept": [
+              "写",
+              "write",
+              "写权限",
+              "写入"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "DCache 锁核栈保护将 AI Core 私有核栈永久钉死在片上高速数据缓存中，免疫高带宽张量访存冲刷；多进程启动前通过驱动控制接口（______）向片上（______）查询锁定状态，若已被前序进程锁定则幂等跳过。",
+        "blanks": [
+          {
+            "ph": "空1：向 TS 查询 DCache 锁状态的 HAL 控制接口",
+            "std": "halTsdrvCtl",
+            "accept": [
+              "halTsdrvCtl",
+              "halTsdrvCtl()",
+              "TSDRV_CTL_CMD_CTRL_MSG"
+            ]
+          },
+          {
+            "ph": "空2：保存并应答该卡 DCache 锁状态的片上组件",
+            "std": "TS（任务调度控制器/固件）",
+            "accept": [
+              "TS",
+              "ts",
+              "TS固件",
+              "TS控制器",
+              "任务调度器"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "David 平台申请 DCache 锁核栈物理大页时按（______）MB 粒度向上取整创建设备 HBM 句柄；进程退出释放时严格执行“解绑（halMemUnmap） → 释虚址（halMemAddressFree） → （______）”三步逆序操作。",
+        "blanks": [
+          {
+            "ph": "空1：David DCache 物理大页对齐粒度的兆字节数",
+            "std": "2",
+            "accept": [
+              "2",
+              "2M",
+              "2MB",
+              "2兆",
+              "MEM_CTRL_TWO_M_GRANULARITY"
+            ]
+          },
+          {
+            "ph": "空2：VMM 逆序释放的最后一步 HAL 接口",
+            "std": "释放物理句柄（halMemRelease）",
+            "accept": [
+              "halMemRelease",
+              "halMemRelease()",
+              "释放物理句柄",
+              "释放句柄",
+              "Release"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "跨代驱动抽象工程设计：V100 / V200 / V201 差异屏蔽与 ABI 演进治理",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "请结合开源 cann-runtime 驱动桥接层的设计回答：（1）为什么 NpuDriver 要同时采用“Driver 抽象工厂自注册”、“编译期 V100/V200/V201 三代特化分流”与“运行期弱符号判空”三层机制来隔离硬件与驱动差异？（2）请分别列举 V100、V200、V201 各自服务的芯片家族及其最具代表性的两项特化硬件桥接逻辑。",
+        "demo": "1. 三层隔离机制的协同价值：\n（1）Driver 抽象工厂自注册：将真实 NPU 硬件驱动与仿真器（Cmodel）等后端彻底解耦，上层核心调度逻辑零修改复用。\n（2）编译期 V100/V200/V201 特化分流：95% 公共驱动桥接代码留在 npu_driver*.cc 共享，仅把强依赖硬件代际差异的 5% 控制面逻辑拆入对应目录分别编入 libruntime_v100/v200/v201.so，消除热路径冗余分支并保持清晰边界。\n（3）运行期弱符号判空（&halXxx == nullptr）：应对生产环境中 CANN 版本升级快于宿主机 HDK 驱动升级的常态，老驱动缺失新符号时优雅返回不支持错误码并回退，杜绝进程段错误崩溃。\n2. 三代驱动特化层精确职责：\n- V100（libruntime_v100.so，服务 910A/310P 及 910B/910C Stars v1）：无 UB 灵衢互联（恒返 false）；在离线模式下显式拦截不支持的 P2P HBM/DDR 及 P2P 大页内存策略。\n- V200（libruntime_v200.so，服务 Ascend 950 David 与 Cloud V5）：① 通过 halGetDeviceInfo(INFO_TYPE_HD_CONNECT_TYPE) 精准区分 PCIe(0)/HCCS(1)/UB(2) 互联类型；② 通过 halResAddrMapV2（多卡先验 FEATURE_APM_RES_MAP_REMOTE）将本地或跨卡 Stars Notify 寄存器直接映射至用户态虚址。\n- V201（libruntime_v201.so，服务新一代端边/车规演进芯片 MC62/MC32）：① 调用 halDrvEventThreadInit 初始化驱动侧异步事件线程；② 通过中心通知(11)联合 AI Core Die 数量探测低功耗哨兵模式（状态 1/3 或 dieNum==0 即切入哨兵态）。",
+        "rubric": [
+          {
+            "id": "r_es1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "透彻阐述抽象工厂自注册、编译期分库特化与弱符号判空防崩溃三层隔离机制的各自工程价值（4分）"
+          },
+          {
+            "id": "r_es1_2",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确列出 V100（910A/B/C 离线 P2P 拦截）与 V200（950 David UB 0/1/2 探测 + halResAddrMapV2 跨卡 Notify 映射）（3分）"
+          },
+          {
+            "id": "r_es1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确列出 V201（端边/车规演进芯片驱动事件线程 + 中心通知 11 联合 Die 数探测哨兵模式）（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "队列映射双轨与安全防御：RTSQ 映射、SQ/CQ 虚机适配与超 128 块 Mbuf 入队剖析",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "请针对驱动层两类高频队列桥接场景展开深度工程分析：（1）说明 NormalSqCqAllocate 与 GetSqRegVirtualAddrBySqid 如何屏蔽不同芯片（传统 Stars v1 vs 950 David）、虚拟机平铺地址模式在队列深度、CQE 尺寸及寄存器虚址映射上的全部差异；（2）某多模态推理服务调用 MemQueueEnQueueBuff 传入 256 个零碎特征块（每块 4 KB），请完整追踪驱动桥接层的执行路径、内存安全校验与释放逻辑，并说明若业务希望把该队列只读共享给监控审计进程应如何调用授权接口。",
+        "demo": "1. 硬件 SQ/CQ 跨代适配与双轨寄存器映射：\n（1）参数适配：NormalSqCqAllocate 默认按 12B CQE / 1024 深度起步，依据芯片特性自动切为 16B 虚拟 CQE / 2048~4096 深度（David 走扩展消息体注册 SIMT 核栈与专用虚拟 CQE）；若处于虚拟机平铺地址模式（RUN_MACHINE_VIRTUAL && addrMode != 0），自动切换虚拟机专用 CQ 深度防止内存超耗；平铺地址设备申请瞬态失败时内置最多 10 次、间隔 300ms 的重试退避。\n（2）双轨虚址映射：老芯片调 halSqCqQuery(DRV_SQCQ_PROP_SQ_REG_BASE) 查询并拼接高低 32 位寄存器虚址；开启用户态映射的 David 平台则走 GetSqRegVirtualAddrBySqidForDavid 调用 halResAddrMap(RES_ADDR_TYPE_STARS_RTSQ) 直接将硬件提交队列映射到用户态虚拟空间，支撑零拷贝填槽。\n2. 256 个 4KB 分散块入队追踪与只读授权：\n（1）256 > g_maxBufCnt(128)，MemQueueEnQueueBuff 立即打告警并将内核 buff_iovec 计数降维为 1，随后进入 GetBuffIovec 超限聚合分支。\n（2）GetBuffIovec 遍历 256 块累加总长度（256 × 4KB = 1 MB），每次累加前执行 len > SIZE_MAX - curLen 严格无符号整数防溢出检查并校验总长非 0；接着分配 1 MB 临时连续缓冲，循环调用 drvMemcpy 把 256 块顺序拼装进去（若任一拷贝失败立即 delete 释放临时缓冲返回错误），将 vec->ptr[0] 指向该 1 MB 连续区并置 baseNeedFree = true。\n（3）调用 halQueueEnQueueBuff(devId, qid, vec, timeout) 一次性将聚合块提交内核入队，调用返回后立刻检测 baseNeedFree 为真并 delete[] 释放 1 MB 临时缓冲防内存泄漏（且对 QUEUE_FULL 保留正常背压告警）。\n（4）只读授权：调用 MemQueueGrant(devId, qid, auditPid, attr)，在权限结构中精确配置 manage=0、read=1、write=0，确保审计进程只能读取消费而无法越权写入或销毁队列。",
+        "rubric": [
+          {
+            "id": "r_es2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "完整答出跨代深度/CQE 适配、虚机平铺深兼容、300ms 重试及 halSqCqQuery vs David halResAddrMap 双轨映射（4分）"
+          },
+          {
+            "id": "r_es2_2",
+            "k": "K4",
+            "pts": 5,
+            "label": "精准追踪 256 段超 128 上限触发防溢出校验 → 1MB 临时缓冲聚合拷贝 → 单段入队 → 立即释放防泄漏的全链路（5分）"
+          },
+          {
+            "id": "r_es2_3",
+            "k": "K4",
+            "pts": 3,
+            "label": "准确给出 MemQueueGrant 配置 manage=0, read=1, write=0 的最小权限只读授权方案（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "DCache 锁核栈全链路定量推演：VMM 四步定址、跨进程幂等与防泄漏逆序",
+        "pts": 12,
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "prompt": "一台 8 卡 Ascend 950（David，单卡 36 AIC + 72 AIV，每核核栈 32 KB）服务器需为 2 号卡（deviceId = 2）初始化 DCache 锁核栈，假设每卡 DCache 固定虚拟偏移步长 DCACHE_LOCK_DEVICE_OFFSET = 16 MB，内核返回的 DCache 预留总区起始虚址为 0x1000_0000_0000。请：（1）计算单卡核栈总原始字节需求及按 David VMM 2 MB 大页粒度向上取整后的实际物理 HBM 申请大小；（2）算出 2 号卡的目标确定性虚拟基址 readVaAddr，并写出 AllocAddrForDcache 四步定址与任一步失败的回滚动作；（3）解释同卡第 2 个业务进程启动时如何与 TS 协同实现幂等跳过重锁，并写出进程退出时 FreeDcacheAddr 的严格释放顺序。",
+        "demo": "1. 核栈容量与 2MB 大页取整计算：\n单卡计算核总数 = 36 AIC + 72 AIV = 108 核。每核核栈 32 KB，故原始核栈总需求 = 108 × 32 KB = 3,456 KB ≈ 3.375 MB。\n因 David VMM 物理大页按 MEM_CTRL_TWO_M_GRANULARITY = 2 MB（2,048 KB）向上取整，ceil(3.375 MB / 2 MB) × 2 MB = 4 MB（4,096 KB），因此 halMemCreate 实际向设备 HBM 申请 4 MB 物理大页句柄。\n2. 2 号卡确定性 VA 计算、四步定址与失败回滚：\n目标确定性虚拟基址 readVaAddr = 0x1000_0000_0000 + 2 × 16 MB = 0x1000_0000_0000 + 0x200_0000 = 0x1000_0200_0000。\n四步曲与回滚：\n- 第 1 步：halMemCreate 申请 4 MB HBM 大页句柄 handle（失败直接返回 RT_ERROR_DCACHE_MEM_ALLOC_FAIL）；\n- 第 2 步：halMemGetAddressReserveRange 获取 DCache 预留总区基址并验证 outSize >= 32 MB（失败则调用 halMemRelease 释放 handle）；\n- 第 3 步：halMemAddressReserve 在固定地址 0x1000_0200_0000 预留 4 MB 虚址并严格断言 outAddr == readVaAddr 防漂移（失败或漂移立即 halMemRelease 释放 handle）；\n- 第 4 步：halMemMap 将 4 MB 物理大页句柄绑定到 0x1000_0200_0000（失败则立即释放虚址并 halMemRelease 释放 handle）。\n3. 多进程幂等跳过与严格逆序释放：\n第 2 个进程启动完成上述确定性 VA 映射后，调用 QueryDcacheLockStatus 经 halTsdrvCtl 向 2 号卡片上 TS 发送 OP_QUERY_DCACHE_LOCK_STATUS 查询；TS 返回 ackInfo.status != 0 且核对 ackStackPhyBase == 0x1000_0200_0000 一致，该进程立即置 dCacheLockFlag = true 跳过 DcacheLockSendTask（免重复发射 schemMode=1 锁定核）。\n进程退出时 FreeDcacheAddr 必须严格按逆序执行：① halMemUnmap(dcacheAddr) 解除虚实页表绑定 → ② halMemAddressFree(dcacheAddr) 归还预留虚拟地址 → ③ halMemRelease(drvHandle) 归还 4 MB 物理 HBM 大页句柄，并将指针置空防野指针。",
+        "rubric": [
+          {
+            "id": "r_es3_1",
+            "k": "K6",
+            "pts": 4,
+            "label": "准确算出 108 核 × 32KB = 3456KB（3.375MB），向上 2MB 对齐后申请 4MB HBM 大页，且算出 2 号卡 VA = 0x1000_0200_0000（4分）"
+          },
+          {
+            "id": "r_es3_2",
+            "k": "K6",
+            "pts": 4,
+            "label": "完整写出 VMM 四步定址（含 outAddr == readVaAddr 严检）及每步失败时的精准回滚逻辑（4分）"
+          },
+          {
+            "id": "r_es3_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确说明 halTsdrvCtl 向 TS 查锁状态实现多进程幂等跳过与 VA 校验，并按 Unmap→AddressFree→Release 写出严格逆序释放（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "第 9 章全章贯通压轴设计：从应用算子到底层内核驱动的端到端昇腾控制面链路诊断",
+        "pts": 12,
+        "ks": [
+          "K1",
+          "K2",
+          "K3",
+          "K5"
+        ],
+        "prompt": "结合本章 9.1~9.4 全部知识，某团队在一台基于 UB 灵衢超节点互联的 Ascend 950DT（David）服务器上启动新编译的推理程序时遇到三个问题：（1）升级 CANN 后宿主机 HDK 驱动未同步升级，导致某新接口不可用，但程序未发生段错误而仅输出特性不支持日志；（2）首次初始化单卡延迟略高于后续同卡进程，且后续进程没有发射 dcache_lock 核函数日志；（3）开启硬件用户态 RTSQ 直写后，端到端微秒级算子发射延迟骤降。请打通运行时到驱动桥接全链路，逐一阐明这三个现象背后的完整软硬件协同机理。",
+        "demo": "1. 现象（1）——弱符号 ABI 防线优雅降级：\nNpuDriver 对新增 HAL 驱动符号采用弱符号声明，并在调用前强制检查函数指针是否为空（&halXxx == nullptr）。当 CANN 新于宿主机 HDK 驱动、底层动态库缺失新符号时，判空守卫直接拦截非法跳转，打印告警日志并返回 RT_ERROR_FEATURE_NOT_SUPPORT/RT_ERROR_DRV_NOT_SUPPORT，由上层触发回退机制，彻底避免了空指针段错误崩溃。\n2. 现象（2）——David DCache 锁核栈的多进程幂等协同：\n首个启动进程除了完成基础建链，还需在 David 上走完 VMM 四步定址（2MB 大页 HBM 申请 → 固定 devId 偏移预留虚址 → Map 绑定），向 TS 查锁发现尚未锁定后，经 DcacheLockSendTask（schemMode=1）发射内置 dcache_lock_aic/aiv 核函数把全部计算核的私有核栈永久钉死在片上 DCache 中，因此首次冷启耗时略高。后续同卡进程同样映射到完全一致的确定性 VA 后，经 halTsdrvCtl 向 TS 查得 ackInfo.status != 0 且基址一致，直接幂等跳过锁定核发射，既加快了冷启又避免干扰正在运行的片上缓存。\n3. 现象（3）——V200 驱动打通 UB 互联与用户态 RTSQ 直写全链路：\n在 V200 驱动特化层，GetConnectUbFlagFromDrv 探测到物理总线为 UB 灵衢（类型=2），同时 GetSqRegVirtualAddrBySqidForDavid 调用 halResAddrMap(RES_ADDR_TYPE_STARS_RTSQ) 将硬件提交环基址直接映射进用户进程虚拟空间。由此热路径实现了三重极致加速：① 运行时按 pos << 6 零拷贝直接将 64B SQE 写入用户态映射槽位；② StarsV2 硬连线状态机零 TS 固件干预亚微秒级并发派发多引擎；③ UB 模式下每 64 个任务才置位一次 headUpdate 队头更新、每 64 个任务才批量回收一次，把内核态切换与跨总线控制面噪音压至物理极限。",
+        "rubric": [
+          {
+            "id": "r_es4_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "准确用弱符号链接与 &halXxx == nullptr 判空守卫解释现象（1）不崩溃优雅降级机理（3分）"
+          },
+          {
+            "id": "r_es4_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "完整串联 VMM 固定 VA 定址、首进程发射锁定核钉栈及后继进程经 halTsdrvCtl 查 TS 幂等跳过解释现象（2）（4分）"
+          },
+          {
+            "id": "r_es4_3",
+            "k": "K3",
+            "pts": 5,
+            "label": "全面贯通 V200 UB 探测 + halResAddrMap 用户态 RTSQ 映射 + pos<<6 零拷贝直写 + StarsV2 硬件卸载 + 每 64 任务 headUpdate/回收解释现象（3）（5分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：NpuDriver 工厂桥接、三态部署映射与 V100/V200/V201 特化分工（对应判断 1-2、选择 1-2、填空 1-2、解答 1）",
+      "svg": "<svg viewBox=\"0 0 880 232\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"NpuDriver 运行模式到 AI CPU 部署模式映射与 V100/V200/V201 差异决策矩阵\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"216\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：NpuDriver 初始化三态部署映射与 V100 / V200 / V201 跨代特化分工</text>\n\n  <rect x=\"24\" y=\"56\" width=\"388\" height=\"148\" rx=\"8\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\"/>\n  <text x=\"218\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">运行模式 → AI CPU 部署拓扑自动映射</text>\n  <text x=\"218\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• RT_RUN_MODE_OFFLINE → CROSS_PROCESS（跨进程）</text>\n  <text x=\"218\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• RT_RUN_MODE_ONLINE  → CROSS_OS（云端跨 OS）</text>\n  <text x=\"218\" y=\"160\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">• RT_RUN_MODE_AICPU_SCHED → CROSS_THREAD（跨线程）</text>\n  <text x=\"218\" y=\"188\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">所有新增 HAL 符号调用前强制 &amp;halXxx == nullptr 判空</text>\n\n  <rect x=\"434\" y=\"56\" width=\"422\" height=\"148\" rx=\"8\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\"/>\n  <text x=\"645\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">三代驱动差异精准定位表</text>\n  <text x=\"645\" y=\"108\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">V100（910A/B/C）：无 UB、离线拦 P2P 内存策略</text>\n  <text x=\"645\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">V200（950 David）：UB 探测(0/1/2) + 跨卡 Notify VA 映射</text>\n  <text x=\"645\" y=\"160\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">V201（端边演进）：驱动事件线程 + 哨兵低功耗模式探测</text>\n  <text x=\"645\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">哨兵触发条件：sentinelMode == 1 或 3，或可用 dieNum == 0</text>\n</svg>",
+      "svg_caption": "解析图 1：NpuDriver 初始化三态部署映射、弱符号防线及 V100/V200/V201 三代驱动特化职责",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K1</code> 与 <code>K2</code>，最容易丢分的是把三代驱动目录和芯片归属张冠李戴：</p><ul><li><strong>铁打源码归属（判断 2、多选 2、填空 2、解答 1）</strong>：<code>v100</code> 服务 <code>libruntime_v100.so</code>（910A/310P 与 <strong>910B/910C</strong>！离线拦 P2P 内存策略）；<code>v200</code> 服务 <code>libruntime_v200.so</code>（<strong>Ascend 950 David</strong> 与 Cloud V5，负责探测 PCIe=0/HCCS=1/UB=2 及 <code>halResAddrMapV2</code> 映射跨卡 Notify VA）；<code>v201</code> 服务 <code>libruntime_v201.so</code>（端边/车规演进芯片，负责驱动事件线程初始化及中心通知 11 联合 Die 数探测<strong>低功耗哨兵模式</strong>）。</li><li><strong>三态拓扑与弱符号守卫（判断 1、单选 1、填空 1）</strong>：Offline→跨进程、Online→跨 OS、AicpuSched→跨线程；所有新增 HAL 接口先判 <code>&amp;halXxx == nullptr</code> 再调用，永不段错误。</li></ul>"
+    },
+    {
+      "title": "专题解析二：RTSQ 用户态双轨映射与 Mbuf 队列安全聚合治理（对应判断 3-4、选择 3-4、填空 3-4、解答 2）",
+      "svg": "<svg viewBox=\"0 0 880 232\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"硬件 SQ 寄存器虚址映射双轨与 Mbuf 超 128 块 iovec 自动聚合流程图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"216\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：SQ 寄存器双轨虚址映射（传统 Query vs David Map）与 Mbuf 分散入队防越界</text>\n\n  <rect x=\"24\" y=\"56\" width=\"406\" height=\"148\" rx=\"8\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\"/>\n  <text x=\"227\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">GetSqRegVirtualAddrBySqid 双轨映射</text>\n  <rect x=\"42\" y=\"96\" width=\"370\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"227\" y=\"121\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">传统路径：halSqCqQuery(SQ_REG_BASE) 拼高/低32位</text>\n  <rect x=\"42\" y=\"148\" width=\"370\" height=\"40\" rx=\"6\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\"/>\n  <text x=\"227\" y=\"173\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">David 路径：halResAddrMap(STARS_RTSQ) 直映用户态</text>\n\n  <rect x=\"450\" y=\"56\" width=\"406\" height=\"148\" rx=\"8\" fill=\"rgba(245,158,11,0.07)\" stroke=\"var(--warning)\"/>\n  <text x=\"653\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">MemQueueEnQueueBuff 超 128 块自动聚合保护</text>\n  <rect x=\"468\" y=\"96\" width=\"370\" height=\"40\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"653\" y=\"121\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">buffCount &lt;= 128：直接零拷贝构造多段 buff_iovec 入队</text>\n  <rect x=\"468\" y=\"148\" width=\"370\" height=\"40\" rx=\"6\" fill=\"rgba(239,68,68,0.10)\" stroke=\"var(--error)\"/>\n  <text x=\"653\" y=\"173\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--error)\">buffCount &gt; 128：校验溢出 → 聚合拷贝为 1 块 → 用毕释放</text>\n</svg>",
+      "svg_caption": "解析图 2：SQ 寄存器双轨虚址映射（halSqCqQuery vs halResAddrMap）与超 128 块 Mbuf 聚合防越界流程",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K3</code> 与 <code>K4</code>，重点检验底层队列映射演进与生产级内存安全防御细节：</p><ul><li><strong>硬件 SQ 映射演进（判断 3、单选 3、填空 3、解答 2）</strong>：旧芯片 <code>halSqCqQuery</code> 拼接高低 32 位，David 用 <code>halResAddrMap(RES_ADDR_TYPE_STARS_RTSQ)</code> 直接把 RTSQ 映入用户态；平铺地址设备申请瞬态失败间隔 <code>300ms</code> 重试（最多 10 次），虚拟机平铺态自动切专用 CQ 深度。</li><li><strong>Mbuf 防越界与三权隔离（判断 4、多选 4、填空 4、解答 2）</strong>：分散入队 <code>buffCount &gt; 128</code> 时绝不截断丢数据，而是先查 <code>SIZE_MAX</code> 溢出再分配临时连续缓冲聚合为 1 段入队并立即释放；<code>MemQueueGrant</code> 独立配置 <code>manage/read/write</code>，只读审计设 <code>0/1/0</code>。</li></ul>"
+    },
+    {
+      "title": "专题解析三：DCache 锁核栈机理、David VMM 四步定址与幂等逆序释放（对应判断 5-6、选择 5-6、填空 5-6、解答 3-4）",
+      "svg": "<svg viewBox=\"0 0 880 236\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"OPB 旧版控制字路径与 David 新版 VMM 大页路径 DCache 锁对比图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：DCache 锁核栈两代驱动实现对比（OPB 传统控制字 vs David 现代 VMM 大页四步曲）</text>\n\n  <rect x=\"24\" y=\"54\" width=\"398\" height=\"156\" rx=\"8\" fill=\"rgba(245,158,11,0.07)\" stroke=\"var(--warning)\"/>\n  <text x=\"223\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">旧代 OPB 路径（npu_driver_dcache_lock_opb.cpp）</text>\n  <text x=\"223\" y=\"106\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. halMemCtl(CTRL_TYPE_GET_DCACHE_ADDR) 取固定地址</text>\n  <text x=\"223\" y=\"130\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. halMemCtl(CTRL_TYPE_PROCESS_CP_MMAP) 映射</text>\n  <text x=\"223\" y=\"154\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">3. 校验 dcacheAddr == checkTempPtr 防漂移</text>\n  <text x=\"223\" y=\"182\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">释放：单步 halMemCtl(CTRL_TYPE_PROCESS_CP_MUNMAP)</text>\n\n  <rect x=\"458\" y=\"54\" width=\"398\" height=\"156\" rx=\"8\" fill=\"rgba(109,40,217,0.07)\" stroke=\"var(--primary)\"/>\n  <text x=\"657\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">David VMM 路径（npu_driver_dcache_lock_david.cpp）</text>\n  <text x=\"657\" y=\"104\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. 2MB 向上取整 → halMemCreate(HBM 大页句柄)</text>\n  <text x=\"657\" y=\"126\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. GetAddressReserveRange(DCACHE) + devId×偏移</text>\n  <text x=\"657\" y=\"148\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">3. halMemAddressReserve(精确 VA) → halMemMap 绑定</text>\n  <text x=\"657\" y=\"170\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">4. 查 TS 幂等状态 + 发锁定核函数（schemMode=1）</text>\n  <text x=\"657\" y=\"194\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">释放严格逆序：Unmap → AddressFree → Release</text>\n</svg>",
+      "svg_caption": "解析图 3：旧代 OPB 控制字路径与 Ascend 950 David 现代 VMM 2MB 大页四步定址及逆序释放对比",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K5</code> 与 <code>K6</code>，是 9.4 节最具硬核区分度的压轴考点：</p><ul><li><strong>为什么锁核栈（单选 5）</strong>：防止高带宽矩阵/向量张量访存把 AI Core 私有标量核栈逐出片上 DCache 跌落至高延迟 HBM，确保纳秒级确定性访问。</li><li><strong>四步定址定量计算（单选 6、填空 6、解答 3）</strong>：① 108 核 × 32KB = 3456KB，按 <strong>2 MB</strong> 向上取整向 HBM 申请 <strong>4 MB</strong> 大页句柄；② 按 <code>base + devId × 步长</code> 算出全系统确定性固定 VA（严格校验 <code>outAddr == readVaAddr</code> 零漂移）；③ 绑定后调 <code>halTsdrvCtl</code> 向 TS 查锁状态，已锁则跨进程幂等跳过重发锁定核；④ 退出严格按 <strong><code>halMemUnmap → halMemAddressFree → halMemRelease</code></strong> 逆序释放。</li></ul>"
+    }
+  ]
+}

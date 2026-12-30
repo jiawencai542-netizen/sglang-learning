@@ -1,0 +1,910 @@
+{
+  "id": "ch04_03",
+  "chapter": 4,
+  "section": "4.3",
+  "title": "低层虚拟内存管理（VMM：cuMemCreate / cuMemMap）虚实解耦与无拷贝扩容",
+  "subtitle": "从变长推理显存碎片死局切入，完整解剖 CUDA 低层 VMM 虚实分离四步协议、2M/20M 粒度权衡、无拷贝原地扩容与空洞重拼，并精读 PyTorch ExpandableSegment 完整源码",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "0.1 进程、线程、虚拟地址空间与多级页表（异构内存底座）",
+    "4.2 破除 cudaMalloc 全局阻塞：流序异步分配器（cudaMallocAsync / MemPool）原理"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "变长推理显存碎片死局与虚实强绑定顽疾",
+      "summary": "理解动态批次（N → N+1）或变长序列推理下，传统静态分段池遗留大量无法回收和拼接的段尾窄缝（Slivers）从而引发“总空闲充足却 OOM”的底层根源。"
+    },
+    {
+      "id": "K2",
+      "name": "CUDA VMM 虚实解耦四步协议与地址提示暗坑",
+      "summary": "精通虚拟地址保留、物理句柄分配、虚实页表绑定与显式赋权四步生命周期及逆序回收链路，识别保留地址提示被驱动静默忽略却仍返回成功的经典陷阱。"
+    },
+    {
+      "id": "K3",
+      "name": "物理分配粒度、句柄不可切分与映射开销权衡",
+      "summary": "掌握 2 MiB 硬件最小粒度、物理句柄映射后不可拆分的约束、映射开销随句柄个数线性增长的规律，以及 PyTorch 小池 2 MiB / 大池 20 MiB 的折中设计。"
+    },
+    {
+      "id": "K4",
+      "name": "无拷贝原地扩容与空洞解映射重拼根治碎片",
+      "summary": "吃透预留 9/8 总显存虚拟地址空间的深意、尾部增量映射零拷贝扩容、OOM 时解映射彻底空闲物理块跨址重拼，以及低地址优先填洞促成整块合并的算法。"
+    },
+    {
+      "id": "K5",
+      "name": "进程虚拟地址空间（VSZ）耗尽与按流类预留治理",
+      "summary": "区分虚拟地址空间（VSZ）耗尽与物理 GPU OOM 的本质差异，掌握多流服务下利用按流类缩容配置与封顶钳位函数防止虚址耗尽崩溃的治理手段。"
+    },
+    {
+      "id": "K6",
+      "name": "VMM 安全解映射同步红线、P2P 显式赋权与共享句柄",
+      "summary": "牢记解映射前必须主动原生流同步（避碰 GIL 防死锁）、传统全局对等访问开启接口对 VMM 完全无效必须逐段显式赋权，以及 POSIX FD/Fabric 句柄与 RDMA 标志。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "模块一 · 痛点本源：为何显存空着 15 GB 却报 OOM？",
+      "title": "传统静态分段池的“变长碎片死局”：虚实强绑定制造的无解段尾死缝",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "\n<p>在现代大语言模型在线推理（Continuous Batching 变长序列）和动态分辨率视觉训练中，系统工程师最常遭遇一种令人抓狂的线上崩溃——<strong>碎片型显存溢出（Fragmentation OOM）</strong>：报错日志清清楚楚地显示，整张 80 GB 的 GPU 当前已分配活跃张量只占了 58 GB，还有高达 22 GB 的空闲显存躺在缓存池里；可偏偏下一层仅仅申请一个 4 GB 的新张量，程序却瞬间抛出显存不足异常直接宕机！</p>\n<p>为什么 22 GB 的空闲显存凑不出一个区区 4 GB 的连续张量？根源在于传统显存分配接口把<strong>“连续虚拟地址空间”与“物理显存后备页”死死焊在了一起</strong>：</p>\n<ul>\n  <li><strong>批次从 N 微增至 N + 1 的连锁雪崩：</strong>在传统缓存分配器中，大块张量是按需向驱动申请一个个彼此独立的固定大小显存段（Segment）来承载的。当模型第 1 轮以批次大小 <em>N</em> 运行时，分配器会申请大批刚好匹配 <em>N</em> 倍尺寸的独立显存段。到了第 2 轮，只要序列长度或批次哪怕仅仅微增到 <em>N</em> + 1，情况就彻底失控了：模型中较小的中间张量（尺寸约 <code>(N + 1) × A</code>）塞进了原本为更大张量建好的 <code>N × A × B</code> 旧段里，但无法严丝合缝填满，于是每个旧段的末尾都留下了一条条几兆到几十兆字节的<strong>零散空闲窄缝（Slivers）</strong>！</li>\n  <li><strong>50 层网络的碎缝放大效应：</strong>在 50 层甚至上百层的深度网络里，这个错位填塞过程会反复上演数十遍，瞬间在显存中切出几十上百个互相隔离的段尾窄缝。当网络终于需要申请一个新的巨型张量 <code>(N + 1) × A × B</code> 时，旧段里没有任何一条单独的缝隙装得下它；更绝望的是，因为每一个旧段的前半截都还住着一两个尚未释放的活跃张量，传统分配器<strong>既无法把多个不相邻旧段的虚拟地址拼在一起，也无法在不动活跃张量的前提下单独把段尾那块空物理页抽出来还给驱动</strong>！最终，明明全卡攒着二十多吉字节的空闲物理显存，却只能眼睁睁看着新张量活活饿死触发 OOM！</li>\n  <li><strong>传统“重新分配＋整体搬运”扩容的死路：</strong>在主机 CPU 上，动态数组可以通过申请更大新块、把旧数据全部复制过去再释放旧块来扩容；但在 GPU 异构编程里，这种做法完全行不通——一方面搬运数十吉字节显存代价惨重，另一方面正在排队等待执行的所有核函数参数和 CUDA Graph 节点里早就把旧张量的原始指针地址写死了，一旦搬家改地址，整条流水线瞬间崩溃！</li>\n</ul>\n",
+      "svg": null
+    },
+    {
+      "badge": "模块二 · 低层 VMM 虚实解耦四步标准协议",
+      "title": "像操作系统虚拟内存一样掌控 GPU 显存：四步解耦协议与硬件粒度权衡",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "\n<p>既然“碎片死局”的祸根是虚拟地址与物理显存捆绑过死，计算机体系结构给出的终极药方正是我们在第 0 章学过的操作系统第一性原理——<strong>虚拟地址与物理显存彻底解耦，交由页表动态拼装</strong>！NVIDIA 自 CUDA 10.2 驱动 API 起开放了一套类似 Linux 底层内存映射的<strong>低层虚拟内存管理接口（Virtual Memory Management，简称 VMM）</strong>，把原本铁板一块的显存分配彻底拆解为四个正交可控的原语步骤：</p>\n<ol>\n  <li><strong>第一步——只划连续虚拟地址“空壳”（预留虚拟地址范围）：</strong>向驱动申请一段极大的连续虚拟地址区间。这一步<strong>不消耗任何一字节真实物理 HBM 显存</strong>！现代 GPU 拥有高达 256 TiB 级别的庞大虚拟地址空间，划出几十吉字节的连续虚拟跑道几乎是零物理成本的。需要高度警惕一个极其隐蔽的工程暗坑：当调用者传入期望的起始地址建议值（例如重建 CUDA Graph 历史地址布局）时，即使目标地址已被占用，底层保留接口依然会<strong>返回成功状态码，只是悄无声息地把保留区安排到了另一个地址</strong>！因此凡要求精确还原地址的场景，事后必须严格比对返回指针与期望地址是否相等，不等则立刻主动释放并报错。</li>\n  <li><strong>第二步——按需独立分配离散物理显存块（创建物理分配句柄）：</strong>当真正需要装入数据时，再调用物理分配接口向指定 GPU 申请固定粒度的物理显存对象，返回一个不直接暴露地址的通用物理句柄（同时可声明支持 GPUDirect RDMA 或跨进程共享句柄类型）。这些物理块在 HBM 硬件里完全可以东一块、西一块地<strong>彻底离散存放</strong>！</li>\n  <li><strong>第三步——写入 GPU 页表完成虚实粘合（虚拟地址映射到物理句柄）：</strong>调用映射接口，将离散的物理句柄按需填入第一步预留好的连续虚拟地址槽位中。此刻，在所有 SM 线程和拷贝引擎眼里，原本在物理 HBM 中天各一方的离散显存块，经 GPU 多级页表翻译后变成了一段<strong>天衣无缝、完全连续的虚拟内存空间</strong>！</li>\n  <li><strong>第四步——显式开启设备访问权限（设置访问控制属性）：</strong>极其关键且新手必漏的一步！刚完成页表映射的 VMM 虚拟区间，出厂默认处于<strong>“全员无读写权限”保护态</strong>，任何核函数贸然访问都会立刻触发非法访存异常。必须显式调用权限设置接口，为本卡 GPU（以及任何需要跨卡点对点访问的对端 GPU）授予读写权限后，该片内存才正式投入服役！而在销毁阶段，必须严格按逆序执行：<strong>先确保 GPU 完工同步 → 解除页表映射 → 释放物理句柄 → 归还虚拟地址区间</strong>。</li>\n</ol>\n<p><strong>物理粒度与句柄不可切分的核心定量权衡：</strong>低层 VMM 并非没有硬件制约！首先，底层物理块大小必须对齐至硬件最小分配粒度（现代数据中心 GPU 物理大页最小粒度通常为 <strong>2 MiB</strong>）；其次，一条极其重要的架构限制在于：<strong>一个物理分配句柄一旦被创建并映射，后续绝不可能被从中间切开部分释放</strong>——哪怕你只空出了它里面的一半页，也必须等整个句柄对应的区域完全空闲才能解映射回收！那么，是不是一律把每个物理句柄都设成最小的 2 MiB 最好呢？<strong>绝非如此！</strong>实测表明，VMM 执行映射和解映射的时间开销几乎与<strong>参与操作的物理句柄数量成正比</strong>（映射 10 个独立的 2 MiB 句柄所花时间，约等于映射 1 个 20 MiB 句柄的 <strong>10 倍</strong>！），而且改写 GPU 页表映射往往伴随一定程度的 GPU 同步开销。因此，PyTorch 在工程上做出了极为精妙的分级折中：<strong>小张量池采用 2 MiB 句柄粒度以极致压缩碎片，大张量池则采用 20 MiB 句柄粒度</strong>，以 10 倍更少的页表调用次数换取毫秒级敏捷扩容与极低控制面抖动！</p>\n",
+      "svg": "<svg viewBox=\"0 0 880 325\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"317\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">CUDA 低层虚拟内存管理（VMM）虚实解耦四步协议与无拷贝原地扩容架构</text>\n\n  <!-- Step 1: Virtual Address Reservation -->\n  <rect x=\"20\" y=\"46\" width=\"840\" height=\"86\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">① 仅预留连续虚拟地址段（cuMemAddressReserve）——零物理 HBM 消耗！预留容量 = 9/8 × GPU 总显存</text>\n\n  <rect x=\"36\" y=\"80\" width=\"150\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"111\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">VA 槽位 0 (已映射)</text>\n\n  <rect x=\"190\" y=\"80\" width=\"150\" height=\"38\" rx=\"5\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"265\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">VA 槽位 1 (已映射)</text>\n\n  <rect x=\"344\" y=\"80\" width=\"150\" height=\"38\" rx=\"5\" fill=\"var(--primary)\" fill-opacity=\"0.16\" stroke=\"var(--primary)\" stroke-width=\"1.5\" stroke-dasharray=\"5 3\"/>\n  <text x=\"419\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">VA 槽位 2 (本次扩容)</text>\n\n  <rect x=\"498\" y=\"80\" width=\"166\" height=\"38\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"581\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">VA 槽位 3..K (未映射空壳)</text>\n\n  <rect x=\"676\" y=\"80\" width=\"168\" height=\"38\" rx=\"5\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"760\" y=\"103\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">旧指针地址永不挪动!</text>\n\n  <!-- Step 3: cuMemMap & Step 4: cuMemSetAccess Arrows -->\n  <line x1=\"111\" y1=\"196\" x2=\"111\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"265\" y1=\"196\" x2=\"265\" y2=\"122\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"419\" y1=\"196\" x2=\"419\" y2=\"122\" stroke=\"var(--primary)\" stroke-width=\"2.4\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"444\" y=\"146\" width=\"400\" height=\"36\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"644\" y=\"169\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">③ 虚实映射（cuMemMap） ＋ ④ 显式赋权（cuMemSetAccess 含对端 GPU）</text>\n\n  <!-- Step 2: Physical Memory Handles -->\n  <rect x=\"20\" y=\"198\" width=\"840\" height=\"108\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"220\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">② 按需向底层独立分配物理显存块句柄（cuMemCreate）——物理离散存放，按 2 MiB / 20 MiB 粒度对齐</text>\n\n  <rect x=\"36\" y=\"234\" width=\"150\" height=\"56\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.15\" stroke=\"var(--success)\"/>\n  <text x=\"111\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">物理句柄 H0 (20 MiB)</text>\n  <text x=\"111\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">HBM 物理帧 #A</text>\n\n  <rect x=\"190\" y=\"234\" width=\"150\" height=\"56\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.15\" stroke=\"var(--success)\"/>\n  <text x=\"265\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">物理句柄 H1 (20 MiB)</text>\n  <text x=\"265\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">HBM 物理帧 #F (不相邻)</text>\n\n  <rect x=\"344\" y=\"234\" width=\"150\" height=\"56\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.18\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"419\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">新物理句柄 H2 (20 MiB)</text>\n  <text x=\"419\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--primary)\">HBM 物理帧 #C (新拼!)</text>\n\n  <rect x=\"518\" y=\"234\" width=\"326\" height=\"56\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"681\" y=\"256\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">物理完全离散，虚拟天衣无缝连续！</text>\n  <text x=\"681\" y=\"276\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">扩容零数据拷贝 · 单句柄映射后不可再拆分</text>\n</svg>",
+      "svg_caption": "图 4.3-1：CUDA 低层 VMM 四步解耦协议（预留连续虚址 → 分配离散物理句柄 → 页表映射 → 显式赋权）与原地无拷贝扩容架构"
+    },
+    {
+      "badge": "模块三 · 无拷贝扩容与“空洞解映射重拼”根治碎片",
+      "title": "PyTorch Expandable Segments 如何彻底终结碎片型 OOM？预留 9/8 虚址、零拷贝重拼与低址填洞",
+      "k_ids": [
+        "K4"
+      ],
+      "body_html": "\n<p>基于上述 VMM 虚实解耦四步法，PyTorch 打造了近年来深度学习显存管理领域最具杀伤力的工程利器——<strong>可扩展显存段（Expandable Segments）</strong>。它彻底颠覆了“每申请一次大块就建一个孤立静态段”的老路子，改为<strong>为每条流（每个池）只维护一条超长连续虚拟地址的可扩展段</strong>，并按三大精巧策略把碎片型 OOM 斩草除根：</p>\n<ul>\n  <li><strong>策略一——单段预留 <code>9/8</code> 倍总显存虚拟跑道，实现无拷贝原地扩容：</strong>当一条流首次创建可扩展段时，它不急于向 GPU 索要物理显存，而是直接向驱动预留一块容量高达<strong>整张 GPU 物理总显存的 9/8 倍（即 1.125 倍，例如 80 GB 显卡单段预留 90 GB 虚拟地址）</strong>的连续虚拟地址壳，初始已映射物理显存为 0。当程序以批次 <em>N</em> 乃至 <em>N</em> + 1 不断分配各种尺寸张量时，分配器把它们紧凑平铺在同一条虚拟段里；一旦已映射物理区域用尽，只需调用物理创建与页表映射接口，把新物理块无缝“粘”在当前映射区域的末尾！全程<strong>零字节数据拷贝、旧张量指针纹丝不动</strong>，从源头上消灭了多段切分留下的几十条孤立段尾死缝！</li>\n  <li><strong>策略二——OOM 临界态的“空洞解映射重拼”魔法（化碎为整、零搬运）：</strong>如果在极端动态负载下，整条段的中段反复分配又释放后出现了一片片夹在活跃张量之间的空闲物理块，最终还是凑不出尾部大空间而逼近物理显存上限，可扩展段便祭出绝杀技——<strong>空洞解映射（Unmap Empty Pages）</strong>！分配器扫描整条段内所有<strong>整块完全空闲（对齐 2 MiB 或 20 MiB 边界）</strong>的物理句柄，仅把这些空洞对应的 GPU 页表项解除映射并将背后的物理显存句柄立刻归还给 CUDA 驱动，而左右紧挨着的活跃张量则原地不动、毫发无损！紧接着，驱动瞬间就能把这些刚刚回收的离散物理显存重新映射拼接到本段虚拟地址的末尾（这正是为何初始预留虚拟空间要特意多留 <strong>1/8 余量</strong>的精妙所在——即便前部留下了被活跃张量卡住的虚拟地址空洞，尾部仍有额外 1/8 的连续虚址跑道可供重拼使用！），或者直接跨流映射给另一条流的扩展段！整个过程<strong>只改页表、不搬运哪怕一个字节的有效数据</strong>，就把全卡东拼西凑的碎片化空页瞬间合成了一块完美连续的巨型显存！</li>\n  <li><strong>策略三——低地址优先填洞（Lowest-Address Gap Filling）：</strong>在后续恢复正常分配、需要重新向段里映射新物理块时，分配器并不是永远傻傻地往段尾无限追加，而是优先搜索段内<strong>能够容纳本次新请求的最低虚拟地址位置</strong>（哪怕中间横跨“已映射空闲块 ＋ 曾被解映射的虚拟空洞”的交替链条，也会按需补齐中间缺失的物理句柄并自动与左右相邻空闲块合并）。这种向低地址收敛的策略，能够促使之前被 OOM 拆散的多段映射区域自然重新融合成一整块紧凑大段，从长期演化上持续压制虚拟空间碎片！</li>\n</ul>\n",
+      "svg": "<svg viewBox=\"0 0 880 318\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"310\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"var(--foreground)\">告别碎片型 OOM：传统静态段“死缝”困局 vs VMM 可扩展段“空洞解映射重拼”零拷贝破局</text>\n\n  <!-- Panel A: Legacy Fragmentation -->\n  <rect x=\"20\" y=\"46\" width=\"840\" height=\"114\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"68\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">传统静态分段（cudaMalloc）：各段尾留满 8 MB 碎缝（总空余 32 MB），申请 24 MB 新张量直接 OOM 崩溃！</text>\n\n  <rect x=\"36\" y=\"82\" width=\"108\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"90\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活张量 (12M)</text>\n  <rect x=\"146\" y=\"82\" width=\"62\" height=\"36\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"177\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">空 8M</text>\n\n  <rect x=\"224\" y=\"82\" width=\"108\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"278\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活张量 (12M)</text>\n  <rect x=\"334\" y=\"82\" width=\"62\" height=\"36\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"365\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">空 8M</text>\n\n  <rect x=\"412\" y=\"82\" width=\"108\" height=\"36\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"466\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活张量 (12M)</text>\n  <rect x=\"522\" y=\"82\" width=\"62\" height=\"36\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.14\" stroke=\"var(--error)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"553\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">空 8M</text>\n\n  <rect x=\"600\" y=\"82\" width=\"244\" height=\"64\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\"/>\n  <text x=\"722\" y=\"106\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">虚实锁死 · 无法拆段回收</text>\n  <text x=\"722\" y=\"128\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只要段内有 1 个活张量，</text>\n  <text x=\"722\" y=\"144\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">整段无法退还驱动重拼！</text>\n  <text x=\"36\" y=\"144\" font-size=\"12\" fill=\"var(--muted-foreground)\">各独立 cudaMalloc 段虚拟地址互不相邻，4 块 8M 碎缝永远拼不成连续 24M！</text>\n\n  <!-- Panel B: VMM Expandable Segment -->\n  <rect x=\"20\" y=\"174\" width=\"840\" height=\"126\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"36\" y=\"196\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">VMM 可扩展段（Expandable Segments）：解映射彻底空闲物理页句柄 → 零拷贝重拼至尾部连续虚拟空间！</text>\n\n  <rect x=\"36\" y=\"210\" width=\"96\" height=\"38\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"84\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活张量 A</text>\n\n  <rect x=\"136\" y=\"210\" width=\"96\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"184\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">已 Unmap!</text>\n\n  <rect x=\"236\" y=\"210\" width=\"96\" height=\"38\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.22\" stroke=\"var(--primary)\"/>\n  <text x=\"284\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">活张量 B</text>\n\n  <rect x=\"336\" y=\"210\" width=\"96\" height=\"38\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-dasharray=\"4 2\"/>\n  <text x=\"384\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">已 Unmap!</text>\n\n  <rect x=\"436\" y=\"210\" width=\"212\" height=\"38\" rx=\"4\" fill=\"var(--success)\" fill-opacity=\"0.22\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"542\" y=\"233\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">尾部重映射拼接：连续 40M 大块!</text>\n\n  <!-- Curved remap arrow -->\n  <path d=\"M 184 248 Q 360 284 530 252\" fill=\"none\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n  <text x=\"358\" y=\"286\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">解映射回收空闲物理页 → 重映射至段尾连续虚拟地址（零数据拷贝，活张量 A/B 纹丝不动！）</text>\n\n  <rect x=\"664\" y=\"210\" width=\"180\" height=\"72\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"754\" y=\"236\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">碎片型 OOM 终结</text>\n  <text x=\"754\" y=\"258\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">改页表而不搬字节</text>\n  <text x=\"754\" y=\"274\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">后续优先填低地址空洞</text>\n</svg>",
+      "svg_caption": "图 4.3-2：传统静态段段尾死缝导致碎片型 OOM（上）vs VMM 可扩展段解映射空闲物理页并零拷贝重拼至尾部连续虚拟地址（下）"
+    },
+    {
+      "badge": "模块四 · VMM 生产治理：VSZ 耗尽防线、同步红线与跨卡生态边界",
+      "title": "大规模上线 VMM 可扩展段必须跨越的四道生产深坑：VSZ 耗尽、解映射同步、P2P 赋权与共享句柄",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "\n<p>低层 VMM 威力惊人，但在千卡集群与高并发推理服务中盲目开启 <code>expandable_segments:True</code>，却极易触发一系列传统分配器从未出现过的诡异故障。以下是源自 PyTorch 最新生产演进血泪史总结出的<strong>四大硬核治理红线</strong>：</p>\n<ol>\n  <li><strong>红线一——进程虚拟地址空间（VSZ）耗尽（切勿误诊为物理 GPU OOM！）：</strong>前文提到，每条流的小池和大池若都按默认规则各自预留高达 9/8 倍物理显存的虚拟地址（例如 80 GB 显卡每段 90 GB 虚址），一旦某个高并发推理微服务创建了几十上百条活跃 CUDA 流，累计保留的虚拟地址量就会轻易飙升至数十 TiB 甚至撞穿操作系统或容器环境的进程虚拟地址空间（VSZ）上限！此时底层保留接口报错退出，<strong>物理 GPU 显存明明还空着一大半，崩溃根因却是纯粹的虚拟地址空间耗尽！</strong>为此，现代 PyTorch 专门引入了全局与<strong>按流类精细缩容预留机制（Reserve by Class）</strong>——允许推理服务为后台轻负载流或推理分支流显式指定更小的预留比例（如 <code>0.2</code>）或绝对字节数（如 <code>40G</code>），并通过纯函数钳位上限严防异常配置数值溢出，既保留抗碎片收益又死死守住 VSZ 安全线。</li>\n  <li><strong>红线二——解映射与释放句柄绝不保证自动同步，必须先做原生流同步！</strong>很多习惯了传统释放接口的开发者误以为解除页表映射与释放物理句柄也会像传统释放那样自动等 GPU 干完活。<strong>大错特错！</strong>PyTorch 源码注释中用血的教训明确警告：低层解映射与释放句柄并非在所有驱动场景下都隐式同步 GPU，如果在途核函数还没读完该块就贸然拆页表，将瞬间引爆非法访存！因此，解映射之前框架必须先显式同步该段绑定的所属流（无专属流则同步整卡），且同 4.2 节一样，在持有分配器内部锁期间必须直调<strong>原生流同步接口</strong>而绝不可调用可能反向抢占 Python 全局解释器锁（GIL）的高层封装，严防死锁！</li>\n  <li><strong>红线三——传统全局对等访问开关（Peer Access）对 VMM 内存完全失效！</strong>在多卡训练中，常规方式只需启动时调用一次设备级对等访问开启接口，之后任意常规分配的显存即可被对端 GPU 跨 NVLink/PCIe 读写。但是，<strong>VMM 页表映射完全无视全局对等访问开关</strong>！如果未对每一段 VMM 映射区间显式调用访问权限设置接口逐一添加对端 GPU 描述符，对端卡一旦访问就会直接报非法内存访问错误！因此扩展段对象内部必须维护完整的对端设备列表，每次新映射或新增对端卡时，遍历全部已映射区间补刷权限。</li>\n  <li><strong>红线四——跨进程共享路径变革与 RDMA 显式声明：</strong>传统的运行时进程间内存共享句柄接口不支持 VMM 分配的显存；若要在多进程间共享 VMM 扩展段，必须在创建物理句柄时显式申请支持 <strong>POSIX 文件描述符（POSIX FD）</strong>或适用于新一代多节点 NVLink 集群的 <strong>Fabric Handle（织物句柄）</strong>，再通过专用导出/导入接口跨进程传递并在接收端重新预留虚址与映射；同样，若需支持网卡直访显存（GPUDirect RDMA），必须在查询设备支持后显式置位分配属性中的 RDMA 能力标志位。</li>\n</ol>\n<div class=\"tb-table-wrap\">\n  <table class=\"tb-table\">\n    <thead>\n      <tr>\n        <th>系统治理维度</th>\n        <th>传统静态分配器（cudaMalloc）</th>\n        <th>低层 VMM 可扩展段（Expandable Segments）</th>\n      </tr>\n    </thead>\n    <tbody>\n      <tr>\n        <td><strong>扩容方式与指针稳定性</strong></td>\n        <td>无法原地扩容，只能另开孤立新段或重分配拷贝</td>\n        <td><strong>连续虚址尾部直接映射新物理句柄，零拷贝、旧指针永不失效</strong></td>\n      </tr>\n      <tr>\n        <td><strong>碎片回收能力</strong></td>\n        <td>段内留 1 个活张量即锁死整段尾部死缝</td>\n        <td><strong>解映射彻底空闲的 2M/20M 物理块，跨址重拼零搬运</strong></td>\n      </tr>\n      <tr>\n        <td><strong>初始分配与映射速度</strong></td>\n        <td>单次大块分配较快</td>\n        <td>首次映射略慢（毫秒级），映射耗时与物理句柄数量成正比</td>\n      </tr>\n      <tr>\n        <td><strong>多卡 P2P 访问机制</strong></td>\n        <td>全局开启一次 Peer Access 自动覆盖全卡常规显存</td>\n        <td>全局开关无效，<strong>必须逐段调用访问权限接口为每个对端卡赋权</strong></td>\n      </tr>\n      <tr>\n        <td><strong>高频潜在崩溃风险</strong></td>\n        <td>物理显存碎片型 OOM</td>\n        <td>多流未限容时可能触发<strong>进程虚拟地址空间（VSZ）耗尽</strong></td>\n      </tr>\n    </tbody>\n  </table>\n</div>\n",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "CUDA 低层 VMM 虚实解耦与 PyTorch 可扩展段无拷贝重拼动态沙盘",
+    "subtitle": "5 步交互式推演：直击变长碎片死局如何被 VMM 四步协议、2M/20M 分级句柄、空洞解映射重拼与 VSZ 限容治理彻底破解",
+    "steps": [
+      {
+        "badge": "步骤 1 · 变长碎片死局",
+        "title": "批次微增（N → N+1）：传统静态段切出几十条段尾死缝，触发碎片型 OOM",
+        "desc": "多轮变长推理中，新批次小张量错位塞入旧批次大段，每段末尾残留不可回收的窄缝。因为传统分配把虚拟地址与物理显存强绑定，几十个窄缝加起来远超需求却拼不成一块连续大张量。",
+        "metrics": [
+          {
+            "label": "全卡总空闲物理显存",
+            "value": "22 GB（名义充裕）",
+            "tone": "primary"
+          },
+          {
+            "label": "最大连续可用单块",
+            "value": "仅 800 MB（严重碎裂）",
+            "tone": "warning"
+          },
+          {
+            "label": "申请 4 GB 大张量",
+            "value": "OOM 崩溃！",
+            "tone": "warning"
+          },
+          {
+            "label": "段尾空缝可回收率",
+            "value": "0%（被活张量卡死）",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "痛点定格：只要虚实空间强绑定在无数独立小段中，动态变长网络必然滑向碎片型 OOM 深渊！",
+        "points": [
+          "传统段内只要还存活一个极小张量，整段物理显存就无法拆出来归还驱动重新拼装。",
+          "GPU 无法像 CPU 数组那样搬家拷贝扩容，因为所有在途核函数与图节点已写死旧指针。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 1：动态变长序列碎片死局——批次从 N 增至 N+1，传统独立段遗留满屏不可回收“碎缝”！</text>\n  <rect x=\"24\" y=\"54\" width=\"176\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"112\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">旧段 1（按批次 N 建）</text>\n  <rect x=\"38\" y=\"92\" width=\"102\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\"/>\n  <text x=\"89\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">被小张量占</text>\n  <rect x=\"144\" y=\"92\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"166\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">碎缝</text>\n  <text x=\"112\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">段不空，无法还 OS</text>\n\n  <rect x=\"218\" y=\"54\" width=\"176\" height=\"110\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"306\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">旧段 2（按批次 N 建）</text>\n  <rect x=\"232\" y=\"92\" width=\"102\" height=\"32\" rx=\"4\" fill=\"var(--primary)\" fill-opacity=\"0.20\"/>\n  <text x=\"283\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">被小张量占</text>\n  <rect x=\"338\" y=\"92\" width=\"44\" height=\"32\" rx=\"4\" fill=\"var(--error)\" fill-opacity=\"0.18\" stroke=\"var(--error)\"/>\n  <text x=\"360\" y=\"112\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">碎缝</text>\n  <text x=\"306\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">50 层网络重复 50 次</text>\n\n  <line x1=\"394\" y1=\"109\" x2=\"444\" y2=\"109\" stroke=\"var(--error)\" stroke-width=\"2\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"450\" y=\"54\" width=\"406\" height=\"110\" rx=\"8\" fill=\"var(--error)\" fill-opacity=\"0.12\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"653\" y=\"80\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">申请 (N+1)×A×B 巨型张量 → 碎片型 OOM！</text>\n  <text x=\"653\" y=\"108\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">全卡剩余空闲总和明明远大于需求，但全切成几十条零散小碎缝</text>\n  <text x=\"653\" y=\"134\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">传统分配器把虚实地址死死焊在一起，无法回收碎缝重拼大块！</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--error)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--error)\">第一性根因：只要虚拟地址与物理显存强绑定在独立小段里，变长推理必然制造大量无法拼装的尾部死缝！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · 预留 9/8 虚址壳",
+        "title": "VMM 第 1 步（cuMemAddressReserve）：零物理占用预留 9/8 总显存连续虚拟跑道",
+        "desc": "开启可扩展段后，每条流仅向驱动预留一条容量达 9/8 倍物理总显存的连续虚拟地址壳，不消耗一字节真实 HBM。多出的 1/8 跑道专门留给未来前部出现空洞后的尾部重拼空间。",
+        "metrics": [
+          {
+            "label": "预留连续虚址（VA）",
+            "value": "9/8 × 物理总显存",
+            "tone": "primary"
+          },
+          {
+            "label": "已消耗物理 HBM",
+            "value": "0 字节（纯虚壳）",
+            "tone": "success"
+          },
+          {
+            "label": "requested_addr 核验",
+            "value": "必核对返回 ptr 防静默换址",
+            "tone": "warning"
+          },
+          {
+            "label": "多流 VSZ 警戒线",
+            "value": "可按流类配置降容",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "虚实解耦起点：先把足够宽敞的连续虚拟门牌号圈好，物理地皮等真正需要住人时再一块块现买！",
+        "points": [
+          "若要求精确还原历史地址（如 CUDA Graph 恢复），决不能只看返回值是否成功，必须核对实际返回地址。",
+          "多流微服务场景可通过按流类预留缩容，避免数十条流合计保留过多虚址撑爆进程 VSZ。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 2：VMM 第 1 步——为流预留大块连续虚拟地址空壳（cuMemAddressReserve），0 物理显存占用！</text>\n  <rect x=\"24\" y=\"54\" width=\"548\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.10\" stroke=\"var(--primary)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"298\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">连续虚拟地址保留段（默认 9/8 × GPU 总物理显存，如 80G 卡留 90G VA）</text>\n  <rect x=\"42\" y=\"94\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"90\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽 0 (空)</text>\n  <rect x=\"148\" y=\"94\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"196\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽 1 (空)</text>\n  <rect x=\"254\" y=\"94\" width=\"96\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"302\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽 2 (空)</text>\n  <rect x=\"360\" y=\"94\" width=\"194\" height=\"44\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-dasharray=\"3 2\"/>\n  <text x=\"457\" y=\"120\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">槽 3 ... max_handles (未映射)</text>\n\n  <rect x=\"592\" y=\"54\" width=\"264\" height=\"110\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"724\" y=\"78\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">两大必防生产暗坑</text>\n  <text x=\"608\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">① requested_addr 仅是建议：即使返回</text>\n  <text x=\"620\" y=\"122\" font-size=\"12\" fill=\"var(--foreground)\">成功也可能换址，必须核对返回指针！</text>\n  <text x=\"608\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">② 过多流各留 9/8 显存会撑爆 VSZ！</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">为何要多留 1/8 额外虚址？正是为了给后续“把前部空闲页解映射后重拼到尾部”留出充裕的尾部虚址跑道！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 离散物理拼装扩容",
+        "title": "VMM 第 2~4 步：按 2M/20M 粒度创建离散物理块、页表粘合与显式赋权",
+        "desc": "随着张量分配增长，分配器按小池 2 MiB、大池 20 MiB 粒度调用物理创建拿离散块，经页表映射粘在连续虚址尾部，并显式为本卡与所有对端卡开启读写权限——原地扩容零拷贝！",
+        "metrics": [
+          {
+            "label": "大池 / 小池物理粒度",
+            "value": "20 MiB / 2 MiB",
+            "tone": "primary"
+          },
+          {
+            "label": "扩容数据拷贝量",
+            "value": "0 字节（原地零拷贝）",
+            "tone": "success"
+          },
+          {
+            "label": "旧张量虚拟地址",
+            "value": "100% 原位有效不变",
+            "tone": "success"
+          },
+          {
+            "label": "映射开销特征",
+            "value": "与句柄个数成正比",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "无缝成长：离散 HBM 物理块经 GPU 页表拼接成一条连续巨段，所有变长张量紧凑平铺再无多段死缝！",
+        "points": [
+          "单句柄映射后不可切分；大池选 20 MiB 块可将页表映射调用次数与耗时比 2 MiB 压低整整 10 倍。",
+          "切记刚映射的区间默认无访问权限，必须调用权限接口为本卡和所有 P2P 对端卡显式授读写权。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 3：VMM 第 2~4 步——按粒度创建物理句柄、绑定页表并显式赋权，实现零拷贝原地扩容！</text>\n  <rect x=\"24\" y=\"54\" width=\"248\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"148\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② 创建物理块（cuMemCreate）</text>\n  <text x=\"148\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">小池按 2 MiB、大池按 20 MiB</text>\n  <text x=\"148\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">句柄映射后不可再拆分</text>\n  <text x=\"148\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">遇 OOM 需回滚释放已创句柄</text>\n  <line x1=\"272\" y1=\"109\" x2=\"310\" y2=\"109\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"316\" y=\"54\" width=\"248\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.14\" stroke=\"var(--success)\"/>\n  <text x=\"440\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 虚实映射（cuMemMap）</text>\n  <text x=\"440\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">把离散物理句柄粘到连续虚址尾</text>\n  <text x=\"440\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">原地扩容零数据拷贝！</text>\n  <text x=\"440\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">旧张量指针全部保持有效</text>\n  <line x1=\"564\" y1=\"109\" x2=\"602\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"608\" y=\"54\" width=\"248\" height=\"110\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"732\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">④ 显式赋权（cuMemSetAccess）</text>\n  <text x=\"732\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">未赋权前默认完全不可读写！</text>\n  <text x=\"732\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">传统 EnablePeerAccess 无效!</text>\n  <text x=\"732\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">必须为本卡＋所有对端卡逐一赋权</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">成本洞察：映射 10 个 2 MiB 句柄比映射 1 个 20 MiB 句柄慢 10 倍，因此大池用 20 MiB 块折中粒度与开销！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · 空洞解映射重拼",
+        "title": "临界自救：原生流同步后解映射段内彻底空闲物理块，零拷贝重拼至尾部或别流！",
+        "desc": "若段中夹杂大量活跃张量与彻底空闲的 2M/20M 块且物理显存见底，框架先调原生流同步（防碰 GIL 死锁），再拆掉空闲块的页表并释放句柄归还驱动，随后直接把物理页重映射到段尾连续虚址！",
+        "metrics": [
+          {
+            "label": "解映射前同步防线",
+            "value": "原生流同步（零 GIL 死锁）",
+            "tone": "warning"
+          },
+          {
+            "label": "活张量搬移字节",
+            "value": "0 字节（原地纹丝不动）",
+            "tone": "success"
+          },
+          {
+            "label": "碎片物理页回收率",
+            "value": "整页空洞 100% 盘活",
+            "tone": "success"
+          },
+          {
+            "label": "后续扩容优先策略",
+            "value": "低地址优先填洞合并",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "绝杀 OOM：仅通过改写页表就把夹在活跃张量之间的空闲物理块抽出来拼成尾部连续巨块，碎片型 OOM 彻底终结！",
+        "points": [
+          "因为低层解映射与释放句柄不保证自动同步 GPU，解映射前由框架主动执行流同步是不可逾越的安全铁律。",
+          "后续再次需要空间时优先从最低可容纳虚拟地址处补映射填洞，促使分散片段自动合并回单一整块。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 4：遭遇显存吃紧——先同步流防踩踏，再解映射完全空闲物理页句柄并重拼到连续大块！</text>\n  <rect x=\"24\" y=\"54\" width=\"252\" height=\"110\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"150\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">① 解映射前必做原生流同步！</text>\n  <text x=\"150\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">cuMemUnmap 不保证自动同步 GPU</text>\n  <text x=\"150\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">须直调原生同步（严禁碰 GIL！）</text>\n  <text x=\"150\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">确保流上所有任务彻底完工</text>\n  <line x1=\"276\" y1=\"109\" x2=\"312\" y2=\"109\" stroke=\"var(--warning)\" stroke-width=\"2\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"318\" y=\"54\" width=\"252\" height=\"110\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"444\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">② Unmap ＋ Release 空闲页</text>\n  <text x=\"444\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">只拆彻底空闲的 2M/20M 物理块</text>\n  <text x=\"444\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--success)\">相邻活张量原位保留纹丝不动！</text>\n  <text x=\"444\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">物理显存立刻返还驱动自由池</text>\n  <line x1=\"570\" y1=\"109\" x2=\"606\" y2=\"109\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"612\" y=\"54\" width=\"244\" height=\"110\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.15\" stroke=\"var(--success)\"/>\n  <text x=\"734\" y=\"78\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">③ 异址重映射化解 OOM！</text>\n  <text x=\"734\" y=\"104\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">物理帧可立刻映射到本段尾部</text>\n  <text x=\"734\" y=\"126\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">或映射给另一条流的扩展段！</text>\n  <text x=\"734\" y=\"148\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">零字节搬运，彻底根治碎片！</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--success)\" fill-opacity=\"0.12\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">低址填洞启发式：未来再次扩容时，分配器优先向最低地址空洞填补物理页，促成被拆开的段重新融合成单一大块！</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 生产治理全景",
+        "title": "全链路收官：守住 VSZ 限容、P2P 显式授权、RDMA 标志与跨进程句柄规范",
+        "desc": "在生产环境中稳定驾驭 VMM 可扩展段：区分 VSZ 耗尽与物理 OOM 并按流类限容，通过 addPeer 逐段补刷多卡权限，按需启用 POSIX FD 或 NVLink Fabric Handle 跨进程导出与 RDMA 能力。",
+        "metrics": [
+          {
+            "label": "进程虚址保护",
+            "value": "按流类缩容 ＋ 9/8 封顶",
+            "tone": "success"
+          },
+          {
+            "label": "跨卡 P2P 适配",
+            "value": "addPeer 遍历段补刷权限",
+            "tone": "primary"
+          },
+          {
+            "label": "多节点跨进程共享",
+            "value": "POSIX FD / Fabric 句柄",
+            "tone": "primary"
+          },
+          {
+            "label": "网卡直连显存",
+            "value": "gpuDirectRDMACapable=1",
+            "tone": "success"
+          }
+        ],
+        "status_line": "终极闭环：从底层驱动页表解耦到框架万亿参数训练稳态治理，彻底掌握现代 GPU 抗碎片内存架构！",
+        "points": [
+          "若业务强依赖传统运行时 IPC 句柄共享某些张量，PyTorch 支持临时关闭可扩展段仅对特定张量回落常规分配。",
+          "华为昇腾 CANN 虚拟内存管理（VMM）亦完全遵循虚实分离、物理句柄映射与跨卡赋权思想，双平台高度相通。"
+        ],
+        "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"222\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"20\" y=\"28\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">推演 5：生产治理与边界清单——按流类压降 VA 预留防 VSZ 耗尽，严守跨进程与多卡权限规范</text>\n  <rect x=\"24\" y=\"52\" width=\"406\" height=\"118\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"227\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">治理多流虚拟地址空间（VSZ）耗尽</text>\n  <text x=\"40\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 大量并发流各自预留 9/8 显存 VA → 触发进程 VSZ 耗尽！</text>\n  <text x=\"40\" y=\"126\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">• 配 expandable_segments_reserve 或按流类按需降容</text>\n  <text x=\"40\" y=\"150\" font-size=\"12\" fill=\"var(--muted-foreground)\">• clamp_reserve_bytes 封顶不超 9/8，防止异常配置溢出</text>\n\n  <rect x=\"450\" y=\"52\" width=\"406\" height=\"118\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.12\" stroke=\"var(--warning)\"/>\n  <text x=\"653\" y=\"76\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">VMM 生产生态权衡与特殊能力</text>\n  <text x=\"466\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 冷启动首次映射略慢于传统分配（仍为毫秒级）</text>\n  <text x=\"466\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 支持 POSIX FD / NVLink Fabric Handle 导出共享及 RDMA</text>\n  <text x=\"466\" y=\"150\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">• 传统 cudaIpcGetMemHandle 与 EnablePeerAccess 均不适用！</text>\n\n  <rect x=\"20\" y=\"186\" width=\"840\" height=\"28\" rx=\"6\" fill=\"var(--primary)\" fill-opacity=\"0.10\"/>\n  <text x=\"440\" y=\"205\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">双平台呼应：华为开源昇腾 CANN 同样设计了完全对标的虚拟内存管理接口（下卷 11.2 节详解），异曲同工！</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了 CUDA 低层 VMM 四步协议与无拷贝扩容重拼原理后，我们逐行精读 PyTorch `CUDACachingAllocator.cpp` 中工业级 `ExpandableSegment` 完整实现，以及 `CUDAAllocatorConfig.h/.cpp` 中按流类缩容治理进程虚拟地址空间（VSZ）的核心源码。",
+    "dictionary": [
+      {
+        "concept": "单段 9/8 虚址计算与按流类限容",
+        "symbol": "growableReserveBytes() / clamp_reserve_bytes()",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "默认预留 1 1/8 倍设备总显存作为连续 VA 跑道；若配置了按流类预留缩容，则经单锁快照解析并封顶不超过 9/8。"
+      },
+      {
+        "concept": "保留连续虚拟地址与静默换址核验",
+        "symbol": "ExpandableSegment::ExpandableSegment / cuMemAddressReserve_",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "调用驱动 API 预留连续虚址，失败时打印 VSZ 耗尽专属诊断日志；若指定 requested_addr 必须校验实际返回 ptr_ 一致。"
+      },
+      {
+        "concept": "物理块句柄创建、RDMA 置位与 OOM 回滚",
+        "symbol": "ExpandableSegment::map() / cuMemCreate_ / cuMemRelease_",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "按 2MiB/20MiB 粒度循环创建 PINNED 设备物理句柄，探测置位 GPUDirect RDMA 及共享句柄类型，中途 OOM 则逆序回滚释放。"
+      },
+      {
+        "concept": "页表绑定与本卡/多卡对端显式赋权",
+        "symbol": "mapAndSetAccess() / setAccess() / cuMemMap_ / cuMemSetAccess_",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "逐槽绑定虚实页表映射，随后显式为本卡以及 peers_ 列表中每张对端 GPU 开启读写访问权限。"
+      },
+      {
+        "concept": "安全解映射：先原生同步再拆表还句柄",
+        "symbol": "unmapHandles() / cuMemUnmap_ / cuMemRelease_",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "note": "因低层解映射不保证同步 GPU，先调原生 cudaStreamSynchronize（严防 GIL 死锁）再拆页表与释放物理句柄。"
+      },
+      {
+        "concept": "按流类缩容配置与防溢出钳位",
+        "symbol": "ExpandableSegmentReserveSpec / expandable_segments_reserve_by_class",
+        "file": "pytorch/c10/cuda/CUDAAllocatorConfig.h",
+        "note": "支持按显存占比或绝对 GiB（如 40G）配置单段 VA 预留上限，并在加锁快照下保证并发重解析配置视图一致。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 虚址预留、VSZ 诊断与换址暗坑",
+        "title": "growableReserveBytes ＋ ExpandableSegment 构造：9/8 虚址保留与 requested_addr 核验",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "lines": "L437-L446, L526-L588",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>既要为单条可扩展段保留略大于物理显存（9/8 倍）的连续虚拟地址空间以支持前部拆页、尾部重拼，又要能在多流导致进程虚拟地址空间（VSZ）枯竭时给出清晰诊断（避免工程师误判为物理 GPU OOM），同时堵住 CUDA 驱动对 <code>requested_addr</code> 提示静默换址的经典暗坑！</p><p><strong>核心设计逻辑：</strong>（1）<code>growableReserveBytes</code> 默认给出 <code>totalGlobalMem + totalGlobalMem / 8</code>（即 9/8），并按流所属的 <code>reserve_class</code> 接受缩容配置；（2）构造函数调用 <code>cuMemAddressReserve_</code> 仅预留虚址零物理占用，失败立即输出带已保留总字节与段数的 <code>[ExpandableSegmentVA]</code> 诊断告警；（3）当调用者要求精确还原地址（<code>requested_addr.has_value()</code>）时，尽管 <code>cuMemAddressReserve_</code> 返回了 <code>CUDA_SUCCESS</code>，源码依然严格核验 <code>ptr_ != *requested_addr</code>，一旦偏移立刻调用 <code>cuMemAddressFree_</code> 清理并抛错！</p>",
+        "code": "// 1. 计算可扩展段连续虚拟地址预留容量：默认 1 又 1/8 倍设备物理总显存（为尾部重拼留 1/8 跑道）\nstatic size_t growableReserveBytes(c10::DeviceIndex device, std::optional<cudaStream_t> stream) {\n  cudaDeviceProp prop{};\n  C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));\n  const size_t full_reserve = prop.totalGlobalMem + prop.totalGlobalMem / 8; // 9/8 倍物理总显存\n  // 若未绑流或未配置按流类缩容，保持完整 9/8；否则经 clamp_reserve_bytes 缩容且不超 full_reserve\n  if (!stream.has_value()) return full_reserve;\n  const auto decision = CUDAAllocatorConfig::expandable_segments_reserve_decision(\n      getExpandableSegmentReserveClassForStream(*stream), prop.totalGlobalMem);\n  return CUDAAllocatorConfig::clamp_reserve_bytes(decision, full_reserve);\n}\n\n// 2. ExpandableSegment 构造函数：调用底层 VMM 预留纯虚址，并严格防备 VSZ 耗尽与静默换址陷阱\n    max_handles_ = max_handles.has_value() ? *max_handles\n        : numSegments(growableReserveBytes(device_, stream));      // 按 2MiB/20MiB 粒度换算槽位上限\n    const size_t reserve_bytes = segment_size_ * max_handles_;\n    CUresult reserve_err = DriverAPI::get()->cuMemAddressReserve_(\n        &ptr_, reserve_bytes, 0ULL, requested_addr.value_or(0), 0ULL); // 零物理 HBM 占用，仅划虚拟地址范围\n    if (reserve_err != CUDA_SUCCESS) [[unlikely]] {\n      // 精准诊断：明确告知运维这是进程虚拟地址空间（VSZ）耗尽，绝非物理 GPU OOM！\n      logVaExhaustion(err_str ? err_str : \"unknown error\");\n    }\n    C10_CUDA_DRIVER_CHECK(reserve_err);\n\n    // 暗坑防线：cuMemAddressReserve 无法满足地址 hint 时会静默落到别处且仍返回 CUDA_SUCCESS！\n    if (requested_addr.has_value() && ptr_ != *requested_addr) {\n      const CUdeviceptr placed = ptr_;\n      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemAddressFree_(placed, reserve_bytes)); // 释放跑偏虚址\n      TORCH_CHECK(false, \"could not reserve the recorded expandable segment address ...\");\n    }\n    g_expandable_segments_reserved_bytes.fetch_add(reserve_bytes, std::memory_order_relaxed);"
+      },
+      {
+        "tab_label": "卡片 2 · 物理创建、OOM 回滚与虚实赋权",
+        "title": "map() ＋ mapAndSetAccess()：离散物理块分配、RDMA/共享标志、页表绑定与多卡 P2P 授权",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "lines": "L599-L690, L1016-L1064",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>把一段连续虚拟区间升级为真正可读写显存时，需要逐个按 2 MiB 或 20 MiB 粒度向底层申请离散物理句柄；不仅要妥善处理申请到半途突然 OOM 的原子回滚（绝不能泄漏已创建句柄），还要兼顾 GPUDirect RDMA、跨进程共享句柄类型，并在页表映射后补齐本卡及全部对端卡的显式访问授权（因传统全局 Peer Access 对 VMM 无效）。</p><p><strong>核心设计逻辑：</strong>（1）<code>map()</code> 循环区间 <code>[begin, end)</code>，设置 <code>CU_MEM_ALLOCATION_TYPE_PINNED</code>、设备定位、按需置位 <code>gpuDirectRDMACapable = 1</code> 及 <code>FABRIC / POSIX_FD</code> 句柄类型后调用 <code>cuMemCreate_</code>；（2）一旦中途返回 <code>CUDA_ERROR_OUT_OF_MEMORY</code>，立刻循环 <code>[begin, i)</code> 逐一调用 <code>cuMemRelease_</code> 全量回滚并返回空区间；（3）全部创建成功后，调用 <code>mapAndSetAccess</code> 逐槽执行 <code>cuMemMap_</code> 写页表，再对本卡 <code>device_</code> 与 <code>peers_</code> 中所有对端卡调用 <code>cuMemSetAccess_</code> 开启 <code>PROT_READWRITE</code> 权限！</p>",
+        "code": "// 1. 按需分配离散物理显存块句柄（2MiB 小池 / 20MiB 大池），具备完整中途 OOM 原子回滚\n  SegmentRange map(SegmentRange range) {\n    auto begin = segmentLeft(range.ptr);\n    auto end = segmentRight(range.ptr + range.size);\n    if (end > handles_.size()) handles_.resize(end);\n    for (auto i : c10::irange(begin, end)) {\n      CUmemGenericAllocationHandle handle = 0;\n      CUmemAllocationProp prop = {};\n      prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;                   // 锁定的物理显存分配\n      if (ipcEnabled()) {                                          // 跨进程共享优先 Fabric 句柄，否则 POSIX FD\n        prop.requestedHandleTypes = cuda::get_fabric_access(device_)\n            ? CU_MEM_HANDLE_TYPE_FABRIC : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;\n      }\n      int flag = 0;\n      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuDeviceGetAttribute_(\n          &flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device_));\n      if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;          // 显式开启网卡 GPUDirect RDMA 支持\n      prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;\n      prop.location.id = static_cast<int>(device_);\n\n      auto status = DriverAPI::get()->cuMemCreate_(&handle, segment_size_, &prop, 0);\n      if (status == CUDA_ERROR_OUT_OF_MEMORY) {\n        for (auto j : c10::irange(begin, i)) {                     // 关键回滚！释放本批次之前已创好的所有物理句柄\n          C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemRelease_(handles_.at(j)->handle));\n          handles_.at(j) = std::nullopt;\n        }\n        trimHandles();\n        return rangeFromHandles(begin, begin);                     // 返回 0 长度通知上层触发碎片解映射回收\n      }\n      C10_CUDA_DRIVER_CHECK(status);\n      handles_.at(i) = Handle{.handle = handle};\n    }\n    mapAndSetAccess(begin, end);                                   // 物理全就绪后再批量绑定页表并赋权\n    return rangeFromHandles(begin, end);\n  }\n\n// 2. 虚实页表绑定 ＋ 本卡及所有 P2P 对端 GPU 显式授读写权限\n  void mapAndSetAccess(size_t begin, size_t end) {\n    for (auto i : c10::irange(begin, end)) {\n      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemMap_(           // 把离散物理句柄粘到连续虚址槽位 i\n          ptr_ + i * segment_size_, segment_size_, 0, handles_.at(i)->handle, 0ULL));\n      handles_.at(i)->mapped = true;\n    }\n    mapped_size_ += (end - begin) * segment_size_;\n    setAccess(device_, begin, end);                                // 显式开启本卡读写权限（未开前禁止访问！）\n    for (auto p : peers_) setAccess(p, begin, end);                // 显式为每张 P2P 对端卡逐一授读写权\n  }"
+      },
+      {
+        "tab_label": "卡片 3 · 安全解映射与低址填洞扩容",
+        "title": "unmapHandles() 原生同步防踩踏拆表 ＋ try_allocate_expandable_block() 低址填洞合并",
+        "file": "pytorch/c10/cuda/CUDACachingAllocator.cpp",
+        "lines": "L1066-L1109, L4141-L4177",
+        "explain_html": "<p><strong>解决的系统痛点：</strong>（1）在 OOM 危急关头回收段内彻底空闲的物理页句柄时，低层 <code>cuMemUnmap</code> 和 <code>cuMemRelease</code> 并不像传统 <code>cudaFree</code> 那样保证隐式同步 GPU，直接拆页表会打崩在途核函数；同时持有分配器锁时又严禁碰 Python GIL；（2）之后重新分配空间时，如何沿着由“已映射空闲块”和“曾被解映射的虚拟空洞”交错组成的链表，低址填洞并无缝融合为单一连续块？</p><p><strong>核心设计逻辑：</strong>（1）<code>unmapHandles</code> 先切换设备上下文，直调原生 <code>cudaStreamSynchronize(*stream_)</code>（无专属流则 <code>cudaDeviceSynchronize()</code>），严守 <code>GIL → Allocator Lock</code> 锁序防死锁，确认 GPU 彻底完工后才依次 <code>cuMemUnmap_</code> 拆页表、关闭 POSIX FD 并 <code>cuMemRelease_</code> 退还物理显存；（2）<code>try_allocate_expandable_block</code> 先调用 <code>find_expandable_block</code> 锁定最低虚拟地址候选链，随后在 <code>while (candidate->size &lt; size)</code> 中按需仅对其中未映射的空洞调用 <code>map_block</code> 补齐物理页并自动与左右相邻空闲块合并，完美达成低址填洞防碎片！</p>",
+        "code": "// 1. 安全解映射与释放物理句柄：严守“先原生流同步 → 拆页表 → 关共享 FD → 释放物理句柄”铁律\n  void unmapHandles(size_t begin, size_t end) {\n    // 警告：与传统 cudaFree 不同，cuMemUnmap/Release 不保证自动同步 GPU！必须先等流完工！\n    // 且绝不可调可能抢占 Python GIL 的封装同步（须严守 GIL -> Allocator Lock 锁序防死锁）\n    cuda::CUDAGuard device_guard(device_);\n    if (stream_) {\n      C10_CUDA_CHECK(cudaStreamSynchronize(*stream_));             // 原生流同步确认该流在途访存全部结束\n    } else {\n      C10_CUDA_CHECK(cudaDeviceSynchronize());\n    }\n    for (auto i : c10::irange(begin, end)) {\n      Handle h = *handles_.at(i);\n      handles_.at(i) = std::nullopt;\n      if (h.mapped) {\n        // 第一步：撤除该 2M/20M 槽位的 GPU 页表映射（相邻活跃张量原位毫发无损！）\n        C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemUnmap_(ptr_ + segment_size_ * i, segment_size_));\n      }\n      if (h.shareable_handle) {\n        if (auto* fd = std::get_if<int>(&*h.shareable_handle)) close(*fd); // 若为 POSIX FD 需关闭防泄漏\n      }\n      // 第二步：释放底层物理显存句柄归还驱动自由池，立刻可供段尾或其他流重映射使用！\n      C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemRelease_(h.handle));\n    }\n    trimHandles();\n  }\n\n// 2. 低址填洞扩容主循环：按需补齐自由块与未映射空洞交替链，自动合并成连续大块\n  Block* try_allocate_expandable_block(\n      c10::DeviceIndex device, cudaStream_t stream, BlockPool* pool, size_t size, const std::shared_ptr<GatheredContext>& ctx) {\n    Block* candidate = find_expandable_block(device, stream, pool, size); // 优先挑选最低可用虚拟地址起点\n    if (!candidate) return nullptr;\n    if (!candidate->mapped && !map_block(candidate, std::min(candidate->size, size), ctx)) return nullptr;\n    while (candidate->size < size) {                                      // 沿链表逐段把紧邻的 unmapped 空洞映射补齐并合并\n      auto remaining = size - candidate->size;\n      auto new_candidate = candidate->next;\n      if (!map_block(new_candidate, std::min(remaining, candidate->next->size), ctx)) return nullptr;\n      candidate = new_candidate;\n    }\n    pool->erase_from_blocks(candidate);\n    return candidate;\n  }"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "在动态变长序列或批次频繁变化（如 N 增至 N+1）的大模型推理中，即使 GPU 物理空闲显存总和远大于新张量需求，传统静态分段分配器依然可能因为各旧段末尾残留大量无法拼装的零散窄缝而触发碎片型 OOM。",
+        "ans": "T",
+        "ok": "精准直击痛点！因为传统分配把连续虚拟地址与物理显存强绑定在独立小段里，只要段内仍存活哪怕一个小张量，段尾空闲窄缝就既不能跨段拼装也无法拆出归还驱动。",
+        "bad": "正确！虚实强绑定的孤立显存段在变长负载下必然留下满屏无法拼合的段尾窄缝（Slivers），导致典型的碎片型 OOM。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "使用 CUDA 低层 VMM 时，只要调用完 `cuMemMap` 将物理句柄绑定到虚拟地址范围后，GPU 核函数就可以立刻读写该段内存，无需再调用 `cuMemSetAccess`。",
+        "ans": "F",
+        "ok": "抓住了 VMM 最经典的必考红线！刚执行完 `cuMemMap` 的虚拟区间默认无任何设备访问权限，必须显式调用 `cuMemSetAccess` 授予本卡读写权限，否则访问即报非法访存！",
+        "bad": "严重踩坑！`cuMemMap` 仅建立页表绑定但不自动赋权，必须紧接着调用 `cuMemSetAccess` 开启设备访问权限后才能合法读写。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "在 CUDA 低层 VMM 中，如果通过 `cuMemCreate` 创建并映射了一个 20 MiB 的物理显存句柄，当其中前 10 MiB 的张量释放后，调用者可以直接调用 `cuMemUnmap` 只解除前 10 MiB 的映射并将那一半物理显存立刻退还驱动。",
+        "ans": "F",
+        "ok": "硬件约束一清二楚！`CUmemGenericAllocationHandle` 一旦创建并映射后绝对不可拆分（cannot be split up），必须等整块 20 MiB 句柄完全空闲后才能整体解映射释放！",
+        "bad": "错！CUDA VMM 的一个核心限制正是物理分配句柄映射后不可拆开部分释放，这也是 PyTorch 区分小池 2 MiB 与大池 20 MiB 粒度的原因。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "PyTorch 的 `ExpandableSegment` 通过先预留一大段连续虚拟地址空间、再按需把离散的物理句柄映射到尾部，从而实现了无需搬运旧张量字节、且绝不改变已有张量指针地址的“无拷贝原地扩容”。",
+        "ans": "T",
+        "ok": "核心原理融会贯通！物理页在 HBM 中完全可以离散，经 GPU 页表拼接后在虚拟空间里无缝紧接旧块末尾，旧指针纹丝不动、零拷贝原地成长！",
+        "bad": "正确！虚实解耦的最大魔力就是把离散物理显存通过页表拼接到连续虚址尾部，零数据搬运且完全不破坏已有指针。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "当开启 `expandable_segments:True` 的高并发多流服务在 `cuMemAddressReserve` 处报错失败时，这一定意味着 GPU 的物理 HBM 显存已经 100% 耗尽。",
+        "ans": "F",
+        "ok": "极佳的系统排障直觉！`cuMemAddressReserve` 一字节物理 HBM 都不消耗，它报错代表的是进程虚拟地址空间（VSZ）被海量流的超大 VA 预留撑爆，与物理 GPU OOM 是两码事！",
+        "bad": "经典误诊！`cuMemAddressReserve` 失败是进程虚拟地址空间（VSZ）耗尽而非物理 HBM OOM，应通过减少流数或配置按流类预留缩容来治理。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在多卡 GPU 进程中，只要提前调用过一次 `cudaDeviceEnablePeerAccess` 开启两卡间点对点访问，后续通过 VMM `cuMemMap` 映射出来的可扩展段显存就能自动被对端 GPU 直接读写。",
+        "ans": "F",
+        "ok": "源码细节铁板钉钉！传统运行时全局 `cudaDeviceEnablePeerAccess` 对低层 VMM 分配的显存完全无效，必须对每个 VMM 映射区间显式调用 `cuMemSetAccess` 为对端 GPU 单独赋权！",
+        "bad": "踩坑警报！`cudaDeviceEnablePeerAccess` 无法作用于 `cuMemMap` 内存，多卡访问 VMM 内存必须逐段显式调用 `cuMemSetAccess`（如 PyTorch `addPeer`）。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "为什么传统基于 `cudaMalloc` 的缓存分配器无法像 CPU 上的 `std::vector` 一样，通过申请一块更大的连续空间并把旧段里的活跃张量拷贝搬家来消除显存碎片？最根本的原因是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 硬件不支持设备到设备（D2D）显存拷贝"
+          },
+          {
+            "v": "B",
+            "t": "B. 已在流队列中排队的核函数参数、上层张量对象以及 CUDA Graph 节点均已直接嵌入并写死了旧虚拟指针地址，搬家改址会导致全链路非法访存，且大显存搬运带宽开销极高"
+          },
+          {
+            "v": "C",
+            "t": "C. `cudaMalloc` 分配的显存是只读的，无法搬运数据"
+          },
+          {
+            "v": "D",
+            "t": "D. CUDA 驱动程序限制每张 GPU 最多只能存在 1 个显存段"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "第一性原理透彻！指针地址稳定不可移动（Pointer Stability）是 GPU 异步流与 CUDA Graph 的硬契约，只有低层 VMM 通过“固定虚拟地址 ＋ 改页表拼离散物理页”才能零拷贝不改址破局！",
+        "bad": "正确答案为 B。异步核函数参数与计算图早已捕获写死了虚拟地址，因此无法通过数据搬家改地址来整理碎片。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】关于 CUDA 低层 VMM 标准四步操作及其异常陷阱（参考 PyTorch `ExpandableSegment` 源码），下列叙述正确的有（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 完整生效顺序必须是：cuMemAddressReserve（留虚址）→ cuMemCreate（创物理句柄）→ cuMemMap（建页表映射）→ cuMemSetAccess（开读写权限）"
+          },
+          {
+            "v": "B",
+            "t": "B. 若向 cuMemAddressReserve 传入特定 requested_addr 地址提示，即使该地址已被占用无法满足，驱动仍可能返回 CUDA_SUCCESS 并将其安放到别处，必须显式校验返回指针是否等于提示地址"
+          },
+          {
+            "v": "C",
+            "t": "C. 在批量调用 cuMemCreate 申请多个物理句柄的循环中，若中途某次返回 OOM，必须主动调用 cuMemRelease 回滚释放本批次先前已创建好的句柄以防显存泄漏"
+          },
+          {
+            "v": "D",
+            "t": "D. 销毁整个 VMM 可扩展段时，应先调用 cuMemAddressFree 释放虚拟地址，最后再调用 cuMemUnmap 解除页表映射"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "多选全中！A/B/C 精准对应 `ExpandableSegment` 核心逻辑；D 把销毁顺序彻底写反了——必须先解映射（`cuMemUnmap`）与释放物理句柄（`cuMemRelease`），最后才能调用 `cuMemAddressFree` 归还虚拟地址区间！",
+        "bad": "正确答案为 A、B、C。销毁必须严格逆序：先同步 → cuMemUnmap → cuMemRelease → 最后 cuMemAddressFree。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在 PyTorch `CUDACachingAllocator.cpp` 的 `ExpandableSegment` 设计中，小内存池采用 2 MiB 的物理块粒度，而大内存池刻意采用 20 MiB 而非统一采用最小粒度 2 MiB。这一架构折中最主要的工程原因是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. GPU 硬件不支持 2 MiB 物理页映射大张量"
+          },
+          {
+            "v": "B",
+            "t": "B. VMM 映射与解映射的控制面时间开销与物理句柄数量成正比（映射 10 个 2 MiB 句柄耗时约为 1 个 20 MiB 句柄的 10 倍）且涉及 GPU 同步，大池用 20 MiB 可大幅压低映射延迟"
+          },
+          {
+            "v": "C",
+            "t": "C. 20 MiB 句柄可以在映射后任意拆分成 10 个独立 2 MiB 块释放"
+          },
+          {
+            "v": "D",
+            "t": "D. 2 MiB 块无法开启 GPUDirect RDMA 访问"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "性能建模精准到位！源码 L399-L407 明确解释：映射 10 个单独创建的 2 MiB 物理块耗时是映射 1 个 20 MiB 物理块的 10 倍，大池选 20 MiB 正是压低控制面同步开销与保留合理回收粒度之间的黄金平衡点！",
+        "bad": "正确答案为 B。VMM 映射开销线性正比于物理句柄个数，大池选 20 MiB 是为了把映射耗时压缩 10 倍，且句柄映射后绝不可拆分。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "PyTorch `growableReserveBytes` 默认给每一条可扩展段预留高达 GPU 物理总显存 **9/8 倍（即 `totalGlobalMem + totalGlobalMem / 8`）**的连续虚拟地址空间，而非刚好等于 `1 × totalGlobalMem`。多预留这额外 1/8 虚拟地址空间的核心用意是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 用于超频 GPU 显存控制器，凭空多变出 12.5% 真实物理 HBM 容量"
+          },
+          {
+            "v": "B",
+            "t": "B. 当段前部因活张量阻隔留下零散虚拟空洞并将空洞物理页解映射收回后，多出的 1/8 尾部虚拟地址跑道可确保这些收回的物理页仍有连续虚拟槽位重映射到段尾拼接成大块"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 CUDA 驱动规定每次 `cuMemAddressReserve` 必须向上取整为 9 的倍数"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了给主机 CPU 页缓存预留 1/8 空间"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "一针见血！源码 L442-L444 注释直白点题：“This allows for some cases where we have to unmap pages earlier in the segment to put them at the end.”——即使物理总量没变，前部夹着未映射虚洞时，总虚拟跨度会略微超过 100% 物理显存，多留 1/8 虚址跑道完美兜底！",
+        "bad": "正确答案为 B。把前部空洞的物理页解映射后重拼到尾部时，整段跨过的“活跃区＋前部虚洞＋尾部新映射区”总虚拟长度会大于 1× 物理显存，故预留 9/8 倍虚址！"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": false,
+        "text": "某 80 GB GPU 推理集群在启用 `expandable_segments:True` 后，运行一个创建了大量不同业务流的微服务进程时，突然抛出 `[ExpandableSegmentVA] Failed to reserve ... This is virtual-address-space (VSZ) exhaustion ...` 错误。以下治理措施最精准有效的是（ ）。",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 给服务器加装更多物理显存卡即可彻底解决单进程虚拟地址空间耗尽"
+          },
+          {
+            "v": "B",
+            "t": "B. 保持所有流继续各预留 9/8 总显存，仅调大 `max_split_size_mb`"
+          },
+          {
+            "v": "C",
+            "t": "C. 通过 `PYTORCH_CUDA_ALLOC_CONF` 配置 `expandable_segments_reserve` 或 `expandable_segments_reserve_by_class` 缩减辅助流的单段 VA 预留配额，并精简不必要的 CUDA Stream 数量"
+          },
+          {
+            "v": "D",
+            "t": "D. 将 `CUDA_DEVICE_MAX_CONNECTIONS` 调大到 32"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "精准对症下药！VSZ 耗尽的元凶是过多流 × 每段超大 9/8 VA 预留，通过 `expandable_segments_reserve_by_class`（如给轻负载流类配 `0.2` 或 `16G`）缩减虚址预留配额并收拢冗余流数即可立竿见影根治！",
+        "bad": "正确答案为 C。治理 VSZ 耗尽必须从缩减单段 VA 预留（expandable_segments_reserve*）和减少并发流数双管齐下。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 PyTorch `ExpandableSegment::unmapHandles` 与多卡/跨进程协作实现中，下列哪些工程安全规范被源码严格执行？（ ）",
+        "svg": null,
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 解映射前必须显式调用底层原生 `cudaStreamSynchronize`（或无专属流时调 `cudaDeviceSynchronize`），因为 `cuMemUnmap` 与 `cuMemRelease` 并不保证在所有场景下自动同步 GPU"
+          },
+          {
+            "v": "B",
+            "t": "B. 持有分配器互斥锁执行上述同步时，严禁调用可能反向获取 Python GIL 的高层封装同步函数，以严守 `GIL -> Allocator Lock` 锁序防止死锁"
+          },
+          {
+            "v": "C",
+            "t": "C. 当多卡间新增对端设备（`addPeer`）时，必须遍历可扩展段内所有已映射范围逐一调用 `cuMemSetAccess` 授予该对端设备读写权限"
+          },
+          {
+            "v": "D",
+            "t": "D. 解映射若涉及 POSIX 文件描述符共享句柄（`std::get_if<int>`），需同步调用 `close(*fd)` 关闭文件描述符防泄漏，而 Fabric Handle 则无需关闭 fd"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四项全选满分！A、B、C、D 全部是 `CUDACachingAllocator.cpp` L980-L1109 中用血泪换来的真实生产防线，无一虚言！",
+        "bad": "正确答案为 A、B、C、D 全选！这四条分别守护了 VMM 的同步安全、锁序防死锁、多卡 P2P 授权与共享句柄资源回收。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "传统静态显存分配器在变长批次（N → N+1）推理中，由于虚拟地址与物理显存强绑定在独立段中，旧段末尾残留的零散空闲称为【空1】，导致总空闲显存充足却无法满足连续大块请求而触发【空2】。",
+        "blanks": [
+          {
+            "ph": "空1：段尾零散空闲缝隙术语",
+            "std": "窄缝（Slivers / 碎片）",
+            "accept": [
+              "窄缝",
+              "碎缝",
+              "死缝",
+              "Slivers",
+              "slivers",
+              "碎片",
+              "内存碎片",
+              "显存碎片",
+              "外部碎片",
+              "窄缝（Slivers / 碎片）"
+            ]
+          },
+          {
+            "ph": "空2：因碎片导致的崩溃类型",
+            "std": "碎片型 OOM（显存溢出）",
+            "accept": [
+              "碎片型OOM",
+              "碎片OOM",
+              "OOM",
+              "显存溢出",
+              "碎片型 OOM（显存溢出）",
+              "伪OOM"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "CUDA 低层 VMM 虚实解耦四步标准协议依次为：预留连续虚址（cuMemAddressReserve）→ 分配离散物理块（【空1】）→ 写入页表虚实绑定（cuMemMap）→ 显式开启设备访问权限（【空2】）。",
+        "blanks": [
+          {
+            "ph": "空1：创建物理分配句柄 API",
+            "std": "cuMemCreate",
+            "accept": [
+              "cuMemCreate",
+              "cuMemCreate_"
+            ]
+          },
+          {
+            "ph": "空2：开启设备读写权限 API",
+            "std": "cuMemSetAccess",
+            "accept": [
+              "cuMemSetAccess",
+              "cuMemSetAccess_"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "因 VMM 物理分配句柄映射后不可切分，且映射耗时与句柄个数成正比，PyTorch 可扩展段对小内存池采用【空1】粒度，对大内存池采用【空2】粒度，以平衡碎片回收精度与页表映射开销。",
+        "blanks": [
+          {
+            "ph": "空1：小内存池物理块粒度",
+            "std": "2 MiB（2 MB）",
+            "accept": [
+              "2MiB",
+              "2MB",
+              "2M",
+              "2 MiB",
+              "2 MB",
+              "2 MiB（2 MB）"
+            ]
+          },
+          {
+            "ph": "空2：大内存池物理块粒度",
+            "std": "20 MiB（20 MB）",
+            "accept": [
+              "20MiB",
+              "20MB",
+              "20M",
+              "20 MiB",
+              "20 MB",
+              "20 MiB（20 MB）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "PyTorch 可扩展段默认预留 GPU 物理总显存的【空1】倍虚拟地址空间，以便 OOM 时将前部彻底空闲的物理页解除映射后无拷贝重拼至尾部；而后续再次扩容时优先寻找【空2】虚拟地址填补空洞以促使段重新融合。",
+        "blanks": [
+          {
+            "ph": "空1：默认虚址预留倍数",
+            "std": "9/8（1.125 / 1 又 1/8）",
+            "accept": [
+              "9/8",
+              "1.125",
+              "1又1/8",
+              "9/8倍",
+              "1.125倍",
+              "9/8（1.125 / 1 又 1/8）"
+            ]
+          },
+          {
+            "ph": "空2：填洞选址策略方向",
+            "std": "最低（低地址）",
+            "accept": [
+              "最低",
+              "低地址",
+              "最低地址",
+              "最低（低地址）"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "高并发多流服务开启可扩展段时，若不加限制每流预留超大虚址可能触发进程【空1】耗尽（并非物理 GPU OOM）；可通过 `PYTORCH_CUDA_ALLOC_CONF` 中的【空2】为不同业务流类分别缩小虚拟地址预留规模。",
+        "blanks": [
+          {
+            "ph": "空1：耗尽的系统地址资源简称",
+            "std": "虚拟地址空间（VSZ）",
+            "accept": [
+              "VSZ",
+              "虚拟地址空间",
+              "虚址空间",
+              "VA",
+              "虚拟地址",
+              "虚拟地址空间（VSZ）"
+            ]
+          },
+          {
+            "ph": "空2：按流类配置虚址预留的选项名",
+            "std": "expandable_segments_reserve_by_class",
+            "accept": [
+              "expandable_segments_reserve_by_class",
+              "expandable_segments_reserve"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "VMM 回收物理页调用【空1】解映射前必须由框架主动执行原生流同步防访存踩踏；在跨进程共享场景中，VMM 支持通过 POSIX 文件描述符或新一代 NVLink 集群的【空2】导出与导入物理块句柄。",
+        "blanks": [
+          {
+            "ph": "空1：解除页表映射的 VMM API",
+            "std": "cuMemUnmap",
+            "accept": [
+              "cuMemUnmap",
+              "cuMemUnmap_"
+            ]
+          },
+          {
+            "ph": "空2：多节点 NVLink 织物共享句柄名",
+            "std": "Fabric Handle（CU_MEM_HANDLE_TYPE_FABRIC）",
+            "accept": [
+              "Fabric Handle",
+              "Fabric句柄",
+              "织物句柄",
+              "CU_MEM_HANDLE_TYPE_FABRIC",
+              "Fabric",
+              "Fabric Handle（CU_MEM_HANDLE_TYPE_FABRIC）"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "e1",
+        "title": "协议精讲与排障：手绘 VMM 虚实解耦四步流程并排雷两大隐蔽陷阱",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某 C++ 推理框架工程师尝试直接调用 CUDA Driver API 的低层 VMM 接口自研防碎片可扩展显存池，连续踩了三个大坑：坑 1——刚调用完 `cuMemMap` 就把虚拟指针交给矩阵乘核函数，程序瞬间报 `CUDA_ERROR_ILLEGAL_ADDRESS`；坑 2——在恢复 CUDA Graph 历史显存地址布局时，向 `cuMemAddressReserve` 传入了历史地址 `requested_addr`，看到函数返回 `CUDA_SUCCESS` 就放心继续映射，结果图重放时依然全部读错地址崩溃；坑 3——批量循环 `cuMemCreate` 申请 8 个 20 MiB 句柄时，第 6 个报 OOM 后直接 return，跑了几十轮后物理显存居然“凭空蒸发”漏光了！（1）写出完整的 VMM 创建四步与销毁逆序步骤，并精准指出坑 1、坑 2、坑 3 各自的根本原因与标准修复代码逻辑；（2）对比传统 `cudaMalloc`，简述 VMM 如何从根本上消解变长批次碎片死局。",
+        "svg": null,
+        "demo": "（1）完整 VMM 生命周期与三坑精准排雷：\n- 标准创建四步：`cuMemAddressReserve`（预留连续虚址，0 物理占用）→ `cuMemCreate`（分配离散物理句柄）→ `cuMemMap`（写页表粘合虚实）→ `cuMemSetAccess`（显式授予本卡/对端卡读写权限）。\n- 标准销毁逆序：原生流/设备同步确认完工 → `cuMemUnmap`（撤页表）→ `cuMemRelease`（还物理句柄）→ `cuMemAddressFree`（还虚拟地址范围）。\n- 坑 1 根因与修复：`cuMemMap` 只建映射不授权限，刚映射的内存默认禁止任何设备访问！修复：必须在 `cuMemMap` 后显式调用 `cuMemSetAccess` 为本卡（及所有对端卡）设置 `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`。\n- 坑 2 根因与修复：`cuMemAddressReserve` 的地址提示参数仅为“建议值（Advisory Hint）”——当历史地址不可用时，驱动会擅自找别的空闲虚址并依然返回 `CUDA_SUCCESS`！修复：不仅要查返回码，更必须显式比对实际返回指针 `ptr_ == *requested_addr`；若不相等，立即调用 `cuMemAddressFree` 释放跑偏虚址并报错中止。\n- 坑 3 根因与修复：第 6 个句柄 OOM 时直接返回，导致前 5 个已成功 `cuMemCreate` 出来的 100 MiB 物理句柄失去引用永久泄漏！修复：进入 OOM 分支必须立即循环 `0..i-1` 逐个调用 `cuMemRelease` 做原子回滚释放。\n（2）破除变长碎片死局本质：传统静态分段把虚拟地址与物理页强绑定，段内剩 1 个活张量就锁死段尾碎缝；VMM 虚实解耦后，单流在预留大虚址上增量平铺、OOM 时解映射空闲物理页句柄并零拷贝重拼至尾部或别流，彻底根治碎片型 OOM。",
+        "rubric": [
+          {
+            "id": "e1_r1",
+            "k": "K2",
+            "pts": 4,
+            "label": "完整答全 VMM 创建四步与逆序销毁链路，并精准指出坑 1 漏调 cuMemSetAccess 赋权（4分）"
+          },
+          {
+            "id": "e1_r2",
+            "k": "K2",
+            "pts": 4,
+            "label": "精准点出坑 2（requested_addr 仅是 hint，需比对返回指针否则释放报错）与坑 3（OOM 须循环 cuMemRelease 回滚防泄漏）（4分）"
+          },
+          {
+            "id": "e1_r3",
+            "k": "K1",
+            "pts": 2,
+            "label": "阐明 VMM 虚实解耦消除独立段尾死缝的本质机制（2分）"
+          }
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "定量权衡与碎片重拼：为什么大池选 20 MiB 句柄且预留 9/8 虚址？",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "某工程师在研读 PyTorch `ExpandableSegment` 源码时提出了三个非常深刻的架构追问：（1）既然 GPU VMM 硬件最小分配粒度是 2 MiB，且句柄越细、被活跃张量卡住无法解映射回收的概率就越小，为什么 PyTorch 却只对小池用 2 MiB、而对大池硬生生采用 10 倍大的 20 MiB 粒度？（2）为什么单段默认预留的连续虚拟地址容量恰好是 `1 + 1/8 = 9/8` 倍 GPU 物理总显存，而不是 `1.0` 倍总显存？（3）假设某条 20 MiB 粒度的大池段先后映射了 5 个槽位（槽 0..4 共 100 MiB），随后槽 1 和槽 3 内的张量彻底释放变为全空，槽 0、2、4 仍驻留活跃张量；此刻整张卡物理显存告急，新来一个 40 MiB 的连续张量请求，请一步步推演 `ExpandableSegment` 如何做到“不搬动槽 0、2、4 任何一个字节”却成功满足这个 40 MiB 请求，以及未来再次分配小张量时会优先映射到哪里？",
+        "svg": null,
+        "demo": "（1）大池选用 20 MiB 粒度的定量权衡：\n- 虽然 VMM 句柄映射后不可拆开部分释放（更细的 2 MiB 确实能稍微减少槽内碎片锁死），但实测驱动执行 `cuMemMap`/`cuMemUnmap` 的时间开销几乎与**物理句柄数量成线性正比**——映射 10 个 2 MiB 句柄所花的时间大约是映射 1 个 20 MiB 句柄的 **10 倍**！\n- 同时，修改 GPU 页表映射往往触发一定程度的同步开销。对动辄几十 GiB 的大张量池，若一律用 2 MiB 句柄，冷启动和 OOM 重整将涉及上万次独立页表操作，引发长达数十至数百毫秒的控制面停顿！采用 20 MiB 粒度将句柄数与映射耗时直接砍掉 90%，在控制面速度与回收粒度之间取得最佳平衡。\n（2）预留 9/8（1.125 倍）物理总显存虚拟地址的深意：\n- 在无拷贝重拼机制下，若槽 1、3 夹在活张量槽 0、2、4 之间，解除槽 1、3 的映射后会留下 40 MiB 的“纯虚拟空洞”，而收回来的 40 MiB 物理显存需要重映射到段尾的新槽位（槽 5、6）。\n- 此时整条段虽然只占用了 100% 以内的物理显存，但它的虚拟地址首尾跨度已经变成了 `已映射物理总量 + 前部未映射虚洞跨度 > 1.0 × 物理总显存`！如果当初只预留了 1.0 倍虚址，尾部压根没有多余虚拟槽位可供重拼！多留 1/8 虚拟地址跑道正是为“前部拆洞、尾部重拼”提供安全缓冲余量。\n（3）40 MiB 零拷贝重拼推演与低址填洞：\n- 第 1 步（检测并解映射整空槽位）：扫描确认槽 1（20 MiB）与槽 3（20 MiB）均无活跃张量，先调原生流同步确认安全，随后仅对槽 1 和槽 3 执行 `cuMemUnmap` ＋ `cuMemRelease`——槽 0、2、4 上的活跃张量指针与数据原位纹丝不动，0 字节搬运！\n- 第 2 步（尾部连续重拼）：驱动瞬间收回 40 MiB 离散物理显存；分配器在段尾紧邻的空虚拟槽位 5、6（连续 40 MiB VA）调用 `cuMemCreate` ＋ `cuMemMap` ＋ `cuMemSetAccess`，完美拼接出连续 40 MiB 空间交付给新张量，化 OOM 为坦途！\n- 第 3 步（未来低地址填洞合并）：当未来新来一个 ≤20 MiB 的分配请求（或槽 2 释放后出现更大跨度）时，`find_expandable_block` 会优先从**最低可容纳虚拟地址**（即槽 1、槽 3 这些靠前的虚拟空洞）补映射物理页，促成被拆散的段自动重新融合成一整块紧凑连续区域。",
+        "rubric": [
+          {
+            "id": "e2_r1",
+            "k": "K3",
+            "pts": 4,
+            "label": "指出 VMM 映射开销与句柄数量成正比（10×2M 慢 10×）且伴随 GPU 同步，阐明大池选 20 MiB 折中控制面延迟与回收精度（4分）"
+          },
+          {
+            "id": "e2_r2",
+            "k": "K4",
+            "pts": 4,
+            "label": "透彻阐明预留 9/8 虚址是因为前部虚洞＋重拼尾部会使虚拟跨度超过 1.0×物理总显存，多留 1/8 作为尾部重拼跑道（4分）"
+          },
+          {
+            "id": "e2_r3",
+            "k": "K4",
+            "pts": 4,
+            "label": "精准推演仅同步并解映射槽 1/3 零拷贝重拼至尾部槽 5/6 满足 40 MiB，以及后续低址优先填洞促成段融合（4分）"
+          }
+        ]
+      },
+      {
+        "id": "e3",
+        "title": "线上事故复盘：多流服务 VSZ 耗尽排查与按流类缩容架构治理",
+        "pts": 12,
+        "ks": [
+          "K5"
+        ],
+        "prompt": "某在线多模态大模型推理平台在 8×80 GB H100 机器上开启了 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 以解决变长序列 OOM。压测阶段服务一切顺利，但上线接入真实多租户流量后（服务为不同租户与前后处理流水线动态创建了超过 80 条活跃 CUDA 流），运行不到 2 小时突然大面积报错崩溃，运维同事看到报错里含有“out of memory / Failed to reserve”字样，立刻火急火燎去减 Batch Size，结果把 Batch 压到 1、物理显存只用了不到 15 GB，服务依然瞬间在同一位置崩溃！（1）算一笔定量账：为何物理显存只用了 15 GB 却必然崩溃？运维减 Batch Size 为什么完全徒劳？（2）结合 PyTorch `CUDAAllocatorConfig.h/.cpp` 的真实设计，给出立即可落地的 `PYTORCH_CUDA_ALLOC_CONF` 治理方案，并解释 `clamp_reserve_bytes` 与单锁快照（`ExpandableSegmentReserveDecision`）的工程用意。",
+        "svg": null,
+        "demo": "（1）定量算账与运维误诊剖析：\n- 80 GB 显卡单条可扩展段默认预留 `9/8 × 80 GB = 90 GB` 连续虚拟地址空间；每条活跃 CUDA 流的小池（2 MiB 粒度）与大池（20 MiB 粒度）若各自建段，单流就可能预留 `2 × 90 GB = 180 GB` 虚拟地址！\n- 当多租户服务铺开 80 条活跃流（甚至多卡共享同进程空间），仅可扩展段保留的进程虚拟地址总量（VSZ）就瞬间飙升至 `80 × 180 GB ≈ 14.4 TB` 以上（在多卡单进程或带 `ulimit -v` / 容器地址空间限额 / GPU 虚拟地址配额限制下极易瞬间撞穿上限）！\n- 这是一起典型的**进程虚拟地址空间（VSZ）耗尽事故，而非物理 GPU HBM OOM**！因为 `cuMemAddressReserve` 根本不消耗真实物理显存，减 Batch Size 只能降低已映射的物理显存（从 60 GB 降到 15 GB），对每条流一出生就预留 90 GB 虚拟地址的规则毫无影响，故运维减 Batch Size 完全南辕北辙！\n（2）可落地治理方案与源码机制解析：\n- 治理方案：① 架构层收拢冗余 CUDA Stream（利用流池复用，避免按租户/请求无限新建流）；② 配置层使用 `expandable_segments_reserve` 设置更小的全局单段 VA 上限，或更精细地利用 **`expandable_segments_reserve_by_class`** 给不同流类分配差异化预留（例如主推理计算流类保留 `0.5` 即 40G，轻量化前后处理/监控辅助流类缩容至 `2G` 或 `0.05`），瞬间将全进程 VSZ 压降一个数量级！\n- `clamp_reserve_bytes` 用意：将配置解析出的预留值封顶钳位在 `full_reserve`（9/8 总显存）以内——因为任何单张量都不可能超过物理显存，超额预留毫无意义，且该封顶彻底防止诸如 `1e20G` 之类的异常配置导致 `numSegments()` 整数溢出。\n- 单锁快照（`ExpandableSegmentReserveDecision`）用意：在 `m_reserve_mutex` 一把锁内原子读取 `(reserve_bytes, class_known)` 组合视图，防止并发调用 `setAllocatorSettings()` 动态重解析配置时读出撕裂不一致的预留策略。",
+        "rubric": [
+          {
+            "id": "e3_r1",
+            "k": "K5",
+            "pts": 5,
+            "label": "算出多流 × 90 GB/段导致数 TB~十余 TB 虚址爆炸，精准指出这是 VSZ 耗尽而非物理 HBM OOM，解释减 Batch Size 为何无效（5分）"
+          },
+          {
+            "id": "e3_r2",
+            "k": "K5",
+            "pts": 4,
+            "label": "提出收拢冗余 CUDA 流 ＋ 使用 expandable_segments_reserve / expandable_segments_reserve_by_class 按流类缩容的治理方案（4分）"
+          },
+          {
+            "id": "e3_r3",
+            "k": "K5",
+            "pts": 3,
+            "label": "解释 clamp_reserve_bytes 封顶 9/8 防整数溢出，以及单锁快照防并发重配视图撕裂的工程用意（3分）"
+          }
+        ]
+      },
+      {
+        "id": "e4",
+        "title": "多卡与并发安全深水区：VMM 解映射同步死锁防线、P2P 显式赋权与跨进程共享",
+        "pts": 12,
+        "ks": [
+          "K6",
+          "K3"
+        ],
+        "prompt": "某分布式训练引擎计划将基于低层 VMM 的可扩展段全面投入 8 卡 NVLink 节点（启用 P2P 直接通信、RDMA 跨机传输及部分跨进程共享张量），请以架构评审专家的身份，针对以下四个高危边界逐一给出底层机理剖析与硬核设计规范：（1）为何解映射物理块前必须显式同步且严禁调用可能触碰 Python GIL 的高层同步封装？（2）为何开启了传统 `cudaDeviceEnablePeerAccess` 后，GPU 1 上的通信核读写 GPU 0 上 VMM 可扩展段里的梯度张量依然直接报非法访存？如何修复？（3）在多节点 NVLink 织物（Fabric）与单机多进程场景下，VMM 跨进程共享物理句柄与传统 IPC 句柄有何本质区别，清理时要注意什么资源泄漏？（4）为什么每次修改映射（如大量新增小句柄或频繁解映射重拼）不能像普通用户态指针切分那样每毫秒高频触发？",
+        "svg": null,
+        "demo": "（1）解映射同步与防 GIL 死锁红线：\n- 与传统 `cudaFree` 不同，CUDA 低层驱动接口 `cuMemUnmap` 与 `cuMemRelease` 并不保证在所有情况下都隐式同步 GPU 流！如果不先等待流上读写该物理块的在途核函数全部完成就直接撤页表，GPU 会立刻撞上无效页表项触发致命非法访存。\n- 在 PyTorch/Python 运行时中，全局加锁顺序严格为 `Python GIL → Allocator Mutex`。而 `unmapHandles` 是在已经持有 Allocator Mutex 的状态下被调用的，若此时调用会反向争抢 Python GIL 的高层 `c10::cuda::stream_synchronize`，一旦主线程拿着 GIL 等待分配显存，立刻引发经典 AB-BA 永久死锁！因此必须直接调用不碰 GIL 的底层原生 `cudaStreamSynchronize(*stream_)`（或无专属流时调 `cudaDeviceSynchronize()`）。\n（2）多卡 P2P 失效根因与修复：\n- 传统运行时 `cudaDeviceEnablePeerAccess` 仅作用于常规静态分配内存，对基于低层 VMM `cuMemMap` 映射的内存**完全不起作用**！\n- 修复规范：每个 `ExpandableSegment` 必须维护已开启对等访问的 `peers_` 设备列表：一方面每当本段映射新区间（`mapAndSetAccess`），除对本卡 `device_` 调用 `cuMemSetAccess` 外，还必须循环为每个 `p : peers_` 调用 `cuMemSetAccess` 授予读写权；另一方面每当动态新加入对端卡（`addPeer`），必须遍历段内所有已映射区间（`forEachAllocatedRange`）逐一补刷权限！\n（3）VMM 跨进程共享与 RDMA 规范：\n- 传统运行时 `cudaIpcGetMemHandle` 不兼容 VMM 内存。VMM 需在 `cuMemCreate` 时显式声明 `requestedHandleTypes`：单机同节点使用 `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`（POSIX 文件描述符），支持多机 NVLink Switch 织物架构则使用 `CU_MEM_HANDLE_TYPE_FABRIC`（Fabric Handle）；网卡直访则探测设备能力后置位 `prop.allocFlags.gpuDirectRDMACapable = 1`。\n- 资源泄漏防线：使用 POSIX FD 导出共享的句柄在解映射销毁时，必须检查变体类型为 `int` 后显式 `close(*fd)` 关闭操作系统文件描述符防 FD 泄漏（而 Fabric Handle 并非内核 fd，需跳过 `close`）。\n（4）不可高频触发映射/解映射的原因：\n- 页表映射与解映射不仅与句柄数成线性正比开销，而且往往伴随 GPU 硬件同步与 TLB 刷新，属于毫秒级重操作；因此正常分配应优先靠用户态 Best-Fit 复用已映射块，仅在扩容或临界 OOM 时按 2M/20M 块批量执行 VMM 页表变更！",
+        "rubric": [
+          {
+            "id": "e4_r1",
+            "k": "K6",
+            "pts": 3,
+            "label": "阐明 cuMemUnmap/Release 不保证自动同步，且持分配器锁时须直调原生流同步严守 GIL->Allocator 锁序防死锁（3分）"
+          },
+          {
+            "id": "e4_r2",
+            "k": "K6",
+            "pts": 3,
+            "label": "指出 cudaDeviceEnablePeerAccess 对 VMM 无效，须维护 peers_ 并在新映射与 addPeer 时逐段显式调用 cuMemSetAccess 赋权（3分）"
+          },
+          {
+            "id": "e4_r3",
+            "k": "K6",
+            "pts": 3,
+            "label": "说明 VMM 用 POSIX FD / Fabric Handle 替代传统 IPC、置位 gpuDirectRDMACapable，以及销毁时仅对 POSIX FD 调 close 防泄漏（3分）"
+          },
+          {
+            "id": "e4_r4",
+            "k": "K3",
+            "pts": 3,
+            "label": "点出 VMM 变更页表涉及 GPU 同步与 TLB 刷新、开销随句柄数线性增长，故仅在扩容/OOM 时按粗粒度批量执行而非热路径高频触发（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：变长碎片死局与 VMM 四步解耦协议（覆盖 Q1~Q2, Q7~Q8, Q13~Q14, Q19）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 1】CUDA VMM 四步生命周期闭环与 requested_addr 静默换址陷阱</text>\n  <rect x=\"24\" y=\"50\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.12\" stroke=\"var(--primary)\"/>\n  <text x=\"116\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">1. cuMemAddressReserve</text>\n  <text x=\"116\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">留连续 VA（0 物理占用）</text>\n  <text x=\"116\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">暗坑：忽略 hint 仍报成功</text>\n  <text x=\"116\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">务必比对 ptr_ == hint!</text>\n  <line x1=\"208\" y1=\"102\" x2=\"234\" y2=\"102\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"240\" y=\"50\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--success)\" fill-opacity=\"0.12\" stroke=\"var(--success)\"/>\n  <text x=\"332\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">2. cuMemCreate</text>\n  <text x=\"332\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">分配离散物理块句柄</text>\n  <text x=\"332\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">小池 2MiB / 大池 20MiB</text>\n  <text x=\"332\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">句柄映射后不可切分</text>\n  <line x1=\"424\" y1=\"102\" x2=\"450\" y2=\"102\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"456\" y=\"50\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--primary)\" fill-opacity=\"0.14\" stroke=\"var(--primary)\"/>\n  <text x=\"548\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--primary)\">3. cuMemMap</text>\n  <text x=\"548\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">写入 GPU 页表绑定虚实</text>\n  <text x=\"548\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">离散物理拼成连续虚址</text>\n  <text x=\"548\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--error)\">此时仍无读写权限!</text>\n  <line x1=\"640\" y1=\"102\" x2=\"666\" y2=\"102\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"672\" y=\"50\" width=\"184\" height=\"104\" rx=\"8\" fill=\"var(--warning)\" fill-opacity=\"0.14\" stroke=\"var(--warning)\"/>\n  <text x=\"764\" y=\"74\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">4. cuMemSetAccess</text>\n  <text x=\"764\" y=\"98\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--foreground)\">授予本卡读写访问权限</text>\n  <text x=\"764\" y=\"122\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--warning)\">对端卡须逐一显式授权</text>\n  <text x=\"764\" y=\"142\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted-foreground)\">覆盖 Q2, Q8, Q14, Q19</text>\n\n  <rect x=\"24\" y=\"170\" width=\"832\" height=\"32\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"191\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--foreground)\">完整逆序销毁链：先原生流同步 → cuMemUnmap（拆页表）→ cuMemRelease（还物理块）→ cuMemAddressFree（还虚址）</text>\n</svg>",
+      "svg_caption": "图 4.3-解1：CUDA 低层 VMM 四步生效链路、逆序销毁链及 requested_addr 暗坑全景图",
+      "body_html": "\n<p><strong>核心流程与避坑口诀：</strong></p>\n<ul>\n  <li><strong>Q1 (T)、Q7 (B)、Q13 &amp; Q19：</strong>传统静态分段之所以无法“搬家整理碎片”，根本原因在于在途核函数参数与 CUDA Graph 已写死虚拟指针（指针稳定性硬契约），且虚实强绑定导致只要段内剩 1 个活张量就锁死整段尾部窄缝（Slivers）。</li>\n  <li><strong>Q2 (F)、Q8 (A,B,C)、Q14 &amp; Q19：</strong>死背 VMM 生效四步（<code>Reserve → Create → Map → SetAccess</code>）与销毁逆序（<code>原生同步 → Unmap → Release → AddressFree</code>）！切记两大暗坑：① 刚 <code>Map</code> 完默认无读写权，漏调 <code>SetAccess</code> 必报非法访存；② <code>cuMemAddressReserve</code> 遇到无法满足的 <code>requested_addr</code> 仍会返回成功并静默落到别处，必须显式校验返回指针！</li>\n</ul>\n"
+    },
+    {
+      "title": "专题二：2M/20M 粒度权衡、9/8 虚址跑道与无拷贝重拼（覆盖 Q3~Q4, Q9~Q10, Q15~Q16, Q20）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 2】粒度选型定量权衡（2 MiB vs 20 MiB）与低地址填洞重拼策略</text>\n  <rect x=\"24\" y=\"48\" width=\"408\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\"/>\n  <text x=\"228\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--primary)\">为何大池不一律用最小 2 MiB 句柄？（Q3, Q9, Q15, Q20）</text>\n  <text x=\"40\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. 物理句柄一旦映射就不可再拆分，故更小粒度虽省浪费</text>\n  <text x=\"40\" y=\"120\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">2. 但 map/unmap 耗时与句柄数量成线性正比（10×2M 慢 10×!）</text>\n  <text x=\"40\" y=\"144\" font-size=\"12\" fill=\"var(--foreground)\">3. 且更改映射涉及 GPU 同步，过于细碎会导致控制面停顿</text>\n  <text x=\"40\" y=\"168\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">4. PyTorch 折中：小池 2 MiB、大池 20 MiB 平衡回收精度与速度</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">例：映射 200 MiB 仅需 10 个大池句柄而非 100 个句柄</text>\n\n  <rect x=\"452\" y=\"48\" width=\"404\" height=\"154\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\"/>\n  <text x=\"654\" y=\"70\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">无拷贝扩容 ＋ 低地址填洞合并机理（Q4, Q10, Q16, Q21）</text>\n  <text x=\"468\" y=\"96\" font-size=\"12\" fill=\"var(--foreground)\">1. 正常扩容：直接在预留 VA 尾部 map 新物理句柄，零搬运</text>\n  <text x=\"468\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">2. 遇 OOM 时：unmap 段内完全空闲的物理块，重映至尾部或别流</text>\n  <text x=\"468\" y=\"144\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">3. 下次扩容优先找最低可容纳地址填洞，促成相邻块重新融为整段</text>\n  <text x=\"468\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">4. 段预留 9/8 总显存（多出 1/8）正是为“前部拆页、尾部重拼”留余量</text>\n  <text x=\"468\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">彻底告别变长推理中 50+ 层的尾部死缝！</text>\n</svg>",
+      "svg_caption": "图 4.3-解2：物理句柄不可拆分下的 2 MiB/20 MiB 折中模型与 9/8 虚址无拷贝重拼机制图",
+      "body_html": "\n<p><strong>架构折中与重拼推演速通：</strong></p>\n<ul>\n  <li><strong>Q3 (F)、Q9 (B)、Q15 &amp; Q20：</strong>物理分配句柄一旦映射<strong>不可再拆分</strong>！但为什么大池不一律用最小粒度 2 MiB？因为映射耗时与物理句柄个数成线性正比（10 个 2 MiB 句柄比 1 个 20 MiB 句柄慢 <strong>10 倍</strong>）且改页表涉及 GPU 同步！PyTorch 小池 2 MiB / 大池 20 MiB 正是极佳的工程折中。</li>\n  <li><strong>Q4 (T)、Q10 (B)、Q16 &amp; Q20：</strong>为什么单段默认要预留 <strong>9/8 倍（1.125 倍）</strong>物理总显存的连续虚址？因为当段前部出现被活张量夹住的未映射虚洞、并将空洞物理页解映射收回重拼到尾部时，整段虚拟地址首尾跨度会略超 1.0 倍物理总显存，多留 1/8 虚址跑道正是尾部重拼的生命线！后续再分配时优先从<strong>最低虚拟地址</strong>填洞，促使片段重新融合。</li>\n</ul>\n"
+    },
+    {
+      "title": "专题三：VSZ 虚拟地址耗尽治理与多卡/同步安全红线（覆盖 Q5~Q6, Q11~Q12, Q17~Q18, Q21~Q22）",
+      "svg": "<svg viewBox=\"0 0 880 225\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"4\" y=\"4\" width=\"872\" height=\"217\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"440\" y=\"28\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"var(--foreground)\">【解析图 3】VSZ 虚拟地址耗尽治理与 VMM 安全解映射/跨卡授权红线</text>\n  <rect x=\"24\" y=\"50\" width=\"408\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\"/>\n  <text x=\"228\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">区分“物理显存 OOM”vs“进程 VSZ 耗尽”（Q5, Q11, Q17, Q22）</text>\n  <text x=\"40\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 每条活跃流的小/大池各预留 9/8 显存 VA，不占物理 HBM</text>\n  <text x=\"40\" y=\"122\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">• 但在超多流服务中累计 VA 会撞穿进程虚址上限（VSZ 耗尽）</text>\n  <text x=\"40\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">• 治本：expandable_segments_reserve(_by_class) 按类降容</text>\n  <text x=\"40\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">• 且由 clamp_reserve_bytes 上限封顶不超过 9/8 总显存防溢出</text>\n  <text x=\"40\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">注意：日志明确提示此非物理 GPU OOM！</text>\n\n  <rect x=\"452\" y=\"50\" width=\"404\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\"/>\n  <text x=\"654\" y=\"72\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">VMM 两大易犯安全致命伤（Q6, Q12, Q18, Q22）</text>\n  <text x=\"468\" y=\"98\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">1. 解映射不同步风险：cuMemUnmap/Release 不保证自动同步！</text>\n  <text x=\"480\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">→ 必须先调原生 cudaStreamSynchronize（防碰 GIL 死锁）</text>\n  <text x=\"468\" y=\"146\" font-size=\"12\" font-weight=\"700\" fill=\"var(--error)\">2. 跨卡 P2P 失效：cudaDeviceEnablePeerAccess 对 VMM 无效！</text>\n  <text x=\"480\" y=\"168\" font-size=\"12\" fill=\"var(--foreground)\">→ 必须对每个映射区间显式调 cuMemSetAccess 授权对端 GPU</text>\n  <text x=\"468\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">跨进程共享改用 POSIX FD 或 NVLink Fabric Handle 导出导入</text>\n</svg>",
+      "svg_caption": "图 4.3-解3：进程 VSZ 耗尽 vs 物理 GPU OOM 诊断分流，及 VMM 解映射同步与 P2P 显式赋权红线",
+      "body_html": "\n<p><strong>生产高危红线汇总：</strong></p>\n<ul>\n  <li><strong>Q5 (F)、Q11 (C)、Q17 &amp; Q21：</strong>见到 <code>cuMemAddressReserve</code> 报错（<code>[ExpandableSegmentVA]</code>），第一时间识破这是<strong>进程虚拟地址空间（VSZ）耗尽</strong>而非物理 HBM OOM！减 Batch Size 毫无用处，必须收拢冗余流数并配置 <code>expandable_segments_reserve</code> / <code>expandable_segments_reserve_by_class</code> 按流类缩容（辅以 <code>clamp_reserve_bytes</code> 封顶 9/8 防溢出）。</li>\n  <li><strong>Q6 (F)、Q12 (A,B,C,D)、Q18 &amp; Q22：</strong>牢记三条铁律：① <code>cuMemUnmap</code>/<code>cuMemRelease</code> 不保证自动同步 GPU，解映射前须调<strong>原生流同步（禁碰 GIL 防锁序死锁）</strong>；② 传统 <code>cudaDeviceEnablePeerAccess</code> 对 VMM 无效，必须对每个对端卡与已映射区间逐一调 <code>cuMemSetAccess</code> 赋权；③ 跨进程共享使用 POSIX FD（销毁需 <code>close(*fd)</code>）或 NVLink Fabric Handle！</li>\n</ul>\n"
+    }
+  ]
+}

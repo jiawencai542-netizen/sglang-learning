@@ -1,0 +1,907 @@
+{
+  "id": "ch09_01",
+  "chapter": 9,
+  "section": "9.1",
+  "title": "硬件调度器代际跃迁：从 TS（Task Scheduler）微核到 Stars 全硬件调度卸载",
+  "subtitle": "直击昇腾调度系统心脏的演进第一性原理：拆解为何早期嵌入式软件微核 TS 必然撞上微秒级派发墙，以及 Stars 与 StarsV2（David）如何以全硬件有限状态机实现亚微秒级多引擎并发直驱。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "1.3 NVIDIA GSP 固件卸载架构",
+    "7.2 昇腾芯片代际演进（910B → 910C → 950 David）",
+    "8.2 昇腾逻辑流（Stream）与硬件 SQ 资源池"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "传统 TS 微核架构与软件派发瓶颈",
+      "summary": "理解早期昇腾芯片（910A/310/310P）依赖片上嵌入式标量 CPU 固件（TS）串行取包、解码与配置寄存器的机理，以及其在高频微秒级算子场景下的发射延迟墙。"
+    },
+    {
+      "id": "K2",
+      "name": "Stars 全硬件状态机卸载机理",
+      "summary": "掌握 Stars（昇腾硬件任务调度引擎）如何用硬连线译码器与多队列硬件仲裁器接管热路径任务派发，将 TS 固件退居初始化与异常处理慢路径。"
+    },
+    {
+      "id": "K3",
+      "name": "三代调度演进（TS → Stars v1 → StarsV2）",
+      "summary": "清晰分辨传统 TS 通路、910B/910C 的 Stars v1 调度器与 950 David 的 StarsV2 调度器在单任务 SQE 上限、直写能力及运行库归属上的代际演进。"
+    },
+    {
+      "id": "K4",
+      "name": "TschStream 轻量流与资源池解耦机制",
+      "summary": "理解任务调度器流（TschStream）的建流流程：向驱动申请流编号与仅分配 SQ/CQ 编号标记、失败即时回滚防泄漏，以及经控制流按需申请辅助引擎队列地址。"
+    },
+    {
+      "id": "K5",
+      "name": "StarsV2 复合任务、信用超时与灵衢心跳",
+      "summary": "掌握 StarsV2（David）对单任务多 SQE（1~5 条）复合封装、每 64 次任务置位 UB 队头更新（headUpdate）、硬件直写内存（WriteValue）与信用值（kernelCredit）超时保护的设计原理。"
+    },
+    {
+      "id": "K6",
+      "name": "跨平台控制面与热路径分离对标",
+      "summary": "建立双平台系统架构师直觉：将昇腾“TS 固件慢路径 + Stars 硬件热路径”与 NVIDIA“GSP RISC-V 控制面 + 硬件前端/Hyper-Q 热路径”精准对标。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "板块 1 · 痛点本源与历史演进",
+      "title": "为何早期的任务调度微核 TS（Task Scheduler）会成为全芯片性能瓶颈？",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在第 7 章和第 8 章中，我们认识了达芬奇架构内部职责分明的五类异构执行单元（AIC 矩阵核、AIV 向量核、片上 AI CPU、SDMA 搬运引擎与 CCU 通信单元），也看到了上层用户程序如何通过逻辑流（Stream）异步提交核函数与同步事件。现在我们必须直面整个异构计算系统最核心的“中枢神经”命题：<strong>当宿主主机把一条条抽象任务塞进队列后，芯片内部究竟由谁负责读懂这些任务、检查跨流依赖、并在恰当的微秒把它们精准派发给空闲的硬件计算单元？</strong></p>\n<p>在第一代昇腾云端与边缘芯片（例如 Ascend 910A、Ascend 310、Ascend 310P）中，华为采用了经典的<strong>嵌入式软件微核调度方案——任务调度器（Task Scheduler，简称 TS）</strong>。所谓 TS，本质上是集成在昇腾芯片硅片上的一颗（或一组）专用嵌入式标量处理器核心，其上运行着高度精简的实时调度固件程序。当宿主主机上的运行时把任务封装成定长的固件命令包并写入硬件提交队列后，TS 微核就会不断轮询或响应中断读取命令包，接着用软件代码依次完成合法性校验、依赖关系检查、计算核心分配、目标硬件控制寄存器逐一配置，最后启动 AI Core 或 SDMA 执行；等执行单元完成任务触发片上中断后，TS 微核再通过软件拼装一条完成报告写回完成队列。</p>\n<p>在深度学习早期以大卷积、大矩阵乘为主的时代（单个算子动辄执行数百微秒乃至数毫秒），TS 微核方案展现了极佳的<strong>工程灵活性</strong>——发现调度缺陷或新增同步语义时，只需升级芯片固件二进制镜像，无需重新流片修改硅片电路。然而，当大语言模型进入百亿、万亿参数推理时代（尤其是自回归 Decode 逐词元生成阶段）后，大量归一化、位置编码、残差相加、小批次注意力算子的实际计算时间被压缩到仅仅 <strong>3 至 10 微秒</strong>，而且业务往往同时开启十余条并发流交叉执行计算、拷贝与集合通信。此时，TS 嵌入式标量微核的固有缺陷被无限放大，演变为难以逾越的<strong>微秒级派发延迟墙</strong>：</p>\n<ul>\n<li><strong>软件指令串行译码开销</strong>：TS 毕竟是一颗按指令周期串行运行的标量 CPU，每处理一个任务都要经历取指、译码、条件分支跳转、查内存数据结构、多次写设备控制寄存器等数十到数百条标量指令，单次派发延迟往往在数微秒至十余微秒量级，直接超过小算子本身的计算耗时，导致昂贵的矩阵与向量阵列大量时间处于“等米下锅”的饥饿气泡状态。</li>\n<li><strong>多流并行仲裁受限</strong>：当多条独立业务流同时向不同硬件引擎提交任务时，所有命令包在硬件层面仍需汇聚到有限的 TS 固件核心上排队解析，天然引入了控制面串行争用，难以释放芯片级真正的多流硬件并发吞吐。</li>\n<li><strong>高负载防回绕开销</strong>：在传统 TS 路径下，为了防止 16 位任务编号耗尽翻转与环形队列满溢，宿主侧运行时不得不额外频繁插入半程事件标记（Half Event）和翻转同步任务，进一步挤占了本就紧张的队列吞吐带宽。</li>\n</ul>",
+      "svg": null,
+      "svg_caption": null
+    },
+    {
+      "badge": "板块 2 · 全硬件卸载革命",
+      "title": "Stars 硬件调度器诞生：把“软件解释执行”彻底重铸为“硬连线状态机”",
+      "k_ids": [
+        "K2",
+        "K3"
+      ],
+      "body_html": "<p>为了从根本上击碎嵌入式微核的串行派发墙，华为从主力芯片 Ascend 910B 与双芯合封 Ascend 910C 起，在硅片架构上实施了堪比“换心脏”的代际革命——正式引入<strong>全硬件任务调度引擎 Stars</strong>，并在最新一代 Ascend 950（代号 David）上进一步演进为 <strong>StarsV2</strong>。</p>\n<p>Stars 的设计哲学可以用八个字概括：<strong>热路径硬件化、慢路径固件化</strong>。它不再让嵌入式标量 CPU 参与日常每一次算子发射、内存拷贝或事件同步，而是在芯片硅片上直接以专用数字逻辑电路实现了一整套<strong>多队列并发硬件有限状态机阵列</strong>。在这个全新体系下，硬件调度器直接具备以下四大原生硬连线能力：</p>\n<ul>\n<li><strong>硬连线描述符直接译码</strong>：宿主运行时按芯片约定的二进制位域格式，将任务精准编码为紧凑的 <strong>64 字节硬件提交队列条目（SQE）</strong>。Stars 硬件一检测到门铃敲响，直接通过硬件译码电路在一个或数个时钟周期内识别任务类型（如 AI Core、AI Vector、FFTS+ 子图、SDMA 拷贝、CCU 通信、Event/Notify 同步或内存写值），彻底跳过嵌入式 CPU 的软件指令流。</li>\n<li><strong>多提交队列硬件并行仲裁</strong>：芯片内建数百至数千条硬件运行时提交队列（RTSQ）。Stars 硬件调度器以硬件轮询与优先级加权机制同时扫描多个活跃队列，只要目标引擎空闲且流内依赖满足，即可在亚微秒级直接将多个不同流上的矩阵、向量、搬运和通信任务并行射出，彻底消除软件微核的单点排队。</li>\n<li><strong>片上同步原语纯硬件闭环</strong>：跨流事件记录与等待（Event Record/Wait）、跨卡通知同步（Notify Record/Wait）、条件流激活（Stream Active）以及直接内存写值（Write Value）全部由 Stars 硬件内部的状态标志位阵列与硬件比较器就地完成，无需中断唤醒 TS 固件，更无需折返宿主主机 CPU。</li>\n<li><strong>TS 固件核优雅退居二线</strong>：引入 Stars 后，片上原有的 TS 固件核心并未消失，而是卸下了高频热路径包袱，专注承担<strong>控制面慢路径职责</strong>——包括芯片启动与资源表初始化、静态下沉模型的生命周期运维、硬件上报异常或任务超时后的寄存器快照取证、故障队列暂停排查与维测日志收集。</li>\n</ul>\n<p>需要特别注意的是开源代码栈中的<strong>代际双轨共存设计</strong>：从软件演进脉络来看，昇腾调度体系清晰经历了三个台阶——第一代传统 TS 微核（910A/310/310P，归属早期核心库中的 DC 提交路径），第二代 Stars v1（910B 与 910C，虽然与早期芯片同编译在第一代运行时主库中，但在任务发射入口实时探测芯片是否具备 Stars 硬件能力并直接分流至 Stars 硬件提交路径），以及第三代 StarsV2（Ascend 950PR/950DT 等 David 平台，全面切换至全新重构的第二代运行时主库）。</p>",
+      "svg": "<svg viewBox=\"0 0 920 390\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"从传统 TS 微核到 Stars 全硬件任务调度器的代际跃迁对比图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"374\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">昇腾硬件调度器代际跃迁：传统软件固件微核 TS vs 全硬件状态机 Stars / StarsV2</text>\n\n  <!-- Upper Lane: Legacy TS (Ascend 910A / 310 / 310P) -->\n  <rect x=\"24\" y=\"52\" width=\"872\" height=\"146\" rx=\"10\" fill=\"rgba(245,158,11,0.07)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"44\" y=\"75\" font-size=\"13\" font-weight=\"700\" fill=\"var(--warning)\">第一代：传统任务调度微核 TS（Task Scheduler · 嵌入式标量固件核串行解释）</text>\n\n  <rect x=\"40\" y=\"90\" width=\"150\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"115\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 运行时</text>\n  <text x=\"115\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">封装命令包 → SQ</text>\n\n  <line x1=\"190\" y1=\"119\" x2=\"230\" y2=\"119\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"236\" y=\"86\" width=\"234\" height=\"68\" rx=\"8\" fill=\"rgba(239,68,68,0.12)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"353\" y=\"109\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">TS 嵌入式 CPU 固件微核</text>\n  <text x=\"353\" y=\"128\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">软件轮询取包 → 逐条解码/校验</text>\n  <text x=\"353\" y=\"145\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">瓶颈：软件指令串行 · 派发延迟高</text>\n\n  <line x1=\"470\" y1=\"119\" x2=\"510\" y2=\"119\" stroke=\"var(--error)\" stroke-width=\"1.8\" marker-end=\"url(#arr-e)\"/>\n\n  <rect x=\"516\" y=\"90\" width=\"152\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"592\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">逐寄存器配置</text>\n  <text x=\"592\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">TS 写各硬件引擎</text>\n\n  <line x1=\"668\" y1=\"119\" x2=\"704\" y2=\"119\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"710\" y=\"90\" width=\"166\" height=\"58\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"793\" y=\"114\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">AI Core / SDMA</text>\n  <text x=\"793\" y=\"134\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">多流并行受微核限流</text>\n\n  <text x=\"460\" y=\"182\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">特征：控制流灵活易升级，但高频小算子场景下 TS 固件核成为单点微秒级串行发射墙（需软件定期发 Flip/HalfEvent 兜底）</text>\n\n  <!-- Lower Lane: Stars & StarsV2 (Ascend 910B/910C -> 950 David) -->\n  <rect x=\"24\" y=\"214\" width=\"872\" height=\"154\" rx=\"10\" fill=\"rgba(16,185,129,0.07)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"44\" y=\"238\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">第二/三代：Stars → StarsV2 全硬件状态机调度器（910B/910C → 950 David · 控制面与执行面彻底分离）</text>\n\n  <rect x=\"40\" y=\"254\" width=\"168\" height=\"64\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"124\" y=\"278\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Host 运行时</text>\n  <text x=\"124\" y=\"298\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">构造 64B 硬件 SQE</text>\n  <text x=\"124\" y=\"313\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">直写 RTSQ 并敲门铃</text>\n\n  <line x1=\"208\" y1=\"286\" x2=\"246\" y2=\"286\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"252\" y=\"250\" width=\"276\" height=\"74\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"1.8\"/>\n  <text x=\"390\" y=\"273\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Stars / StarsV2 硬件有限状态机</text>\n  <text x=\"390\" y=\"293\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">硬连线多路解码 · 零软件固件介入</text>\n  <text x=\"390\" y=\"312\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">硬件原生同步(Event/Notify/WriteValue)</text>\n\n  <line x1=\"528\" y1=\"268\" x2=\"578\" y2=\"262\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"528\" y1=\"286\" x2=\"578\" y2=\"286\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"528\" y1=\"304\" x2=\"578\" y2=\"310\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"584\" y=\"246\" width=\"136\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"652\" y=\"265\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">AIC / AIV 算力核</text>\n\n  <rect x=\"584\" y=\"278\" width=\"136\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"652\" y=\"297\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">SDMA / CCU 引擎</text>\n\n  <rect x=\"584\" y=\"310\" width=\"136\" height=\"28\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"652\" y=\"329\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">AI CPU / DVPP</text>\n\n  <rect x=\"736\" y=\"252\" width=\"142\" height=\"82\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"807\" y=\"276\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">TS 固件核退居二线</text>\n  <text x=\"807\" y=\"297\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">仅负责初始化、</text>\n  <text x=\"807\" y=\"316\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">异常处理与维测</text>\n\n  <text x=\"460\" y=\"354\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">收益：热路径彻底绕开嵌入式 CPU 固件，多硬件提交队列并发仲裁、亚微秒级派发，StarsV2 更支持用户态直写与灵衢心跳</text>\n</svg>",
+      "svg_caption": "图 9.1-1：传统软件固件微核 TS（上）向 Stars / StarsV2 全硬件有限状态机调度器（下）演进的架构对比"
+    },
+    {
+      "badge": "板块 3 · 三代演进与 StarsV2 新特性",
+      "title": "从 Stars v1 到 StarsV2（David）：多槽位复合任务、灵衢心跳与信用超时保护",
+      "k_ids": [
+        "K3",
+        "K5"
+      ],
+      "body_html": "<p>进入超大规模分布式集群与超节点时代后，Ascend 950（David）所搭载的 <strong>StarsV2 硬件调度器</strong>在 Stars v1 基础上完成了新一轮脱胎换骨的升级。通过逐项剖析 StarsV2 的控制面设计，我们可以深刻理解现代国产顶级 AI 芯片调度硬件的工程巧思：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n<thead><tr><th>演进维度</th><th>第一代：TS 微核（910A/310P）</th><th>第二代：Stars v1（910B/910C）</th><th>第三代：StarsV2（950 David）</th></tr></thead>\n<tbody>\n<tr><td><strong>热路径调度载体</strong></td><td>片上嵌入式 CPU 固件软件解析</td><td>Stars 硬连线状态机直接译码</td><td>StarsV2 增强型硬件状态机阵列</td></tr>\n<tr><td><strong>硬件描述符与多槽位</strong></td><td>固件命令包，单任务占 1 槽</td><td>64 字节 SQE，单任务最多占 4 槽</td><td>64 字节 SQE，单任务扩展至最多 <strong>5 槽</strong>（支持 CCU/融合/多任务）</td></tr>\n<tr><td><strong>SQ 队列写入方式</strong></td><td>先向驱动申请缓冲再发消息通知</td><td>栈上构造后交驱动写入硬件 SQ</td><td>支持映射硬件 SQ 基址至用户态，按 <strong>槽位号左移 6 位（×64B）</strong>零拷贝直写</td></tr>\n<tr><td><strong>队头进度回写机制</strong></td><td>依赖驱动维护软件计数与半程事件</td><td>驱动查询硬件队头或完成报告</td><td>UB 灵衢互联模式下，<strong>每分配 64 个任务置位一次队头更新标志</strong>，削减总线回写风暴</td></tr>\n<tr><td><strong>硬件原语扩展</strong></td><td>依赖固件软件模拟复杂动作</td><td>硬件 Event/Notify、FFTS+、SDMA</td><td>原生支持 <strong>CCU 通信（双 SQE）、硬件直写 32B 内存、SIMT 核栈与多任务融合</strong></td></tr>\n</tbody></table></div>\n<p>在 StarsV2 的诸多精妙设计中，有四项硬件机制在生产排障与调优中极为高频：</p>\n<ul>\n<li><strong>单任务多 SQE 连续槽位封装</strong>：一条 64 字节的标准描述符有时装不下复杂任务的全部参数（例如需要携带微指令起止范围与扩展参数的 CCU 通信任务固定占用 2 个连续槽位，异步 DMA 拷贝、跨进程等待与超级融合算子更是可动态占用 2 至 5 个连续槽位）。StarsV2 硬件状态机能够从首条描述符的头字段自动识别跨槽位长度，一次性连读并原子派发，同时在回绕到环形队列末尾时自动按队列深度取模折叠。</li>\n<li><strong>任务全局序列号双段编码与按需回报开关</strong>：为在海量并发流中精准定位每个任务，StarsV2 将 32 位全局任务序列号拆分为低 16 位逻辑流标识与高 16 位任务标识填入描述符头部；同时头部内置<strong>写完成队列开关（wrCqe）</strong>，日常异步流可关闭逐任务完成回报以节省总线带宽，仅在同步点或异常时才生成完成条目。</li>\n<li><strong>硬件信用值（Kernel Credit）防死锁看门狗</strong>：算子若因越界或死循环卡死在计算核上，会永久拖垮整张芯片。每一条 Stars/StarsV2 描述符都携带一个 8 位无符号<strong>信用额度（0~255）</strong>，代表硬件允许该任务持续占用的对数或线性时间窗口（例如 David 常规占位/计算任务默认基准信用为 253，控制消息类常驻任务则设为 255 表示永不超时）。一旦执行时间耗尽信用，Stars 硬件立刻强制判定超时、精准冻结故障队列并上报错报，绝不牵连其他正常业务流。</li>\n<li><strong>UB 灵衢超节点下的周期性队头更新（Head Update）</strong>：在高速统一总线（Unified Bus，简称 UB）超节点互联架构下，如果硬件每执行完 1 个小算子就把最新队列读指针（Head）跨总线写回主机内存，海量控制面小包会瞬间制造总线风暴。StarsV2 巧妙引入了<strong>按周期打标机制</strong>：宿主运行时每累计分配 64 个任务，仅在第 64 的整数倍那条描述符头部将“队头更新位”置 1，硬件平时静默执行，唯有遇到该标记才回写一次最新队头指针，在零额外中断的前提下把总线回写开销压缩了 64 倍！</li>\n</ul>",
+      "svg": "<svg viewBox=\"0 0 920 330\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"StarsV2 David 硬件调度器热路径与控制面分离拓扑图\">\n  <rect x=\"8\" y=\"8\" width=\"904\" height=\"314\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.5\"/>\n  <text x=\"460\" y=\"34\" font-size=\"15\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">StarsV2（David / 950）热路径全硬件直驱与控制面协作拓扑</text>\n\n  <!-- Left: Stream & SQE Builder -->\n  <rect x=\"26\" y=\"56\" width=\"234\" height=\"170\" rx=\"9\" fill=\"rgba(109,40,217,0.07)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"143\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">运行时任务编码器（Host）</text>\n  <rect x=\"42\" y=\"94\" width=\"202\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"143\" y=\"117\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">64B 对齐偏移定位（pos × 64B）</text>\n  <rect x=\"42\" y=\"138\" width=\"202\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"143\" y=\"161\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">支持 1~5 条连续 SQE 复合任务</text>\n  <rect x=\"42\" y=\"182\" width=\"202\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"143\" y=\"204\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">UB 互联每 64 任务置 headUpdate</text>\n\n  <line x1=\"260\" y1=\"140\" x2=\"308\" y2=\"140\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n  <text x=\"284\" y=\"130\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">直写</text>\n\n  <!-- Center: StarsV2 Hardware Engine -->\n  <rect x=\"314\" y=\"56\" width=\"292\" height=\"170\" rx=\"9\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"460\" y=\"80\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">StarsV2 硬件调度阵列</text>\n  <rect x=\"332\" y=\"94\" width=\"256\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"460\" y=\"117\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--foreground)\">硬连线解码 20+ 种 SQE 原语类型</text>\n  <rect x=\"332\" y=\"138\" width=\"256\" height=\"36\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\"/>\n  <text x=\"460\" y=\"161\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">信用超时监控（kernelCredit 0~255）</text>\n  <rect x=\"332\" y=\"182\" width=\"256\" height=\"34\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\"/>\n  <text x=\"460\" y=\"204\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">硬件写值（WriteValue）直写 32B 内存</text>\n\n  <line x1=\"606\" y1=\"100\" x2=\"656\" y2=\"90\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n  <line x1=\"606\" y1=\"142\" x2=\"656\" y2=\"142\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <line x1=\"606\" y1=\"184\" x2=\"656\" y2=\"194\" stroke=\"var(--warning)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <!-- Right: Target Engines -->\n  <rect x=\"662\" y=\"58\" width=\"230\" height=\"48\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"777\" y=\"80\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">AIC / AIV / Fusion 融合核</text>\n  <text x=\"777\" y=\"98\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">支持 WRR 带宽权重与 SIMT 核栈</text>\n\n  <rect x=\"662\" y=\"118\" width=\"230\" height=\"48\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"777\" y=\"140\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">CCU / SDMA / UBDMA 引擎</text>\n  <text x=\"777\" y=\"158\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">多 SQE 批量编排通信与单边搬运</text>\n\n  <rect x=\"662\" y=\"178\" width=\"230\" height=\"48\" rx=\"7\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"777\" y=\"200\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">AI CPU / Host 回调 / 事件引擎</text>\n  <text x=\"777\" y=\"218\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">Notify/Event 与条件流硬件联动</text>\n\n  <!-- Bottom Slow Path Banner -->\n  <rect x=\"26\" y=\"246\" width=\"866\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"459\" y=\"270\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">慢路径与异常处理闭环：仅在任务超时、总线错误或越界故障时中断挂起 RTSQ</text>\n  <text x=\"459\" y=\"292\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">正常执行零软件固件参与；异常发生后硬件自动暂停故障 SQ，驱动与 TS 固件协助快照取证、跳过错包并恢复队列调度</text>\n</svg>",
+      "svg_caption": "图 9.1-2：StarsV2（David）用户态 64 字节对齐直写、复合多 SQE、UB 周期性队头更新与异常隔离闭环"
+    },
+    {
+      "badge": "板块 4 · 轻量调度流抽象与跨平台架构对标",
+      "title": "TschStream 轻量流建链机制与双平台“控制面/热路径分离”终极对标",
+      "k_ids": [
+        "K4",
+        "K6"
+      ],
+      "body_html": "<p>理解了硬件调度器的演进后，我们还要看清运行时软件层如何向硬件调度器申请并托管通道资源。在开源昇腾运行时中，除常规计算流外，还存在一类直接面向任务调度器底层协议的轻量级流抽象——<strong>调度器专用流（TschStream）</strong>，广泛用于特定专用硬件加速引擎（如随机数与统计加速引擎 DSA）的队列对接。它的建链过程堪称系统编程资源管理的教科书范例：</p>\n<ol>\n<li><strong>两阶段编号申请与严格回滚</strong>：建流时首先向底层驱动申请全局唯一的逻辑流编号并登记到设备的流映射表中；紧接着向流队列管理器申请硬件提交与完成队列编号，但特别传入<strong>“仅分配队列编号（不预分配常规队列内存）”</strong>的轻量标志。一旦第二步硬件队列编号配额耗尽失败，代码立即逆序注销映射表登记、向驱动归还第一步已分配的流编号，并将本地流编号重置为无效哨兵值，彻底杜绝半成品对象的句柄泄漏。</li>\n<li><strong>经由控制流按需异步下发硬件地址配置</strong>：当专用引擎需要为该队列绑定专属地址空间时，TschStream 不会阻塞当前业务流，而是借用设备全局控制流分配一条专用的地址分配维护任务，将其异步提交给硬件调度器完成片上初始化，若中途初始化或提交异常，立即交由任务工厂回收任务控制块。</li>\n</ol>\n<p>最后，让我们站回全书双平台融合的制高点，把华为昇腾<strong>“TS 微核 → Stars/StarsV2 全硬件卸载”</strong>与上卷第 1~3 章学过的 NVIDIA <strong>“GSP 固件核 + 硬件前端/Hyper-Q”</strong>做一次透彻的横向对标：</p>\n<div class=\"tb-table-wrap\"><table class=\"tb-table\">\n<thead><tr><th>系统设计维度</th><th>NVIDIA GPU（Hopper / Blackwell）</th><th>华为昇腾（910B/910C Stars → 950 StarsV2）</th></tr></thead>\n<tbody>\n<tr><td><strong>热路径任务发射</strong></td><td>用户态写入 Pushbuffer 与 GPFIFO 并敲击 PCIe BAR 门铃，硬件前端（Host Front-End / Hyper-Q）直驱 SM 与 CE</td><td>用户态构造 64 字节 SQE 写入 RTSQ 并敲击门铃，Stars / StarsV2 硬件状态机直驱 AIC / AIV / SDMA / CCU / AI CPU</td></tr>\n<tr><td><strong>慢路径嵌入式固件核</strong></td><td>片上 RISC-V <strong>GSP（GPU 系统处理器）</strong>，卸载驱动初始化、资源表管理、MIG 分区与功耗控制</td><td>片上嵌入式 <strong>TS 固件核</strong>（配合 AI CPU），负责设备初始化、静态模型下沉运维、异常快照与故障队列恢复</td></tr>\n<tr><td><strong>多流并行防伪依赖</strong></td><td>依靠 Hyper-Q 多硬件工作队列（32 路），超出上限时跨流哈希映射易触发假依赖</td><td>依靠数百至数千条物理独立 <strong>RTSQ</strong> 硬件队列直连 Stars 仲裁器，队列配额内天然无假依赖，超额则报流耗尽</td></tr>\n<tr><td><strong>硬件自主控制原语</strong></td><td>Hopper/Blackwell 引入设备侧图启动、条件节点与 PDL 程序化依赖启动</td><td>Stars/StarsV2 原生硬件指令集支持条件流切换、硬件直写内存（WriteValue）、FFTS+ 核间同步与动态队列条件指令</td></tr>\n</tbody></table></div>\n<p>透过这张对比表可以清晰看到，两大顶级异构计算阵营虽然术语和硬件形态截然不同，但在架构演进的底层逻辑上<strong>殊途同归</strong>：一切高频发生的计算发射与片上同步，必须彻底脱离通用嵌入式软件固件，交给硬连线状态机以百纳秒级延迟并行吞吐；一切低频、复杂、易变的资源编排与故障兜底，则沉淀在片上固件核与驱动程序之中。把握住“热路径硬件直驱 + 慢路径固件兜底”这条铁律，你就真正拿到了打开第 9 章后续队列双环、DQS 调度与驱动桥接大门的金钥匙。</p>",
+      "svg": null,
+      "svg_caption": null
+    }
+  ],
+  "sandbox": {
+    "title": "硬件调度器代际跃迁推演沙盘（TS 微核 → Stars → StarsV2）",
+    "subtitle": "以大模型高并发微秒级算子发射为背景，5 步直观追踪昇腾调度器如何突破软件微核瓶颈、演化出全硬件状态机与异常精准自愈能力。",
+    "steps": [
+      {
+        "badge": "步骤 1 · TS 微核瓶颈",
+        "title": "传统 TS 嵌入式微核在高频小算子场景下触发串行发射墙",
+        "desc": "早期昇腾芯片（910A/310P）由片上嵌入式 CPU 固件（TS）逐条取包、软件译码并写寄存器派发算子。面对 Decode 阶段大量 5 微秒小算子与 16 条并发流，固件软件解析延迟直接超过算子计算本身。",
+        "metrics": [
+          {
+            "label": "热路径调度载体",
+            "value": "TS 嵌入式固件 CPU",
+            "tone": "warning"
+          },
+          {
+            "label": "单次派发延迟",
+            "value": "数微秒~十余微秒",
+            "tone": "warning"
+          },
+          {
+            "label": "计算核气泡率",
+            "value": "显著升高（饥饿）",
+            "tone": "warning"
+          },
+          {
+            "label": "多流硬件并行",
+            "value": "受微核串行限流",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：TS 软件固件核满载排队，AI Core 因等不到寄存器配置而频繁空转产生气泡。",
+        "points": [
+          "软件固件需执行取指令、合法性校验、依赖查表与逐寄存器写入，难以支撑亚微秒级任务吞吐。",
+          "传统 DC 通路还需周期性插入半程事件（Half Event）与翻转任务，进一步挤占提交带宽。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤 1\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：传统 TS 微核模式下的高频小算子发射阻塞（910A / 310 时代）</text>\n  <rect x=\"24\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 运行时</text>\n  <text x=\"118\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">16 条流并发发射</text>\n  <text x=\"118\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 写命令包</text>\n  <line x1=\"212\" y1=\"113\" x2=\"228\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(239,68,68,0.16)\" stroke=\"var(--error)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">TS 嵌入式微核</text>\n  <text x=\"326\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单固件 CPU 串行解析</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">▲ 拥塞排队</text>\n  <line x1=\"420\" y1=\"113\" x2=\"436\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"534\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">寄存器配置通道</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">逐条写控制寄存器</text>\n  <text x=\"534\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">○ 等待微核</text>\n  <line x1=\"628\" y1=\"113\" x2=\"644\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.3\"/>\n  <text x=\"742\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">AI Core 阵列</text>\n  <text x=\"742\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">算子耗时仅 5 微秒</text>\n  <text x=\"742\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">○ 出现气泡</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">瓶颈根因：TS 固件核需软件取指令、做分支判断与写寄存器，微秒级任务派发延迟吃掉算力核时间</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">当大模型推理 Decode 阶段出现大量 3~8 微秒小算子时，TS 嵌入式 CPU 成为全芯片串行性能瓶颈。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 2 · Stars 卸载切换",
+        "title": "运行时探测 Stars 硬件能力，将热路径彻底切换至硬连线状态机",
+        "desc": "升级至 Ascend 910B/910C 后，芯片硅片集成专用 Stars 硬件调度引擎。运行时在任务发射入口判定硬件平台支持 Stars，立即绕开传统固件命令通道，改走 64 字节硬件 SQE 构造与直发通路，TS 固件核优雅退居慢路径。",
+        "metrics": [
+          {
+            "label": "热路径调度载体",
+            "value": "Stars 硬件状态机",
+            "tone": "success"
+          },
+          {
+            "label": "TS 微核角色",
+            "value": "退居初始化与异常处理",
+            "tone": "primary"
+          },
+          {
+            "label": "描述符格式",
+            "value": "定长 64B 硬件 SQE",
+            "tone": "primary"
+          },
+          {
+            "label": "热路径固件干预",
+            "value": "零软件参与",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：控制面与执行面成功分离，Stars 硬连线译码电路正式接管全部高频算子派发。",
+        "points": [
+          "同一份运行时核心库通过平台能力判断自动分流传统 TS 路径与 Stars 硬件路径，保证多代芯片兼容。",
+          "TS 固件不再消耗时钟周期解析日常核函数，转而专注设备建链、模型运维与故障快照。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤 2\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：架构代际跃迁——启用 Stars 硬件状态机并卸载热路径</text>\n  <rect x=\"24\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 运行时</text>\n  <text x=\"118\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">探测芯片 Stars 能力</text>\n  <text x=\"118\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 分流至硬件</text>\n  <line x1=\"212\" y1=\"113\" x2=\"228\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.16)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Stars 硬件引擎</text>\n  <text x=\"326\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">多路硬连线状态机</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 并发就绪</text>\n  <line x1=\"420\" y1=\"113\" x2=\"436\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--muted-foreground)\" stroke-width=\"1.3\"/>\n  <text x=\"534\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">TS 固件微核</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">剥离热路径派发</text>\n  <text x=\"534\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">○ 退居慢路径</text>\n  <line x1=\"628\" y1=\"113\" x2=\"644\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.3\"/>\n  <text x=\"742\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">AIC / AIV / SDMA</text>\n  <text x=\"742\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">独立物理执行队列</text>\n  <text x=\"742\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 待命直驱</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">架构转折：热路径彻底绕开嵌入式 CPU 软件解析，TS 微核仅在初始化建链与异常排障时介入</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">运行时依据芯片硬件属性自动切换至 Stars 路径，直接构造定长 64 字节硬件描述符（SQE）交付硬件。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 3 · 多流硬件并发",
+        "title": "多条独立 RTSQ 并行仲裁，异构五引擎全硬件无气泡直驱",
+        "desc": "多条用户流各自绑定物理独立的硬件提交队列（RTSQ）。Stars 硬件仲裁器同时并行扫描所有活跃队列，以亚微秒延迟直接向 AIC 矩阵核、AIV 向量核、SDMA 引擎与片上同步单元分发任务，Event/Notify 全程片上硬件闭环。",
+        "metrics": [
+          {
+            "label": "单次硬件派发",
+            "value": "亚微秒级（硬译码）",
+            "tone": "success"
+          },
+          {
+            "label": "流间并发隔离",
+            "value": "独立 RTSQ 无假依赖",
+            "tone": "success"
+          },
+          {
+            "label": "单任务 SQE 上限",
+            "value": "Stars v1 最多 4 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "跨流同步路径",
+            "value": "片上硬件直接闭环",
+            "tone": "success"
+          }
+        ],
+        "status_line": "状态：AIC、AIV、SDMA 与 Notify 硬件四路并行重叠，微秒级小算子连续无缝衔接。",
+        "points": [
+          "硬件直接按 64 字节 SQE 头部类型路由至对应执行引擎，避免软件逐条配置寄存器的瓶颈。",
+          "Stream 间的 Event 记录/等待与跨卡 Notify 同步均在 Stars 硬件内闭环完成，无需折返 Host CPU。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤 3\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：多流硬件直驱与异构引擎并发派发（Stars v1 / 910B &amp; 910C）</text>\n  <rect x=\"24\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">多逻辑 Stream</text>\n  <text x=\"118\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">计算/拷贝/通信流</text>\n  <text x=\"118\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 独立 RTSQ</text>\n  <line x1=\"212\" y1=\"113\" x2=\"228\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.18)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Stars 硬件仲裁</text>\n  <text x=\"326\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">并行译码 64B SQE</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 亚微秒派发</text>\n  <line x1=\"420\" y1=\"113\" x2=\"436\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.12)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">AIC / AIV 算力核</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">1:2 矩阵与向量流水</text>\n  <text x=\"534\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 满载运行</text>\n  <line x1=\"628\" y1=\"113\" x2=\"644\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(245,158,11,0.12)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"742\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">SDMA / Notify</text>\n  <text x=\"742\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">硬件异步搬运与同步</text>\n  <text x=\"742\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 同步并发</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">全硬件并行：多条硬件提交队列同时由 Stars 硬件轮询仲裁，同步信号（Event/Notify）无需回到 Host</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">即使 16 条业务流同时涌入大量微秒级算子，硬件译码电路也能在百纳秒量级完成分发，消除流间假阻塞。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 4 · StarsV2 高阶演进",
+        "title": "David（950）StarsV2 启用用户态直写、复合多 SQE 与 UB 灵衢心跳",
+        "desc": "在最新 Ascend 950（David）平台上，StarsV2 将硬件 RTSQ 基址直接映射至用户态，运行时按槽位号左移 6 位（×64B）零拷贝填充最多 5 条连续 SQE（支持 CCU 与融合任务），并在 UB 灵衢互联模式下每 64 个任务置位一次 headUpdate 标记。",
+        "metrics": [
+          {
+            "label": "单任务 SQE 上限",
+            "value": "扩展至最多 5 槽",
+            "tone": "primary"
+          },
+          {
+            "label": "UB 队头回写频率",
+            "value": "每 64 任务 1 次（降 64×）",
+            "tone": "success"
+          },
+          {
+            "label": "信用值超时看门狗",
+            "value": "kernelCredit（0~255）",
+            "tone": "warning"
+          },
+          {
+            "label": "硬件写值能力",
+            "value": "单 SQE 直写至多 32B",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "状态：StarsV2 全面激活用户态直写与灵衢低噪同步，极致压缩超节点控制面开销。",
+        "points": [
+          "每 64 次任务分配仅置位一次 headUpdate，防止超节点高频小算子引发总线队头回写风暴。",
+          "32 位全局任务序列号被硬件友好地拆分为低 16 位逻辑流号与高 16 位任务号，便于精准追踪。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤 4\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：StarsV2（David / 950）高阶演进——用户态直写、多 SQE 融合与灵衢心跳</text>\n  <rect x=\"24\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.16)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">用户态直写 RTSQ</text>\n  <text x=\"118\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">pos 左移 6 位定址</text>\n  <text x=\"118\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 零拷贝填充</text>\n  <line x1=\"212\" y1=\"113\" x2=\"228\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">复合多 SQE 任务</text>\n  <text x=\"326\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">CCU(2)/融合(多条)</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 1~5 槽位</text>\n  <line x1=\"420\" y1=\"113\" x2=\"436\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">StarsV2 + UB 心跳</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">每 64 任务置头更新</text>\n  <text x=\"534\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 灵衢协同</text>\n  <line x1=\"628\" y1=\"113\" x2=\"644\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"742\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">信用值与写值原语</text>\n  <text x=\"742\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">kernelCredit + 32B写</text>\n  <text x=\"742\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 硬件闭环</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">StarsV2 飞跃：单任务可扩展至最多 5 条连续 SQE，并原生提供硬件直写内存（WriteValue）与防死锁信用监控</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">在 UB 灵衢超节点互联模式下，运行时每分配 64 次任务自动置位一次 headUpdate 标记，按需触发队头回写同步。</text>\n</svg>"
+      },
+      {
+        "badge": "步骤 5 · 故障精准隔离",
+        "title": "单流超时触发信用保护，硬件暂停故障 SQ 并交由慢路径安全恢复",
+        "desc": "当某条业务流中的异常算子耗尽 kernelCredit 信用值或触发总线错误时，StarsV2 硬件立即自动暂停该故障 RTSQ 并回报含错误码的 CQE，其他健康流的硬件队列丝毫不受影响。慢路径轮询确认队列停稳后推进队头跳过故障任务或执行严格中止。",
+        "metrics": [
+          {
+            "label": "故障检测方式",
+            "value": "硬件信用看门狗直判",
+            "tone": "warning"
+          },
+          {
+            "label": "受影响范围",
+            "value": "仅隔离故障单条 RTSQ",
+            "tone": "success"
+          },
+          {
+            "label": "恢复机制",
+            "value": "慢路径推进队头重使能",
+            "tone": "primary"
+          },
+          {
+            "label": "严格模式策略",
+            "value": "ABORT_ON_FAILURE 停调",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "状态：故障队列被精准隔离与安全处置，其余健康业务流全程持续满载运行。",
+        "points": [
+          "正常路径零固件开销，异常路径由硬件冻结 + 慢路径介入，兼顾极致吞吐与生产级可观测性。",
+          "恢复队列时需按故障任务实际占用的 SQE 槽数（如模型执行占 2 槽、CCU 占 2 槽）准确推进队头指针。"
+        ],
+        "svg": "<svg viewBox=\"0 0 860 286\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"推演步骤 5\">\n  <rect x=\"6\" y=\"6\" width=\"848\" height=\"274\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：异常故障隔离与慢路径自愈闭环（不拖垮其他健康流）</text>\n  <rect x=\"24\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(239,68,68,0.16)\" stroke=\"var(--error)\" stroke-width=\"2.2\"/>\n  <text x=\"118\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">某流算子异常</text>\n  <text x=\"118\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">触发信用超时/越界</text>\n  <text x=\"118\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">▲ 故障告警</text>\n  <line x1=\"212\" y1=\"113\" x2=\"228\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"232\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\" stroke-width=\"2.2\"/>\n  <text x=\"326\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">StarsV2 硬件保护</text>\n  <text x=\"326\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">自动暂停故障 RTSQ</text>\n  <text x=\"326\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">● 精准隔离</text>\n  <line x1=\"420\" y1=\"113\" x2=\"436\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"440\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\" stroke-width=\"2.2\"/>\n  <text x=\"534\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">TS 固件与驱动</text>\n  <text x=\"534\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">写错误 CQE + 取证</text>\n  <text x=\"534\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">● 慢路径介入</text>\n  <line x1=\"628\" y1=\"113\" x2=\"644\" y2=\"113\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n  <rect x=\"648\" y=\"60\" width=\"188\" height=\"106\" rx=\"8\" fill=\"rgba(16,185,129,0.16)\" stroke=\"var(--success)\" stroke-width=\"2.2\"/>\n  <text x=\"742\" y=\"88\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">队列头推进恢复</text>\n  <text x=\"742\" y=\"112\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">跳过错包重使能 SQ</text>\n  <text x=\"742\" y=\"144\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">● 健康流无损</text>\n  <rect x=\"24\" y=\"186\" width=\"812\" height=\"76\" rx=\"8\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"430\" y=\"214\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">热慢分层优势：热路径零固件延迟，异常时硬件精准冻结故障队列并交由慢路径安全恢复</text>\n  <text x=\"430\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">按失败策略可选择跳过故障 SQE 重启队列，或在严格中止模式（ABORT_ON_FAILURE）下停止调度防止脏数据扩散。</text>\n</svg>"
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了从 TS 固件微核到 Stars / StarsV2 全硬件状态机卸载的架构机理后，让我们直接对照华为开源 cann-runtime 的三处核心真实源码：看运行时如何在发射入口分流传统 TS 与 Stars、看 TschStream 如何严谨分配与回滚队列编号、以及看 StarsV2（David）如何完成 64 字节偏移定址、多槽位计算与每 64 任务一次的 UB 灵衢队头更新。",
+    "dictionary": [
+      {
+        "concept": "任务提交双轨分流（传统 TS vs Stars 硬件）",
+        "symbol": "AllocTaskAndSend() / SubmitTaskDc() / SubmitTaskStars()",
+        "file": "cann-runtime/src/runtime/core/src/task/task_submit/v100/task_submit.cc",
+        "note": "依据 IsStarsPlatform() 在 v100 运行库中动态分流至旧版 TS 微核（halSqMsgSend）或 Stars 硬件（halSqTaskSend）"
+      },
+      {
+        "concept": "调度器轻量流建链与仅分配 SQ/CQ 编号",
+        "symbol": "TschStream::Setup() / TschStream::AllocDsaSqAddr()",
+        "file": "cann-runtime/src/runtime/core/src/stream/tsch_stream.cc",
+        "note": "使用 TSDRV_FLAG_ONLY_SQCQ_ID 分配轻量队列编号并带严格失败回滚，通过控制流提交 DSA 地址分配任务"
+      },
+      {
+        "concept": "StarsV2 复合任务 SQE 槽位数核算",
+        "symbol": "GetSendDavidSqeNum() / SQE_NUM_PER_DAVID_TASK_MAX",
+        "file": "cann-runtime/src/runtime/core/src/task/v200_base/stars_david.cc",
+        "note": "按任务类型核算所需 64B SQE 数量（CCU 占 2 槽，多任务/融合/拷贝按需占 1~5 槽）"
+      },
+      {
+        "concept": "UB 灵衢互联每 64 任务队头更新打标",
+        "symbol": "GetHeadUpdateFlag() / ToConstructDavidSqe()",
+        "file": "cann-runtime/src/runtime/core/src/task/v200_base/stars_david.cc",
+        "note": "当 GetConnectUbFlag() 为真时，每累计分配 64 次任务置位 header.headUpdate=1 触发硬件回写队头"
+      },
+      {
+        "concept": "StarsV2 硬件 64 字节定址与通用头部填充",
+        "symbol": "GetSqPosAddr() / ConstructDavidSqeForHeadCommon()",
+        "file": "cann-runtime/src/runtime/core/src/task/v200_base/stars_david.cc",
+        "note": "通过 pos << SHIFT_SIX_SIZE（左移 6 位即 ×64B）计算直写地址，并拆分 taskSn 与设置 wrCqe"
+      },
+      {
+        "concept": "Stars 硬件超时信用额度与中断路由定义",
+        "symbol": "RT_STARS_DEFAULT_KERNEL_CREDIT_DAVID / RtStarsSqeIntDirType",
+        "file": "cann-runtime/src/runtime/core/inc/stars/stars_base.hpp",
+        "note": "定义 David 默认信用值 253、永不超时 255、单任务最大 SQE 数（v1=4 / David=5）及中断目标路由枚举"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡 1 · TS 与 Stars 双轨分流",
+        "title": "同一运行时库如何按芯片能力分流 TS 微核（DC）与 Stars 硬件提交通路",
+        "file": "cann-runtime/src/runtime/core/src/task/task_submit/v100/task_submit.cc",
+        "lines": "L46-L60, L268-L310, L509-L555",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong><code>libruntime_v100.so</code> 需要同时服务早期采用 TS 固件微核的芯片（如 910A/310P）和采用第一代 Stars 硬件调度器的芯片（如 910B/910C）。如何用一套代码框架平滑隔离两种截然不同的硬件队列协议？</p><p><strong>核心控制流：</strong>在统一入口 <code>AllocTaskAndSend</code> 中，首先校验非控制流的流编号有效性，随后调用 <code>stm->Device_()->IsStarsPlatform()</code> 做平台分流：若为旧款非 Stars 芯片，进入 <code>SubmitTaskDc</code>（DC 通路），先通过 <code>halSqMemGet</code> 申请固件命令槽位、在栈上调用 <code>ToCommand</code> 构造固件命令包并拷贝至共享内存，最后调用 <code>halSqMsgSend</code> 通知 TS 固件微核串行取包；若为 Stars 芯片，进入 <code>SubmitTaskStars</code>，直接调用 <code>ToConstructSqe</code> 构造最多 4 条 64 字节硬件 SQE，并通过 <code>halSqTaskSend</code> 直接敲响硬件门铃触发 Stars 状态机并行派发。</p>",
+        "code": "// 统一任务发射入口：依据芯片是否支持 Stars 硬件引擎执行双轨分流\nrtError_t AllocTaskAndSend(TaskInfo *submitTask, Stream *stm, uint32_t * const flipTaskId, int32_t timeout)\n{\n    // 合法性防线：非控制流若 streamId 为 -1 或 MAX_INT32_NUM，立即拒绝发射\n    if ((!stm->IsCtrlStream()) && ((stm->Id_() == -1) || (stm->Id_() == MAX_INT32_NUM))) {\n        submitTask->error = static_cast<uint32_t>(TASK_ERROR_SUBMIT_FAIL);\n        return RT_ERROR_STREAM_INVALID;\n    }\n    // 关键代际分水岭：910B/910C 返回 true 走 Stars 全硬件路径；910A/310P 返回 false 走 TS 微核路径\n    bool isMilan = stm->Device_()->IsStarsPlatform();\n    if (isMilan) {\n        return SubmitTaskStars(submitTask, stm, flipTaskId, timeout);\n    } else {\n        return SubmitTaskDc(submitTask, stm, flipTaskId, timeout);\n    }\n}\n\n// ---- 通路 A（传统 TS 固件微核路径 · AllocTaskAndSendDc 节选 L268-L300）----\n// 性能优化技巧：先在 CPU 本地栈构造固件命令包，再整块写入设备共享内存，避免多次跨总线写\nrtTsCommand_t cmdLocal = {};\nToCommand(taskInfo, &(cmdLocal.cmdBuf.cmd)); // 封装面向 TS 嵌入式固件的命令结构\ncommand->cmd = cmdLocal.cmdBuf.cmd;          // 写入由 halSqMemGet 获取的命令槽\nconst uint32_t reportCount = GetReportCount(taskInfo->pkgStat, taskInfo->profEn);\nhalSqMsgInfo sendInfo = {DRV_NORMAL_TYPE, tsId, sqId, sendSqeNum, reportCount, {}};\nconst drvError_t drvRet = halSqMsgSend(devId, &sendInfo); // 唤醒片上 TS 固件核读取并软件译码\n\n// ---- 通路 B（Stars 硬件状态机路径 · AllocTaskAndSendStars 节选 L509-L551）----\nrtTsCommand_t cmdLocal = {};\ncmdLocal.cmdType = RT_TASK_COMMAND_TYPE_STARS_SQE;\nrtStarsSqe_t *starsSqe = cmdLocal.cmdBuf.u.starsSqe;\nToConstructSqe(taskInfo, starsSqe);          // 编码 64 字节 Stars 硬件 SQE（最多 4 槽）\nstruct halTaskSendInfo sendInfo = {};\nsendInfo.type = DRV_NORMAL_TYPE;\nsendInfo.sqe_addr = RtPtrToPtr<uint8_t *, rtStarsSqe_t *>(starsSqe);\nsendInfo.sqe_num = sendSqeNum;\nsendInfo.tsId = tsId;\nsendInfo.sqId = sqId;\nif (!stm->IsSoftwareSqEnable()) {\n    drvRet = halSqTaskSend(devId, &sendInfo); // 直接将 64B SQE 写入硬件 RTSQ 并敲门铃驱动 Stars\n}"
+      },
+      {
+        "tab_label": "卡 2 · TschStream 轻量建链",
+        "title": "调度器专用流（TschStream）的两阶段编号申请、防泄漏回滚与控制流地址下发",
+        "file": "cann-runtime/src/runtime/core/src/stream/tsch_stream.cc",
+        "lines": "L23-L78",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>除常规 AI Core 计算流外，DSA（数据统计与随机数加速引擎）等专用子引擎只需复用硬件队列编号，无需申请沉重的常规宿主侧队列内存缓冲；同时若建链中途遭遇硬件配额耗尽，必须零泄漏回滚前序资源。</p><p><strong>核心控制流：</strong><code>TschStream::Setup</code> 第一步向驱动申请逻辑流 ID 并在 <code>StreamSqCqManage</code> 建立 ID 到对象指针的反向索引；第二步调用 <code>AllocStreamSqCq</code> 并显式传入 <code>TSDRV_FLAG_ONLY_SQCQ_ID</code> 仅向硬件申请 SQ/CQ 编号。若第二步失败，立即依次删除反向索引、归还流 ID、将 <code>streamId_</code> 复原为 <code>-1</code> 防止野句柄泄漏。在 <code>AllocDsaSqAddr</code> 中，则借用设备的全局控制流（<code>GetCtrlStream</code>）组装 <code>TS_TASK_TYPE_ALLOC_DSA_ADDR</code> 维护任务并异步下发给调度器，任一步骤出错即跳转 <code>ERROR_TASK</code> 统一回收任务对象。</p>",
+        "code": "// 调度器轻量流建链：申请流编号 + 仅申请 SQ/CQ 编号标记 + 失败精准回滚\nrtError_t TschStream::Setup()\n{\n    // 第 1 步：向底层驱动申请唯一 streamId，并登记到设备的 streamId->Stream 映射表\n    rtError_t error = device_->Driver_()->StreamIdAlloc(&streamId_, device_->Id_(), device_->DevGetTsId(), priority_);\n    device_->GetStreamSqCqManage()->SetStreamIdToStream(static_cast<uint32_t>(streamId_), this);\n    ERROR_RETURN(error, \"Failed to alloc stream id, retCode=%#x.\", error);\n\n    // 第 2 步：以 TSDRV_FLAG_ONLY_SQCQ_ID 标志仅申请硬件 SQ/CQ 编号，不分配多余队列内存\n    const auto stmSqCqManage = const_cast<StreamSqCqManage *>(device_->GetStreamSqCqManage());\n    uint32_t tmpSqId = 0U;\n    uint32_t tmpCqId = 0U;\n    error = stmSqCqManage->AllocStreamSqCq(this, priority_, static_cast<uint32_t>(TSDRV_FLAG_ONLY_SQCQ_ID),\n                                           tmpSqId, tmpCqId);\n    if (error != RT_ERROR_NONE) {\n        // 关键防泄漏回滚：注销映射表 + 归还驱动 streamId + 重置为无效值 -1\n        device_->GetStreamSqCqManage()->DelStreamIdToStream(static_cast<uint32_t>(streamId_));\n        (void)device_->Driver_()->StreamIdFree(streamId_, device_->Id_(), device_->DevGetTsId());\n        streamId_ = -1;\n        return error;\n    }\n    sqId_ = tmpSqId;\n    cqId_ = tmpCqId;\n    InitEmbeddedInnerHandle<Stream>(this); // 绑定轻量内置句柄\n    return RT_ERROR_NONE;\n}\n\n// 通过设备控制流向片上调度器下发专用引擎（DSA）的 SQ 地址分配维护任务\nrtError_t TschStream::AllocDsaSqAddr() const\n{\n    NULL_PTR_RETURN(device_, RT_ERROR_DEVICE_NULL);\n    auto * const factory = device_->GetTaskFactory();\n    TaskInfo taskSubmit = {};\n    rtError_t errorReason;\n    Stream* stm = device_->GetCtrlStream(device_->PrimaryStream_()); // 借用全局控制流，不干扰业务流\n    NULL_PTR_RETURN_MSG(stm, RT_ERROR_STREAM_NULL);\n    TaskInfo *tsk = stm->AllocTask(&taskSubmit, TS_TASK_TYPE_ALLOC_DSA_ADDR, errorReason);\n    NULL_PTR_RETURN_MSG(tsk, errorReason);\n    rtError_t error = AllocDsaAddrTaskInit(tsk, static_cast<uint16_t>(sqId_)); // 填入待配置 sqId\n    ERROR_GOTO(error, ERROR_TASK, \"Failed to init create ringbuffer task.\");\n    error = device_->SubmitTask(tsk); // 异步提交至硬件调度器执行\n    ERROR_GOTO(error, ERROR_TASK, \"Failed to SubmitTask task.\");\n    return stm->GetError();\nERROR_TASK:\n    (void)factory->Recycle(tsk); // 异常统一回收 TaskInfo 防内存泄漏\n    return error;\n}"
+      },
+      {
+        "tab_label": "卡 3 · StarsV2 核心编码机制",
+        "title": "StarsV2（David）复合多 SQE 槽位核算、64 字节定址与 UB 灵衢周期性队头心跳",
+        "file": "cann-runtime/src/runtime/core/src/task/v200_base/stars_david.cc",
+        "lines": "L33-L119",
+        "explain_html": "<p><strong>解决什么系统瓶颈：</strong>Ascend 950（David）的 StarsV2 需要同时支撑复合多槽位任务（CCU 占 2 槽、融合与多任务最多 5 槽）、用户态零拷贝直接按位偏移写入硬件 RTSQ，以及 UB 灵衢超节点下避免每任务回写队头造成的总线拥塞。</p><p><strong>核心控制流：</strong>（1）<code>GetSendDavidSqeNum</code> 按任务类型动态计算所需连续 SQE 个数；（2）<code>GetSqPosAddr</code> 先按芯片 <code>rtsqDepth</code> 做环形回绕折返，再通过 <code>temp &lt;&lt; SHIFT_SIX_SIZE</code>（左移 6 位即乘 64 字节）精确算出目标 SQE 指针；（3）<code>ToConstructDavidSqe</code> 通过全局函数指针表 <code>g_toDavidSqeFunc[type]</code> 分发编码，随后若处于 UB 互联模式（<code>GetConnectUbFlag()</code>），调用 <code>GetHeadUpdateFlag</code> 仅在累计分配次数整除 <code>64</code> 时将 <code>header.headUpdate</code> 置 1；（4）<code>ConstructDavidSqeForHeadCommon</code> 统一清零 64B 描述符、继承流级 <code>wrCqe</code> 开关，并将 32 位 <code>taskSn</code> 拆为低 16 位 <code>rtStreamId</code> 与高 16 位 <code>taskId</code>。</p>",
+        "code": "constexpr uint8_t TASK_SQE_NUM_ONE = 1U;           // 常规单槽任务占 1 个 64B SQE\nconstexpr uint8_t TASK_SQE_NUM_TWO = 2U;           // CCU 通信任务固定占 2 个连续 SQE\nconstexpr uint8_t TASK_NUM_FOR_HEAD_UPDATE = 64U;  // UB 互联下每 64 个任务触发一次队头更新\n\n// 依据任务类型计算本次在 StarsV2 RTSQ 中需连续占用的 64B SQE 数量（上限 5 条）\nuint32_t GetSendDavidSqeNum(const TaskInfo* const taskInfo)\n{\n    const tsTaskType_t type = taskInfo->type;\n    if (type == TS_TASK_TYPE_MULTIPLE_TASK) {\n        return GetSendSqeNumForDavinciMultipleTask(taskInfo);\n    } else if (type == TS_TASK_TYPE_DIRECT_SEND) {\n        return GetSendSqeNumForDirectWqeTask(taskInfo);\n    } else if (type == TS_TASK_TYPE_MEMCPY) {\n        return GetSendSqeNumForAsyncDmaTask(taskInfo);\n    } else if (type == TS_TASK_TYPE_CCU_LAUNCH) {\n        return TASK_SQE_NUM_TWO; // CCU 通信控制描述符固定占 2 槽\n    } else if (type == TS_TASK_TYPE_FUSION_KERNEL) {\n        return GetSendSqeNumForFusionKernelTask(taskInfo);\n    } else if (type == TS_TASK_TYPE_IPC_WAIT) {\n        return MEM_WAIT_V2_SQE_NUM;\n    } else {\n        return TASK_SQE_NUM_ONE;\n    }\n}\n\n// UB 灵衢互联防总线风暴核心：每累计分配 64 次任务才返回 1，触发一次硬件队头回写\nuint8_t GetHeadUpdateFlag(uint64_t allocTimes)\n{\n    return (allocTimes % TASK_NUM_FOR_HEAD_UPDATE) == 0U ? 1U : 0U;\n}\n\n// 环形 RTSQ 槽位地址定位：先按 rtsqDepth 处理回绕，再左移 6 位（×64 字节）得真实地址\nrtDavidSqe_t *GetSqPosAddr(uint64_t sqBaseAddr, uint32_t pos)\n{\n    uint32_t temp = pos;\n    const uint32_t rtsqDepth = Runtime::Instance()->GetCurChipProperties().rtsqDepth;\n    if (temp >= rtsqDepth) {\n        temp -= rtsqDepth; // 越过队尾时折返到环形队列头部\n    }\n    return RtValueToPtr<rtDavidSqe_t *>(sqBaseAddr + (temp << SHIFT_SIX_SIZE)); // SHIFT_SIX_SIZE = 6\n}\n\n// StarsV2 描述符总入口：查表构造 + UB 周期性队头打标 + 多任务期望 CQE 计数登记\nvoid ToConstructDavidSqe(TaskInfo *taskInfo, rtDavidSqe_t * const davidSqe, uint64_t sqBaseAddr)\n{\n    taskInfo->bindFlag = taskInfo->stream->GetBindFlag();\n    if (g_toDavidSqeFunc[taskInfo->type] != nullptr) {\n        g_toDavidSqeFunc[taskInfo->type](taskInfo, davidSqe, sqBaseAddr); // O(1) 函数表分发编码\n    }\n    if (Runtime::Instance()->GetConnectUbFlag()) { // 仅 UB 灵衢超节点互联时启用周期性队头回写\n        uint64_t allocTimes =\n            (RtPtrToPtr<TaskResManageDavid *>(taskInfo->stream->taskResMang_))->GetAllocNum();\n        davidSqe->phSqe.header.headUpdate = GetHeadUpdateFlag(allocTimes);\n    }\n    if (taskInfo->type == TS_TASK_TYPE_MULTIPLE_TASK) {\n        const uint32_t sendSqeNum = GetSendDavidSqeNum(taskInfo);\n        taskInfo->pkgStat[RT_PACKAGE_TYPE_TASK_REPORT].expectPackage = static_cast<uint16_t>(sendSqeNum);\n    }\n}\n\n// 所有 StarsV2 SQE 通用头部初始化：清零 + 设置 wrCqe + 拆分 32 位 taskSn 为低/高 16 位\nvoid ConstructDavidSqeForHeadCommon(const TaskInfo *taskInfo, rtDavidSqe_t * const sqe)\n{\n    Stream * const stream = taskInfo->stream;\n    (void)memset_s(sqe, sizeof(rtDavidSqe_t), 0, sizeof(rtDavidSqe_t)); // 64B 清零防脏位\n    sqe->commonSqe.sqeHeader.wrCqe = stream->GetStarsWrCqeFlag();       // 按流策略决定是否回报 CQE\n    sqe->commonSqe.sqeHeader.rtStreamId = static_cast<uint16_t>(taskInfo->taskSn & 0xFFFFULL);\n    sqe->commonSqe.sqeHeader.taskId = static_cast<uint16_t>((taskInfo->taskSn & 0xFFFF0000ULL) >> UINT16_BIT_NUM);\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "早期昇腾芯片采用的任务调度微核 TS（Task Scheduler）是纯硬连线组合逻辑电路，不运行任何嵌入式软件固件程序。",
+        "ans": "F",
+        "ok": "判断准确！传统 TS 本质上是片上嵌入式标量 CPU 核心，运行实时调度固件软件来逐条解析命令包，这正是其存在微秒级派发延迟墙的根源。",
+        "bad": "该说法错误。传统 TS 是运行嵌入式软件固件的片上标量处理器微核；从 910B 起引入的 Stars 才是将热路径卸载为硬连线有限状态机的全硬件调度器。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在昇腾芯片引入 Stars 全硬件调度器后，原有的片上 TS 固件核被彻底从硅片上移除，设备初始化与任务异常快照取证全部改由宿主主机 CPU 软件直接读取计算核内部寄存器完成。",
+        "ans": "F",
+        "ok": "火眼金睛！Stars 遵循“热路径硬件化、慢路径固件化”原则，TS 固件核并未消失，而是退居二线专注初始化、静态模型运维与异常取证恢复。",
+        "bad": "该说法错误。引入 Stars 后 TS 固件核依然保留，只是剥离了高频算子派发的热路径职责，专注承担初始化、异常取证与慢路径控制管理。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "Ascend 910B 与双芯合封 Ascend 910C 虽搭载了 Stars 硬件调度引擎，但在开源 CANN Runtime 中仍与早期非 Stars 芯片共享第一代运行库（libruntime_v100.so），通过任务提交入口的平台探测动态分流。",
+        "ans": "T",
+        "ok": "源码细节精准无误！task_submit/v100/task_submit.cc 中 AllocTaskAndSend 依据 IsStarsPlatform() 在 v100 运行库内将 910B/910C 分流至 SubmitTaskStars，将 910A/310P 分流至 SubmitTaskDc。",
+        "bad": "该说法是正确的。910B/910C 共享 libruntime_v100.so 并走 Stars v1 分支，而 950（David）则全面切换至 libruntime_v200.so 并运行 StarsV2。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在 TschStream 轻量流初始化过程中，如果第一步流编号分配成功，而第二步仅申请 SQ/CQ 编号失败，运行时必须逆序注销映射表登记并归还流编号，以防止流句柄泄漏。",
+        "ans": "T",
+        "ok": "完全正确！这是系统级资源管理的铁律，tsch_stream.cc 中一旦 AllocStreamSqCq 失败会立刻 DelStreamIdToStream、StreamIdFree 并将 streamId_ 复位为 -1。",
+        "bad": "该说法是正确的。多阶段资源分配任一环节失败都必须严格逆序回滚前序资源，避免形成不可回收的半成品流泄漏。"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在 Ascend 950（David）的 UB 灵衢超节点互联模式下，StarsV2 为保证绝对实时性，要求每一条提交的 SQE 头部都必须将队头更新标志（headUpdate）置为 1。",
+        "ans": "F",
+        "ok": "洞察本质！如果每条 SQE 都触发队头跨总线回写，高频小算子会引发严重的总线风暴；StarsV2 仅在累计分配次数整除 64 时置位一次 headUpdate=1，将回写开销降低 64 倍。",
+        "bad": "该说法错误。stars_david.cc 的 GetHeadUpdateFlag 明确按 TASK_NUM_FOR_HEAD_UPDATE=64 周期性打标，每 64 个任务才置位一次 headUpdate=1。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "从热路径与控制面分离的系统架构哲学看，华为昇腾“Stars 硬件热路径 + TS 固件慢路径”与 NVIDIA“硬件前端/Hyper-Q 热路径 + 片上 RISC-V GSP 控制面”异曲同工。",
+        "ans": "T",
+        "ok": "高屋建瓴！两大顶级异构架构最终都收敛到了“高频派发由硬连线电路零固件直驱、复杂管控由片上嵌入式固件核兜底”的第一性原理。",
+        "bad": "该说法是正确的。两者都在硅片上把高频算子派发交给硬件状态机/前端仲裁，同时把初始化、资源编排与异常处理卸载到片上固件处理器（GSP 或 TS）。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "在大语言模型推理 Decode 阶段（大量算子单次执行仅 3~8 微秒且多流并发），早期基于 TS 嵌入式软件微核的调度架构最致命的系统瓶颈是什么？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. TS 微核无法支持大于 16 字节的内存地址寻址"
+          },
+          {
+            "v": "B",
+            "t": "B. 嵌入式标量 CPU 串行执行固件指令取包、解码与逐寄存器配置，导致微秒级派发延迟墙及多流控制面争用"
+          },
+          {
+            "v": "C",
+            "t": "C. TS 微核只能运行在宿主主机 x86 CPU 上，每次算子发射都必须重新编译内核模块"
+          },
+          {
+            "v": "D",
+            "t": "D. TS 微核不支持设备内异步拷贝引擎 SDMA"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "直击要害！当算子耗时缩短至数微秒级时，嵌入式标量 CPU 串行解释固件指令与逐寄存器配置的开销会反超算子计算本身，制造严重的算力核饥饿气泡。",
+        "bad": "正确答案是 B。TS 是片上嵌入式标量 CPU，软件指令串行译码与单点排队在高频小算子、多流并发场景下形成了不可逾越的派发延迟墙。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "关于华为昇腾 Stars 全硬件任务调度引擎的核心硬件卸载能力，下列哪些表述是正确的？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 通过硬连线状态机直接译码 64 字节硬件 SQE，热路径彻底绕开嵌入式 TS 固件 CPU"
+          },
+          {
+            "v": "B",
+            "t": "B. 可同时并发仲裁多条物理独立的 RTSQ，将矩阵、向量、搬运与通信任务直驱至对应异构执行单元"
+          },
+          {
+            "v": "C",
+            "t": "C. 将 Event 记录/等待、Notify 跨卡同步与 WriteValue 等同步原语卸载为片上硬件状态机闭环执行"
+          },
+          {
+            "v": "D",
+            "t": "D. Stars 硬件在遇到单流算子超时死循环时，必须立即整卡硬复位，无法隔离单条故障队列"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "精准全选！A、B、C 完整概括了 Stars 的三大硬件卸载优势；D 错误，Stars 通过信用值看门狗可精准冻结单条故障 RTSQ，绝不牵连健康流。",
+        "bad": "正确答案是 A、B、C。D 说法错误：Stars 硬件具备逐队列故障隔离能力，异常时仅自动暂停故障 RTSQ 交由慢路径恢复，不会强制整卡硬复位。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "对照开源 CANN Runtime 三代调度实现，从 Stars v1（910B/910C）演进到 StarsV2（Ascend 950 David）时，单个任务最多可连续占用的 64 字节 SQE 槽位数从几条扩展到了几条？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 从 1 条扩展到 2 条"
+          },
+          {
+            "v": "B",
+            "t": "B. 从 2 条扩展到 4 条"
+          },
+          {
+            "v": "C",
+            "t": "C. 从 4 条扩展到 5 条"
+          },
+          {
+            "v": "D",
+            "t": "D. 从 8 条扩展到 16 条"
+          }
+        ],
+        "ans": [
+          "C"
+        ],
+        "ok": "记牢这两个硬核源码常量！stars_base.hpp 中明确定义 SQE_NUM_PER_STARS_TASK_MAX = 4，而 SQE_NUM_PER_DAVID_TASK_MAX = 5。",
+        "bad": "正确答案是 C。Stars v1 单任务最多占用 4 条连续 64 字节 SQE，StarsV2（David）扩展至最多 5 条连续 SQE 以承载融合与通信多槽位任务。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "在调度器轻量流（TschStream）为专用加速引擎申请队列地址（AllocDsaSqAddr）时，为何不直接把地址分配维护任务插在当前未初始化完的业务流自身队列里，而是借用设备的全局控制流（CtrlStream）提交？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 因为 TschStream 仅申请了 SQ/CQ 编号（TSDRV_FLAG_ONLY_SQCQ_ID），未分配常规宿主侧任务缓冲，借用已就绪的控制流可安全异步下发维护指令且不干扰业务流"
+          },
+          {
+            "v": "B",
+            "t": "B. 因为驱动禁止任何业务流执行同步操作"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为全局控制流运行在宿主 x86 GPU 显卡上，不需要 PCIe 传输"
+          },
+          {
+            "v": "D",
+            "t": "D. 因为控制流永远不会返回错误码，无需做任务回收"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "逻辑通透！TschStream 仅绑定了轻量队列 ID，借助设备常驻的 CtrlStream 统一下发设备管理类维护任务，既安全解耦又复用了统一的控制面通道。",
+        "bad": "正确答案是 A。TschStream 建链时使用 TSDRV_FLAG_ONLY_SQCQ_ID 标志仅分配编号，控制面维护任务需借由设备已就绪的全局控制流统一下发，且失败后仍需调用任务工厂回收。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "在 Ascend 950（David）的 StarsV2 硬件描述符编码机制中，关于通用头部字段、信用值与内存直写原语，下列哪些说法符合真实源码实现？（多选）",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 环形队列中槽位 pos 对应的 64 字节 SQE 地址通过对越界回绕后的索引左移 6 位（即乘 64）直接算得"
+          },
+          {
+            "v": "B",
+            "t": "B. 32 位全局任务序列号（taskSn）被拆分为低 16 位逻辑流标识与高 16 位任务标识分别写入描述符头部"
+          },
+          {
+            "v": "C",
+            "t": "C. 硬件超时信用值（kernelCredit）设为 255 表示永不超时，用于常驻控制消息类任务；常规默认基准信用值为 253"
+          },
+          {
+            "v": "D",
+            "t": "D. 硬件 WriteValue 原语支持由 StarsV2 单条描述符直接向目标地址写入最多 32 字节（8 个 32 位字）的载荷数据"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C",
+          "D"
+        ],
+        "ok": "四项全对！A（pos << 6）、B（taskSn 低/高 16 位拆分）、C（253 默认 / 255 永不超时）、D（WRITE_VALUE_SIZE_MAX_LEN = 4B × 8 = 32B）全部 100% 锚定 stars_david.cc 与 stars_base.hpp 真实实现！",
+        "bad": "正确答案是 A、B、C、D。四项均为 StarsV2 David 真实硬件编码细节，请对照 Tab 3 卡 3 源码与 stars_base.hpp 逐条复核。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "某工程师把一套原本运行在 NVIDIA H100（开启 64 条 CUDA Stream 并发）上的多流推理框架迁移到昇腾 910B（Stars 架构）。从硬件队列映射差异出发，他在两平台上分别最需要警惕的风险是？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. H100 上最怕流数量超过 32 路 Hyper-Q 硬件工作队列引发跨流假依赖；910B 上因硬件 RTSQ 数量受物理池上限约束，过度建流最怕触发流/队列配额耗尽（EL0009）"
+          },
+          {
+            "v": "B",
+            "t": "B. H100 只能创建 1 条流；910B 支持无限条硬件流永不耗尽"
+          },
+          {
+            "v": "C",
+            "t": "C. 两平台都在热路径上用嵌入式固件 CPU 串行解释每条算子，完全不存在差异"
+          },
+          {
+            "v": "D",
+            "t": "D. 910B 上流数超过 8 条就会自动降级回 TS 软件微核模式"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "双平台架构直觉拉满！NVIDIA Hyper-Q 是“软多对硬少（32 路）”的哈希复用，超限退化为假依赖但不报错；昇腾 Stars 是独立硬件 RTSQ 池绑定，配额内真硬件并行，超配额则直接触发资源耗尽报错。",
+        "bad": "正确答案是 A。H100 超出 32 路硬件队列易发生跨流假依赖串行化，而昇腾 Stars 物理 SQ/Stream 池有确定上限，过度建流会直接报流资源耗尽错误（EL0009）。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "f1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "早期昇腾芯片（910A/310P）的任务调度器简称（______），其物理本质是芯片上运行实时调度固件的（______）处理器微核，在高频微秒级算子并发场景下易引发软件串行派发瓶颈。",
+        "blanks": [
+          {
+            "ph": "空1：早期调度微核缩写",
+            "std": "TS（Task Scheduler）",
+            "accept": [
+              "TS",
+              "ts",
+              "Task Scheduler",
+              "TS微核",
+              "任务调度器"
+            ]
+          },
+          {
+            "ph": "空2：该微核的处理器类别",
+            "std": "嵌入式标量 CPU（固件核）",
+            "accept": [
+              "嵌入式CPU",
+              "嵌入式标量CPU",
+              "标量CPU",
+              "嵌入式",
+              "CPU",
+              "嵌入式微核",
+              "固件CPU"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "从 Ascend 910B 开始引入的（______）硬件调度引擎采用硬连线有限状态机直接译码 64 字节硬件描述符，实现了“热路径全硬件化、慢路径固件化”，将原有 TS 微核剥离至初始化与（______）等低频慢路径。",
+        "blanks": [
+          {
+            "ph": "空1：全硬件任务调度引擎名称",
+            "std": "Stars",
+            "accept": [
+              "Stars",
+              "STARS",
+              "stars",
+              "Stars调度器",
+              "Stars引擎"
+            ]
+          },
+          {
+            "ph": "空2：TS 退居二线承担的慢路径职责之一",
+            "std": "异常处理（或维测取证/模型运维）",
+            "accept": [
+              "异常处理",
+              "异常恢复",
+              "故障恢复",
+              "异常取证",
+              "故障排查",
+              "维测",
+              "模型运维"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在开源 CANN Runtime 中，Ascend 910B/910C 的 Stars v1 调度器允许单个任务最多连续占用（______）条 64 字节 SQE，而演进至 Ascend 950（David）的 StarsV2 后，单任务最大连续 SQE 数扩展到了（______）条。",
+        "blanks": [
+          {
+            "ph": "空1：Stars v1 单任务最大 SQE 槽位数",
+            "std": "4",
+            "accept": [
+              "4",
+              "4条",
+              "4个",
+              "四"
+            ]
+          },
+          {
+            "ph": "空2：StarsV2 (David) 单任务最大 SQE 槽位数",
+            "std": "5",
+            "accept": [
+              "5",
+              "5条",
+              "5个",
+              "五"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "调度器轻量流（TschStream）建链时向队列管理器传入“仅分配 SQ/CQ 编号”标志以节省队列内存；当需为专用加速引擎（DSA）绑定片上队列地址时，会借用设备全局（______）提交维护任务，若中途失败则交由任务工厂执行（______）防止内存泄漏。",
+        "blanks": [
+          {
+            "ph": "空1：统一下发维护任务的特殊流",
+            "std": "控制流（CtrlStream）",
+            "accept": [
+              "控制流",
+              "CtrlStream",
+              "全局控制流",
+              "ctrl stream",
+              "ctrlStream"
+            ]
+          },
+          {
+            "ph": "空2：异常路径对 TaskInfo 的处理动作",
+            "std": "回收（Recycle）",
+            "accept": [
+              "回收",
+              "Recycle",
+              "任务回收",
+              "释放",
+              "回滚回收"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在 StarsV2（David）架构中，环形提交队列槽位号需左移（______）位（对应每条描述符 64 字节）换算内存偏移；当处于 UB 灵衢超节点互联模式时，运行时每累计分配（______）个任务才将队头更新位（headUpdate）置 1，以抑制总线回写风暴。",
+        "blanks": [
+          {
+            "ph": "空1：64 字节对应的二进制左移位数",
+            "std": "6",
+            "accept": [
+              "6",
+              "6位",
+              "六",
+              "SHIFT_SIX_SIZE"
+            ]
+          },
+          {
+            "ph": "空2：触发一次 headUpdate 的任务间隔数",
+            "std": "64",
+            "accept": [
+              "64",
+              "64个",
+              "64次",
+              "TASK_NUM_FOR_HEAD_UPDATE"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在双平台架构对标中，昇腾 StarsV2 描述符内置 8 位硬件超时看门狗字段（______）（值为 255 表示永不超时），而在控制面慢路径职责上，昇腾片上 TS 固件核精准对标 NVIDIA 现代 GPU 中的片上 RISC-V（______）处理器。",
+        "blanks": [
+          {
+            "ph": "空1：硬件超时信用额度字段名",
+            "std": "kernelCredit（信用值）",
+            "accept": [
+              "kernelCredit",
+              "kernel_credit",
+              "信用值",
+              "信用额度",
+              "内核信用值"
+            ]
+          },
+          {
+            "ph": "空2：NVIDIA 片上控制面固件处理器简称",
+            "std": "GSP（GPU 系统处理器）",
+            "accept": [
+              "GSP",
+              "gsp",
+              "GPU系统处理器",
+              "GSP固件核",
+              "GSP处理器"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "title": "第一性原理辨析：为何昇腾必须从 TS 软件微核跃迁至 Stars 全硬件调度器？",
+        "pts": 10,
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "某团队在将大模型 Decode 阶段推理从传统 910A（TS 微核）迁移至 910B（Stars 硬件）后，单算子本身的计算时间仅缩短 25%，但端到端吞吐却翻倍。请从硬件调度架构的代际差异出发，定量定性解释：（1）传统 TS 微核在微秒级小算子与多流并发场景下的三大性能瓶颈；（2）Stars 硬件如何通过“热路径硬件化、慢路径固件化”消除端到端气泡。",
+        "demo": "1. 传统 TS 微核的三大瓶颈：\n（1）软件指令串行译码墙：TS 是片上嵌入式标量 CPU，运行调度固件。每条任务都需软件取包、合法性校验、依赖判定并逐条配置目标引擎控制寄存器，单次派发耗时达数微秒至十余微秒。在 Decode 阶段大量小算子自身计算仅 3~8 微秒时，派发耗时反超计算耗时，造成 AI Core 严重空转。\n（2）多流控制面单点争用：多条业务流并发提交的任务均汇聚至有限的 TS 固件核心串行解析，限制了多引擎真正并发。\n（3）队列防回绕辅助开销：传统 DC 路径需频繁插入 Half Event 与翻转任务兜底，额外消耗队列吞吐。\n2. Stars 全硬件卸载的破局机理：\n（1）热路径硬连线直驱：Stars 用专用硬件有限状态机直接译码 64 字节 SQE，亚微秒级并发仲裁多条物理独立的 RTSQ，直接派发至 AIC/AIV/SDMA/CCU，彻底绕开嵌入式 CPU 软件解析。\n（2）片上硬件同步闭环：Event/Notify/WriteValue 等同步原语直接在硬件状态阵列中完成，免去微核与 Host 往返。\n（3）热慢分离：TS 固件退居慢路径专注初始化与异常取证，既保留了慢路径灵活性，又彻底压碎了小算子之间的发射气泡，因此端到端吞吐远超单算子算力增幅。",
+        "rubric": [
+          {
+            "id": "r_es1_1",
+            "k": "K1",
+            "pts": 4,
+            "label": "准确阐明 TS 是嵌入式标量固件核，指出其在微秒级小算子下软件串行译码与逐寄存器配置反超算子耗时的延迟墙（4分）"
+          },
+          {
+            "id": "r_es1_2",
+            "k": "K2",
+            "pts": 3,
+            "label": "清晰解释 Stars 以硬连线有限状态机直接译码 64B SQE、多 RTSQ 并行仲裁与片上硬件同步闭环的卸载机理（3分）"
+          },
+          {
+            "id": "r_es1_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "阐明“热路径硬件化、慢路径固件化”原则，指出 TS 退居初始化与异常处理慢路径的工程价值（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "title": "三代架构与 StarsV2（David）底层机制定量推演",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K5"
+        ],
+        "prompt": "在 Ascend 950（David）的 UB 灵衢超节点环境下，某异步业务流绑定的硬件 RTSQ 深度为 2048 槽，其用户态映射基址为 baseAddr。现连续发射 128 个常规算子与 1 个 CCU 通信任务：（1）计算第 129 个任务（CCU 通信任务）需占用几个连续 SQE 槽位，若其起始槽位为 2047，其第 2 个槽位地址相对于 baseAddr 的字节偏移是多少？（2）这 128 个常规算子共会触发几次硬件队头回写（headUpdate=1）？解释该设计在 UB 超节点下的性能意义；（3）说明 32 位 taskSn 与 kernelCredit 如何在描述符头部协作保障维测定位与异常防死锁。",
+        "demo": "1. 多槽位与环形回绕字节偏移计算：\n在 StarsV2（David）中，CCU 通信任务（TS_TASK_TYPE_CCU_LAUNCH）固定占用 2 个连续的 64 字节 SQE 槽位。当起始槽位 pos = 2047 且队列深度 rtsqDepth = 2048 时，第 1 个槽位位于 2047 × 64 = 131,008 字节偏移处；第 2 个槽位逻辑索引为 2048，满足 temp >= rtsqDepth，按环形队列回绕折返规则 temp = 2048 - 2048 = 0，因此其相对 baseAddr 的字节偏移为 0 << 6 = 0 字节（即折返至环形队列首槽）。\n2. UB 灵衢队头更新（headUpdate）频次与意义：\n在 UB 互联模式下，StarsV2 按每累计 64 次任务分配置位一次 headUpdate = 1（allocTimes % 64 == 0）。因此连续 128 个常规算子共触发 128 / 64 = 2 次队头回写。该机制避免硬件每完成 1 个微秒级算子就跨 UB 总线回写一次读指针，将控制面总线回写流量压缩 64 倍，有效防止超节点互联总线风暴。\n3. taskSn 拆分与 kernelCredit 协同：\n32 位全局任务序列号 taskSn 的低 16 位写入头部 rtStreamId、高 16 位写入 taskId，便于异常 CQE 回报时秒级精确定位到具体进程/流/任务；8 位 kernelCredit 充当硬件执行超时看门狗（默认基准 253，控制常驻任务 255 表示永不超时），一旦算子卡死耗尽信用，StarsV2 立即冻结故障 RTSQ 并报错，防止单点死锁拖垮整卡。",
+        "rubric": [
+          {
+            "id": "r_es2_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "准确指出 CCU 占 2 槽、每槽 64B（左移 6 位），并正确算出槽位 2047 回绕后第 2 槽字节偏移为 0（4分）"
+          },
+          {
+            "id": "r_es2_2",
+            "k": "K5",
+            "pts": 4,
+            "label": "准确算出 128 个任务触发 2 次 headUpdate=1，并阐明在 UB 灵衢超节点下抑制总线回写风暴 64 倍的工程收益（4分）"
+          },
+          {
+            "id": "r_es2_3",
+            "k": "K5",
+            "pts": 4,
+            "label": "清晰说明 taskSn 低/高 16 位拆分编码与 kernelCredit（253/255）硬件看门狗隔离故障 RTSQ 的防死锁机理（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "title": "资源建链防泄漏与控制面解耦工程设计（TschStream 与双轨运行时）",
+        "pts": 12,
+        "ks": [
+          "K3",
+          "K4"
+        ],
+        "prompt": "请结合开源 cann-runtime 的工程架构回答：（1）为何 910B/910C 的 Stars v1 调度器没有立即另起炉灶，而是留在 libruntime_v100.so 中通过运行时平台判定做双轨分流，而到 950（David）才整体切换至 libruntime_v200.so？（2）拆解 TschStream::Setup 与 AllocDsaSqAddr 的完整资源建链与异常处理逻辑，并总结至少三条异构运行时资源管理防泄漏设计准则。",
+        "demo": "1. 双轨分流与运行库换代权衡：\n（1）910B/910C 处于从传统 TS 向 Stars 过渡的第一代硬件卸载期，其任务工厂、流对象、内存接口与旧款 910A/310P 高度同源，仅在最底层的任务编码（ToCommand vs ToConstructSqe）和队列提交驱动调用（halSqMsgSend vs halSqTaskSend）存在差异。在 libruntime_v100.so 内通过 IsStarsPlatform() 动态分流，能以最小维护成本保证双代芯片 ABI 与生态无缝兼容。\n（2）演进至 Ascend 950（David）后，StarsV2 引入了用户态直写 RTSQ、最多 5 槽位复合任务、32 位 taskSn 体系、SIMT 核栈、UB 灵衢互联与全新任务回收模型，底座数据结构发生根本变革，因此整体独立至 libruntime_v200.so 彻底卸下历史包袱。\n2. TschStream 建链与三条防泄漏准则：\nTschStream::Setup 先申请逻辑 streamId 并登记映射表，再以 TSDRV_FLAG_ONLY_SQCQ_ID 仅申请 SQ/CQ 编号以节省多余队列内存；AllocDsaSqAddr 则借用已就绪的全局控制流异步提交维护任务。\n工程防泄漏三准则：① 两阶段/多阶段申请任一环节失败必须严格逆序回滚（删映射表→归还驱动 ID→置 -1 无效哨兵）；② 控制面维护任务与业务流解耦，统一借用全局控制流下发；③ 异常路径使用统一出口（如 ERROR_GOTO 跳转至 Recycle）集中回收 TaskInfo，避免多分支早退漏释放。",
+        "rubric": [
+          {
+            "id": "r_es3_1",
+            "k": "K3",
+            "pts": 4,
+            "label": "合理剖析 v100 动态分流兼顾历史生态与 v200 独立承接 StarsV2 底层大改的工程演进原因（4分）"
+          },
+          {
+            "id": "r_es3_2",
+            "k": "K4",
+            "pts": 4,
+            "label": "准确描述 TschStream 两阶段编号申请（TSDRV_FLAG_ONLY_SQCQ_ID）、失败逆序回滚及借用控制流下发 DSA 维护任务的流程（4分）"
+          },
+          {
+            "id": "r_es3_3",
+            "k": "K4",
+            "pts": 4,
+            "label": "提炼出多阶段逆序回滚、控制面与业务流解耦、异常集中回收等三条规范化系统工程准则（4分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "title": "跨平台架构师终极对决：NVIDIA（GSP + Hyper-Q）vs 华为昇腾（TS + Stars/StarsV2）",
+        "pts": 12,
+        "ks": [
+          "K2",
+          "K6"
+        ],
+        "prompt": "假如你担任同时运营 NVIDIA H100 与华为 Ascend 910B/950 双异构算力底座的集群基础设施负责人，请从以下四个维度撰写一份架构对照备忘录：（1）热路径硬件派发与慢路径固件分工；（2）多流并发时的硬件队列拓扑与上限行为；（3）片上硬件原语与同步卸载能力；（4）面向推理框架研发团队的跨平台并发流编程建议。",
+        "demo": "1. 热路径与慢路径分工：\nNVIDIA 由硬件前端与 Hyper-Q 承担热路径算子派发（用户态写 GPFIFO 敲 Doorbell 零固件介入），由片上 RISC-V GSP 固件核承担初始化、MIG 管理与功耗控制慢路径；华为昇腾由 Stars/StarsV2 硬件状态机承担热路径（64B SQE 直驱 AIC/AIV/SDMA/CCU），由片上 TS 固件核承担初始化、模型运维与异常取证慢路径。两者殊途同归。\n2. 多流并发队列拓扑与上限行为：\nNVIDIA Hyper-Q 默认提供 32 路硬件工作队列，软件可创建远超 32 条 CUDA Stream 但会哈希复用到有限硬件队列，超限后隐式退化为跨流假依赖（False Dependency）串行化而不报错；华为昇腾逻辑流按池绑定物理独立 RTSQ，配额内天然硬件并行、零假依赖，但过度建流触达芯片/驱动硬件配额上限时会显式报错流资源耗尽（EL0009）。\n3. 硬件原语与同步卸载：\nNVIDIA 依托 Event 硬件信号量、Hopper/Blackwell 条件图节点与 PDL 压榨核间重叠；昇腾 Stars/StarsV2 依托硬件 Event/Notify、32B WriteValue 直写、FFTS+ 核间同步与 CCU 通信卸载实现多引擎无缝流水。\n4. 跨平台工程编程建议：\n框架层应统一采用“固定小规模流池复用”模式（例如单卡控制在 4~16 条核心计算/拷贝/通信专用流），既避免在 NVIDIA 上撞破 32 路 Hyper-Q 上限产生隐蔽假依赖，也杜绝在昇腾上反复新建销毁流触碰 RTSQ 配额天花板导致 EL0009 故障。",
+        "rubric": [
+          {
+            "id": "r_es4_1",
+            "k": "K6",
+            "pts": 3,
+            "label": "精准对标 NVIDIA（硬件前端/Hyper-Q + GSP）与昇腾（Stars/StarsV2 + TS）的热慢路径分离架构（3分）"
+          },
+          {
+            "id": "r_es4_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "准确辨析 Hyper-Q 超限退化假依赖 vs 昇腾独立 RTSQ 配额内零假依赖但超限报 EL0009 的核心差异（3分）"
+          },
+          {
+            "id": "r_es4_3",
+            "k": "K2",
+            "pts": 3,
+            "label": "系统对比两平台片上硬件同步原语（Event/Notify/WriteValue/FFTS+/CCU vs 信号量/PDL/条件图）（3分）"
+          },
+          {
+            "id": "r_es4_4",
+            "k": "K6",
+            "pts": 3,
+            "label": "给出具可操作性的双平台通用“固定小规模流池复用”工程最佳实践建议（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题解析一：TS 软件微核瓶颈与 Stars 全硬件状态机卸载（对应判断 1-2、选择 1-2、填空 1-2、解答 1）",
+      "svg": "<svg viewBox=\"0 0 880 236\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"TS 微核与 Stars 硬件调度派发延迟分解对比图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 1：TS 软件微核串行派发 vs Stars 硬件状态机并行派发耗时拆解</text>\n\n  <text x=\"28\" y=\"86\" font-size=\"13\" font-weight=\"700\" fill=\"var(--error)\">传统 TS 微核</text>\n  <rect x=\"148\" y=\"62\" width=\"120\" height=\"36\" rx=\"6\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\"/>\n  <text x=\"208\" y=\"85\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 写命令</text>\n  <rect x=\"276\" y=\"62\" width=\"236\" height=\"36\" rx=\"6\" fill=\"rgba(239,68,68,0.18)\" stroke=\"var(--error)\"/>\n  <text x=\"394\" y=\"85\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">TS CPU 固件软件取包/译码/分支</text>\n  <rect x=\"520\" y=\"62\" width=\"160\" height=\"36\" rx=\"6\" fill=\"rgba(245,158,11,0.16)\" stroke=\"var(--warning)\"/>\n  <text x=\"600\" y=\"85\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">软件写寄存器启动</text>\n  <rect x=\"688\" y=\"62\" width=\"162\" height=\"36\" rx=\"6\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"769\" y=\"85\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">AI Core 执行算子</text>\n\n  <text x=\"28\" y=\"156\" font-size=\"13\" font-weight=\"700\" fill=\"var(--success)\">Stars 硬件</text>\n  <rect x=\"148\" y=\"132\" width=\"120\" height=\"36\" rx=\"6\" fill=\"rgba(109,40,217,0.14)\" stroke=\"var(--primary)\"/>\n  <text x=\"208\" y=\"155\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">64B SQE 敲门</text>\n  <rect x=\"276\" y=\"132\" width=\"106\" height=\"36\" rx=\"6\" fill=\"rgba(16,185,129,0.22)\" stroke=\"var(--success)\"/>\n  <text x=\"329\" y=\"155\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">硬件硬译码</text>\n  <rect x=\"390\" y=\"132\" width=\"162\" height=\"36\" rx=\"6\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"471\" y=\"155\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">算子 1 执行</text>\n  <rect x=\"560\" y=\"132\" width=\"162\" height=\"36\" rx=\"6\" fill=\"rgba(16,185,129,0.14)\" stroke=\"var(--success)\"/>\n  <text x=\"641\" y=\"155\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">算子 2 无气泡接续</text>\n  <rect x=\"730\" y=\"132\" width=\"120\" height=\"36\" rx=\"6\" fill=\"rgba(109,40,217,0.12)\" stroke=\"var(--primary)\"/>\n  <text x=\"790\" y=\"155\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">同步流并发</text>\n\n  <text x=\"440\" y=\"206\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">结论：Stars 通过硬连线状态机直接吃掉微秒级固件软件解码开销，并支持多硬件队列并发直驱异构执行单元</text>\n</svg>",
+      "svg_caption": "解析图 1：传统 TS 微核串行固件解码与 Stars 硬连线并发派发耗时分解对比",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K1</code> 与 <code>K2</code>，是理解整个第 9 章的第一性原理。高频失分点集中在两处误解：</p><ul><li><strong>误区一（判断 1、单选 1）</strong>：误以为 TS（Task Scheduler）是纯硬件逻辑电路。事实上，TS 是芯片上的<strong>嵌入式标量 CPU 固件微核</strong>，每条任务都要走软件指令译码与逐寄存器写入，在 Decode 阶段 3~8 微秒的小算子冲击下必然撞上派发延迟墙。</li><li><strong>误区二（判断 2、多选 2）</strong>：误以为引入 Stars 后片上 TS 固件核就彻底废弃了，或者认为 Stars 单流异常会整卡崩盘。记住八字铁律：<strong>热路径硬件化、慢路径固件化</strong>——Stars 用硬连线状态机接管全部高频 64B SQE 派发与片上同步，同时支持单队列异常精准冻结隔离；TS 固件核退居二线专注初始化、静态模型运维与故障取证。</li></ul>"
+    },
+    {
+      "title": "专题解析二：三代调度演进、TschStream 建链与 StarsV2 硬件编码细节（对应判断 3-5、选择 3-5、填空 3-5、解答 2-3）",
+      "svg": "<svg viewBox=\"0 0 880 242\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"三代昇腾调度器与源码路径映射总图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"226\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 2：昇腾三代调度架构（TS → Stars v1 → StarsV2）核心能力演进阶梯</text>\n\n  <rect x=\"26\" y=\"54\" width=\"256\" height=\"158\" rx=\"8\" fill=\"rgba(245,158,11,0.07)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"154\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">第一代：TS 微核（DC 通路）</text>\n  <text x=\"154\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">代表芯片：910A / 310 / 310P</text>\n  <text x=\"154\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">软件库：libruntime_v100.so</text>\n  <text x=\"154\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">发射：halSqMemGet + halSqMsgSend</text>\n  <text x=\"154\" y=\"168\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">需半数事件（HalfEvent）防回绕</text>\n  <text x=\"154\" y=\"194\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--warning)\">嵌入式固件 CPU 串行解释</text>\n\n  <line x1=\"282\" y1=\"133\" x2=\"308\" y2=\"133\" stroke=\"var(--primary)\" stroke-width=\"2\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"312\" y=\"54\" width=\"256\" height=\"158\" rx=\"8\" fill=\"rgba(109,40,217,0.08)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">第二代：Stars v1 全硬件卸载</text>\n  <text x=\"440\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">代表芯片：910B / 910C（910_93）</text>\n  <text x=\"440\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">软件库：libruntime_v100.so 分流</text>\n  <text x=\"440\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单任务上限 4 条 64B SQE</text>\n  <text x=\"440\" y=\"168\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">发射：ToConstructSqe + halSqTaskSend</text>\n  <text x=\"440\" y=\"194\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">硬件译码 + FFTS+ 核间同步</text>\n\n  <line x1=\"568\" y1=\"133\" x2=\"594\" y2=\"133\" stroke=\"var(--success)\" stroke-width=\"2\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"598\" y=\"54\" width=\"256\" height=\"158\" rx=\"8\" fill=\"rgba(16,185,129,0.08)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"726\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">第三代：StarsV2（David）</text>\n  <text x=\"726\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">代表芯片：Ascend 950PR / 950DT</text>\n  <text x=\"726\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">软件库：libruntime_v200.so</text>\n  <text x=\"726\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">单任务上限 5 条 SQE + 用户态直写</text>\n  <text x=\"726\" y=\"168\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">UB 每 64 任务置 headUpdate=1</text>\n  <text x=\"726\" y=\"194\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">硬件直驱 CCU/Fusion + 32B 写值</text>\n</svg>",
+      "svg_caption": "解析图 2：昇腾三代硬件调度架构（TS → Stars v1 → StarsV2）核心规格与源码路径演进阶梯",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题贯通考点 <code>K3</code>、<code>K4</code> 与 <code>K5</code>，直接锚定真实开源源码中的硬核数字与控制流：</p><ul><li><strong>记住四组核心硬参数（判断 3/5、选择 3/5、填空 3/5、解答 2）</strong>：① 910B/910C 留在 <code>libruntime_v100.so</code> 通过 <code>IsStarsPlatform()</code> 动态分流，950 David 切换至 <code>libruntime_v200.so</code>；② 单任务最大连续 64B SQE 槽位数：Stars v1 为 <code>4</code> 槽、StarsV2 为 <code>5</code> 槽（CCU 固定占 <code>2</code> 槽）；③ 64 字节定址为槽位回绕索引左移 <code>6</code> 位（<code>pos &lt;&lt; 6</code>），槽位 2047 接第 2 槽时折返至偏移 <code>0</code>；④ UB 灵衢互联模式下每累计分配 <code>64</code> 个任务置位一次 <code>headUpdate=1</code>，硬件看门狗 <code>kernelCredit</code> 默认 253、永不超时 255，<code>WriteValue</code> 最大单条直写 32 字节。</li><li><strong>TschStream 防泄漏范式（判断 4、单选 4、填空 4、解答 3）</strong>：采用 <code>TSDRV_FLAG_ONLY_SQCQ_ID</code> 轻量分配编号，第二步失败严格逆序注销映射表并归还 <code>streamId</code>；DSA 地址分配借用设备全局 <code>CtrlStream</code> 下发并集中 <code>Recycle</code>。</li></ul>"
+    },
+    {
+      "title": "专题解析三：异构调度终极对标——NVIDIA（GSP + Hyper-Q）vs 昇腾（TS + Stars/StarsV2）（对应判断 6、单选 6、填空 6、解答 4）",
+      "svg": "<svg viewBox=\"0 0 880 236\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"NVIDIA GSP+前端硬件调度 与 昇腾 TS+Stars 双平台架构对标图\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"220\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.4\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">解析图 3：异构芯片控制面与热路径分离的殊途同归（NVIDIA vs 华为昇腾）</text>\n\n  <rect x=\"26\" y=\"54\" width=\"396\" height=\"154\" rx=\"8\" fill=\"rgba(109,40,217,0.06)\" stroke=\"var(--primary)\" stroke-width=\"1.4\"/>\n  <text x=\"224\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA GPU 架构（Turing/Hopper/Blackwell）</text>\n  <rect x=\"44\" y=\"92\" width=\"360\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"224\" y=\"111\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">热路径：用户态 GPFIFO 敲门 → 硬件前端 / Hyper-Q</text>\n  <text x=\"224\" y=\"129\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">零内核态、零固件参与，直接硬件仲裁送入 SM / CE</text>\n  <rect x=\"44\" y=\"146\" width=\"360\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"224\" y=\"166\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">控制面（慢路径）：片上 RISC-V GSP 固件核</text>\n  <text x=\"224\" y=\"184\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">负责显存/通道建链、MIG 切分、功耗与异常处理</text>\n\n  <rect x=\"458\" y=\"54\" width=\"396\" height=\"154\" rx=\"8\" fill=\"rgba(16,185,129,0.06)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"656\" y=\"78\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">华为昇腾架构（910B / 910C / 950 David）</text>\n  <rect x=\"476\" y=\"92\" width=\"360\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\"/>\n  <text x=\"656\" y=\"111\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">热路径：64B SQE 写入 RTSQ → Stars / StarsV2 硬件</text>\n  <text x=\"656\" y=\"129\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">硬连线译码与片上同步，零 TS 固件干预直驱五类引擎</text>\n  <rect x=\"476\" y=\"146\" width=\"360\" height=\"48\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\"/>\n  <text x=\"656\" y=\"166\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">控制面（慢路径）：片上 TS 固件核 + AI CPU</text>\n  <text x=\"656\" y=\"184\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">负责资源初始化、静态模型运维、超时取证与故障恢复</text>\n</svg>",
+      "svg_caption": "解析图 3：NVIDIA GPU 与华为昇腾在热路径硬件直驱与慢路径固件解耦上的架构对标",
+      "body_html": "<p><strong>阅卷核心提示：</strong>本专题对应考点 <code>K6</code>，检验跨平台系统架构师的全局迁移视野：</p><ul><li><strong>殊途同归的分层逻辑</strong>：NVIDIA 用硬件前端 + Hyper-Q 消化热路径、用片上 RISC-V GSP 核消化慢路径；昇腾用 Stars / StarsV2 消化热路径、用片上 TS 固件核消化慢路径。</li><li><strong>队列上限的行为分野（单选 6、解答 4 关键得分点）</strong>：NVIDIA 超过 32 路 Hyper-Q 时不会报错，而是隐式哈希复用到同一硬件队列引发“跨流假依赖”导致吞吐骤降；昇腾物理 RTSQ 池配额内零假依赖，但超额建流会直接报错流资源耗尽（<code>EL0009</code>）。因此跨平台框架的最佳实践永远是<strong>控制并复用固定规模的专用流池（如 4~16 条）</strong>。</li></ul>"
+    }
+  ]
+}

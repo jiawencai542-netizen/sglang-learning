@@ -1,0 +1,920 @@
+{
+  "id": "ch14_03",
+  "chapter": 14,
+  "section": "14.3",
+  "title": "性能剖析双壁对照：Nsight Systems/CUPTI vs 开源 msprof 全链路时间线与气泡诊断",
+  "subtitle": "把全书异步队列调度变成肉眼可见的微秒级透视镜：深度对照 NVIDIA Nsight Systems/CUPTI 与华为昇腾开源 msprof 采集架构、跨时钟域因果追踪、四泳道气泡波形指纹识别及低开销生产剖析治理。",
+  "stars": "★★★★★",
+  "prerequisites": [
+    "5.1 Host Bound 发射墙定量诊断",
+    "9.2 SQ/CQ 与 RTSQ 双环机制",
+    "10.1 FFTS+ AIC/AIV 片上流水",
+    "13.1 torch_npu Host 异步队列 NPUQueue"
+  ],
+  "knowledge_points": [
+    {
+      "id": "K1",
+      "name": "全链路性能剖析双壁控制面架构（CUPTI vs msprof）",
+      "summary": "系统对照 NVIDIA Nsight Systems（CUPTI Callback + Activity Buffer + NVTX）与昇腾开源 msprof（ACL/Runtime 分层探针 + CompactInfo + Stars/HWTS 硬件打点 + AIC PMU + MSTX）的控制流与分层职责。"
+    },
+    {
+      "id": "K2",
+      "name": "跨时钟域对齐与异步因果追踪机理",
+      "summary": "掌握如何打穿 Host 异步发射与 Device 延迟执行之间的黑盒：理解 CUPTI correlationId 机制，以及昇腾通过 deviceId + streamId + taskId（含 flipNum 翻转）与线程局部嵌套 API 栈（entryTime+1）建立严密因果连线。"
+    },
+    {
+      "id": "K3",
+      "name": "端到端四段式时延模型与宏微协同定界",
+      "summary": "熟练拆解框架调度、运行时下发、SQ 排队等待与设备执行四段时延；明确何时使用系统级时间线（Nsys / MindStudio Insight）抓全局气泡，何时下钻算子级硬件计数器（NCU / AIC PMU）查屋顶线。"
+    },
+    {
+      "id": "K4",
+      "name": "四大典型性能气泡（Bubble）波形指纹与根因排雷",
+      "summary": "精准辨析 Host Bound 发射墙气泡、隐式流同步/H2D 阻塞气泡、FlowCtrl 满槽正常反压（切忌误判为发射墙）以及多卡集合通信慢卡拖尾气泡的波形特征与根治手段。"
+    },
+    {
+      "id": "K5",
+      "name": "生产级低开销剖析治理与消除观察者效应",
+      "summary": "掌握动态窗口启停（无需重启进程）、静态布尔零开销快路径、静态图/ACLGraph 非老化上报缓存，以及按 Level0/Level1/Level2 裁剪采集项防止剖析开销本身扭曲时间线。"
+    },
+    {
+      "id": "K6",
+      "name": "cann-runtime 开源剖析源码全链路贯通",
+      "summary": "结合 profiling.cpp（三源配置优先级与多设备动态启停）、profiling_manager.cpp（ACL 全量注册与 profRun 快路径）、profiling_agent.cc（线程局部栈与双通道上报）及 profiler.cc（TaskTrack 细分 MIX_AIC/AIV）建立源码级洞察。"
+    }
+  ],
+  "principle_blocks": [
+    {
+      "badge": "方法论第一课 · 为何只看单个算子耗时永远抓不到千卡集群的真凶？",
+      "title": "1. 全链路性能剖析双壁对照：NVIDIA Nsight Systems (CUPTI) vs 华为开源 msprof",
+      "k_ids": [
+        "K1"
+      ],
+      "body_html": "<p>在大模型训练与推理性能调优中，新手最容易陷入的误区就是一上来就盯着单个矩阵乘或注意力算子的微秒级耗时死磕，结果把某个热点核函数拼命优化了 30%，整网端到端吞吐却纹丝不动。根源在于前十三章反复阐明的异构计算本质——<strong>主机端与加速卡之间是深度异步解耦的流水线</strong>！真正吞噬千卡集群有效算力利用率（MFU）的元凶，往往不是单个算子本身不够快，而是潜伏在框架分发、异步队列下发、硬件提交队列（SQ）排队、隐式流同步以及跨卡集合通信之间的<strong>“时间线气泡（Bubble）”</strong>。</p><p>为了把看不见的异步流水线彻底可视化，NVIDIA 与华为昇腾分别构建了两大工业级全链路性能剖析标杆——<strong>Nsight Systems（底层依托 CUPTI）</strong>与开源的 <strong>msprof（底层贯穿 AscendCL、CANN Runtime 与 Stars/HWTS 硬件监控）</strong>。二者在设计哲学上高度契合，均采用“Host 软件轻量埋点 ＋ 异步无锁缓冲汇总 ＋ Device 硬件直出打点 ＋ 离线跨时钟域拼装”的四段架构：</p><ul><li><strong>NVIDIA Nsight Systems / CUPTI 架构</strong>：在主机端通过 <strong>NVTX</strong>（工具扩展标记）记录框架层（如 PyTorch 前向、反向、优化器阶段）的语义区间，同时利用 <strong>CUPTI 回调接口（Callback API）</strong>同步拦截每一次 CUDA Runtime 与 Driver 接口调用；为了避免把高频采集拖成性能瓶颈，实际设备侧核函数执行、内存拷贝与流同步事件均由驱动写入异步环形 <strong>Activity Buffer（活动缓冲区）</strong>，由后台线程批量刷盘；微观单算子分析则交由 <strong>Nsight Compute（NCU）</strong> 通过多遍重放采集 SM 屋顶线、Warp 停顿原因与缓存命中率。</li><li><strong>华为昇腾开源 msprof 架构</strong>：在主机端采用<strong>双层分级注册与极简探针设计</strong>——业务与框架层通过 <strong>MSTX</strong> 注入高层语义区间，AscendCL 接口层将全部数百个运行时接口注册在 <code>ACL</code> 上报层级，CANN Runtime 核心层则将全部硬件任务类型（如纯矩阵核、纯向量核、混合核 <code>MIX_AIC</code>/<code>MIX_AIV</code>、AI CPU 核、FFTS+ 子图、SDMA 异步搬运、CCU 通信任务、静态模型执行）以及细分流控状态的发射接口注册在 <code>RUNTIME</code> 上报层级。在芯片设备侧，<strong>Stars / HWTS 硬件调度引擎</strong>直接向硬件追踪环形缓冲区写出每个任务从 SQ 派发、核心启动到执行完工的纳秒级物理时间戳，同时由 <strong>AI Core 性能监控单元（AIC PMU）</strong> 硬件计数器无软件侵入地统计 Cube/Vector/MTE 流水线利用率与片上缓存命中率。最终所有数据汇入 <strong>MindStudio Insight</strong>，渲染出与 Nsight Systems 同样直观的微秒级全链路时间线视图与 SQLite 分析库。</li></ul>",
+      "svg": "<svg viewBox=\"0 0 880 318\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"302\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">全链路性能剖析控制面双壁对照：NVIDIA Nsight Systems (CUPTI) vs 华为开源 msprof</text>\n\n  <!-- Left: NVIDIA Nsight Systems / CUPTI -->\n  <rect x=\"24\" y=\"50\" width=\"406\" height=\"244\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"227\" y=\"74\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA Nsight Systems + CUPTI 体系</text>\n\n  <rect x=\"42\" y=\"88\" width=\"370\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"227\" y=\"106\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 侧：NVTX 业务打点 ＋ CUPTI Callback API</text>\n  <text x=\"227\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同步拦截 CUDA Runtime/Driver 调用并签发唯一 correlationId</text>\n\n  <line x1=\"227\" y1=\"132\" x2=\"227\" y2=\"148\" stroke=\"var(--primary)\" stroke-width=\"1.6\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"42\" y=\"152\" width=\"370\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <text x=\"227\" y=\"170\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">异步汇流：CUPTI Activity Buffer 环形缓冲区</text>\n  <text x=\"227\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">低开销批量刷盘 Kernel / Memcpy / Sync 起止硬件时间戳</text>\n\n  <line x1=\"227\" y1=\"196\" x2=\"227\" y2=\"212\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"42\" y=\"216\" width=\"370\" height=\"64\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"227\" y=\"236\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">Device 侧 ＋ 视图：GPU 时钟对齐 + Nsight Systems / Compute</text>\n  <text x=\"227\" y=\"255\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">借 correlationId 把 Host 发射与 GPU 执行画成因果连线</text>\n  <text x=\"227\" y=\"272\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">宏观时间线交 Nsys，微观单核 SM 屋顶线交 NCU</text>\n\n  <!-- Right: Ascend msprof -->\n  <rect x=\"450\" y=\"50\" width=\"406\" height=\"244\" rx=\"10\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"653\" y=\"74\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">华为昇腾开源 msprof 全链路剖析体系</text>\n\n  <rect x=\"468\" y=\"88\" width=\"370\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"653\" y=\"106\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">Host 侧：MSTX ＋ ACL/Runtime 线程局部嵌套 API 栈</text>\n  <text x=\"653\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">MsprofReportApi 报起止时间；静态布尔快路径关闭零损耗</text>\n\n  <line x1=\"653\" y1=\"132\" x2=\"653\" y2=\"148\" stroke=\"var(--success)\" stroke-width=\"1.6\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"468\" y=\"152\" width=\"370\" height=\"44\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.2\"/>\n  <text x=\"653\" y=\"170\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">因果桥接：CompactInfo（TaskTrack 与 MemcpyInfo）</text>\n  <text x=\"653\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">绑定 deviceId + streamId + taskId(含 flipNum) + MIX 类型</text>\n\n  <line x1=\"653\" y1=\"196\" x2=\"653\" y2=\"212\" stroke=\"var(--warning)\" stroke-width=\"1.6\" marker-end=\"url(#arr-m)\"/>\n\n  <rect x=\"468\" y=\"216\" width=\"370\" height=\"64\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.2\"/>\n  <text x=\"653\" y=\"236\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">Device 侧 ＋ 视图：Stars/HWTS 硬件打点 + AIC PMU</text>\n  <text x=\"653\" y=\"255\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">硬件精确采集 SQ 入队/派发/完工时刻与 Cube/Vector/MTE 计数</text>\n  <text x=\"653\" y=\"272\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">经 MindStudio Insight 汇流输出 Chrome Trace / SQLite 视图</text>\n</svg>",
+      "svg_caption": "图 14.3-1：性能剖析双壁架构全景对照——NVIDIA CUPTI 回调/活动缓冲区体系 vs 昇腾开源 msprof 分层嵌套栈与 Stars/HWTS 硬件打点体系"
+    },
+    {
+      "badge": "穿透黑盒 · 异步发射与延迟执行之间如何画出精准因果连线？",
+      "title": "2. 跨时钟域对齐与异步因果追踪：correlationId vs TaskTrack 三元组",
+      "k_ids": [
+        "K2"
+      ],
+      "body_html": "<p>异构性能剖析面临两大底层技术难题：第一，主机侧下发一个核函数仅耗时几微秒便立即返回，该任务可能在硬件队列中排上几毫秒后才真正被芯片核心执行，当毫秒内连续下发上百个同名算子时，剖析工具怎么知道芯片上跑的第 73 个算子究竟是由主机上哪一条 Python 线程、在哪一次 API 调用中发射的？第二，主机 CPU 的时间戳计数器（TSC / 系统单调时钟）与加速卡芯片内部的硬件计数器分属两个完全独立的晶振时钟域，存在固定的初始偏移与微小的频率漂移，不对齐就会出现“设备执行时刻竟然早于主机发射时刻”的时空倒错！</p><p>两大平台各自给出了教科书级的底层解法：</p><ol><li><strong>因果标识的严密绑定</strong>：NVIDIA CUPTI 在每次同步拦截发射接口时，由运行时签发一个进程内单调递增的 64 位 <strong>关联编号（correlationId）</strong>，该编号同时盖在 Host 侧 API 活动记录与 Device 侧硬件执行活动记录上；离线分析工具只需按相同关联编号即可在主机发射条与设备执行块之间拉出一条精准的因果连线。华为昇腾开源 <code>cann-runtime</code> 则通过<strong>三元组联合键 ＋ 翻转防回绕机制</strong>打通全链路：在 Host 侧利用线程局部嵌套栈（<code>thread_local</code> 栈结构）记录外层 ACL 接口与内层 Runtime 发射接口的嵌套关系；每当一个硬件任务生成并准备压入提交队列时，Runtime 额外上报一条极其紧凑的 <strong>任务追踪记录（TaskTrack）</strong>，精确写入 <code>(deviceId, streamId, taskId)</code> 三元组、混合算子子类型（<code>MIX_AIC</code> 或 <code>MIX_AIV</code>）以及核函数名称哈希；针对硬件 16 位任务编号高频下发后可能回绕的问题，开源实现还会将 <strong>翻转计数（flipNum）</strong> 编码进上报任务号中防止跨轮次冲突！更精妙的是，源码将 TaskTrack 记录的时间戳特意设定为 <strong>当前栈顶父级 Runtime API 入口时间加 1（<code>entryTime + 1</code>）</strong>，从数学上保证每一条任务关联记录必定严丝合缝地落入发起它的那一次 API 调用起止区间之内，零歧义绑定到线程与调用栈！</li><li><strong>双时钟域同步校准</strong>：Nsight Systems 与 msprof 均在剖析会话启动、运行周期性心跳与结束阶段，通过内核驱动几乎同时采样宿主机单调时钟与设备芯片硬件计数时钟（如昇腾 <code>MsprofSysCycleTime</code> 与芯片系统计数寄存器），拟合线性斜率与截距将设备侧硬件时间戳高精度映射至统一的主机全局时间轴上，从而把 <strong>队列排队耗时</strong>（硬件派发时刻减去主机入队对齐时刻）精确度量到亚微秒级。</li></ol>",
+      "svg": null
+    },
+    {
+      "badge": "波形听诊 · 一眼揪出吞噬集群算力的四大隐形杀手",
+      "title": "3. 四段式时延模型与四大典型性能气泡（Bubble）波形指纹诊断",
+      "k_ids": [
+        "K3",
+        "K4"
+      ],
+      "body_html": "<p>打开一份 Nsight Systems 或 MindStudio Insight 全链路时间线，资深性能优化工程师绝不会漫无目的地放大缩小，而是立刻按<strong>“端到端四段式时延模型”</strong>建立垂直扫视视角：每一个算子的完整生命历程由 <strong>① 框架调度与异步入队（$T_{\text{fw}}$）→ ② 运行时接口下发与封装（$T_{\text{rt}}$）→ ③ 硬件 SQ 排队等待（$T_{\text{queue}}$）→ ④ 设备侧 AIC/AIV/SDMA/HCCL 物理执行（$T_{\text{exec}}$）</strong> 四段串联而成。对照上下四条核心泳道（Host 框架/ACL、Runtime/SQ、Device 计算核、SDMA/通信），生产中 95% 以上的性能劣化都逃不出以下四种经典波形指纹：</p><ol><li><strong>指纹一：Host Bound（主机发射墙）气泡</strong>。<br/><em>波形特征</em>：上方 Host 框架/ACL 泳道被密集的 Python 解释开销、GIL 锁等待、小张量形状推导或逐核下发塞得水泄不通，而下方硬件 SQ 排队耗时近乎为零，Device 计算泳道则布满宽阔的空白断层（例如在大模型 Decode 阶段每步单核仅执行 15~20 μs，而主机下发却需 80 μs，导致芯片 75% 以上时间在干等指令）。<br/><em>根治策略</em>：此时优化单个算子毫无意义！必须立即启用 <strong>ACLGraph / CUDA Graph 整图下沉重放</strong>（或 Breakable/Updatable 动态图刷新）、加大算子融合粒度、开启 <code>torch_npu</code> 异步队列与 CPU 亲和绑核，把 Host 下发压缩到单次几微秒。</li><li><strong>指纹二：隐式流同步与阻塞拷贝气泡</strong>。<br/><em>波形特征</em>：Host 泳道突然出现一条长达数毫秒的 <code>StreamSynchronize</code>、<code>DeviceSynchronize</code> 或同步 <code>MemcpySync</code> 横条，紧接着下方设备计算泳道在跑完存量任务后陷入彻底死寂的大断崖（常常是因为业务代码中无意间调用了将设备标量转回 CPU 打印的接口、动态形状判断分支、或者未使用锁页内存的同步 H2D/D2H 拷贝）。<br/><em>根治策略</em>：顺着同步条的调用栈（借助 NVTX / MSTX / Python 堆栈）彻底摘除训练循环内的同步点，改用锁页主机内存异步拷贝叠加双缓冲流水线。</li><li><strong>指纹三：流控反压（FlowCtrl）波形——高频防误判陷阱！</strong>。<br/><em>波形特征</em>：在昇腾 <code>msprof</code> 时间线的 Runtime 泳道中，你可能会看到大量耗时很长的 <code>KernelLaunchFlowCtrl</code> 或 <code>MemcpyAsyncFlowCtrl</code> 阻塞条。很多初学者一看 Host 接口耗时飙升，就误以为遇到了 Host Bound 发射墙！但只要把视线往下一扫：<strong>下方 Device 计算泳道其实 100% 密不透风地满载运转，且 SQ 排队深度已满</strong>！<br/><em>真相定界</em>：<code>FlowCtrl</code> 恰恰证明 Host 发射速度远快于 Device 消费速度，把硬件 SQ 环形队列塞满了，于是运行时主动施加反压让 Host 稍作等待——这是极其健康的 <strong>Compute/Memory Bound（设备满载）</strong> 信号！此时千万不要去折腾 Host 发射优化，而应直接下钻微观算子屋顶线与硬件计数器优化热点重计算核！</li><li><strong>指纹四：集合通信慢卡拖尾与未重叠气泡</strong>。<br/><em>波形特征</em>：计算泳道长时间空等通信泳道上的 <code>HCCL AllReduce</code> / <code>NCCL AllReduce</code> 完成；把多张卡的时间线垂直对齐后会发现，其余 7 张卡早已算完进入集合通信干等，唯独其中 1 张“慢卡”（Straggler，可能因过热降频、跨 NUMA 碎片调度、主机后台进程抢占或单条数据加载阻塞）晚到了数毫秒，拖慢全集群所有卡。<br/><em>根治策略</em>：先排查并治理慢卡根因（结合 14.2 节拓扑亲和与 CPU 绑核），再使用 14.1 节的流级核数限制或 Green Contexts 实现计算—通信真正并发重叠。</li></ol>",
+      "svg": "<svg viewBox=\"0 0 880 310\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"294\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">全链路四泳道时间线与四大典型性能气泡（Bubble）波形指纹图</text>\n\n  <!-- Swimlane labels -->\n  <rect x=\"20\" y=\"54\" width=\"128\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"84\" y=\"81\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">1. Host 框架/ACL</text>\n\n  <rect x=\"20\" y=\"108\" width=\"128\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"84\" y=\"135\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">2. Runtime / SQ</text>\n\n  <rect x=\"20\" y=\"162\" width=\"128\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"84\" y=\"189\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">3. AIC/AIV 执行</text>\n\n  <rect x=\"20\" y=\"216\" width=\"128\" height=\"44\" rx=\"6\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"84\" y=\"243\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">4. SDMA / HCCL</text>\n\n  <!-- Timeline tracks -->\n  <line x1=\"158\" y1=\"76\" x2=\"854\" y2=\"76\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <line x1=\"158\" y1=\"130\" x2=\"854\" y2=\"130\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <line x1=\"158\" y1=\"184\" x2=\"854\" y2=\"184\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n  <line x1=\"158\" y1=\"238\" x2=\"854\" y2=\"238\" stroke=\"var(--border)\" stroke-width=\"1\"/>\n\n  <!-- Zone 1: Host Bound (Sparse small kernels, Host crowded, Device gappy) -->\n  <rect x=\"164\" y=\"58\" width=\"52\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"190\" y=\"80\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">Python</text>\n  <rect x=\"220\" y=\"58\" width=\"52\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"246\" y=\"80\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">ACL</text>\n  <rect x=\"276\" y=\"58\" width=\"54\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"303\" y=\"80\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">GIL等</text>\n\n  <rect x=\"210\" y=\"114\" width=\"24\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n  <rect x=\"310\" y=\"114\" width=\"24\" height=\"30\" rx=\"4\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.2\"/>\n\n  <rect x=\"220\" y=\"166\" width=\"32\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"236\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">K1</text>\n  <rect x=\"256\" y=\"166\" width=\"60\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"4,3\"/>\n  <text x=\"286\" y=\"188\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">气泡①</text>\n  <rect x=\"320\" y=\"166\" width=\"32\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"336\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">K2</text>\n\n  <!-- Zone 2: Sync Blocking Bubble -->\n  <rect x=\"366\" y=\"58\" width=\"110\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"421\" y=\"80\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">StreamSync阻塞</text>\n  <rect x=\"366\" y=\"166\" width=\"110\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"4,3\"/>\n  <text x=\"421\" y=\"188\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">气泡② 同步空等</text>\n  <rect x=\"372\" y=\"220\" width=\"54\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"399\" y=\"242\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">D2H</text>\n\n  <!-- Zone 3: FlowCtrl Backpressure -->\n  <rect x=\"492\" y=\"58\" width=\"132\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"558\" y=\"80\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">LaunchFlowCtrl</text>\n  <rect x=\"492\" y=\"112\" width=\"132\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"558\" y=\"134\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">SQ 满槽反压等待</text>\n  <rect x=\"492\" y=\"166\" width=\"132\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"558\" y=\"188\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">密集重计算（满载）</text>\n\n  <!-- Zone 4: Comm Straggler Bubble -->\n  <rect x=\"644\" y=\"166\" width=\"60\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"674\" y=\"188\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">GEMM</text>\n  <rect x=\"708\" y=\"166\" width=\"138\" height=\"34\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.4\" stroke-dasharray=\"4,3\"/>\n  <text x=\"777\" y=\"188\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">气泡③ 等慢卡通信</text>\n  <rect x=\"644\" y=\"220\" width=\"202\" height=\"34\" rx=\"5\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"745\" y=\"242\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">HCCL AllReduce（被慢卡拉长）</text>\n\n  <!-- Legend Footer -->\n  <text x=\"440\" y=\"286\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">诊断口诀：Host 满而算力空 = 发射墙①；Host 停在 Sync = 同步阻塞②；FlowCtrl 现而算力满 = 正常反压；算力等通信 = 慢卡/未重叠③</text>\n</svg>",
+      "svg_caption": "图 14.3-2：全链路四泳道时间线与四大典型性能气泡波形指纹对照——精准区分 Host Bound、同步阻塞、正常 FlowCtrl 反压与慢卡通信气泡"
+    },
+    {
+      "badge": "宏微协同 · 抓完气泡之后，如何给单算子做微架构 CT 扫描？",
+      "title": "4. 从宏观时间线到微观屋顶线：Nsight Compute vs 昇腾 AIC PMU 硬件计数器",
+      "k_ids": [
+        "K3"
+      ],
+      "body_html": "<p>当我们在全链路时间线上消灭了 Host 发射墙、隐式同步与通信拖尾，设备计算泳道已经呈现饱满的 <code>FlowCtrl</code> 连续满载状态时，性能调优便进入第二阶段——<strong>微观算子级屋顶线（Roofline）分析</strong>。如果说全链路时间线是检查“工厂传送带是否断料”，那么硬件性能监控单元（PMU）就是用显微镜检查“每台机床内部的主轴与上下料机械臂谁在偷懒”：</p><ul><li><strong>NVIDIA Nsight Compute（NCU）</strong>：对筛选出的极少数热点核函数执行单核重放剖析，直接绘制算术强度屋顶线，并精准给出 SM 计算吞吐占比、HBM 显存带宽占比、L1/L2 缓存命中率以及最关键的 <strong>Warp 停顿原因分布</strong>（如长记分牌等待全局显存返回、执行依赖停顿、栅栏同步停顿等）。</li><li><strong>昇腾 msprof AIC PMU 硬件指标组</strong>：紧密贴合达芬奇芯片的<strong>五条独立片上硬件流水线</strong>（Cube 矩阵流水、Vector 向量流水、MTE1 缓存搬运、MTE2 外部 HBM 读入、MTE3 外部 HBM 写出与 Scalar 标量控制）分组采集硬件计数器。工程师只需观察这几条流水线的占比（如 <code>PipeUtilization</code>、<code>Memory</code> 与 <code>ArithmeticUtilization</code> 指标组）：若 <code>MTE2</code> 读入占比极高而 <code>Cube/Vector</code> 活跃率极低，即刻定界为<strong>访存受限（Memory Bound）</strong>，需要优化 Tiling 分块尺寸、提升片上 Unified Buffer（UB）/L1 复用率或融合前后逐元素算子减少中间结果写回 HBM；若 <code>Cube</code> 占比接近饱和且 MAC 利用率高，则表明已逼近芯片算力屋顶，下一步应转向低比特量化（FP8/INT8）或算法稀疏化。</li></ul>",
+      "svg": null
+    },
+    {
+      "badge": "生产铁律 · 别让性能剖析工具本身把线上业务拖垮！",
+      "title": "5. 生产级低开销剖析治理与消除“观察者效应”实战指南",
+      "k_ids": [
+        "K5",
+        "K6"
+      ],
+      "body_html": "<p>物理学中有著名的“观察者效应”——测量行为本身会干扰被测系统的状态。在异构计算剖析中，如果盲目把所有采集开关全部拧到最大（同时录制全量 Python 调用栈、毫秒级系统采样、全量算子形状、外加高侵入硬件 PMU 与内存分配追踪），单次采集引入的 CPU 与 PCIe 写盘开销可能高达 30% 至 200%，不仅拖垮生产延迟，甚至会人为凭空制造出原本不存在的 Host Bound 假象！</p><p>剖析华为开源 <code>cann-runtime</code> 的剖析控制面源码，可以看到四大工业级低开销工程治理典范，也是生产环境规范使用剖析工具的必守铁律：</p><table class=\"tb-table\"><thead><tr><th>低开销治理维度</th><th>昇腾开源 msprof 底层实现</th><th>NVIDIA Nsys / CUPTI 对标机制</th><th>生产避坑与最佳实践</th></tr></thead><tbody><tr><td><strong>零开销关闭快路径</strong></td><td><code>AclProfilingReporter::profRun</code> 静态布尔开关；关闭态仅一次分支判断即返回</td><td>CUPTI 按域按回调按需订阅，未订阅接口零回调开销</td><td>线上服务可长期携带动态剖析支持，绝不常开全量录制</td></tr><tr><td><strong>动态窗口按需启停</strong></td><td>支持环境变量、<code>acl.json</code> 与 <code>DYNA</code> 三级模式；收 <code>START/STOP_PROFILING</code> 控制帧按卡列表动态启停</td><td><code>cudaProfilerStart/Stop</code> 或 <code>nsys</code> 延时触发与固定窗口采集</td><td>训练跳过前 2~5 个预热编译步，仅精准采样 2~3 个稳态迭代步</td></tr><tr><td><strong>分级裁剪采集开关</strong></td><td>按 Level0（仅基础时间线）/ Level1（+Task/AIC 指标）/ Level2（+全量栈/内存）逐级放开</td><td>先用 <code>nsys</code> 轻量拉全局时间线，再对 Top-3 热点单独跑 <code>ncu</code></td><td>抓宏观气泡只开轻量时间线，严禁把全量 Python 栈和重 PMU 混开</td></tr><tr><td><strong>静态图/模型任务防遗漏</strong></td><td>对绑定模型的流将 <code>TaskTrack</code> 设为 <code>agingFlag=false</code>（不老化）并缓存捕获任务 ID，待剖析开启后回补上报</td><td>CUDA Graph 捕获节点需开启 Graph 节点级追踪模式方能细分内部核</td><td>剖析 ACLGraph / CUDA Graph 时必须启用图节点级或非老化补报，防止只见黑盒整图</td></tr></tbody></table>",
+      "svg": null
+    }
+  ],
+  "sandbox": {
+    "title": "全链路性能剖析与气泡诊断推演沙盘：从动态激活到压碎 Host 发射墙",
+    "subtitle": "5 步交互模拟一次真实的昇腾/GPU 大模型推理性能诊断闭环，完整追踪开源 msprof 的采集、对齐与调优验证过程",
+    "steps": [
+      {
+        "badge": "步骤 1 · 动态启停激活",
+        "title": "加载配置并动态拉起剖析：三源优先级裁决与注册表初始化",
+        "desc": "推理服务在稳态运行期间收到动态开启剖析指令（START_PROFILING）。cann-runtime 按“环境变量 > acl.json > 动态等待模式”加载配置，锁保护下注册全量 ACL 与 Runtime 名称表，将目标卡号入队并置位静态快路径开关 profRun=true。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 1：剖析动态激活——三源配置优先级与枚举注册表初始化</text>\n\n  <rect x=\"20\" y=\"50\" width=\"252\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"146\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">三源配置加载优先级</text>\n  <text x=\"36\" y=\"100\" font-size=\"12\" font-weight=\"700\" fill=\"var(--success)\">1. 环境变量（最高优：ENV 模式）</text>\n  <text x=\"36\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">2. acl.json 中 profiler 字段（JSON）</text>\n  <text x=\"36\" y=\"148\" font-size=\"12\" fill=\"var(--muted-foreground)\">3. 均无则进 DYNA 动态等待指令</text>\n\n  <line x1=\"272\" y1=\"111\" x2=\"310\" y2=\"111\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"316\" y=\"50\" width=\"264\" height=\"122\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"448\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">动态开启与全量注册表初始化</text>\n  <text x=\"332\" y=\"98\" font-size=\"12\" fill=\"var(--foreground)\">• 收到 START_PROFILING 控制帧</text>\n  <text x=\"332\" y=\"120\" font-size=\"12\" fill=\"var(--foreground)\">• 注册数百 ACL/Runtime 名称表</text>\n  <text x=\"332\" y=\"142\" font-size=\"12\" fill=\"var(--primary)\">• 置位静态快路径 profRun = true</text>\n  <text x=\"332\" y=\"162\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 将目标卡号加入 deviceList_</text>\n\n  <rect x=\"20\" y=\"186\" width=\"560\" height=\"54\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"208\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">零开销关闭设计：未开启剖析时仅判定一次静态布尔 profRun==false 即跳过</text>\n  <text x=\"300\" y=\"228\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">生产训练可常驻动态剖析能力，仅在指定 Step 窗口内瞬时拉起采样，告别重启进程</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "配置生效顺序",
+            "value": "ENV > JSON > DYNA",
+            "tone": "primary"
+          },
+          {
+            "label": "未开态损耗",
+            "value": "< 0.1%（静态判断）",
+            "tone": "success"
+          },
+          {
+            "label": "多卡生命周期",
+            "value": "deviceList_ 追踪",
+            "tone": "primary"
+          },
+          {
+            "label": "采样窗口控制",
+            "value": "仅采稳态 3 Steps",
+            "tone": "success"
+          }
+        ],
+        "status_line": "【采集就绪】静态开关已开启，全量 ACL/Runtime 接口及硬件任务类型映射表完成注册！",
+        "points": [
+          "未开启剖析时仅需判断静态布尔开关 profRun，几乎零额外开销，支持生产服务常驻等待动态激活。",
+          "多设备并发剖析时维护 deviceList_ 集合，直到所有受控设备全部停止并清空列表后才执行 UnInit 释放资源。",
+          "跳过服务启动与首次算子编译预热期，精准采样稳态窗口可极大缩小日志体积并消除冷启动干扰。"
+        ]
+      },
+      {
+        "badge": "步骤 2 · 嵌套栈与 TaskTrack",
+        "title": "Host 侧异步发射埋点：线程局部嵌套栈与 CompactInfo 因果关联",
+        "desc": "业务线程调用核函数发射接口，依次压入线程局部嵌套栈 g_apiProfStack。发射完成时经双通道上报：MsprofReportApi 记录接口起止时间戳，MsprofReportCompactInfo 上报 TaskTrack 关联帧（含 devId、streamId、taskId+flipNum 与 MIX 类型）。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 2：Host 异步发射埋点——线程局部嵌套栈与 TaskTrack 关联帧</text>\n\n  <rect x=\"22\" y=\"50\" width=\"256\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"150\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">thread_local 嵌套 API 栈</text>\n  <rect x=\"38\" y=\"88\" width=\"224\" height=\"32\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\"/>\n  <text x=\"150\" y=\"109\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">栈底：aclrtLaunchKernel（ACL层）</text>\n  <rect x=\"38\" y=\"128\" width=\"224\" height=\"36\" rx=\"5\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"150\" y=\"150\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">栈顶：KernelLaunch（Runtime层）</text>\n\n  <line x1=\"278\" y1=\"114\" x2=\"312\" y2=\"114\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"318\" y=\"50\" width=\"260\" height=\"128\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"448\" y=\"74\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">双通道轻量上报帧</text>\n  <text x=\"334\" y=\"98\" font-size=\"12\" fill=\"var(--primary)\">① MsprofApi（接口起止耗时）</text>\n  <text x=\"334\" y=\"118\" font-size=\"12\" fill=\"var(--muted-foreground)\">   beginTime / endTime / threadId</text>\n  <text x=\"334\" y=\"142\" font-size=\"12\" fill=\"var(--success)\">② CompactInfo（TaskTrack 桥接）</text>\n  <text x=\"334\" y=\"162\" font-size=\"12\" fill=\"var(--foreground)\">   devId + streamId + taskId + flip</text>\n\n  <rect x=\"22\" y=\"192\" width=\"556\" height=\"50\" rx=\"7\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"214\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">精确嵌套对齐技巧：TaskTrack 时间戳设为父 API entryTime + 1，死死锚定归属</text>\n  <text x=\"300\" y=\"232\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">同时区分 MIX_AIC / MIX_AIV 混合算子类型，并对静态模型任务关闭 aging 防丢失</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "嵌套栈隔离",
+            "value": "thread_local 零锁",
+            "tone": "success"
+          },
+          {
+            "label": "因果桥接键",
+            "value": "(dev, stream, taskId)",
+            "tone": "primary"
+          },
+          {
+            "label": "回绕防护",
+            "value": "flipNum 翻转编码",
+            "tone": "success"
+          },
+          {
+            "label": "静态图防遗漏",
+            "value": "agingFlag = false",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "【因果闭环】Host 侧每一次异步发射均已通过 entryTime+1 锚定父 API 并打上防回绕硬件任务号！",
+        "points": [
+          "使用 thread_local 栈结构天然无锁记录外层 ACL 接口与内层 Runtime 接口的父子嵌套关系。",
+          "TaskTrack 紧凑帧额外携带 MIX_AIC / MIX_AIV 细分标签，使时间线清晰呈现达芬奇混合核调度特征。",
+          "针对预先构建的静态图/模型流，将 TaskTrack 设为非老化（agingFlag=false）并缓存，保证中途开剖析也能看清图内任务。"
+        ]
+      },
+      {
+        "badge": "步骤 3 · SQ 与硬件直出打点",
+        "title": "硬件侧无侵入打点：Stars/HWTS 纳秒级追踪与 AIC PMU 硬件计数",
+        "desc": "任务描述符进入硬件提交队列（SQ），若 SQ 满槽则记录 KernelLaunchFlowCtrl 反压事件；Stars/HWTS 硬件调度器直接记录任务派发与完工的硬件周期，同时 AIC PMU 硬件计数器按需统计 Cube/Vector/MTE 流水线占比。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 3：任务入 SQ 与硬件打点——捕获排队等待、FlowCtrl 与 PMU 计数</text>\n\n  <rect x=\"20\" y=\"52\" width=\"166\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"103\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">SQ 环形提交队列</text>\n  <text x=\"103\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Task 入队时间戳</text>\n  <text x=\"103\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--error)\">若满槽触发流控</text>\n  <text x=\"103\" y=\"146\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--error)\">LaunchFlowCtrl</text>\n\n  <line x1=\"186\" y1=\"111\" x2=\"216\" y2=\"111\" stroke=\"var(--primary)\" stroke-width=\"1.8\" marker-end=\"url(#arr-p)\"/>\n\n  <rect x=\"222\" y=\"52\" width=\"174\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"309\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">Stars / HWTS 硬件打点</text>\n  <text x=\"309\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">记录派发开始时刻</text>\n  <text x=\"309\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">记录执行结束时刻</text>\n  <text x=\"309\" y=\"146\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">纳秒级硬件时钟源</text>\n\n  <line x1=\"396\" y1=\"111\" x2=\"426\" y2=\"111\" stroke=\"var(--success)\" stroke-width=\"1.8\" marker-end=\"url(#arr-s)\"/>\n\n  <rect x=\"432\" y=\"52\" width=\"148\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"506\" y=\"76\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">AIC PMU 计数器</text>\n  <text x=\"506\" y=\"102\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Cube 流水利用率</text>\n  <text x=\"506\" y=\"124\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--foreground)\">Vector / MTE 占比</text>\n  <text x=\"506\" y=\"146\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">L2 / UB 命中率</text>\n\n  <rect x=\"20\" y=\"184\" width=\"560\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--border)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"206\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">硬件直出无软件插桩抖动：Stars/HWTS 直接写硬件追踪环形缓冲区</text>\n  <text x=\"300\" y=\"228\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--primary)\">排队等待耗时 T_queue = 硬件派发时刻 − Host 入队对齐时刻，一眼看穿排队拥堵</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "硬件时间戳精度",
+            "value": "纳秒级硬件周期",
+            "tone": "success"
+          },
+          {
+            "label": "SQ 排队观测",
+            "value": "T_queue 精确可算",
+            "tone": "primary"
+          },
+          {
+            "label": "流控反压信号",
+            "value": "LaunchFlowCtrl",
+            "tone": "warning"
+          },
+          {
+            "label": "PMU 采集模式",
+            "value": "按需分级裁剪",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "【硬件采集】Stars/HWTS 硬件追踪环与 AIC PMU 同步回传，零软件指令插桩干扰算子执行！",
+        "points": [
+          "硬件直接打点避免了在 AI Core 核函数内插入软件计时指令破坏指令流水与寄存器分配。",
+          "切忌将 KernelLaunchFlowCtrl 误诊为 Host 瓶颈——它代表 SQ 已被填满，需结合下方设备泳道判断是否满载。",
+          "通过裁剪 PMU 指标组防止硬件追踪带宽过载，维持真实业务执行波形不失真。"
+        ]
+      },
+      {
+        "badge": "步骤 4 · 波形听诊定界",
+        "title": "跨时钟域对齐渲染四泳道：铁证锁定 Decode 阶段 Host Bound 发射墙",
+        "desc": "离线对齐 Host 与 Device 双时钟域并渲染 MindStudio Insight / Nsight Systems 时间线：上方 Host 发射耗时高达 85 μs，下方 Device 单核仅跑 18 μs，核间横亘着 64~70 μs 巨大空转气泡，芯片有效算力利用率跌至 22%！",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 4：跨时钟域拼接渲染——从波形指纹精准揪出 Host Bound 发射墙</text>\n\n  <rect x=\"22\" y=\"50\" width=\"556\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.6\"/>\n  <text x=\"300\" y=\"72\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">优化前真实波形诊断：Decode 阶段陷入严重 Host Bound 发射墙</text>\n\n  <text x=\"36\" y=\"102\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">Host 发射：</text>\n  <rect x=\"116\" y=\"86\" width=\"144\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"188\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">Python + NPUQueue 85μs</text>\n  <rect x=\"266\" y=\"86\" width=\"144\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"338\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">Python + Launch 82μs</text>\n  <rect x=\"416\" y=\"86\" width=\"146\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--warning)\" stroke-width=\"1.4\"/>\n  <text x=\"489\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--warning)\">Python + Launch 88μs</text>\n\n  <text x=\"36\" y=\"142\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">Device 核：</text>\n  <rect x=\"242\" y=\"126\" width=\"38\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"261\" y=\"143\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">18μs</text>\n  <rect x=\"284\" y=\"126\" width=\"104\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.3\" stroke-dasharray=\"4,3\"/>\n  <text x=\"336\" y=\"143\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">空转气泡 64μs</text>\n  <rect x=\"392\" y=\"126\" width=\"38\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"411\" y=\"143\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--success)\">16μs</text>\n  <rect x=\"434\" y=\"126\" width=\"108\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--error)\" stroke-width=\"1.3\" stroke-dasharray=\"4,3\"/>\n  <text x=\"488\" y=\"143\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">空转气泡 70μs</text>\n\n  <rect x=\"22\" y=\"182\" width=\"556\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.3\"/>\n  <text x=\"300\" y=\"204\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">定界结论：Host 逐核下发耗时（~85μs）远大于单核执行耗时（~18μs），设备空转率高达 78%！</text>\n  <text x=\"300\" y=\"226\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">此时盲目调优单个算子微架构完全徒劳，必须优先消除 Host 发射墙！</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "Host 单核发射",
+            "value": "~85 μs（满载）",
+            "tone": "warning"
+          },
+          {
+            "label": "Device 单核执行",
+            "value": "~18 μs（瞬完）",
+            "tone": "primary"
+          },
+          {
+            "label": "设备空转气泡率",
+            "value": "78%（严重空转）",
+            "tone": "warning"
+          },
+          {
+            "label": "核心瓶颈定界",
+            "value": "Host Bound 发射墙",
+            "tone": "warning"
+          }
+        ],
+        "status_line": "【精准定界】铁证如山！当前瓶颈 100% 在 Host 逐核发射墙，调优单算子毫无收益！",
+        "points": [
+          "Host 泳道挤满 + SQ 排队耗时趋近于 0 + Device 泳道大面积空白，构成 Host Bound 的三大黄金判据。",
+          "若同时在 Host 泳道看到大段 StreamSynchronize 伴随设备断崖，还应一并排查隐式同步点。",
+          "先消除系统级宏观气泡，再做单算子微观优化，是异构性能工程铁打不动的先后次序。"
+        ]
+      },
+      {
+        "badge": "步骤 5 · 优化复测闭环",
+        "title": "落地 ACLGraph / CUDA Graph 整图重放：气泡压碎至 6%，再下钻 PMU 屋顶线",
+        "desc": "启用静态图捕获（ACLGraph / CUDA Graph）与小算子融合后再次抓取全链路时间线：Host 侧上百次逐核发射坍缩为 1 次微秒级整图触发，Device 泳道算子紧贴执行无缝衔接，利用率飙升 3.8 倍！随后切入 AIC PMU / NCU 精细打磨热点算子。",
+        "svg": "<svg viewBox=\"0 0 600 260\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"6\" y=\"6\" width=\"588\" height=\"248\" rx=\"10\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"300\" y=\"30\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">步骤 5：对症下药复测验证——ACLGraph/CUDA Graph 压碎气泡，算力满载</text>\n\n  <rect x=\"22\" y=\"50\" width=\"556\" height=\"118\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.8\"/>\n  <text x=\"300\" y=\"72\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">优化后时间线复测：整图下沉重放 + 算子融合，算力泳道无缝衔接</text>\n\n  <text x=\"36\" y=\"102\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">Host 发射：</text>\n  <rect x=\"116\" y=\"86\" width=\"96\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"164\" y=\"103\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">整图单次发射</text>\n  <rect x=\"224\" y=\"86\" width=\"336\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1.2\" stroke-dasharray=\"4,3\"/>\n  <text x=\"392\" y=\"103\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">CPU 彻底释放，可提前准备下一 Step 输入</text>\n\n  <text x=\"36\" y=\"142\" font-size=\"12\" font-weight=\"600\" fill=\"var(--foreground)\">Device 核：</text>\n  <rect x=\"166\" y=\"126\" width=\"76\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"204\" y=\"143\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">K1 融合核</text>\n  <rect x=\"245\" y=\"126\" width=\"84\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"287\" y=\"143\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">K2 Attention</text>\n  <rect x=\"332\" y=\"126\" width=\"76\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"370\" y=\"143\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">K3 FFN</text>\n  <rect x=\"411\" y=\"126\" width=\"76\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"449\" y=\"143\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--primary)\">AllReduce</text>\n  <rect x=\"490\" y=\"126\" width=\"72\" height=\"24\" rx=\"4\" fill=\"var(--card)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"526\" y=\"143\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\" fill=\"var(--success)\">K4 Norm</text>\n\n  <rect x=\"22\" y=\"182\" width=\"556\" height=\"58\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.4\"/>\n  <text x=\"300\" y=\"204\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">优化战果：气泡占比由 78% 骤降至 6%，AIC/GPU 有效利用率跃升 3.8 倍！</text>\n  <text x=\"300\" y=\"226\" font-size=\"12\" text-anchor=\"middle\" fill=\"var(--muted-foreground)\">随后再下钻 NCU / AIC PMU 针对 K2/K3 热点算子优化访存搬运与屋顶线</text>\n</svg>",
+        "metrics": [
+          {
+            "label": "设备空转气泡率",
+            "value": "78% → 6% ✓",
+            "tone": "success"
+          },
+          {
+            "label": "AIC/GPU 利用率",
+            "value": "3.8× 跃升",
+            "tone": "success"
+          },
+          {
+            "label": "CPU 发射释放",
+            "value": "单次整图下发",
+            "tone": "success"
+          },
+          {
+            "label": "下阶段调优目标",
+            "value": "下钻 PMU/NCU",
+            "tone": "primary"
+          }
+        ],
+        "status_line": "【调优闭环】宏观发射墙彻底击穿！下一步进入微观屋顶线优化核心矩阵与注意力算子！",
+        "points": [
+          "整图下沉后若需查看图内各子算子的耗时分布，依赖源码中非老化缓存（agingFlag=false）与图节点追踪能力。",
+          "每次性能改造都必须坚持“基线采集 → 波形定界 → 单点改造 → 复测对比”的科学实验闭环。",
+          "当时间线彻底被连续计算填满且呈现健康 FlowCtrl 反压时，才正式转入 NCU / AIC PMU 算子级精雕细琢。"
+        ]
+      }
+    ]
+  },
+  "code_mapping": {
+    "intro": "掌握了全链路性能剖析的双壁原理与四大典型气泡诊断方法后，我们深入华为开源 cann-runtime 的四份核心剖析源码，零距离检视三源配置加载、多设备动态开关、全量 API 枚举注册、线程局部嵌套栈及 TaskTrack 因果关联帧的真实工业级实现。",
+    "dictionary": [
+      {
+        "concept": "msprof 三源配置加载与控制面动态启停回调",
+        "symbol": "AclProfiling::HandleProfilingConfig / ProcessProfData",
+        "file": "cann-runtime/src/acl/aclrt_impl/toolchain/profiling.cpp",
+        "note": "确立环境变量 > acl.json > 动态等待模式优先级，并在互斥锁保护下按 ACL_PROF_ACL_API 标志动态执行 ProfInnerStart/Stop。"
+      },
+      {
+        "concept": "ACL 层全量接口注册表与静态零开销快路径",
+        "symbol": "AclProfilingManager::Init / RegisterProfilingType / AddDeviceList",
+        "file": "cann-runtime/src/acl/aclrt_impl/toolchain/profiling_manager.cpp",
+        "note": "将数百个 aclrt*/aclmdlRI* 名称注册至 MSPROF_REPORT_ACL_LEVEL，置位静态快路径 profRun，并维护多设备剖析集合。"
+      },
+      {
+        "concept": "Runtime 层硬件任务类型注册与线程局部嵌套 API 栈",
+        "symbol": "ProfilingAgent::RegisterProfTypeInfo / ReportProfApi / g_apiProfStack",
+        "file": "cann-runtime/src/runtime/core/src/common/profiling_agent.cc",
+        "note": "注册 AIC/AIV/MIX/FFTS+/CCU 及 FlowCtrl 等全部 Runtime 剖析项，用 thread_local 栈支持嵌套调用并双通道上报 Api 与 CompactInfo。"
+      },
+      {
+        "concept": "Host↔Device 因果关联帧构建与混合核细分",
+        "symbol": "Profiler::ModifyTrackData / Profiler::ReportTaskTrack",
+        "file": "cann-runtime/src/runtime/core/src/profiler/profiler.cc",
+        "note": "填充 deviceId、streamId、含 flipNum 的 taskId 与 MIX_AIC/MIX_AIV 类型，时间戳置 entryTime+1 精准锚定父 API，模型任务置非老化防丢失。"
+      }
+    ],
+    "cards": [
+      {
+        "tab_label": "卡片 1 · 动态启停与三源配置",
+        "title": "profiling.cpp：Env > JSON > DYNA 三级配置优先级与多设备动态启停状态机",
+        "file": "cann-runtime/src/acl/aclrt_impl/toolchain/profiling.cpp",
+        "lines": "L23-L82 & L136-L185",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：生产环境的大模型训练与推理服务动辄连续运行数周，工程师绝不可能为了抓 3 秒钟的性能时间线去重启进程！这段来自 <code>profiling.cpp</code> 的真实源码展示了昇腾 msprof 优雅的动态控制面设计：（1）<code>HandleProfilingConfig</code> 严格确立了三级配置优先级——优先读取环境变量（<code>ENV</code> 模式），其次解析 <code>acl.json</code> 中的 <code>profiler</code> 节点（<code>JSON</code> 模式），若两者皆空也不报错，而是自动以 <code>MSPROF_CTRL_INIT_DYNA</code> 初始化进入动态监听待命态；（2）当外部工具在运行期下发控制帧时，<code>ProcessProfData</code> 在全局互斥锁保护下校验长度与 <code>ACL_PROF_ACL_API</code> 开关位，按 <code>START_PROFILING</code> / <code>STOP_PROFILING</code> 调用 <code>ProfInnerStart</code>（按需 Init 并将新卡加入 <code>deviceList_</code>）与 <code>ProfInnerStop</code>（逐卡移除，仅当所有设备都停止且列表为空时才安全执行 <code>UnInit</code>）！</p>",
+        "code": "// 路径：cann-runtime/src/acl/aclrt_impl/toolchain/profiling.cpp (L23-L82 & L136-L178)\nstatic aclError ProfInnerStart(const rtProfCommandHandle_t *const profilerConfig)\n{\n    // 若 ACL 剖析管理器尚未运行，先完成全量 API 注册并打开快路径开关 profRun\n    if (!acl::AclProfilingManager::GetInstance().AclProfilingIsRun()) {\n        const aclError ret = acl::AclProfilingManager::GetInstance().Init();\n        if (ret != ACL_SUCCESS) return ret;\n    }\n    // 将本次命令涉及的设备列表并入活跃剖析设备集合（支持多卡分别启停）\n    (void)acl::AclProfilingManager::GetInstance().AddDeviceList(profilerConfig->devIdList, profilerConfig->devNums);\n    return ACL_SUCCESS;\n}\n\nstatic aclError ProfInnerStop(const rtProfCommandHandle_t *const profilerConfig)\n{\n    if (!acl::AclProfilingManager::GetInstance().IsDeviceListEmpty()) {\n        (void)acl::AclProfilingManager::GetInstance().RemoveDeviceList(profilerConfig->devIdList, profilerConfig->devNums);\n    }\n    // 核心防误关守卫：只有当全部设备均已停止剖析、活跃集合清空时，才关闭全局管理器！\n    if (acl::AclProfilingManager::GetInstance().IsDeviceListEmpty() &&\n        acl::AclProfilingManager::GetInstance().AclProfilingIsRun()) {\n        return acl::AclProfilingManager::GetInstance().UnInit();\n    }\n    return ACL_SUCCESS;\n}\n\naclError ProcessProfData(void *const data, const uint32_t len)\n{\n    const std::lock_guard<std::mutex> locker(g_aclProfMutex);  // 全局互斥锁防并发启停竞态\n    if (len < sizeof(rtProfCommandHandle_t)) return ACL_ERROR_INVALID_PARAM;\n    rtProfCommandHandle_t *const cfg = static_cast<rtProfCommandHandle_t *>(data);\n    // 仅当开关掩码包含 ACL_PROF_ACL_API 位时，执行对应的启动或停止动作\n    if (((cfg->profSwitch & ACL_PROF_ACL_API) != 0U) && (cfg->type == START_PROFILING)) {\n        return ProfInnerStart(cfg);\n    }\n    if (((cfg->profSwitch & ACL_PROF_ACL_API) != 0U) && (cfg->type == STOP_PROFILING)) {\n        return ProfInnerStop(cfg);\n    }\n    return ACL_SUCCESS;\n}\n\naclError acl::AclProfiling::HandleProfilingConfig(const char_t *const configPath)\n{\n    std::string strConfig, envValue;\n    bool configFileFlag = true, noValidConfig = false;\n    // 优先级 1：若存在环境变量配置（MM_ENV_PROFILER_SAMPLECONFIG），优先走 ENV 模式\n    if ((GetProfilingConfigFile(envValue)) && (!envValue.empty())) {\n        configFileFlag = false;\n    }\n    // 优先级 2：否则解析 acl.json 中的 \"profiler\" 配置节；若为空则自动回退到 DYNA 动态待命模式\n    if (configFileFlag) {\n        if ((configPath == nullptr) || (strnlen(configPath, 255U) == 0U)) {\n            noValidConfig = true;\n            return HandleProfilingCommand(strConfig, configFileFlag, noValidConfig);\n        }\n        bool found = false;\n        if ((acl::JsonParser::GetJsonCtxByKey(configPath, strConfig, \"profiler\", found) != ACL_SUCCESS) || !found || strConfig.empty()) {\n            noValidConfig = true;\n        }\n    }\n    return HandleProfilingCommand(strConfig, configFileFlag, noValidConfig);\n}"
+      },
+      {
+        "tab_label": "卡片 2 · 全量注册与快路径开关",
+        "title": "profiling_manager.cpp：ACL 层接口字典注册、静态布尔快路径与多设备集合管理",
+        "file": "cann-runtime/src/acl/aclrt_impl/toolchain/profiling_manager.cpp",
+        "lines": "L309-L393",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：在高频核函数发射（每秒几十万次调用）路径上，如果每次调用 <code>aclrtLaunchKernel</code> 都要去加锁查询字符串表，势必造成灾难性的“观察者效应”。这段来自 <code>profiling_manager.cpp</code> 的源码展示了精妙的“冷热分离”工程优化：（1）<strong>启动期一次性完成整数枚举到字符串名的字典注册</strong>（<code>RegisterProfilingType</code> 遍历全部枚举调用 <code>MsprofRegTypeInfo(MSPROF_REPORT_ACL_LEVEL, index, name)</code>），从此运行期高频热路径只需上报极小的整数 ID，彻底消除字符串拷贝开销；（2）<strong>无锁静态布尔快路径</strong>：<code>Init()</code> 成功注册后置位 <code>AclProfilingReporter::profRun = true</code>，<code>UnInit()</code> 时立即清零为 <code>false</code>，确保未开启剖析时所有 ACL 接口只需一次极低成本的分支预测即可直接跳过埋点；（3）通过 <code>deviceList_</code> 集合精准记录每一张正在剖析的卡，避免多卡作业中某一张卡停止剖析误杀其他卡的数据采集。</p>",
+        "code": "// 路径：cann-runtime/src/acl/aclrt_impl/toolchain/profiling_manager.cpp (L309-L393)\naclError RegisterType(const uint32_t index)\n{\n    const AclProfType type = static_cast<AclProfType>(index);\n    const auto iter = PROF_TYPE_TO_NAMES.find(type);           // 查表获取 aclrt*/aclmdlRI* 对应字符串名\n    if (iter != PROF_TYPE_TO_NAMES.cend()) {\n        // 初始化期一次性向 msprof 引擎注册 (Level, 整数枚举ID -> 名称字符串) 映射表\n        // 热路径上报时仅需写整数 ID，零字符串拷贝！\n        const auto ret = MsprofRegTypeInfo(MSPROF_REPORT_ACL_LEVEL, index, iter->second.c_str());\n        if (ret != MSPROF_ERROR_NONE) return ACL_ERROR_PROFILING_FAILURE;\n    }\n    return ACL_SUCCESS;\n}\n\naclError AclProfilingManager::Init()\n{\n    const std::lock_guard<std::mutex> lk(mutex_);\n    const aclError reg_ret = RegisterProfilingType();          // 批量注册全部 ACL 层剖析类型\n    if (reg_ret != 0) return reg_ret;\n    isProfiling_ = true;\n    AclProfilingReporter::profRun = true;                      // 开启热路径无锁静态快路径开关\n    return ACL_SUCCESS;\n}\n\naclError AclProfilingManager::UnInit()\n{\n    const std::lock_guard<std::mutex> lk(mutex_);\n    isProfiling_ = false;\n    AclProfilingReporter::profRun = false;                     // 瞬间关闭热路径，回归近零开销常态\n    return ACL_SUCCESS;\n}\n\naclError AclProfilingManager::AddDeviceList(const uint32_t *const deviceIdList, const uint32_t deviceNums)\n{\n    if (deviceNums == 0U) return ACL_SUCCESS;\n    ACL_REQUIRES_NOT_NULL(deviceIdList);\n    for (size_t devId = 0U; devId < deviceNums; devId++) {\n        if (deviceList_.count(deviceIdList[devId]) == 0U) {\n            (void)deviceList_.insert(deviceIdList[devId]);     // 记录活跃剖析卡号，支撑多卡独立启停\n        }\n    }\n    return ACL_SUCCESS;\n}"
+      },
+      {
+        "tab_label": "卡片 3 · 线程局部嵌套栈与双通道上报",
+        "title": "profiling_agent.cc：Runtime 层无锁嵌套栈、FlowCtrl 标签与双通道极简上报",
+        "file": "cann-runtime/src/runtime/core/src/common/profiling_agent.cc",
+        "lines": "L20-L24 & L346-L421",
+        "explain_html": "<p><strong>中文设计逻辑说明</strong>：为什么在 MindStudio Insight 的时间线中，我们不仅能精准区分普通发射（<code>KernelLaunch</code>）与硬件队列满槽反压（<code>KernelLaunchFlowCtrl</code>），还能在同一条异步拷贝条下直接看到传输字节数与 H2D/D2H 方向？这段 <code>profiling_agent.cc</code> 核心代码给出了标准答案：（1）文件顶部声明了 <code>thread_local std::vector&lt;ProfApiContext&gt; g_apiProfStack</code>，每个宿主线程各自独占一个预留 8 层深度的私有调用栈，彻底消除多线程高频埋点的锁争抢，同时支持 Runtime 内部嵌套调用不互相覆盖上下文；（2）<code>ReportProfApi</code> 实施<strong>双通道分级上报</strong>——先用极简定长结构 <code>MsprofApi</code> 上报接口类型与起止时间；若检测到本次调用带有内存拷贝数据量（<code>dataSize != 0</code>），再追加一条紧凑扩展记录 <code>MsprofReportCompactInfo</code>（<code>RT_PROFILE_TYPE_MEMCPY_INFO</code>）写入字节数与方向，且巧妙把时间戳设为 <code>entryTime + 1</code> 使其自动嵌套归属于该次 API 调用！</p>",
+        "code": "// 路径：cann-runtime/src/runtime/core/src/common/profiling_agent.cc (L20-L24 & L346-L421)\nnamespace {\nconstexpr size_t PROF_API_STACK_RESERVE_SIZE = 8U;\n// 每线程独占的无锁嵌套剖析栈：支持外层与内层 Runtime 调用递归压栈，彻底消除跨线程锁竞争\nthread_local std::vector<ProfApiContext> g_apiProfStack{};\nthread_local ProfApiContext g_fallbackProfApiContext{};\n}\n\nvoid ProfilingAgent::ReportProfApi(const uint32_t devId, RuntimeProfApiData &profApiData) const\n{\n    // 通道 1：上报标准定长 API 时间区间帧（含 FlowCtrl/Big/Huge 等精细细分类型）\n    MsprofApi apiInfo{};\n    apiInfo.level     = MSPROF_REPORT_RUNTIME_LEVEL;\n    apiInfo.type      = profApiData.profileType + RT_PROFILE_TYPE_API_BEGIN;\n    apiInfo.beginTime = profApiData.entryTime;\n    apiInfo.endTime   = profApiData.exitTime;\n    apiInfo.threadId  = profApiData.threadId;\n    if (MsprofReportApi(true, &apiInfo) != MSPROF_ERROR_NONE) {\n        return;\n    }\n\n    // 通道 2：若为异步/同步内存拷贝接口，额外追加紧凑信息帧上报字节大小、容量与拷贝方向\n    if (profApiData.dataSize != 0) {\n        MsprofCompactInfo compactInfo{};\n        compactInfo.level     = MSPROF_REPORT_RUNTIME_LEVEL;\n        compactInfo.type      = RT_PROFILE_TYPE_MEMCPY_INFO;\n        compactInfo.threadId  = profApiData.threadId;\n        compactInfo.timeStamp = profApiData.entryTime + 1;     // +1 技巧：保证紧凑帧严格嵌套于父 API 内\n        compactInfo.dataLen   = static_cast<uint32_t>(sizeof(RuntimeMemcpyInfo));\n        RtPtrToPtr<RuntimeMemcpyInfo *>(compactInfo.data.info)->dateSize  = profApiData.dataSize;\n        RtPtrToPtr<RuntimeMemcpyInfo *>(compactInfo.data.info)->maxSize   = profApiData.maxSize;\n        RtPtrToPtr<RuntimeMemcpyInfo *>(compactInfo.data.info)->direction = profApiData.memcpyDirection;\n        (void)MsprofReportCompactInfo(true, &compactInfo, static_cast<uint32_t>(sizeof(MsprofCompactInfo)));\n    }\n}\n\n// 嵌套入栈/出栈辅函数：首次使用时一次性 reserve(8) 避免热路径反复堆扩容\nProfApiContext *ProfilerPushProfApiContext(void)\n{\n    if (g_apiProfStack.capacity() == 0U) {\n        g_apiProfStack.reserve(PROF_API_STACK_RESERVE_SIZE);\n    }\n    g_apiProfStack.emplace_back();\n    return &g_apiProfStack.back();\n}"
+      }
+    ]
+  },
+  "quiz": {
+    "tf": [
+      {
+        "id": "tf1",
+        "k": "K1",
+        "pts": 2,
+        "text": "NVIDIA Nsight Systems（CUPTI）与华为昇腾开源 msprof 在测量设备侧算子耗时时，都必须在每个核函数的编译期插入大量软件时钟指令来统计执行时长，因此无法做到硬件无侵入打点。",
+        "ans": "F",
+        "ok": "精准击破误区！设备侧起止时刻由 GPU 硬件引擎（经 CUPTI Activity Buffer 汇总）与昇腾 Stars/HWTS 硬件调度器及 AIC PMU 硬件计数器直接记录，无需修改算子指令流！",
+        "bad": "错误！双方均通过芯片硬件时钟/调度引擎（Stars/HWTS）与硬件 PMU 计数器无侵入采点，不会向核函数指令流强插软件计时代码。"
+      },
+      {
+        "id": "tf2",
+        "k": "K2",
+        "pts": 2,
+        "text": "在昇腾开源 cann-runtime 中，Host 侧向设备下发任务时会额外上报一条 RT_PROFILE_TYPE_TASK_TRACK 紧凑记录，携带 deviceId、streamId、含 flipNum 防回绕的 taskId 以及 MIX_AIC/MIX_AIV 子类型，从而在时间线上将 Host 发射 API 与 Device 硬件执行精准连线。",
+        "ans": "T",
+        "ok": "原理与源码严丝合缝！这正是昇腾对标 CUPTI correlationId 的核心因果桥接机制。",
+        "bad": "错误！该陈述完全正确，与 profiler.cc 中 Profiler::ModifyTrackData 的真实实现一一对应。"
+      },
+      {
+        "id": "tf3",
+        "k": "K3",
+        "pts": 2,
+        "text": "做大模型推理性能优化时，最科学的工程次序是先用系统级全链路时间线（Nsight Systems / msprof）消灭 Host 发射墙、隐式同步与通信气泡，待设备算力泳道被重计算连续填满后，再下钻单算子微观剖析工具（NCU / AIC PMU）优化屋顶线。",
+        "ans": "T",
+        "ok": "顶级性能工程师的黄金铁律！系统级宏观气泡不除，优化单个热点核函数往往被更长的气泡吞噬而毫无整网收益。",
+        "bad": "错误！该陈述完全正确：必须先宏观抓全局时间线气泡，再微观下钻算子级硬件屋顶线。"
+      },
+      {
+        "id": "tf4",
+        "k": "K4",
+        "pts": 2,
+        "text": "在昇腾 msprof 时间线的 Runtime 泳道中观察到大量耗时的 KernelLaunchFlowCtrl 阻塞条，只要看到它就说明系统一定陷入了严重的 Host Bound（主机发射墙）瓶颈，必须优先优化 Python 下发速度。",
+        "ans": "F",
+        "ok": "躲过了全书最高频的误诊大坑！KernelLaunchFlowCtrl 意味着硬件 SQ 已被 Host 塞满而触发正常反压；若下方 Device 计算泳道 100% 满载，说明瓶颈在设备算力/访存而非 Host 发射！",
+        "bad": "错误！KernelLaunchFlowCtrl 恰恰说明 Host 发射速度超过了设备消费速度（SQ 满槽反压），此时若设备泳道满载，应优化设备算子而非 Host 发射！"
+      },
+      {
+        "id": "tf5",
+        "k": "K5",
+        "pts": 2,
+        "text": "在生产环境开启全链路剖析时，应当从进程启动第 0 步开始就一次性打开全量 Python 调用栈、全量算子形状、全量内存分配追踪以及最高密度硬件 PMU 指标，以获取最客观无失真的延迟基线。",
+        "ans": "F",
+        "ok": "深刻理解“观察者效应”！全量高侵入选项同时拉满会引入 30%~200% 额外 Host 与写盘开销，直接伪造出根本不存在的 Host Bound 假象，必须跳过预热期并按需分级裁剪！",
+        "bad": "错误！同时开启全量重型采样会引发严重的观察者效应扭曲真实时间线，生产剖析必须跳过预热期、动态限定短窗口并按需分级裁剪。"
+      },
+      {
+        "id": "tf6",
+        "k": "K6",
+        "pts": 2,
+        "text": "在 cann-runtime/src/acl/aclrt_impl/toolchain/profiling.cpp 中，当系统同时配置了环境变量剖析参数与 acl.json 中的 profiler 字段时，环境变量（ENV 模式）拥有更高优先级；若两者均未提供，则会退回 DYNA 动态监听模式而非报错退出。",
+        "ans": "T",
+        "ok": "源码细节精确到行！ENV > acl.json > DYNA 动态模式，确保生产进程随时能响应外部动态触发命令。",
+        "bad": "错误！该陈述与 HandleProfilingConfig 源码逻辑完全一致：优先检查环境变量，其次检查 acl.json，均空则以 MSPROF_CTRL_INIT_DYNA 待命。"
+      }
+    ],
+    "mc": [
+      {
+        "id": "mc1",
+        "k": "K1",
+        "pts": 3,
+        "multi": false,
+        "text": "关于 NVIDIA Nsight Systems（CUPTI）与华为昇腾开源 msprof 的组件职责对应关系，以下哪一组映射最为准确？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. NVTX ↔ MSTX（框架/业务语义区间标记）；CUPTI Callback + Activity Buffer ↔ ACL/Runtime 探针 + TaskTrack + Stars/HWTS 硬件打点；Nsight Compute ↔ AIC PMU 硬件指标组"
+          },
+          {
+            "v": "B",
+            "t": "B. NVTX ↔ AI Core 硬件计数器；CUPTI ↔ Ascend Docker Runtime；Nsight Compute ↔ npu-smi"
+          },
+          {
+            "v": "C",
+            "t": "C. CUPTI 仅支持静态离线模型，不支持动态图；msprof 仅支持 PyTorch 而不支持 AscendCL"
+          },
+          {
+            "v": "D",
+            "t": "D. Nsight Systems 只能采集 CPU 占用率，msprof 只能采集 HBM 容量"
+          }
+        ],
+        "ans": [
+          "A"
+        ],
+        "ok": "双壁映射严丝合缝！从业务语义标记、运行时回调/硬件打点到微观算子 PMU 逐一精准对齐。",
+        "bad": "解析：NVTX 对标 MSTX、CUPTI 异步采集链对标 msprof 分层上报+Stars/HWTS、NCU 微观算子分析对标 AIC PMU，故 A 正确。"
+      },
+      {
+        "id": "mc2",
+        "k": "K2",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】在 cann-runtime/src/runtime/core/src/profiler/profiler.cc 与 profiling_agent.cc 中，为了保证 Host 侧高频并发调用下因果关联零错误、零遗漏，源码采用了哪些关键机制？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 采用 thread_local 私有向量 g_apiProfStack 维护线程嵌套 API 调用栈，消除多线程全局锁竞态"
+          },
+          {
+            "v": "B",
+            "t": "B. 将 TaskTrack 或 MemcpyInfo 紧凑帧的时间戳设为父 API 入口时间加 1（entryTime + 1），严格锚定在父接口起止区间内"
+          },
+          {
+            "v": "C",
+            "t": "C. 对 16 位任务编号叠加翻转计数（flipNum）防高频下发回绕，并对静态模型/捕获流置 agingFlag = false 防止剖析启停丢失元数据"
+          },
+          {
+            "v": "D",
+            "t": "D. 每下发一个算子强制调用一次全卡 DeviceSynchronize 等待该算子执行完毕后再发下一个，以省去时间戳对齐"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "全部命中开源源码核心精髓！D 选项强行同步会让所有异步流水线性能暴跌数十倍，绝不可能采用。",
+        "bad": "解析：正确选项 A、B、C。剖析系统绝不允许通过每核强同步来消除异步性，否则彻底破坏被测系统行为（D 错）。"
+      },
+      {
+        "id": "mc3",
+        "k": "K3",
+        "pts": 3,
+        "multi": false,
+        "text": "在昇腾 msprof 微观算子剖析报告中，观察到某自定义算子执行期间硬件计数器显示 MTE2（外部 HBM 读入片上缓存流水）占比高达 88%，而 Cube 与 Vector 计算流水活跃占比均不足 15%。该算子的核心瓶颈与首要优化方向是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 属于典型的算力受限（Compute Bound），应立即把所有矩阵运算改回 FP64 双精度"
+          },
+          {
+            "v": "B",
+            "t": "B. 属于典型的访存受限（Memory Bound），应优先优化 Tiling 分块复用片上 UB/L1 缓存、或将相邻逐元素算子融合以减少中间结果往返 HBM"
+          },
+          {
+            "v": "C",
+            "t": "C. 属于典型的 Host Bound 发射墙，应把 Python 解释器升级到最新版本"
+          },
+          {
+            "v": "D",
+            "t": "D. 属于典型的 HCCS 跨卡链路故障，应立即更换服务器光模块"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "达芬奇流水线诊断精准无比！MTE2 跑满而 Cube/Vector 干等数据，就是教科书级的 Memory Bound（外部搬运卡死计算），必用算子融合与 Tiling 提升片上数据复用率。",
+        "bad": "解析：MTE2 负责外部 HBM 搬入片上缓存，其占比极高而计算流水低表明算子严重受限于访存带宽（Memory Bound），应通过融合与 Tiling 优化访存复用，选 B。"
+      },
+      {
+        "id": "mc4",
+        "k": "K4",
+        "pts": 3,
+        "multi": false,
+        "text": "你在检查一份 8 卡大模型训练的全链路时间线时发现：所有卡的 Host 发射泳道都很轻松、无 StreamSync 异常点，但 Rank 0~6 在完成前向与反向重计算后，全部在 HCCL AllReduce 通信泳道上干等了长达 18 ms，唯独 Rank 7 的反向计算比其他卡晚 18 ms 才结束并进入 AllReduce。此现象的最准确诊断是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 全局 8 张卡同时爆发了 Host Bound 发射墙"
+          },
+          {
+            "v": "B",
+            "t": "B. 典型的慢卡（Straggler）通信拖尾气泡，7 张健康卡的 18 ms 通信耗时其实主要是在等 Rank 7 到达同步点，应优先排查 Rank 7 是否存在降频、数据加载阻塞或 CPU 抢占"
+          },
+          {
+            "v": "C",
+            "t": "C. 说明 8 张卡之间的 HCCS 物理链路已经彻底断开"
+          },
+          {
+            "v": "D",
+            "t": "D. 说明应该把 Batch Size 再扩大 8 倍以消除等待"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "千卡训练调优王牌直觉！集合通信中“表象是 AllReduce 很慢，真相往往是某张慢卡迟到导致全员干等”，务必先跨 Rank 垂直对齐抓出掉队的 Rank 7！",
+        "bad": "解析：Rank 0~6 的长 AllReduce 时间实质是等待掉队的 Rank 7，属于典型慢卡拖尾（Straggler）气泡，应优先定位 Rank 7 变慢的根因，选 B。"
+      },
+      {
+        "id": "mc5",
+        "k": "K5",
+        "pts": 3,
+        "multi": true,
+        "text": "【多选】为了在生产级大模型推理/训练集群中将性能剖析工具自身的“观察者效应”压到最低，以下哪些做法符合开源 msprof 与 Nsight Systems 的最佳实践？",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 利用 profiling_manager.cpp 中的静态布尔开关（profRun）与动态监听模式（DYNA），在未采样期间保持近零开销，仅对稳态的 2~3 个 Step 动态触发开启和关闭"
+          },
+          {
+            "v": "B",
+            "t": "B. 在 profiling_manager.cpp 初始化期一次性将整数枚举 ID 注册为接口名称，避免在热路径高频发射中反复构造与拷贝 API 字符串"
+          },
+          {
+            "v": "C",
+            "t": "C. 分阶段分层级采样：先用轻量级别（Level0/仅基本时间线）排查宏观气泡，再针对 Top 热点算子单独开启 AIC PMU 或 NCU"
+          },
+          {
+            "v": "D",
+            "t": "D. 永远开启最高侵入级别的全量 Python 堆栈回溯与每微秒系统采样，连续录制 24 小时不间断落盘"
+          }
+        ],
+        "ans": [
+          "A",
+          "B",
+          "C"
+        ],
+        "ok": "三策齐备，滴水不漏！A（动态短窗+快路径）、B（冷热分离整数 ID 注册）、C（先宏后微分级裁剪）完美压制观察者效应；D 会直接把生产集群写盘打爆并严重扭曲时延。",
+        "bad": "解析：正确选项 A、B、C。全量重采样持续 24 小时落盘会引发严重性能劣化与存储爆炸（D 错）。"
+      },
+      {
+        "id": "mc6",
+        "k": "K6",
+        "pts": 3,
+        "multi": false,
+        "text": "在 cann-runtime/src/acl/aclrt_impl/toolchain/profiling.cpp 的 ProfInnerStop 函数中，收到针对某张卡的 STOP_PROFILING 控制指令后，代码并不会立刻无条件调用 AclProfilingManager::UnInit() 关闭全局剖析器，而是先执行 RemoveDeviceList 再判断 IsDeviceListEmpty()。这样设计的深层原因是：",
+        "opts": [
+          {
+            "v": "A",
+            "t": "A. 故意泄露剖析管理器内存以便下次快速重启"
+          },
+          {
+            "v": "B",
+            "t": "B. 同一进程可能同时管理多张 NPU 卡分别开启和停止剖析，必须等到所有活跃剖析卡全部停止、设备集合清空后才安全关闭全局静态开关 profRun，防止一张卡停采误杀同进程其他卡的采样数据"
+          },
+          {
+            "v": "C",
+            "t": "C. 因为 UnInit() 函数本身尚未实现，只能等待列表为空"
+          },
+          {
+            "v": "D",
+            "t": "D. 为了强迫进程在退出前把全部 HBM 权重转存到磁盘"
+          }
+        ],
+        "ans": [
+          "B"
+        ],
+        "ok": "并发与多卡生命周期思维极其严密！单进程多卡场景下，全局单例状态机的关闭必须以活跃设备引用集合归零为前提。",
+        "bad": "解析：AclProfilingManager 是进程内单例，维护 deviceList_ 记录所有正在剖析的卡号，仅当全部卡停止剖析（IsDeviceListEmpty）时才调用 UnInit 关停全局开关，选 B。"
+      }
+    ],
+    "fill": [
+      {
+        "id": "fl1",
+        "k": "K1",
+        "pts": 4,
+        "prompt": "NVIDIA 全链路系统级时间线剖析工具是 ______ （底层依赖 CUPTI 的回调接口与异步 ______ 缓冲区），华为昇腾开源体系与之对标的剖析引擎是 msprof（可视化协同 MindStudio Insight）。",
+        "blanks": [
+          {
+            "ph": "空1：NVIDIA 系统级时间线工具名",
+            "std": "Nsight Systems（nsys）",
+            "accept": [
+              "Nsight Systems",
+              "nsys",
+              "Nsys",
+              "Nsight System"
+            ]
+          },
+          {
+            "ph": "空2：CUPTI 异步缓冲机制英文名",
+            "std": "Activity（Activity Buffer）",
+            "accept": [
+              "Activity",
+              "Activity Buffer",
+              "activity",
+              "活动"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl2",
+        "k": "K2",
+        "pts": 4,
+        "prompt": "为打通 Host 异步发射与 Device 延迟执行之间的因果连线，NVIDIA CUPTI 使用进程内唯一递增的 ______ 编号；昇腾开源 msprof 则在 Runtime 层上报 ______ 紧凑关联帧，绑定设备号、流号与含翻转计数的任务号。",
+        "blanks": [
+          {
+            "ph": "空1：CUPTI 关联编号英文名",
+            "std": "correlationId",
+            "accept": [
+              "correlationId",
+              "correlation_id",
+              "Correlation ID",
+              "CorrelationId",
+              "关联ID",
+              "关联编号"
+            ]
+          },
+          {
+            "ph": "空2：昇腾任务追踪关联帧名称",
+            "std": "TaskTrack（RT_PROFILE_TYPE_TASK_TRACK）",
+            "accept": [
+              "TaskTrack",
+              "task_track",
+              "RT_PROFILE_TYPE_TASK_TRACK",
+              "MsprofRuntimeTrack",
+              "Task Track"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl3",
+        "k": "K3",
+        "pts": 4,
+        "prompt": "在端到端四段式时延模型中，任务压入硬件提交队列到真正开始在计算核心执行的间隔称为队列排队耗时（T_queue）；若要下钻微观算子分析达芬奇片上 Cube/Vector/MTE 流水线瓶颈，则需开启硬件 ______ 计数器（对标 NVIDIA 的 ______ 工具）。",
+        "blanks": [
+          {
+            "ph": "空1：性能监控单元简称",
+            "std": "PMU（AIC PMU）",
+            "accept": [
+              "PMU",
+              "AIC PMU",
+              "pmu",
+              "硬件计数器"
+            ]
+          },
+          {
+            "ph": "空2：NVIDIA 微观单算子剖析工具名",
+            "std": "Nsight Compute（NCU）",
+            "accept": [
+              "Nsight Compute",
+              "NCU",
+              "ncu"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl4",
+        "k": "K4",
+        "pts": 4,
+        "prompt": "在全链路时间线上，若 Host 泳道挤满、SQ 排队耗时近乎为零且 Device 泳道布满大段空洞，可定界为 ______ 发射墙气泡；若 Runtime 泳道出现大量 ______ 耗时条但下方 Device 算力 100% 满载，则属于 SQ 满槽的正常反压信号而非发射墙。",
+        "blanks": [
+          {
+            "ph": "空1：主机发射瓶颈英文术语",
+            "std": "Host Bound",
+            "accept": [
+              "Host Bound",
+              "HostBound",
+              "host bound",
+              "主机发射墙",
+              "CPU Bound"
+            ]
+          },
+          {
+            "ph": "空2：昇腾发射流控剖析事件名",
+            "std": "KernelLaunchFlowCtrl（FlowCtrl）",
+            "accept": [
+              "KernelLaunchFlowCtrl",
+              "FlowCtrl",
+              "MemcpyAsyncFlowCtrl",
+              "流控",
+              "Flow Ctrl"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl5",
+        "k": "K5",
+        "pts": 4,
+        "prompt": "在开源 profiling_manager.cpp 中，未开启剖析时所有 ACL 热路径接口通过读取静态布尔变量 ______ 迅速跳过以实现近零开销；在 profiler.cc 中，针对绑定静态模型/图的流会将 TaskTrack 的老化标志（ ______ ）置为 false，防止中途开启剖析丢失图内算子追踪。",
+        "blanks": [
+          {
+            "ph": "空1：静态快路径开关变量名",
+            "std": "profRun",
+            "accept": [
+              "profRun",
+              "AclProfilingReporter::profRun"
+            ]
+          },
+          {
+            "ph": "空2：老化标志变量名",
+            "std": "agingFlag",
+            "accept": [
+              "agingFlag",
+              "aging_flag",
+              "老化标志"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "fl6",
+        "k": "K6",
+        "pts": 4,
+        "prompt": "在 profiling_agent.cc 中，为避免多线程高频接口埋点竞争全局锁并支持递归嵌套调用，运行时使用了带有 ______ 修饰的线程私有调用栈 g_apiProfStack；在上报 CompactInfo 时将时间戳设为 ______ 以保证其严格嵌套于父 API 时间区间内部。",
+        "blanks": [
+          {
+            "ph": "空1：C++ 线程局部存储关键字",
+            "std": "thread_local",
+            "accept": [
+              "thread_local",
+              "threadlocal",
+              "TLS",
+              "线程局部"
+            ]
+          },
+          {
+            "ph": "空2：父 API 入口时间偏移表达式",
+            "std": "entryTime + 1",
+            "accept": [
+              "entryTime + 1",
+              "entryTime+1",
+              "beginTime+1",
+              "beginTime + 1"
+            ]
+          }
+        ]
+      }
+    ],
+    "essay": [
+      {
+        "id": "es1",
+        "ks": [
+          "K1",
+          "K2"
+        ],
+        "pts": 10,
+        "title": "双壁架构纵深剖析：Nsight Systems/CUPTI 与昇腾开源 msprof 如何打通异步因果追踪？",
+        "prompt": "在异构计算中，Host 异步发射一个算子与芯片真正执行该算子往往相隔数毫秒且分属两个独立硬件时钟域。请你系统阐述：（1）NVIDIA Nsight Systems（CUPTI）与华为昇腾开源 msprof 在 Host 采集、异步汇流与 Device 硬件打点三层架构上的对照关系；（2）两者分别如何实现“精确因果连线（防同名算子与任务号回绕混淆）”与“跨时钟域对齐”？",
+        "demo": "1. 三层架构精准对照：\n   - Host 侧语义与接口埋点：NVIDIA 使用 NVTX 标注框架语义 + CUPTI Callback API 同步拦截 CUDA 调用；昇腾使用 MSTX 标注高层语义 + ACL 层与 Runtime 层双级注册表及无锁 thread_local 嵌套栈记录调用起止时间。\n   - 异步缓冲与桥接：NVIDIA 通过 CUPTI Activity Buffer 异步环形刷盘降低主线程阻塞；昇腾通过定长 MsprofReportApi 与紧凑扩展帧 MsprofReportCompactInfo（TaskTrack/MemcpyInfo）双通道轻量上报。\n   - Device 硬件无侵入打点：NVIDIA 依赖 GPU 硬件引擎时间戳与 Nsight Compute（NCU）SM 硬件计数器；昇腾依赖 Stars/HWTS 硬件调度器直接写出 SQ 派发/执行/完工时间戳，并由 AIC PMU 无侵入采集 Cube/Vector/MTE 流水线计数器。\n2. 因果关联与跨时钟域对齐机理：\n   - 因果连线：CUPTI 在发射回调时签发进程内唯一递增的 64 位 correlationId，同时打在 Host API 帧与 Device 活动帧上实现精准合并；昇腾开源 msprof 通过 TaskTrack 紧凑帧绑定 (deviceId, streamId, taskId) 三元组、附加翻转计数 flipNum 防止 16 位任务号高频回绕冲突，并巧妙将 TaskTrack 时间戳置为父 API entryTime + 1 以严密嵌套归属到对应调用栈。\n   - 时钟对齐：双方均在剖析启停与心跳周期同步采样主机单调时钟与芯片硬件计数时钟（如 MsprofSysCycleTime 与设备计数寄存器），通过线性拟合消除晶振偏移与频率漂移，从而精确算得微秒级 SQ 排队等待耗时 T_queue。",
+        "rubric": [
+          {
+            "id": "r1_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "完整对照双方在 Host 埋点、异步汇流与 Device 硬件打点（含 NVTX/MSTX、NCU/AIC PMU）的三层架构（3分）"
+          },
+          {
+            "id": "r1_2",
+            "k": "K2",
+            "pts": 3,
+            "label": "准确阐明 CUPTI correlationId 与昇腾 TaskTrack 三元组（deviceId/streamId/taskId + flipNum 防回绕）的因果关联机制（3分）"
+          },
+          {
+            "id": "r1_3",
+            "k": "K2",
+            "pts": 2,
+            "label": "点出昇腾利用 thread_local 嵌套栈及 entryTime+1 确保紧凑帧精准锚定父 API 区间的源码细节（2分）"
+          },
+          {
+            "id": "r1_4",
+            "k": "K2",
+            "pts": 2,
+            "label": "讲清双时钟域周期采样拟合校准（消除偏移与漂移）以准确还原 T_queue 的原理（2分）"
+          }
+        ]
+      },
+      {
+        "id": "es2",
+        "ks": [
+          "K4",
+          "K3"
+        ],
+        "pts": 12,
+        "title": "全链路波形急诊室：三大真实生产性能故障的一图定界与根治处方",
+        "prompt": "你在调优一套昇腾 910B 大模型训推系统时，通过 msprof 抓到了三个不同场景的典型时间线切片：\n• 切片 A（在线推理 Decode 阶段）：Host Python 与 ACL 发射泳道连续满载，SQ 排队耗时约 2 μs，AIC/AIV 计算泳道每跑 15 μs 就出现 70 μs 空白断层；\n• 切片 B（长上下文 Prefill 阶段）：Runtime 泳道出现大片长达 2 ms 的 KernelLaunchFlowCtrl 耗时条，但下方 AIC 计算泳道 100% 密不透风满载，且 AIC PMU 显示 MTE2 搬运流水占比 85%、Cube 活跃仅 20%；\n• 切片 C（8 卡训练迭代）：Host 泳道突然出现一条 12 ms 的 StreamSynchronize 伴随小段 D2H 拷贝，设备算力在后半段瞬间掉零；紧接着 8 卡 AllReduce 阶段，Rank 0~6 耗时 25 ms 而 Rank 3 仅耗时 4 ms。\n请逐一给出切片 A、B、C 的精准瓶颈定界、排雷误区说明与具体工程根治方案。",
+        "demo": "1. 切片 A 定界与根治（Host Bound 发射墙）：\n   - 瓶颈定界：典型的 Host Bound（主机发射墙）。Host 满载、SQ 排队趋零、Device 大量 70 μs 空洞证明设备严重“吃不饱”，约 82% 算力浪费在等指令。\n   - 避坑与根治：切忌盲目优化单核计算；应立刻启用 ACLGraph（静态图/UpdatableGraph 或 Breakable 分段捕获）将逐核发射收敛为单次整图重放，叠加小算子融合、torch_npu 异步队列与宿主 CPU 亲和绑核。\n2. 切片 B 定界与根治（健康 SQ 反压下的设备 Memory Bound）：\n   - 瓶颈定界：绝不要被 2 ms 的 KernelLaunchFlowCtrl 迷惑而误判为 Host Bound！下方 AIC 泳道 100% 满载证明 Host 已彻底喂饱硬件 SQ，FlowCtrl 只是正常满槽反压；结合 AIC PMU（MTE2 占 85%、Cube 仅 20%），真正瓶颈是设备侧单算子访存受限（Memory Bound）。\n   - 根治方案：下钻热点算子优化 Tiling 分块提升片上 UB/L1 缓存复用率，将相邻逐元素算子融合（如 FlashAttention / Fused RMSNorm+RoPE）减少中间结果往返 HBM，或优化内存布局消除非连续访存。\n3. 切片 C 定界与根治（隐式同步阻塞 ＋ 慢卡通信拖尾双重并发）：\n   - 瓶颈一（隐式同步气泡）：12 ms 的 StreamSynchronize + D2H 拷贝打断了异步发射流水导致设备排空；需查明并移除训练步内的标量 .item()/.cpu() 打印或同步日志统计，改为异步收集或每 N 步低频聚合。\n   - 瓶颈二（慢卡 Straggler 拖尾）：AllReduce 中 Rank 3 仅耗时 4 ms 而其余 7 卡耗 25 ms，说明 **Rank 3 才是晚到 21 ms 的慢卡**（其余 7 卡早到干等了 21 ms 才在最后 4 ms 一起完成真正通信）！应优先排查 Rank 3 宿主机是否发生过热降频、DataLoader 卡顿、CPU 抢占或跨 NUMA 拓扑异常。",
+        "rubric": [
+          {
+            "id": "r2_1",
+            "k": "K4",
+            "pts": 4,
+            "label": "切片 A 准确判定 Host Bound 发射墙，并给出 ACLGraph 整图重放、算子融合与异步/绑核根治方案（4分）"
+          },
+          {
+            "id": "r2_2",
+            "k": "K3",
+            "pts": 4,
+            "label": "切片 B 成功识破 FlowCtrl 正常反压陷阱，并凭 MTE2=85% 准确判定设备 Memory Bound 给出 Tiling/融合优化方案（4分）"
+          },
+          {
+            "id": "r2_3",
+            "k": "K4",
+            "pts": 2,
+            "label": "切片 C 第一部分准确揪出 StreamSynchronize+D2H 隐式同步气泡并给出消除异步化方案（2分）"
+          },
+          {
+            "id": "r2_4",
+            "k": "K4",
+            "pts": 2,
+            "label": "切片 C 第二部分精准反向识别耗时最短（4 ms）的 Rank 3 才是晚到拖尾的真慢卡，并给出排查方向（2分）"
+          }
+        ]
+      },
+      {
+        "id": "es3",
+        "ks": [
+          "K5",
+          "K6"
+        ],
+        "pts": 12,
+        "title": "生产级低开销剖析设计：深度拆解 cann-runtime 消除“观察者效应”的五大工程手段",
+        "prompt": "某千亿大模型线上推理服务要求“常驻性能剖析能力以便随时抓包排查偶发抖动，但平时未抓取期间额外延迟损耗必须严格低于 0.5%，抓包期间不能导致线上服务超时，且必须能看清 ACLGraph 静态图内部子算子执行耗时”。请严格结合 profiling.cpp、profiling_manager.cpp、profiling_agent.cc 与 profiler.cc 开源源码，系统阐明昇腾 msprof 实现上述苛刻生产目标的五大核心源码设计。",
+        "demo": "1. 静态布尔无锁快路径（profiling_manager.cpp）：\n   - AclProfilingReporter::profRun 为全局静态布尔开关；平时关闭为 false 时，热路径 API 仅做一次 CPU 分支预测极易命中的布尔判断即可跳过全部剖析逻辑，损耗远低于 0.1%，满足线上常驻零感知。\n2. 三级配置与热启停状态机（profiling.cpp）：\n   - 无静态配置时通过 MSPROF_CTRL_INIT_DYNA 进入动态待命模式；线上偶发抖动时由外部下发 START_PROFILING / STOP_PROFILING 控制帧按需拉起短窗口（如 2~3 秒）采样，无需重启服务；多卡共享进程通过 deviceList_ 集合引用管理防止单卡停止误伤其他卡。\n3. 冷热分离的整数 ID 枚举注册表（profiling_manager.cpp & profiling_agent.cc）：\n   - 启动初始化阶段一次性通过 MsprofRegTypeInfo 完成数百个 ACL/Runtime 接口与硬件任务类型的 (整数 ID → 字符串名称) 字典注册；高频热路径仅上报极简定长整数与时间戳，零动态字符串分配与拷贝。\n4. 线程局部无锁嵌套栈与紧凑双通道（profiling_agent.cc）：\n   - 使用 thread_local std::vector<ProfApiContext> g_apiProfStack（预留 8 层容量避免热路径堆扩容）彻底消灭多线程全局锁争抢；常规接口仅报定长 MsprofApi，仅在拷贝等特定场景按需追加紧凑 CompactInfo 帧，最大程度压缩带宽与落盘体积。\n5. 静态图/模型任务非老化缓存与补报（profiler.cc）：\n   - ACLGraph 或静态模型通常在服务初始化期就已完成捕获/构图，若到服务运行半小时后才动态开启剖析，普通老化任务追踪信息早已被丢弃；profiler.cc 对绑定模型的流将 TaskTrack 置为 agingFlag = false（不老化）并缓存捕获任务 ID，确保动态开启剖析后仍能精准还原静态图内部每一个子算子的完整时间线！",
+        "rubric": [
+          {
+            "id": "r3_1",
+            "k": "K5",
+            "pts": 2,
+            "label": "准确指出静态布尔快路径 profRun 实现未采样态近零开销（2分）"
+          },
+          {
+            "id": "r3_2",
+            "k": "K6",
+            "pts": 3,
+            "label": "阐明 DYNA 动态待命模式、START/STOP_PROFILING 热启停及 deviceList_ 多卡安全保护机制（3分）"
+          },
+          {
+            "id": "r3_3",
+            "k": "K6",
+            "pts": 2,
+            "label": "说明初始化期一次性整数 ID 注册表（冷热分离）消灭热路径字符串拷贝（2分）"
+          },
+          {
+            "id": "r3_4",
+            "k": "K6",
+            "pts": 2,
+            "label": "说明 thread_local 嵌套栈（预留容量无锁）与按需紧凑双通道上报压缩采集开销（2分）"
+          },
+          {
+            "id": "r3_5",
+            "k": "K5",
+            "pts": 3,
+            "label": "精准点出静态图/模型任务设置 agingFlag=false 与缓存捕获任务 ID，解决动态启停剖析看清图内子算子的核心难题（3分）"
+          }
+        ]
+      },
+      {
+        "id": "es4",
+        "ks": [
+          "K3",
+          "K1",
+          "K5"
+        ],
+        "pts": 12,
+        "title": "跨平台性能剖析闭环实战：设计一套兼容 NVIDIA 与昇腾双集群的自动化性能诊断 SOP",
+        "prompt": "你所在的 AI 基础设施团队同时维护 NVIDIA H100 集群与华为昇腾 910B/910C 集群，请制定一套跨平台统一的“大模型训练与推理四步标准化性能剖析 SOP”，明确每一步在双平台分别调用的核心工具/采集层级、定量判定阈值或波形指标，以及如何防范最常见的三类剖析失真陷阱。",
+        "demo": "1. 四步跨平台统一性能诊断 SOP：\n   - 第一步（轻量宏观基线采集）：跳过前 2~5 步编译/缓存预热，动态截取稳态 2~3 个迭代步。NVIDIA 端采用 nsys（开启 NVTX + CUDA API + OS Runtime，关闭高频采样）；昇腾端采用 msprof Level0/Level1（开启 MSTX + ACL/Runtime + TaskTrack + Stars/HWTS，暂不开重型 Python 堆栈）。\n   - 第二步（四段式时延与气泡分类定界）：对齐 Host、Queue、Compute 与 Comm 四泳道，计算设备算力有效占空比与各气泡占比：① Host 满 + T_queue≈0 + Device 空洞 → 判定 Host Bound，走 CUDA Graph / ACLGraph 与算子融合；② 出现长 StreamSync/H2D 阻塞 → 摘除同步点与改锁页异步拷贝；③ 跨 Rank 通信泳道长短不一 → 锁定耗时最短的迟到慢卡排查硬件/拓扑/数据加载；④ 出现 FlowCtrl 且设备 100% 满载 → 确认宏观达标，进入第三步。\n   - 第三步（微观热点算子屋顶线剖析）：锁定累计耗时排名前 3~5 的热点核函数，NVIDIA 端切入 Nsight Compute（NCU）检查 Roofline、L1/L2 命中率与 Warp 停顿原因；昇腾端切入 msprof AIC PMU 指标组检查 Cube/Vector/MTE1/MTE2/MTE3 流水占比，区分 Memory Bound（优 Tiling 与算子融合）与 Compute Bound（优低比特/算法稀疏）。\n   - 第四步（单变量改造与回归验收）：每次仅上线一项改造并在完全相同的短窗口参数下复测，核验气泡占比、步时与 MFU 真实增益。\n2. 必须防范的三类剖析失真陷阱：\n   - 陷阱一（冷启动污染）：把首次 JIT 编译、算子二进制加载或内存池扩张纳入剖析窗口，导致均值严重虚高；\n   - 陷阱二（观察者效应）：同时拉满全量 Python 栈、内存追踪与重型 PMU 导致 Host 变慢 50%+，人为造出假 Host Bound；\n   - 陷阱三（静态图黑盒与慢卡误判）：剖析 Graph 时未开启节点级追踪/非老化缓存导致看不清内部子算子；在 AllReduce 中误把耗时最长的早到健康卡当成慢卡。",
+        "rubric": [
+          {
+            "id": "r4_1",
+            "k": "K1",
+            "pts": 3,
+            "label": "四步 SOP 中准确对齐双平台工具链（nsys/NVTX/NCU vs msprof/MSTX/MindStudio Insight/AIC PMU）与分级参数（3分）"
+          },
+          {
+            "id": "r4_2",
+            "k": "K3",
+            "pts": 3,
+            "label": "清晰构建四泳道气泡定界逻辑（含 Host Bound、同步气泡、慢卡与 FlowCtrl 满载转微观）的定量判定闭环（3分）"
+          },
+          {
+            "id": "r4_3",
+            "k": "K3",
+            "pts": 3,
+            "label": "讲清微观屋顶线下钻中 NCU Warp 停顿 vs 昇腾 Cube/Vector/MTE 流水占比的针对性优化动作（3分）"
+          },
+          {
+            "id": "r4_4",
+            "k": "K5",
+            "pts": 3,
+            "label": "完整列举并化解冷启动污染、观察者效应及静态图黑盒/慢卡反向误判三大高频剖析陷阱（3分）"
+          }
+        ]
+      }
+    ]
+  },
+  "solutions": [
+    {
+      "title": "专题一：双壁控制面与异步因果关联机理（覆盖 Q1、Q2、Q7、Q8、Q13、Q14、Q19）",
+      "svg": "<svg viewBox=\"0 0 880 235\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"219\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解一】异步因果追踪双轨机制：CUPTI correlationId vs 昇腾 TaskTrack 三元组</text>\n\n  <rect x=\"26\" y=\"54\" width=\"406\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.6\"/>\n  <text x=\"229\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">NVIDIA CUPTI 因果关联链</text>\n  <text x=\"44\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 入口回调：拦截 cudaLaunchKernel 签发 correlationId</text>\n  <text x=\"44\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 异步落盘：Activity Buffer 记录 GPU 侧 Kernel 活动帧</text>\n  <text x=\"44\" y=\"152\" font-size=\"12\" fill=\"var(--primary)\">• 精准连线：Host API 帧与 Device 帧凭 correlationId 合并</text>\n  <text x=\"44\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 时间对齐：定期采样 Host TSC 与 GPU 全局时钟做线性校准</text>\n  <text x=\"44\" y=\"196\" font-size=\"12\" font-weight=\"600\" fill=\"var(--success)\">• 业务语义：叠加 NVTX 区间标记定位具体模型层</text>\n\n  <rect x=\"448\" y=\"54\" width=\"406\" height=\"152\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.6\"/>\n  <text x=\"651\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">昇腾开源 msprof 因果关联链</text>\n  <text x=\"466\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 嵌套栈：g_apiProfStack 追踪 ACL 层 → Runtime 层调用</text>\n  <text x=\"466\" y=\"128\" font-size=\"12\" fill=\"var(--foreground)\">• 桥接帧：CompactInfo(TASK_TRACK) 写 dev/stream/taskId</text>\n  <text x=\"466\" y=\"152\" font-size=\"12\" fill=\"var(--success)\">• 防回绕与嵌套：含 flipNum 翻转计数，时间戳=entryTime+1</text>\n  <text x=\"466\" y=\"176\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 硬件对齐：与 Stars/HWTS 硬件打点拼接算出 T_queue / T_exec</text>\n  <text x=\"466\" y=\"196\" font-size=\"12\" font-weight=\"600\" fill=\"var(--primary)\">• 静态图守护：模型流置 agingFlag=false 并缓存捕获任务 ID</text>\n</svg>",
+      "svg_caption": "图解一：NVIDIA CUPTI correlationId 与昇腾开源 msprof TaskTrack 异步因果追踪双轨全景",
+      "body_html": "<p><strong>打通异步黑盒的两把核心钥匙</strong>：</p><ul><li><strong>工具链精准对标（Q1 错、Q7 选 A、Q13 填 Nsight Systems / Activity）</strong>：NVIDIA 的 <code>NVTX + CUPTI Callback/Activity Buffer + NCU</code> 与昇腾的 <code>MSTX + ACL/Runtime 探针 + TaskTrack + Stars/HWTS + AIC PMU</code> 形成高度对称的剖析双壁，二者设备侧均依靠硬件无侵入打点而非核内插桩。</li><li><strong>因果连线与防回绕（Q2 对、Q8 选 ABC、Q14 填 correlationId / TaskTrack、Q19 解答）</strong>：CUPTI 靠全局唯一递增的 <code>correlationId</code>；昇腾靠 <code>TaskTrack</code> 紧凑帧绑定 <code>(deviceId, streamId, taskId+flipNum)</code>，并巧妙利用 <code>thread_local</code> 嵌套栈和 <code>entryTime + 1</code> 锚定父 API 时间区间！</li></ul>"
+    },
+    {
+      "title": "专题二：四大性能气泡波形指纹与宏微协同调优（覆盖 Q3、Q4、Q9、Q10、Q15、Q16、Q20）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解二】四大性能瓶颈“看图识态”快速定界速查表</text>\n\n  <rect x=\"24\" y=\"54\" width=\"198\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"123\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">1. Host Bound（发射墙）</text>\n  <text x=\"38\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• Host 挤满、设备空洞多</text>\n  <text x=\"38\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• T_queue ≈ 0，SQ 常空</text>\n  <text x=\"38\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• 药方：ACLGraph / CUDA</text>\n  <text x=\"38\" y=\"168\" font-size=\"12\" fill=\"var(--success)\">  Graph、算子融合、去 GIL</text>\n  <text x=\"38\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• Decode 阶段头号元凶</text>\n\n  <rect x=\"234\" y=\"54\" width=\"198\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--error)\" stroke-width=\"1.5\"/>\n  <text x=\"333\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--error)\">2. 隐式同步阻塞气泡</text>\n  <text x=\"248\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• Host 长条 StreamSync</text>\n  <text x=\"248\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 设备排空后出现大断崖</text>\n  <text x=\"248\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• 药方：消除 .item()/.cpu()</text>\n  <text x=\"248\" y=\"168\" font-size=\"12\" fill=\"var(--success)\">  改锁页内存异步 D2H</text>\n  <text x=\"248\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 极易潜伏于日志/动态控流</text>\n\n  <rect x=\"444\" y=\"54\" width=\"198\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"543\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">3. FlowCtrl 满槽反压</text>\n  <text x=\"458\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 出现 KernelLaunchFlowCtrl</text>\n  <text x=\"458\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 但设备泳道 100% 满载</text>\n  <text x=\"458\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• 结论：Host 喂饱了设备！</text>\n  <text x=\"458\" y=\"168\" font-size=\"12\" fill=\"var(--success)\">  应下钻 PMU/NCU 优算子</text>\n  <text x=\"458\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 莫把正常反压误判为发射墙</text>\n\n  <rect x=\"654\" y=\"54\" width=\"202\" height=\"148\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"755\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">4. 通信慢卡与未重叠</text>\n  <text x=\"668\" y=\"102\" font-size=\"12\" fill=\"var(--foreground)\">• 算力泳道苦等 AllReduce</text>\n  <text x=\"668\" y=\"124\" font-size=\"12\" fill=\"var(--foreground)\">• 跨卡对比某 Rank 迟到</text>\n  <text x=\"668\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• 药方：查慢卡降频/拓扑，</text>\n  <text x=\"668\" y=\"168\" font-size=\"12\" fill=\"var(--success)\">  用流级核限/GreenCtx 重叠</text>\n  <text x=\"668\" y=\"190\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 千卡集群 MFU 最大杀手</text>\n</svg>",
+      "svg_caption": "图解二：Host Bound、隐式同步、FlowCtrl 正常反压与慢卡通信拖尾四大波形指纹速查矩阵",
+      "body_html": "<p><strong>考场必杀排雷三原则</strong>：</p><ul><li><strong>识破 FlowCtrl 假警报（Q4 错、Q16 填 Host Bound / KernelLaunchFlowCtrl）</strong>：看到 <code>KernelLaunchFlowCtrl</code> 耗时条先看下方 Device 计算泳道！如果 Device 100% 满载，证明 Host 已经喂饱硬件 SQ，这是极其健康的反压信号，绝非 Host Bound！</li><li><strong>反向锁定真慢卡（Q10 选 B、Q20 切片 C）</strong>：在集合通信 AllReduce 中，早到的健康卡会进入漫长干等，因此<strong>时间线上 AllReduce 耗时最短的那张卡（Rank 3），恰恰是最晚到达同步点的真正慢卡</strong>！</li><li><strong>先宏后微与 MTE2 屋顶线（Q3 对、Q9 选 B、Q15 填 PMU / Nsight Compute）</strong>：先靠全链路时间线清零宏观气泡，再下钻 AIC PMU/NCU——若 <code>MTE2</code> 占比 85%+ 而 Cube/Vector 很低，就是典型 <strong>Memory Bound</strong>，必用算子融合与 Tiling 提升片上 UB/L1 复用率！</li></ul>"
+    },
+    {
+      "title": "专题三：cann-runtime 开源剖析源码与低开销治理（覆盖 Q5、Q6、Q11、Q12、Q17、Q18、Q21、Q22）",
+      "svg": "<svg viewBox=\"0 0 880 230\" xmlns=\"http://www.w3.org/2000/svg\">\n  <rect x=\"8\" y=\"8\" width=\"864\" height=\"214\" rx=\"12\" fill=\"var(--card)\" stroke=\"var(--card-border)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"34\" font-size=\"14\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--foreground)\">【图解三】cann-runtime 开源剖析三剑客源码职责链核对</text>\n\n  <rect x=\"26\" y=\"54\" width=\"264\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--primary)\" stroke-width=\"1.5\"/>\n  <text x=\"158\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--primary)\">1. toolchain/profiling.cpp</text>\n  <text x=\"40\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• HandleProfilingConfig：Env 优先</text>\n  <text x=\"40\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">  于 acl.json，均无进 DYNA 模式</text>\n  <text x=\"40\" y=\"148\" font-size=\"12\" fill=\"var(--success)\">• ProcessProfData：锁保护动态开关</text>\n  <text x=\"40\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">• 查 ACL_PROF_ACL_API 位触发</text>\n  <text x=\"40\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">  ProfInnerStart / ProfInnerStop</text>\n\n  <rect x=\"308\" y=\"54\" width=\"264\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--success)\" stroke-width=\"1.5\"/>\n  <text x=\"440\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--success)\">2. profiling_manager.cpp</text>\n  <text x=\"322\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• PROF_TYPE_TO_NAMES 全量映射表</text>\n  <text x=\"322\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• 注册至 MSPROF_REPORT_ACL_LEVEL</text>\n  <text x=\"322\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">• Init 置位 profRun=true 快路径</text>\n  <text x=\"322\" y=\"170\" font-size=\"12\" fill=\"var(--foreground)\">• 维护多卡 deviceList_ 集合</text>\n  <text x=\"322\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 全卡移除清空时才安全 UnInit</text>\n\n  <rect x=\"590\" y=\"54\" width=\"264\" height=\"150\" rx=\"8\" fill=\"var(--background)\" stroke=\"var(--warning)\" stroke-width=\"1.5\"/>\n  <text x=\"722\" y=\"78\" font-size=\"12\" font-weight=\"700\" text-anchor=\"middle\" fill=\"var(--warning)\">3. profiling_agent.cc / profiler.cc</text>\n  <text x=\"604\" y=\"104\" font-size=\"12\" fill=\"var(--foreground)\">• 注册 TS_TASK_TYPE_* 与 FlowCtrl</text>\n  <text x=\"604\" y=\"126\" font-size=\"12\" fill=\"var(--foreground)\">• g_apiProfStack 线程局部嵌套栈</text>\n  <text x=\"604\" y=\"148\" font-size=\"12\" fill=\"var(--primary)\">• ReportProfApi 双报 Api+Compact</text>\n  <text x=\"604\" y=\"170\" font-size=\"12\" fill=\"var(--success)\">• TaskTrack 区分 MIX_AIC/MIX_AIV</text>\n  <text x=\"604\" y=\"192\" font-size=\"12\" fill=\"var(--muted-foreground)\">• 模型流 agingFlag=false 防丢失</text>\n</svg>",
+      "svg_caption": "图解三：profiling.cpp、profiling_manager.cpp、profiling_agent.cc 与 profiler.cc 源码核心链",
+      "body_html": "<p><strong>生产级低开销剖析五大源码证据</strong>：</p><ul><li><strong>三源优先级与多卡安全停采（Q6 对、Q12 选 B）</strong>：<code>profiling.cpp</code> 按 <code>ENV &gt; acl.json &gt; DYNA</code> 加载配置；<code>ProfInnerStop</code> 严格检查 <code>IsDeviceListEmpty()</code>，直到同进程全部剖析卡停止后才执行 <code>UnInit()</code> 关停全局开关。</li><li><strong>零开销快路径与无锁嵌套栈（Q5 错、Q11 选 ABC、Q17 填 profRun / agingFlag、Q18 填 thread_local / entryTime + 1、Q21 解答）</strong>：未开态借静态布尔 <code>profRun</code> 零开销跳过；初始化期一次性注册整数 ID 消灭热路径字符串拷贝；<code>g_apiProfStack</code> 采用 <code>thread_local</code> 零锁支持嵌套；静态图/模型任务置 <code>agingFlag=false</code> 确保动态启停也能透视 ACLGraph 内部子算子！</li></ul>"
+    }
+  ]
+}
